@@ -12,9 +12,12 @@ priv fn arrow_type(t: Type, zone: str) -> arrow.DataType {
         .List { of, nulls } => .List { item: Box.new(arrow.Field.new("element", arrow_type(of.view(), zone), nulls || of.view() is .Null)) },
         .Record(fields) => .Struct { fields: arrow_fields(fields, zone) },
         // A map is a list of pairs with another number in front, which `maps` puts there.
-        .Map { .. } => arrow_type(pairs_of(t), zone),
+        .Map { .. } => { let .List { item } = arrow_type(pairs_of(t), zone) else { return .Null }; .List { item: Box.new(arrow.Field.new(ENTRIES, item.view().data_type.clone(), false)) } },
     }
 }
+
+/// What the pairs of a map are called in Arrow. The elements of a list have another name.
+priv const ENTRIES: str = "entries"
 
 /// PySpark knows a VARIANT by this mark.
 priv fn names_of_variant() -> arrow.Field {
@@ -51,6 +54,21 @@ priv fn holes_in(values: [Value]) -> arrow.NullBuffer {
     let n = arrow.NullBuilder.new()
     for v in values { if v is .Null { n.append_null() } else { n.append_valid() } }
     n.finish()
+}
+
+/// Lists of `of`. `name`: what Arrow calls one of them.
+priv fn lists_of(values: [Value], of: Type, name: str, nulls: bool, zone: str) -> arrow.Array fails { SqlError } {
+    let inner: Vec<Value> = []
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..4 { bytes.push_byte(0) }
+    for r in values {
+        if r is .List(x) { for v in x { inner.push(v.clone()) } }
+        let n = inner.len()
+        for i in 0u64..4 { bytes.push_byte(((n >> (i * 8)) & 255).to_u8()) }
+    }
+    let item = arrow.Field.new(name, arrow_type(of, zone), nulls)
+    let inside = array_of(inner, of, zone)?
+    arrow.Array.List(arrow.ListArray.from_parts(item, false, arrow.Buffer.from_bytes(bytes), inside, holes_in(values), 0, values.len()) catch { e => fail arrow_failure(e) })
 }
 
 /// The values of one column, or of what is inside of one.
@@ -106,7 +124,8 @@ priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { 
         .Map { .. } => {
             let lists: Vec<Value> = []
             for r in values { lists.push(if r is .Map(x) { .List(x.clone()) } else { .Null }) }
-            array_of(lists, pairs_of(kind), zone)?
+            let .List { of, .. } = pairs_of(kind) else { return arrow.Array.Null(arrow.NullArray.new(values.len())) }
+            lists_of(lists, of.view(), ENTRIES, false, zone)?
         },
         .Text => {
             let b = arrow.StringBuilder.new()
@@ -137,17 +156,7 @@ priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { 
             arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow_type(kind, zone), arrow.Buffer.from_bytes(bytes), holes_in(values), 0, values.len()) catch { e => fail arrow_failure(e) })
         },
         .List { of, nulls } => {
-            let inner: Vec<Value> = []
-            let bytes = std.bytes.Bytes.new()
-            for _ in 0..4 { bytes.push_byte(0) }
-            for r in values {
-                if r is .List(x) { for v in x { inner.push(v.clone()) } }
-                let n = inner.len()
-                for i in 0u64..4 { bytes.push_byte(((n >> (i * 8)) & 255).to_u8()) }
-            }
-            let item = arrow.Field.new("element", arrow_type(of.view(), zone), nulls || of.view() is .Null)
-            let inside = array_of(inner, of.view(), zone)?
-            arrow.Array.List(arrow.ListArray.from_parts(item, false, arrow.Buffer.from_bytes(bytes), inside, holes_in(values), 0, values.len()) catch { e => fail arrow_failure(e) })
+            lists_of(values, of.view(), "element", nulls || of.view() is .Null, zone)?
         },
         .Record(fields) => {
             let columns: Vec<arrow.Array> = []
@@ -226,6 +235,11 @@ priv fn type_of_arrow(t: arrow.DataType) -> Type fails { SqlError } {
         .List { item } if item.view().name == "entries" => {
             let .Struct { fields } = item.view().data_type else { fail unsupported("a map without pairs") }
             .Map { key: Box.new(type_of_arrow(fields[0].data_type)?), value: Box.new(type_of_arrow(fields[1].data_type)?), nulls: fields[1].nullable }
+        },
+        .List { item } if item.view().name == ENTRIES => {
+            let .Record(pair) = type_of_arrow(item.view().data_type)? else { fail unsupported("such a map") }
+            if pair.len() != 2 { fail unsupported("such a map") }
+            .Map { key: Box.new(pair[0].kind.clone()), value: Box.new(pair[1].kind.clone()), nulls: pair[1].nullable }
         },
         .List { item } | .LargeList { item } => .List { of: Box.new(type_of_arrow(item.view().data_type)?), nulls: item.view().nullable },
         .Struct { fields } => { let out: Vec<Field> = []; for f in fields { out.push(Field { name: f.name.clone(), kind: type_of_arrow(f.data_type)?, nullable: f.nullable }) }; .Record(out) },

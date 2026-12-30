@@ -2,6 +2,14 @@
 
 ## 0.0.12
 
+- **Wrong before, in 0.0.10 and 0.0.11:** a cell that failed, such as one with `raise_error` or a text that is no number, was taken for NULL when it was the key of a join or stood beside `explode`. Now it is the error, as in Spark. What the rows have to meet anyway is asked first, so a cell in a row that `WHERE` or `ON` leaves out still does no harm.
+- **Wrong before:** two DECIMAL that need more than 38 digits between them were compared as they are. Spark first makes them one type, which can round: `CAST(3 AS DECIMAL(38,0)) = CAST(2.6 AS DECIMAL(38,2))` is true.
+- **Wrong before:** the last digit of `sum`, `avg`, `stddev`, `corr` and the like over DOUBLE. Spark adds up each partition and then the partitions, and so does ferrorod. After a join, and beside `count(DISTINCT …)`, the last digit can still differ.
+- Columns that nobody asks for are not worked out. A question over a view with a costly column that it does not read went from 327 ms to 14.
+- A question that needs the time, the time zone or the number of cores is no longer worked out twice.
+- `DESCRIBE HISTORY t` and `DESCRIBE HISTORY t LIMIT n` for tables of Delta: versions, times, commands, their parameters and how many rows they touched. Tables have no files here, so what counts files or bytes is left out, and so are the conditions of a command. After an overwrite that leaves no rows, no numbers are given.
+- `CLUSTER BY` in `CREATE TABLE`, with what `DESCRIBE`, `SHOW CREATE TABLE` and `SHOW TBLPROPERTIES` say about it.
+- Queries in the condition of `df.join(…)`.
 - `spark.sql.ansi.enabled = false`: what cannot be read is NULL, whole numbers go round instead of failing, a division by zero is NULL, and STRING meets other types by the old rules. Tables still take values by the rules of ANSI, as in Spark. What differs in this mode and is not done yet is refused, such as FLOAT beside whole numbers and casts of intervals and maps.
 
 ## 0.0.11

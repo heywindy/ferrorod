@@ -120,6 +120,12 @@ priv fn operation(op: str, a: Bound, b: Bound) -> Bound fails { SqlError } {
         let kind = decimal_result(op, x.0, x.1, y.0, y.1)
         return Bound { what: .Cast { of: Box.new(.Call { name: "\0$op", args: [a.what.clone(), b.what.clone(), .Literal { value: .Null, kind: kind.clone() }], distinct: false }), to: kind.clone(), lenient: false }, kind, nullable: nulls || op == "/" || op == "%" }
     }
+    // With more than 38 digits between them, digits behind the point go before anything is compared.
+    if both is .Decimal { precision: 38, scale } { if digits_of(a.kind).1 > scale || digits_of(b.kind).1 > scale {
+        let l = Bound { what: .Cast { of: Box.new(a.what.clone()), to: both.clone(), lenient: false }, kind: both.clone(), nullable: a.nullable }
+        let r = Bound { what: .Cast { of: Box.new(b.what.clone()), to: both.clone(), lenient: false }, kind: both.clone(), nullable: b.nullable }
+        return operation(op, if a.kind == both { a } else { l }, if b.kind == both { b } else { r })?
+    } }
     let kind: Type = match op {
         "AND" | "OR" => { if !(both is .Bool || both is .Null) { fail mismatch(op, both) }; .Bool },
         "=" | "<=>" | "<>" | "<" | "<=" | ">" | ">=" => .Bool,

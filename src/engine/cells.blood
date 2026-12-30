@@ -71,7 +71,8 @@ pub fn Col.at(c: Col, i: u64) -> Value {
     }
 }
 
-pub fn Col.values(c: Col) -> Vec<Value> { let out: Vec<Value> = Vec.with_capacity(c.len()); for i in 0..c.len() { out.push(c.at(i)) }; out }
+/// All of them. Fails when one went wrong.
+pub fn Col.values(c: Col) -> Vec<Value> fails { SqlError } { c.sound()?; let out: Vec<Value> = Vec.with_capacity(c.len()); for i in 0..c.len() { out.push(c.at(i)) }; out }
 
 priv fn tag_of(v: Value) -> Option<Tag> { match v { .Whole(_) => .Some(.Whole), .Date(_) => .Some(.Date), .Moment(_) => .Some(.Moment), .Decimal { scale, .. } => .Some(.Units(scale)), _ => .None } }
 priv fn number_in(v: Value) -> i64 { match v { .Whole(n) | .Date(n) | .Moment(n) => n, .Decimal { units, .. } => units, _ => 0 } }
@@ -155,16 +156,31 @@ pub fn Table.of(columns: Vec<Column>, rows: Vec<Vec<Value>>, loose: bool) -> Tab
     Table { columns: columns.clone(), cols, count: rows.len(), loose }
 }
 
-pub fn Table.row(t: Table, i: u64) -> Vec<Value> { let r: Vec<Value> = Vec.with_capacity(t.cols.len()); for c in t.cols { r.push(c.at(i)) }; r }
-pub fn Table.rows(t: Table) -> Vec<Vec<Value>> { let out: Vec<Vec<Value>> = Vec.with_capacity(t.count); for i in 0..t.count { out.push(t.row(i)) }; out }
+/// Fails when a cell of the row went wrong: who reads the row reads that too.
+pub fn Table.row(t: Table, i: u64) -> Vec<Value> fails { SqlError } {
+    let r: Vec<Value> = Vec.with_capacity(t.cols.len())
+    for c in t.cols {
+        for w in c.wrong { if w.row == i { fail SqlError { class: w.class.clone(), message: w.message.clone() } } }
+        r.push(c.at(i))
+    }
+    r
+}
+/// The same for tables of our own, such as what a session knows.
+fn Table.own_row(t: Table, i: u64) -> Vec<Value> { let r: Vec<Value> = Vec.with_capacity(t.cols.len()); for c in t.cols { r.push(c.at(i)) }; r }
+pub fn Table.rows(t: Table) -> Vec<Vec<Value>> fails { SqlError } { let out: Vec<Vec<Value>> = Vec.with_capacity(t.count); for i in 0..t.count { out.push(t.row(i)?) }; out }
 pub fn Table.pick(t: Table, places: [u64], loose: bool) -> Table needs { std.tasks.Tasks } { Table { columns: t.columns.clone(), cols: picked(t.cols, places), count: places.len(), loose } }
 fn picked(cols: Vec<Col>, places: [u64]) -> Vec<Col> needs { std.tasks.Tasks } { let out: Vec<Col> = []; pick_into(cols, places, mut out); out }
 fn pick_into(cols: Vec<Col>, places: [u64], mut out: Vec<Col>) needs { std.tasks.Tasks } { for c in cols { out.push(c.pick(places)) } }
 
 /// What a query names, before anybody knows what the names mean. What is not named need not be copied.
-struct Reads { all: bool = false, queries: bool = false, names: Vec<str> = [] }
+/// `sift`: conditions that the rows have to meet later anyway. A join that reads a cell gone wrong asks them first, as Spark does.
+/// `own`: a column of a certain DataFrame is among them, which can be a key that USING hides.
+struct Reads { all: bool = false, queries: bool = false, names: Vec<str> = [], own: bool = false, sift: Vec<Expr> = [] }
 
 fn Reads.has(r: Reads, name: str) -> bool { if r.all || r.queries { return true }; let n = name.lower(); for x in r.names { if x == n { return true } }; false }
+fn Reads.again(r: Reads) -> Reads { Reads { all: r.all, queries: r.queries, names: r.names.clone(), own: r.own, sift: r.sift.clone() } }
+/// The same for a step that counts rows, or gives its columns other names: no row may go before it.
+fn Reads.unsifted(r: Reads) -> Reads { let x = r.again(); x.sift = []; x }
 fn Reads.everything() -> Reads { Reads { all: true } }
 
 fn Reads.add(mut r: Reads, e: Expr) {
@@ -172,7 +188,9 @@ fn Reads.add(mut r: Reads, e: Expr) {
         .Ready { .. } => (),
         // `a.b` may be a column of a table, and also a field of a column.
         .Name { of, name } => { r.names.push(name.lower()); if of != "" { r.names.push(of.lower()) } },
-        .Star(_) | .Attr { .. } | .At(_) => { r.all = true },
+        // A column of a certain DataFrame keeps its name as long as it is that column.
+        .Attr { name, .. } => { r.names.push(name.lower()); r.own = true },
+        .Star(_) | .At(_) => { r.all = true },
         .Literal { .. } | .Known { .. } => (),
         .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => r.add(of.view()),
         .Binary { left, right, .. } => { r.add(left.view()); r.add(right.view()) },
@@ -385,6 +403,13 @@ priv fn row_by_row(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col fails 
 
 /// The rows of `c`, and then those of `d`.
 fn Col.followed_by(c: Col, d: Col) -> Col {
+    let out = c.typed_under(d)
+    for w in c.wrong { out.wrong.push(Wrong { row: w.row, class: w.class.clone(), message: w.message.clone() }) }
+    for w in d.wrong { out.wrong.push(Wrong { row: w.row + c.len(), class: w.class.clone(), message: w.message.clone() }) }
+    out
+}
+
+priv fn Col.typed_under(c: Col, d: Col) -> Col {
     let holes: Vec<bool> = []
     if c.holes.len() + d.holes.len() > 0 {
         if c.holes.len() > 0 { for h in c.holes { holes.push(h) } } else { for _ in 0..c.len() { holes.push(false) } }
@@ -404,8 +429,9 @@ fn Col.followed_by(c: Col, d: Col) -> Col {
         for x in to { last.push(x + bytes.len()) }
         return Col { cells: .Text { bytes: both.into_vec(), ends: last }, holes }
     } }
-    let all = c.values()
-    for v in d.values() { all.push(v.clone()) }
+    let all: Vec<Value> = Vec.with_capacity(c.len() + d.len())
+    for i in 0..c.len() { all.push(c.at(i)) }
+    for i in 0..d.len() { all.push(d.at(i)) }
     Col.of(all)
 }
 
@@ -1127,8 +1153,8 @@ priv fn first_places(code: Vec<u64>, k: u64) -> Vec<u64> {
 test "columns keep their values" { provide { std.tasks.PoolTasks } {
     let v: Vec<Value> = [.Text("b"), .Null, .Text(""), .Text("a")]
     let c = Col.of(v.clone())
-    assert c.values() == v
-    assert c.pick([3, 1, 0]).values() == [Value.Text("a"), .Null, .Text("b")].to_vec()
+    assert c.values()? == v
+    assert c.pick([3, 1, 0]).values()? == [Value.Text("a"), .Null, .Text("b")].to_vec()
     assert places_by([c.clone()], [Key { down: false, nulls_first: true }], 4, .None) == [1u64, 2, 3, 0].to_vec()
     assert places_by([c.clone()], [Key { down: true, nulls_first: false }], 4, .None) == [0u64, 3, 2, 1].to_vec()
     assert groups_of([Col.of([.Double(0.0), .Double(-0.0), .Null, .Null])], 4).of == [0u64, 0, 1, 1].to_vec()

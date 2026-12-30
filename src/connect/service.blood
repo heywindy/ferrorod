@@ -313,4 +313,12 @@ fn world_of(rows: Vec<Vec<Value>>) -> View {
     let columns: Vec<Column> = [Column { of: "", name: "what", kind: .Text, nullable: false }, Column { of: "", name: "name", kind: .Text, nullable: false }, Column { of: "", name: "n", kind: .Long, nullable: false }, Column { of: "", name: "steps", kind: of_list, nullable: false }]
     View { name: WORLD, table: Table.of(columns, rows, false), home: NEEDS_FILE }
 }
-pub fn Service.lift(mut s: Service) { let n = s.views.len(); s.views.retain { v => v.home != NEEDS_FILE }; if s.views.len() != n { s.last = .None } }
+/// What was laid for one question goes. The last answer stays if it can still be right: what time it was cannot, nor what was in a file.
+pub fn Service.lift(mut s: Service) {
+    for v in s.views {
+        if v.home != NEEDS_FILE { continue }
+        if v.name != WORLD { s.last = .None; continue }
+        for i in 0..v.table.count { if text_of(v.table.cols[0].at(i)) == "now" { s.last = .None } }
+    }
+    s.views.retain { v => v.home != NEEDS_FILE }
+}

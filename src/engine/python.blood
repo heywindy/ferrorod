@@ -34,7 +34,7 @@ fn named_sql(e: Expr, views: Vec<View>) -> Option<(str, str, str)> {
     if !name.starts_with(NO_ROUTINE) { return .None }
     if function_at(name, views) is .Some(i) {
         let v = views[i]
-        let row = v.table.row(0)
+        let row = v.table.own_row(0)
         let how = text_of(row[3])
         if how != SQL_TEXT && how != SQL_TEXT_IN_ZONE { return .None }
         let .Bytes(b) = row[0] else { return .None }
@@ -82,7 +82,7 @@ fn named_python(e: Expr, views: Vec<View>) -> Option<Expr> fails { SqlError } {
     for v in views {
         if v.name != want { continue }
         if distinct { fail unsupported("DISTINCT in a Python function") }
-        let row = v.table.row(0)
+        let row = v.table.own_row(0)
         let .Bytes(command) = row[0] else { return .None }
         let named: Vec<str> = []
         for a in args {
@@ -161,7 +161,7 @@ fn functions_called(all: Vec<Expr>, views: Vec<View>) -> Vec<View> {
 
 /// The text of a function of SQL, in small letters. Nothing for one in Python.
 fn sql_body(v: View) -> str {
-    let row = v.table.row(0)
+    let row = v.table.own_row(0)
     let how = text_of(row[3])
     if how != SQL_TEXT && how != SQL_TEXT_IN_ZONE { return "" }
     let .Bytes(b) = row[0] else { return "" }

@@ -178,7 +178,7 @@ t.select("score", "note")._show_string(20, 4, False)
 [r.id for r in t.orderBy("id").toLocalIterator()]
 """.strip().split("\n")
 # Programs that belong together. `issues` are the reports of users of Spark on GitHub.
-for name in ("types", "thousands", "functions", "large", "japanese", "variant", "decimals", "python", "issues", "grammar", "manual", "joins", "lambdas", "queries"): PROGRAMS += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".txt")).read().strip().split("\n")
+for name in ("types", "thousands", "functions", "large", "japanese", "variant", "decimals", "python", "issues", "grammar", "manual", "joins", "lambdas", "queries", "chains", "sums", "broken"): PROGRAMS += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".txt")).read().strip().split("\n")
 
 TYPED = """SELECT * FROM VALUES
  (1, DATE '2024-01-31', TIMESTAMP '2024-01-31 10:20:30.5', cast(1.10 AS decimal(10,2)), array('b', 'a'), named_struct('x', 'p', 'y', 1), 'hello world'),

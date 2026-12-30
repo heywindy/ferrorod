@@ -6,48 +6,77 @@ fn is_ranking(name: str) -> bool { name == "row_number" || name == "rank" || nam
 /// Aggregates that give a value also when there are no rows.
 fn never_null(name: str) -> bool { name == "count" || name == "count_if" || name == "approx_count_distinct" || name == "count_min_sketch" || name == "regr_count" || name == "array_agg" || name.starts_with("bitmap_") || name.starts_with("collect") || name == "schema_of_variant_agg" }
 
-/// The regr functions take the dependent number first. The sums are made the way Spark merges rows that are each in a partition of their own.
-fn pair_result(name: str, pairs: Vec<Value>) -> Value {
-    let n = 0.0f64
-    let mx = 0.0f64
-    let my = 0.0f64
-    let ck = 0.0f64
-    let xx = 0.0f64
-    let yy = 0.0f64
-    let sum_x = 0.0f64
-    let sum_y = 0.0f64
-    for p in pairs {
-        let .Record(v) = p else { continue }
-        let turned = name.starts_with("regr")
-        let x = as_double(v[if turned { 1 } else { 0 }])
-        let y = as_double(v[if turned { 0 } else { 1 }])
-        sum_x += x
-        sum_y += y
-        let before = n
-        n = n + 1.0
-        let dx = x - mx
-        let dy = y - my
-        let px = dx / n
-        let py = dy / n
-        ck = ck + dx * py * before
-        xx = xx + dx * px * before
-        yy = yy + dy * py * before
-        mx = mx + px
-        my = my + py
+/// What is known about some pairs: how many there are, their means, and their squares by the two ways in which Spark adds them up.
+priv struct Pairs { n: f64, x: f64, y: f64, xy: f64, xx: f64, yy: f64, own_x: f64, own_y: f64, sum_x: f64, sum_y: f64 }
+
+priv fn Pairs.none() -> Pairs { Pairs { n: 0.0, x: 0.0, y: 0.0, xy: 0.0, xx: 0.0, yy: 0.0, own_x: 0.0, own_y: 0.0, sum_x: 0.0, sum_y: 0.0 } }
+
+priv fn Pairs.add(mut p: Pairs, x: f64, y: f64) {
+    p.sum_x += x
+    p.sum_y += y
+    p.n += 1.0
+    let dx = x - p.x
+    let dy = y - p.y
+    let px = dx / p.n
+    let py = dy / p.n
+    p.x += px
+    p.y += py
+    p.xy += dx * (y - p.y)
+    p.xx += dx * (x - p.x)
+    p.yy += dy * (y - p.y)
+    p.own_x += dx * (dx - px)
+    p.own_y += dy * (dy - py)
+}
+
+priv fn Pairs.merge(mut p: Pairs, q: Pairs) {
+    let all = p.n + q.n
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let px = if all == 0.0 { 0.0 } else { dx / all }
+    let py = if all == 0.0 { 0.0 } else { dy / all }
+    p.xy = p.xy + q.xy + dx * py * p.n * q.n
+    p.xx = p.xx + q.xx + dx * px * p.n * q.n
+    p.yy = p.yy + q.yy + dy * py * p.n * q.n
+    p.own_x = p.own_x + q.own_x + dx * px * p.n * q.n
+    p.own_y = p.own_y + q.own_y + dy * py * p.n * q.n
+    p.x += px * q.n
+    p.y += py * q.n
+    p.sum_x += q.sum_x
+    p.sum_y += q.sum_y
+    p.n = all
+}
+
+/// `stops`: where a new partition begins. Spark adds up each partition and then what it has of them, which shows in the last digits.
+/// Without any there is only one sum, as in a window.
+fn pair_result(name: str, pairs: Vec<Value>, stops: Vec<u64>) -> Value {
+    // These two take their arguments the other way round.
+    let turned = name.starts_with("regr") && name != "regr_sxy" && name != "regr_r2"
+    let all = Pairs.none()
+    let part = Pairs.none()
+    let next: u64 = 0
+    for i in 0..pairs.len() {
+        while next < stops.len() && stops[next] <= i { if stops[next] > 0 { all.merge(part); part = Pairs.none() }; next += 1 }
+        let .Record(v) = pairs[i] else { continue }
+        part.add(as_double(v[if turned { 1 } else { 0 }]), as_double(v[if turned { 0 } else { 1 }]))
     }
+    if stops.len() > 0 { all.merge(part) } else { all = part }
+    let n = all.n
+    let ck = all.xy
+    let xx = all.xx
+    let yy = all.yy
     if name == "regr_count" { return .Whole(pairs.len().to_i64()) }
     if n == 0.0 { return .Null }
     match name {
         "covar_pop" => .Double(ck / n),
         "covar_samp" => if n == 1.0 { .Null } else { .Double(ck / (n - 1.0)) },
         "corr" => if n == 1.0 { .Null } else { .Double(ck / (xx * yy).sqrt()) },
-        "regr_avgx" => .Double(sum_x / n),
-        "regr_avgy" => .Double(sum_y / n),
-        "regr_sxx" => .Double(xx),
-        "regr_syy" => .Double(yy),
+        "regr_avgx" => .Double(all.sum_x / n),
+        "regr_avgy" => .Double(all.sum_y / n),
+        "regr_sxx" => .Double(all.own_x),
+        "regr_syy" => .Double(all.own_y),
         "regr_sxy" => .Double(ck),
-        "regr_slope" => if xx == 0.0 { .Null } else { .Double(ck / xx) },
-        "regr_intercept" => if xx == 0.0 { .Null } else { .Double(my - ck / xx * mx) },
+        "regr_slope" => if all.own_x == 0.0 { .Null } else { .Double(ck / all.own_x) },
+        "regr_intercept" => if all.own_x == 0.0 { .Null } else { .Double(all.y - ck / all.own_x * all.x) },
         _ => if xx == 0.0 { .Null } else if yy == 0.0 { .Double(1.0) } else { let c = ck / (xx * yy).sqrt(); .Double(c * c) },
     }
 }

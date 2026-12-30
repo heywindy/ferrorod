@@ -12,7 +12,7 @@ const AS_VARIABLE: str = "\0written"
 
 /// Puts the values of the row around in place of the names that only it has. None when there is no such row.
 fn outer_of(known: Vec<Column>, views: Vec<View>) -> Option<Change> {
-    for v in views { if v.name == OUTER { return .Some(.Outer { known: known.clone(), columns: v.table.columns.clone(), row: v.table.row(0) }) } }
+    for v in views { if v.name == OUTER { return .Some(.Outer { known: known.clone(), columns: v.table.columns.clone(), row: v.table.own_row(0) }) } }
     .None
 }
 
@@ -22,7 +22,7 @@ fn variables_of(known: Vec<Column>, views: Vec<View>) -> Option<Change> {
         if v.name != OUTER { continue }
         let columns: Vec<Column> = []
         let row: Vec<Value> = []
-        let all = v.table.row(0)
+        let all = v.table.own_row(0)
         for i in 0..all.len() { if v.table.columns[i].of == VARIABLES { columns.push(v.table.columns[i].clone()); row.push(all[i].clone()) } }
         if columns.len() > 0 { return .Some(.Outer { known: known.clone(), columns, row }) }
     }
@@ -106,7 +106,7 @@ priv fn around(views: Vec<View>, columns: Vec<Column>, row: Vec<Value>) -> Vec<V
     for v in views {
         if v.name != OUTER { out.push(v.again()); continue }
         // A name of the nearer row hides the same name further out.
-        let r = v.table.row(0)
+        let r = v.table.own_row(0)
         for i in 0..r.len() {
             let hidden = false
             for c in columns { if same_name(c.name, v.table.columns[i].name) && (same_name(c.of, v.table.columns[i].of) || v.table.columns[i].of == VARIABLES) { hidden = true } }
@@ -124,7 +124,7 @@ priv fn without_variables(views: Vec<View>, columns: Vec<Column>) -> Vec<View> {
         if v.name != OUTER { out.push(v.again()); continue }
         let keep: Vec<Column> = []
         let row: Vec<Value> = []
-        let all = v.table.row(0)
+        let all = v.table.own_row(0)
         for i in 0..all.len() {
             let c = v.table.columns[i].clone()
             let hidden = false
@@ -245,7 +245,7 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr nee
         let shares = shared_out(of, t, columns, views, mut m)
         let one = own_select(of)
         for i in 0..count {
-            let row = t.row(i)[0..columns.len()].to_vec()
+            let row = t.row(i)?[0..columns.len()].to_vec()
             if shares is .Some(x) { one.source = .Given(x.0.pick(x.1[i], x.0.loose)) }
             let got = run(if shares is .Some(_) { one } else { of }, around(views, columns, row))?
             match q {
@@ -255,7 +255,7 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr nee
                 },
                 .In { of: what, .. } => {
                     let list: Vec<Expr> = []
-                    for v in got.cols[0].values() { list.push(.Known { value: v.clone(), kind: got.columns[0].kind.clone(), nullable: true }) }
+                    for v in got.cols[0].values()? { list.push(.Known { value: v.clone(), kind: got.columns[0].kind.clone(), nullable: true }) }
                     if list.len() == 0 { values.push(.Bool(false)); continue }
                     if got.columns.len() > 1 {
                         let lines: Vec<Expr> = []
@@ -318,13 +318,13 @@ fn lateral_join(left: Table, right: Side, kind: Joining, on: Option<Expr>, views
     for i in 0..left.count + 1 {
         // The last turn has no row, and only says which columns there are.
         let last = i == left.count
-        let seen = around(views, left.columns, if last { nothing.clone() } else { left.row(i) })
+        let seen = around(views, left.columns, if last { nothing.clone() } else { left.row(i)? })
         let part = match right { .Query(s) => load(s, seen, Reads.everything())?, .Plan(r) => table_of(r, seen)? }
         let place: Vec<u64> = []
         if !last { place.push(i) }
         let one = left.pick(place, left.loose)
         let joined = join(one, part, kind, on, [], Reads.everything(), mut m)?
-        for r in joined.rows() { rows.push(r.clone()) }
+        for r in joined.rows()? { rows.push(r.clone()) }
         loose = loose || part.loose
         if last { all = .Some(joined) }
     }

@@ -157,7 +157,7 @@ fn unpivoted(t: Table, ids: Vec<Item>, sets: Vec<Vec<Expr>>, called: Vec<Option<
         titles.push(match called[i] { .Some(c) => c.clone(), .None => title })
     }
     let rows: Vec<Vec<Value>> = []
-    for r in got.rows() {
+    for r in got.rows()? {
         for i in 0..sets.len() {
             let row: Vec<Value> = r[0..k].to_vec()
             row.push(.Text(titles[i].clone()))
@@ -242,7 +242,7 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
     if kind is .Text || kind is .Date { time = bind(.Cast { of: Box.new(args[0].clone()), to: .Moment, lenient: false }, scope)?; kind = .Moment }
     if !(kind is .Moment || kind is .Local) { fail unsupported("$name of ${sql_name(kind)}") }
     let times: Vec<Value> = []
-    for v in column(time.what, input.cols, input.count, mut m)?.values() { times.push(if within { if v is .Record(x) { if x[1] is .Moment(n) { .Moment(n - 1) } else { .Null } } else { .Null } } else { v.clone() }) }
+    for v in column(time.what, input.cols, input.count, mut m)?.values()? { times.push(if within { if v is .Record(x) { if x[1] is .Moment(n) { .Moment(n - 1) } else { .Null } } else { .Null } } else { v.clone() }) }
     let places: Vec<u64> = []
     let made: Vec<Value> = []
     let slides = false
@@ -267,7 +267,7 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
     } else {
         if args.len() != 2 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `session_window` requires 2 parameters" } }
         if !q.group.contains(found[0]) { fail unsupported("session_window outside of GROUP BY") }
-        let gaps = column(bound_only(args[1], scope)?, input.cols, input.count, mut m)?.values()
+        let gaps = column(bound_only(args[1], scope)?, input.cols, input.count, mut m)?.values()?
         let ends: Vec<i64> = []
         let keep: Vec<u64> = []
         for r in 0..times.len() {
