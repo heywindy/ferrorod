@@ -179,7 +179,7 @@ priv fn Tally.result(t: Tally, name: str, kind: Type) -> Value needs { std.tasks
     if name == "array_agg" { return .List(t.list.clone()) }
     if is_pair(name) { return pair_result(name, t.list) }
     if name.starts_with("collect") {
-        if name == "collect_set" && t.list.len() > 1 { return .List(as_hashed(t.list, t.table)?) }
+        if name == "collect_set" && t.list.len() > 1 { return .List(as_hashed(t.list, t.table, if kind is .List { of, .. } { of.view().to_owned() } else { kind.clone() })?) }
         return .List(t.list.clone())
     }
     if name == "max_by" || name == "min_by" {
