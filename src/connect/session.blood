@@ -2,7 +2,7 @@
 namespace ferrorod
 
 /// Where recordings are, and where a real Spark listens, if there is one.
-pub struct Place { pub book: str, pub host: str, pub port: u16, pub engine: bool, pub python: str = "python3", pub classic: bool = false }
+pub struct Place { pub book: str, pub host: str, pub port: u16, pub engine: bool, pub python: str = "python3", pub classic: bool = false, pub cores: u64 = 0 }
 
 pub struct Session {
     pub id: str,
@@ -27,7 +27,7 @@ pub struct Session {
 pub fn Session.new(place: Place, id: str) -> Session {
     Session {
         id: id.clone(),
-        place: Place { book: place.book.clone(), host: place.host.clone(), port: place.port, engine: place.engine, python: place.python.clone(), classic: place.classic },
+        place: Place { book: place.book.clone(), host: place.host.clone(), port: place.port, engine: place.engine, python: place.python.clone(), classic: place.classic, cores: place.cores },
         engine: Service.new(place.classic), named: [], world: "", confs: [], trusted: place.engine, log: [], told: 0, spark: .None, errors: Map.new(), replies: 0, python: .None,
     }
 }
@@ -451,7 +451,7 @@ priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, 
         return
     }
     if e.class == NEEDS_ZONE { let z = zone_on_disk(e.message)?; rows.push(world_row("zone", e.message, if z.again { 1 } else { 0 }, z.steps)) }
-    else if e.class == NEEDS_CORES { rows.push(world_row("cores", "", cores_here().to_i64(), [])) }
+    else if e.class == NEEDS_CORES { rows.push(world_row("cores", "", (if s.place.cores > 0 { s.place.cores } else { cores_here() }).to_i64(), [])) }
     else if e.class == NEEDS_NOW { rows.push(world_row("now", "", std.sys.Clock.wall().ns.div_floor(1000), [])) }
     else { fail SqlError { class: e.class.clone(), message: e.message.clone() } }
     s.engine.learn_world(rows)

@@ -20,17 +20,29 @@ def others():
         if mine: sys.modules['sitecustomize'] = mine
     finally: sys.path[:] = kept
 
+def cores_of(options):
+    # How many parts rows have, on which rand(), sample() and the numbers of rows depend, comes from the master.
+    import re
+    given = str(options.get('spark.default.parallelism', ''))
+    if given.isdigit() and int(given) > 0: return given
+    master = options.get('spark.master', os.environ.get('MASTER', 'local[*]'))
+    if master == 'local': return '1'
+    m = re.fullmatch(r'local[[]([0-9]+)(,[ ]*[0-9]+)?[]]', master)
+    return m.group(1) if m else None
+
 class Server:
     # One for this process, and it ends with it: it waits for the end of its input.
     process = owner = None
 
     @classmethod
-    def url(cls):
+    def url(cls, options):
         import subprocess
         if cls.process is None or cls.owner != os.getpid() or cls.process.poll() is not None:
             env = {k: v for k, v in os.environ.items() if k not in ('SPARK_REMOTE', 'SPARK_CONNECT_MODE_ENABLED')}
             env['PYTHONPATH'] = os.pathsep.join(p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p and p != HERE)
             env.setdefault('PYSPARK_PYTHON', sys.executable)
+            cores = cores_of(options)
+            if cores: env['FERROROD_CORES'] = cores
             cls.process = subprocess.Popen([PROGRAM, 'beside'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
             cls.owner = os.getpid()
             cls.port = cls.process.stdout.readline().decode().strip()
@@ -63,7 +75,7 @@ def session_module(m):
     builder._validate_startup_urls = lambda self: None
     def getOrCreate(self):
         if 'spark.remote' in self._options: return before(self)
-        os.environ['SPARK_REMOTE'] = Server.url()
+        os.environ['SPARK_REMOTE'] = Server.url(self._options)
         options = dict(self._options)
         session = before(self)
         known = session.__dict__.setdefault('_ferrorod', {})

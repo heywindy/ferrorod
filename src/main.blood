@@ -11,6 +11,7 @@ one server for each process: ferrorod run pytest tests
   FERROROD_BOOK=folder       where recordings are (.ferrorod)
   FERROROD_SPARK=host:port   a real Spark Connect server, asked only for what is not recorded yet
   FERROROD_PYTHON=program    the Python for functions of the user (PYSPARK_PYTHON, python3)
+  FERROROD_CORES=number      into how many parts rows are divided, as with local[number] (all cores)
   FERROROD_ENGINE=off        answer only from recordings and the real Spark"
 
 priv fn var(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? other.clone() }
@@ -48,7 +49,7 @@ pub fn main() -> u8 {
         let beside = args.len() == 1 && args[0] == "beside"
         let port = if beside { 0 } else if args.len() > 0 { std.num.parse_u64(args[0]) ?? 65536 } else { 15002 }
         if port > 65535 || args.len() > 1 { std.sys.Stdio.eprintln(USAGE); return 2 }
-        let place = Place { book: var("FERROROD_BOOK", ".ferrorod"), host: "", port: 0, engine: var("FERROROD_ENGINE", "on") != "off", python: var("FERROROD_PYTHON", var("PYSPARK_PYTHON", "python3")), classic: beside }
+        let place = Place { book: var("FERROROD_BOOK", ".ferrorod"), host: "", port: 0, engine: var("FERROROD_ENGINE", "on") != "off", python: var("FERROROD_PYTHON", var("PYSPARK_PYTHON", "python3")), classic: beside, cores: std.num.parse_u64(var("FERROROD_CORES", "0")) ?? 0 }
         let spark = var("FERROROD_SPARK", "")
         if spark != "" {
             let parts = spark.split(":")

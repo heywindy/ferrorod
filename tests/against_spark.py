@@ -94,6 +94,8 @@ def serve(command, port, tries=3):
 
 
 def footprint(p):
+    """Megabytes of memory. Only macOS counts them this way."""
+    if sys.platform != "darwin": return float("nan")
     pids = subprocess.run(["pgrep", "-g", str(p.pid)], capture_output=True, text=True).stdout.split()
     out = subprocess.run(["footprint", *pids], capture_output=True, text=True).stdout
     for line in out.splitlines():
