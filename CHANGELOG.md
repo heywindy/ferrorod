@@ -1,5 +1,10 @@
 # Changes
 
+## 0.0.13
+
+- `DESCRIBE DETAIL t` for tables of Delta. The `id` is another one once the table is made again. What only files could tell is NULL: the place, the number of files, bytes and the versions of the protocol.
+- **Wrong before:** `overwriteSchema` lost the properties and the comment of a table, and kept its partitions. In Delta it is the other way round.
+
 ## 0.0.12
 
 - **Wrong before, in 0.0.10 and 0.0.11:** a cell that failed, such as one with `raise_error` or a text that is no number, was taken for NULL when it was the key of a join or stood beside `explode`. Now it is the error, as in Spark. What the rows have to meet anyway is asked first, so a cell in a row that `WHERE` or `ON` leaves out still does no harm.

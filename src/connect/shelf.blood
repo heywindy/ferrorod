@@ -15,7 +15,7 @@ fn View.again(v: View) -> View { v.with(copy_of(v.table)) }
 fn View.as_columns(v: View) -> View { v.with(Table.of(v.table.columns.clone(), [], false)) }
 
 priv fn View.with(v: View, move table: Table) -> View {
-    View { name: v.name.clone(), form: v.form.clone(), stale: v.stale, exact: v.exact, reads: v.reads.clone(), query: v.query.clone(), first: v.first.clone(), mapped: v.mapped, about: v.about.clone(), table, home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, id: v.id, waits: v.waits, sees: v.sees.clone(), olds: v.olds.clone(), text: v.text, names: v.names.clone(), broken: v.broken.clone(), was: v.was.clone(), base: v.base.clone(), world: v.world.clone(), cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, deed: x.deed.again(), table: copy_of(x.table) }) }; all } }
+    View { name: v.name.clone(), form: v.form.clone(), stale: v.stale, exact: v.exact, reads: v.reads.clone(), query: v.query.clone(), first: v.first.clone(), mapped: v.mapped, about: v.about.clone(), born: v.born, table, home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, id: v.id, waits: v.waits, sees: v.sees.clone(), olds: v.olds.clone(), text: v.text, names: v.names.clone(), broken: v.broken.clone(), was: v.was.clone(), base: v.base.clone(), world: v.world.clone(), cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, deed: x.deed.again(), table: copy_of(x.table) }) }; all } }
 }
 
 pub fn Shelf.apply(mut s: Shelf, changes: Vec<Deed>) {
@@ -84,6 +84,8 @@ enum Statement {
     Describe { name: str, more: bool, column: str },
     /// The versions of a table of Delta, or only the newest of them.
     History { name: str, most: Option<u64> },
+    /// DESCRIBE DETAIL.
+    Detail(str),
     /// Properties of a table or a view: these get a value, and those go away.
     About { name: str, view: bool, set: Vec<(str, str)>, unset: Vec<str> },
     Properties { name: str, key: Option<str> },
@@ -181,6 +183,10 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
                 }
                 return .Some(.History { name, most })
             }
+            p.at -= 1
+        }
+        if p.word("DETAIL") {
+            if p.peek() is .Word(_) || p.peek() is .Name(_) { return .Some(.Detail(p.whole_name()?)) }
             p.at -= 1
         }
         let _ = p.word("TABLE")
@@ -1476,6 +1482,7 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             return answer_of([("key", .Text, false), ("value", .Text, false)], rows)
         },
         .History { name, most } => return s.history(name, most)?,
+        .Detail(name) => return s.detail(name)?,
         .Describe { name, more, column } => {
             let .Some(at) = place_of_view(s.views, name) else { fail not_found(name) }
             let delta = s.views[at].versions.len() > 0
