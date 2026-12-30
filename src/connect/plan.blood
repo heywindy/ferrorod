@@ -24,6 +24,24 @@ pub fn table_of(r: spark.connect.Relation, views: Vec<View>) -> Table needs { st
     p.table(r, views)?
 }
 
+/// The views, for finding out what columns something has: no rows are read. `asking`: but fail with the first view that waits.
+fn without_rows(views: Vec<View>, asking: bool) -> Vec<View> {
+    let out: Vec<View> = []
+    for v in views { out.push(v.again()) }
+    out.push(View { name: DRY, table: Table.of([], [], false), home: DRY })
+    if asking { out.push(View { name: ASKING, table: Table.of([], [], false), home: DRY }) }
+    out
+}
+
+/// Fails with the name of a view that has to be worked out before this can be. Otherwise much would be done twice.
+fn check_views(r: spark.connect.Relation, views: Vec<View>) needs { std.tasks.Tasks } fails { SqlError } {
+    let any = false
+    for v in views { if v.waits { any = true } }
+    if !any { return }
+    let first: Option<SqlError> = try { let _ = table_of(r, without_rows(views, true))?; .None } catch { e => .Some(e) }
+    if first is .Some(e) { if e.class == NEEDS_VIEW || e.class == NEEDS_FILE { fail e.clone() } }
+}
+
 /// The same, and what goes wrong when somebody reads the rows. A mistake in the question itself fails at once.
 fn tried_out(r: spark.connect.Relation, views: Vec<View>) -> (Table, Vec<Noted>, Option<(str, str)>) needs { std.tasks.Tasks } fails { SqlError } {
     let done: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, views)?) } catch { e => .Err(e) }
@@ -32,13 +50,10 @@ fn tried_out(r: spark.connect.Relation, views: Vec<View>) -> (Table, Vec<Noted>,
         .Err(e) => {
             // What is missing here is said at once, and so is what the session has to find out first.
             if e.class.starts_with("\0") || e.class.starts_with("UNSUPPORTED_FEATURE") { fail e }
-            let empty: Vec<View> = []
-            for v in views { empty.push(v.again()) }
-            empty.push(View { name: DRY, table: Table { columns: [], cols: [], count: 0 }, home: DRY })
-            let dry: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, empty)?) } catch { x => .Err(x) }
+            let dry: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, without_rows(views, false))?) } catch { x => .Err(x) }
             match dry {
                 .Ok(x) => (x.0, x.1, .Some((e.class.clone(), e.message.clone()))),
-                .Err(x) => if x.class.starts_with("UNSUPPORTED_FEATURE") { fail e } else { fail x },
+                .Err(x) => if x.class.starts_with("UNSUPPORTED_FEATURE") || x.class.starts_with("\0") { fail e } else { fail x },
             }
         },
     }
@@ -481,11 +496,12 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             let t = p.input(x.view().input, views)?
             summary_of(t, ["count", "mean", "stddev", "min", "max"], x.view().cols, views)?
         },
-        .Crosstab(x) => { let t = p.input(x.view().input, views)?; crosstab_of(t, x.view().col1, x.view().col2)? },
+        .Crosstab(x) => { needs_rows(views)?; let t = p.input(x.view().input, views)?; crosstab_of(t, x.view().col1, x.view().col2)? },
         .Cov(x) => { let t = p.input(x.view().input, views)?; pair_statistic(t, "cov", x.view().col1, x.view().col2, views)? },
         .Corr(x) => { let t = p.input(x.view().input, views)?; pair_statistic(t, "corr", x.view().col1, x.view().col2, views)? },
         .ApproxQuantile(x) => { let t = p.input(x.view().input, views)?; quantiles_of(t, x.view().cols, x.view().probabilities, x.view().relative_error)? },
         .Transpose(x) => {
+            needs_rows(views)?
             let t = p.input(x.view().input, views)?
             if t.columns.len() == 0 { return t }
             let by: u64 = 0

@@ -38,6 +38,9 @@ priv fn select_of(items: Vec<Item>, move of: Table, group: Vec<Expr>) -> Select 
 }
 
 /// PIVOT: the values of a column become columns. `values` is None when the column says which there are.
+/// Called where the columns of an answer are made from rows.
+fn needs_rows(views: Vec<View>) fails { SqlError } { if is_dry(views) { fail SqlError { class: NEEDS_ROWS, message: "" } } }
+
 fn pivoted(t: Table, keys: Vec<Item>, by: Expr, values: Option<Vec<Turned>>, sums: Vec<Item>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     if sums.len() == 0 { fail unsupported("PIVOT without an aggregate") }
     let k = keys.len()
@@ -50,6 +53,7 @@ fn pivoted(t: Table, keys: Vec<Item>, by: Expr, values: Option<Vec<Turned>>, sum
     let once = run_one(select_of(items, t.clone(), group), views, [], .None)?
     let turned: Vec<Turned> = []
     if values is .Some(list) { for v in list { turned.push(Turned { what: v.what.clone(), name: v.name.clone() }) } } else {
+        needs_rows(views)?
         let q = select_of([Item { what: .At(k), name: .None }], once.clone(), [])
         q.distinct = true
         let q2 = select_of([Item { what: .At(0), name: .None }], run_one(q, views, [], .None)?, [])

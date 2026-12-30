@@ -265,6 +265,23 @@ fn groups_by(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> (Groups, Col) ne
 fn column(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
     match few(e, cols, n, mut m) { .Some((g, c)) => return c.pick(g.of), .None => () }
     match fast(e, cols, n, mut m) { .Some(c) => return c, .None => () }
+    if n >= SOME {
+        let once = once_for_all(e, mut m)
+        match fast(once, cols, n, mut m) { .Some(c) => return c, .None => () }
+        match lifted(once, cols, n, mut m) {
+            .None => (),
+            .All { what, cols: wide } => return column(what, wide, n, mut m)?,
+            .Few { what, cols: wide, count, of } => { let c = column(what, wide, count, mut m)?; return c.pick(of) },
+        }
+        return row_by_row(once, cols, n, mut m)?
+    }
+    row_by_row(e, cols, n, mut m)?
+}
+
+/// From so many rows on it pays to look at an expression before it is worked out.
+priv const SOME: u64 = 16
+
+priv fn row_by_row(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col fails { SqlError } {
     let used: Vec<u64> = []
     columns_in(e, mut used)
     let row: Vec<Value> = Vec.filled(cols.len(), .Null)
@@ -408,10 +425,23 @@ priv fn constant(v: Value, n: u64) -> Option<Col> {
 /// A part of an expression. An error in it is found again row by row, where it may turn out that nobody asks for it.
 priv fn operand(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } { try { .Some(column(e, cols, n, mut m)?) } catch { SqlError { .. } => .None } }
 
+/// The value of an expression that is one already.
+fn written_value(e: Expr) -> Option<Value> { match e { .Literal { value, .. } => .Some(value.clone()), .Ready { what, .. } => written_value(what.view()), _ => .None } }
+
 priv fn left_known(op: str, a: Col, right: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
     // `% 7` and its like need no column for the 7.
     if right is .Literal { value: .Whole(k), .. } { if a.cells is .Whole { of, tag: .Whole } { match with_number(op, of, k) { .Some(cells) => return .Some(Col { cells, holes: a.holes.clone() }), .None => () } } }
     if right is .At(i) { return both_known(op, a, cols[i]) }
+    match written_value(right) {
+        .Some(.Bool(yes)) => if (op == "AND") == yes && (op == "AND" || op == "OR") && a.cells is .Flag(_) { return .Some(a.clone()) },
+        .Some(.Text(t)) => if (op == "=" || op == "<>") && a.cells is .Text { bytes, ends } {
+            let want = std.bytes.of_str(t)
+            let out: Vec<bool> = Vec.with_capacity(n)
+            for i in 0..n { let x = text_at(bytes, ends, i); out.push((x.len() == want.len() && x == want) == (op == "=")) }
+            return .Some(Col { cells: .Flag(out), holes: a.holes.clone() })
+        },
+        _ => (),
+    }
     let .Some(b) = operand(right, cols, n, mut m) else { return .None }
     both_known(op, a, b)
 }
@@ -428,6 +458,7 @@ priv fn fast(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> need
     match e {
         .At(i) => .Some(cols[i].clone()),
         .Literal { value, .. } => constant(value, n),
+        .Ready { what, .. } => fast(what.view(), cols, n, mut m),
         .Binary { op, left, right } => {
             // A column that is there already is only looked at.
             if left.view() is .At(i) { return left_known(op, cols[i], right.view(), cols, n, mut m) }
@@ -475,6 +506,14 @@ priv fn fast(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> need
             .Some(Col { cells: .Flag(out), holes: if want.len() == 0 { [] } else { a.holes.clone() } })
         },
         .Call { name, args, .. } => {
+            if name == "\0getfield" {
+                let .Literal { value: .Whole(k), .. } = args[1] else { return .None }
+                let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
+                let .Any(v) = c.cells else { return .None }
+                let out: Vec<Value> = Vec.with_capacity(n)
+                for i in 0..n { out.push(if c.is_hole(i) { .Null } else if v[i] is .Record(r) { r[k.to_u64()].clone() } else { .Null }) }
+                return .Some(Col.of(out))
+            }
             if name == FOUND || name == MAYBE {
                 let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
                 let .Flag(v) = c.cells else { return .None }

@@ -443,6 +443,16 @@ priv fn Session.world_now(mut s: Session) -> Vec<Vec<Value>> needs { std.sys.Fs 
 /// Finds what the engine misses. A question that needs nothing more fails for good.
 priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, only_types: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     if e.class == NEEDS_PYTHON { s.engine.lay(python_result(e.message), if only_types { python_guess() } else { s.python_rows(e.message)? }); return }
+    if e.class == NEEDS_VIEW {
+        loop {
+            s.engine.fill(e.message) catch { x => {
+                if !x.class.starts_with("\0") { fail x }
+                s.provide(x, mut rows, false)?
+                continue
+            } }
+            return
+        }
+    }
     if e.class == NEEDS_FILE {
         let w = wanted_of(e.message)?
         let t = table_on_disk(w)?
