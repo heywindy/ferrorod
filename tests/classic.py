@@ -163,6 +163,10 @@ left, right = b.filter("x > 0"), b.withColumn("y", F.lit("q"))
 ask("two ways from one", lambda: (types(left.join(right, "id")), types(left.withColumn("y", F.lit(1))), types(right.drop("x")), types(left)))
 ask("a wrong step, then a good one", lambda: types(left.select("nothing")))
 ask("a good one after it", lambda: types(left.select("x", left.id)))
+# A setting under which Spark gives an old wrong answer on purpose, and one that says what holds anyway.
+for flag in ("true", "false"):
+    s.conf.set("spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled", flag)
+    ask("old count bug " + flag, lambda: s.sql("select x from values (0), (1) t(x) where exists (select count(*) from values (0) o(a) where a = x)"))
 # `*` and SET beside a query that uses columns from around it.
 s.sql("select * from values (0, 1), (1, 2) t(x, y)").createOrReplaceTempView("st"); s.sql("select * from values (1, 10), (1, 11), (2, 5) o(a, b)").createOrReplaceTempView("so")
 for q in ("table st |> set y = (select max(a) from so where x = a)", "table st |> set y = (select max(a) from so where x = a), x = x + 1", "table st |> set x = 9, y = (select max(b) from so where a = x)", "table st |> extend (select max(b) from so where x = a) z",

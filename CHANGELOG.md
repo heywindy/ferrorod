@@ -12,6 +12,7 @@
   whole chain was worked out again. Now it is once, and only the new step.
 - A query that uses a column from around it and has no alias is named after that column, `scalarsubquery(a)`, as in Spark. With several such columns it is refused.
 - **Wrong before:** `|> SET y = (…)` with a query that uses columns from around it gave one more column.
+- **Wrong before:** `spark.sql.optimizer.decorrelate…` and the `Legacy` settings of the optimizer, with which Spark gives other answers, were taken and did nothing. Now such queries are refused.
 - `*` beside a query that uses columns from around it.
 - A query as the argument of a Python function: `my_udf((SELECT max(x) FROM t))`, also one that uses columns from around it.
 

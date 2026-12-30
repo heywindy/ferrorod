@@ -307,6 +307,8 @@ priv fn is_harmless(name: str, value: str) -> bool {
     if name == "spark.sql.extensions" { return value == "io.delta.sql.DeltaSparkSessionExtension" }
     if name == "spark.sql.catalog.spark_catalog" { return value == "org.apache.spark.sql.delta.catalog.DeltaCatalog" }
     if name == "spark.databricks.delta.retentionDurationCheck.enabled" || name.starts_with("spark.databricks.delta.optimizeWrite.") || name.starts_with("spark.databricks.delta.autoCompact.") || name.starts_with("spark.databricks.delta.snapshotPartitions") { return true }
+    // The optimizer only changes how an answer is found, except where Spark keeps an old mistake for those who want it. A value that holds anyway is not kept, so this one is another.
+    if name.starts_with("spark.sql.optimizer.decorrelate") || (name.starts_with("spark.sql.optimizer.") && name.lower().contains("legacy")) || name == "spark.sql.optimizer.metadataOnly" { return false }
     // Only these can change what a query means. The rest tells a JVM where its parts are and how it works.
     let about_queries = false
     for start in ["spark.sql.", "spark.databricks.", "spark.hadoop.", "spark.plugins", "spark.connect.", "spark.pyspark.", "spark.files.", "spark.api."] { if name.starts_with(start) { about_queries = true } }
