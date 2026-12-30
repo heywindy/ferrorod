@@ -184,7 +184,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
         },
         .LocalRelation(l) => { let t = local(l, views)?; t.parts = .Local; unless_dry(t, views) },
         .Read(x) => {
-            if x.read_type is .Some(.DataSource(f)) { if x.is_streaming || f.predicates.len() > 0 { fail unsupported("reading such a source") }; return load(file_source(f), views, Reads.everything())? }
+            if x.read_type is .Some(.DataSource(f)) { if x.is_streaming || f.predicates.len() > 0 { fail unsupported("reading such a source") }; return load(file_source(if (f.format ?? "") == "" && Memory.of(views).delta { let own = f.clone(); own.format = .Some("delta"); own } else { f.clone() }), views, Reads.everything())? }
             let .Some(.NamedTable(n)) = x.read_type else { fail unsupported("reading such a source") }
             let parts = name_parts(n.unparsed_identifier)?
             if x.is_streaming { fail unsupported("a table as a stream") }
