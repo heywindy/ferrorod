@@ -546,13 +546,13 @@ pub fn text_from(w: Wanted, t: Table, zone: Zone) -> str fails { SqlError } {
         let fields: Vec<Field> = []
         for c in t.columns { fields.push(Field { name: c.name.clone(), kind: c.kind.clone(), nullable: true }) }
         let kind: Type = .Record(fields)
-        for r in t.rows() { out.push_str(json_of(.Record(r.clone()), kind, false, zone)?); out.push_byte('\n') }
+        for r in t.rows()? { out.push_str(json_of(.Record(r.clone()), kind, false, zone)?); out.push_byte('\n') }
         return out.to_str() ?? ""
     }
     if w.format == "text" {
         if t.columns.len() != 1 { fail SqlError { class: "_LEGACY_ERROR_TEMP_1290", message: "Text data source supports only a single column, and you have ${t.columns.len()} columns." } }
         if !(t.columns[0].kind is .Text) { fail SqlError { class: "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE", message: "The Text datasource doesn't support the column `${t.columns[0].name}` of the type \"${sql_name(t.columns[0].kind)}\"." } }
-        for r in t.rows() { if r[0] is .Text(s) { out.push_str(s) }; out.push_byte('\n') }
+        for r in t.rows()? { if r[0] is .Text(s) { out.push_str(s) }; out.push_byte('\n') }
         return out.to_str() ?? ""
     }
     let m = w.marks("true")?
@@ -563,7 +563,7 @@ pub fn text_from(w: Wanted, t: Table, zone: Zone) -> str fails { SqlError } {
         for i in 0..t.columns.len() { if i > 0 { out.push_str(m.sep) }; out.push_str(in_csv(t.columns[i].name, m, all)?) }
         out.push_byte('\n')
     }
-    for r in t.rows() {
+    for r in t.rows()? {
         for i in 0..r.len() {
             if i > 0 { out.push_str(m.sep) }
             let s = match r[i] { .Null => null.clone(), .Moment(x) => moment_in_file(x, zone)?, _ => written(r[i], "") }
@@ -641,7 +641,7 @@ fn from_csv(text: str, kind: Type, w: Wanted) -> Value fails { SqlError } {
     let mode = w.mode()
     if mode is .Drop { fail SqlError { class: "PARSE_MODE_UNSUPPORTED", message: "The function `from_csv` doesn't support the DROPMALFORMED mode. Acceptable modes are PERMISSIVE and FAILFAST." } }
     let t = csv_rows(Wanted { format: "csv", columns: .Some(columns), options: w.options.clone(), paths: [], zone: w.zone.clone() }, [text.clone()])?
-    if t.count == 1 { return .Record(t.row(0)) }
+    if t.count == 1 { return .Record(t.row(0)?) }
     if t.count > 1 { fail unsupported("from_csv of several lines") }
     .Record(Vec.filled(fields.len(), .Null))
 }

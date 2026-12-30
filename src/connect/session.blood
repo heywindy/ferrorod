@@ -12,6 +12,8 @@ pub struct Session {
     /// The digest of all other commands so far, such as CREATE TABLE.
     priv world: str,
     priv confs: Vec<(str, str)>,
+    /// What the engine had to ask for and what stays as it is: the time zones, and how many cores there are.
+    priv known: Vec<Vec<Value>> = [],
     /// Off once a setting changes what queries mean.
     priv trusted: bool,
     /// What a real Spark must be told before it can answer: everything that changed something.
@@ -71,7 +73,7 @@ priv fn refused(e: SqlError) -> grpc.Status {
         "EXEC_IMMEDIATE_DUPLICATE_ARGUMENT_ALIASES" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_SQL_SYNTAX" if e.class.ends_with("DEFAULT_REQUIRED") || e.class.ends_with("AND_REPLACE") => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_SQL_SYNTAX" if e.class.ends_with("IF_NOT_EXISTS") => "org.apache.spark.sql.catalyst.parser.ParseException",
-        "_LEGACY_ERROR_TEMP_0029" | "_LEGACY_ERROR_TEMP_0034" | "_LEGACY_ERROR_TEMP_0035" | "MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS" => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "SPECIFY_CLUSTER_BY_WITH_PARTITIONED_BY_IS_NOT_ALLOWED" | "_LEGACY_ERROR_TEMP_0029" | "_LEGACY_ERROR_TEMP_0034" | "_LEGACY_ERROR_TEMP_0035" | "MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_INTERVAL_FORMAT" | "INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION" => "java.lang.IllegalArgumentException",
         "INTERVAL_DIVIDED_BY_ZERO" | "INTERVAL_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
         "SQL_CONF_NOT_FOUND" => "org.apache.spark.SparkNoSuchElementException",
@@ -297,7 +299,7 @@ priv fn Session.not_used(s: Session) -> SqlError {
 
 /// Settings that do not change what the engine answers.
 priv fn is_harmless(name: str, value: str) -> bool {
-    if name == "spark.sql.ansi.enabled" { return value.lower() == "true" }
+    if name == "spark.sql.ansi.enabled" { return value.lower() == "true" || value.lower() == "false" }
     if name == "spark.sql.sources.default" { return value.lower() == "parquet" || value.lower() == "delta" }
     if name == "spark.sql.session.timeZone" || name == "spark.sql.mapKeyDedupPolicy" { return true }
     if !name.starts_with("spark.") || name == "spark.sql.repl.eagerEval.enabled" { return true }
@@ -374,6 +376,7 @@ priv fn Session.set(mut s: Session, name: str, value: Option<str>) {
     }
     kept.sort_by(|a, b| { if a.0 < b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater } })
     s.confs = kept
+    s.engine.last = .None
 }
 
 priv fn Session.config(mut s: Session, request: [u8], question: [u8]) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error } {
@@ -438,17 +441,21 @@ priv fn Session.config(mut s: Session, request: [u8], question: [u8]) -> Answer 
 
 /// The engine says which file it needs, and gets it, until it needs no more.
 /// The settings that the engine needs to know, and the time zone with its changes.
-priv fn Session.world_now(mut s: Session) -> Vec<Vec<Value>> needs { std.sys.Fs } fails { SqlError } {
+priv fn Session.world_now(mut s: Session, request: str) -> Vec<Vec<Value>> needs { std.sys.Fs, std.sys.Clock } fails { SqlError } {
     let rows: Vec<Vec<Value>> = []
     s.engine.zone = "UTC"
     for (k, v) in s.confs {
         if k == "spark.sql.sources.default" && v.lower() == "delta" { rows.push(world_row("delta", "", 0, [])) }
         if k == "spark.sql.mapKeyDedupPolicy" && is_word(v, "LAST_WIN") { rows.push(world_row("last", "", 0, [])) }
+        if k == "spark.sql.ansi.enabled" && v.lower() == "false" { rows.push(world_row("old", "", 0, [])) }
         if k != "spark.sql.session.timeZone" { continue }
         let z = zone_on_disk(v)?
         rows.push(world_row("session", v, if z.again { 1 } else { 0 }, z.steps))
         s.engine.zone = v.clone()
     }
+    for r in s.known { rows.push(r.clone()) }
+    // A question that finds out late that it needs the time is worked out twice.
+    for w in ["now", "current_", "curdate", "localtimestamp", "unix_timestamp", "today"] { if request.contains(w) { rows.push(world_row("now", "", std.sys.Clock.wall().ns.div_floor(1000), [])); break } }
     rows
 }
 
@@ -482,6 +489,7 @@ priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, 
     else if s.engine.means_function(e) { fail unsupported("a function of SQL here") }
     else if s.engine.means_variable(e) { fail unsupported("a variable here") }
     else { fail SqlError { class: e.class.clone(), message: e.message.clone() } }
+    if e.class != NEEDS_NOW { s.known.push(rows[rows.len() - 1].clone()) }
     s.engine.learn_world(rows)
 }
 
@@ -494,7 +502,7 @@ priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest
     s.engine.then = .None
     // Spark runs no function before somebody wants the rows.
     let only_types = !(sql_in(req) is .None) && effect_of(req) is .None
-    let rows = s.world_now()?
+    let rows = s.world_now(lower_text(req.encode().view_of()))?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     s.engine.lay_variables()
     loop {
@@ -513,7 +521,7 @@ priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest
 priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     defer { s.engine.lift() }
     s.engine.let_go(req.client_type ?? "")
-    let rows = s.world_now()?
+    let rows = s.world_now(lower_text(req.encode().view_of()))?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     s.engine.lay_variables()
     loop {

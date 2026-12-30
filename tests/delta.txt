@@ -449,3 +449,37 @@ s.sql("create or replace table w1 (id int) using delta tblproperties ('delta.ena
 s.sql('select * from w1')
 s.sql('drop table w1')
 s.sql('drop table w2')
+
+s.sql('create table hi1 (a int, b string) using delta cluster by (a)')
+s.sql("insert into hi1 values (1, 'x'), (2, 'y'), (3, 'z')")
+[(r.version, r.operation, r.readVersion, {k: v for k, v in sorted((r.operationMetrics or {}).items()) if k in ('numDeletedRows', 'numUpdatedRows', 'numSourceRows', 'numTargetRowsInserted', 'numTargetRowsUpdated', 'numTargetRowsDeleted') or k == 'numOutputRows' and r.operation != 'MERGE'} if r.operation != 'WRITE' or r.operationParameters['mode'] == 'Append' else '') for r in s.sql('describe history hi1 limit 1').collect()]
+s.sql("insert into hi1 select 4, 'w' where false")
+[(r.version, r.operation, r.readVersion, {k: v for k, v in sorted((r.operationMetrics or {}).items()) if k in ('numDeletedRows', 'numUpdatedRows', 'numSourceRows', 'numTargetRowsInserted', 'numTargetRowsUpdated', 'numTargetRowsDeleted') or k == 'numOutputRows' and r.operation != 'MERGE'} if r.operation != 'WRITE' or r.operationParameters['mode'] == 'Append' else '') for r in s.sql('describe history hi1 limit 1').collect()]
+s.sql("insert overwrite hi1 values (5, 'v'), (6, 'u'), (1, 'x')")
+s.sql("update hi1 set b = 'q' where a > 4")
+s.sql("delete from hi1 where a = 5")
+s.sql("merge into hi1 t using (select 1 a, 'm' b union all select 9, 'n') u on t.a = u.a when matched then update set b = u.b when not matched then insert *")
+s.sql("alter table hi1 set tblproperties ('k' = 'v')")
+s.sql("alter table hi1 unset tblproperties ('k')")
+s.sql('alter table hi1 add columns (c int)')
+s.sql("alter table hi1 alter column b comment 'hi'")
+[(r.version, r.operation, r.readVersion, {k: v for k, v in sorted((r.operationMetrics or {}).items()) if k in ('numDeletedRows', 'numUpdatedRows', 'numSourceRows', 'numTargetRowsInserted', 'numTargetRowsUpdated', 'numTargetRowsDeleted') or k == 'numOutputRows' and r.operation != 'MERGE'} if r.operation != 'WRITE' or r.operationParameters['mode'] == 'Append' else '') for r in s.sql('describe history hi1').collect()]
+[r.operationParameters for r in s.sql('describe history hi1 limit 4').collect()]
+s.sql('describe history hi1').schema.simpleString()
+s.sql('delete from hi1')
+s.sql('insert overwrite hi1 select a, b, c from hi1')
+[(r.version, r.operation, r.readVersion, {k: v for k, v in sorted((r.operationMetrics or {}).items()) if k in ('numDeletedRows', 'numUpdatedRows', 'numSourceRows', 'numTargetRowsInserted', 'numTargetRowsUpdated', 'numTargetRowsDeleted') or k == 'numOutputRows' and r.operation != 'MERGE'} if r.operation != 'WRITE' or r.operationParameters['mode'] == 'Append' else '') for r in s.sql('describe history hi1 limit 1').collect()]
+s.sql('describe hi1')
+s.sql('describe history hi1 limit x')
+s.sql('describe history hi_none limit 1')
+s.sql('create or replace table hi1 using delta as select 1 a')
+[(r.version, r.operation, r.readVersion, {k: v for k, v in sorted((r.operationMetrics or {}).items()) if k in ('numDeletedRows', 'numUpdatedRows', 'numSourceRows', 'numTargetRowsInserted', 'numTargetRowsUpdated', 'numTargetRowsDeleted') or k == 'numOutputRows' and r.operation != 'MERGE'} if r.operation != 'WRITE' or r.operationParameters['mode'] == 'Append' else '') for r in s.sql('describe history hi1 limit 1').collect()]
+s.sql('select 7 a').write.format('delta').mode('overwrite').saveAsTable('hi1')
+[(r.version, r.operation, r.readVersion, {k: v for k, v in sorted((r.operationMetrics or {}).items()) if k in ('numDeletedRows', 'numUpdatedRows', 'numSourceRows', 'numTargetRowsInserted', 'numTargetRowsUpdated', 'numTargetRowsDeleted') or k == 'numOutputRows' and r.operation != 'MERGE'} if r.operation != 'WRITE' or r.operationParameters['mode'] == 'Append' else '') for r in s.sql('describe history hi1 limit 1').collect()]
+s.sql('drop table hi1')
+s.sql('create table hi1 using delta cluster by (a) as select 1 a, 2 b')
+[(r.version, r.operation, r.readVersion, {k: v for k, v in sorted((r.operationMetrics or {}).items()) if k in ('numDeletedRows', 'numUpdatedRows', 'numSourceRows', 'numTargetRowsInserted', 'numTargetRowsUpdated', 'numTargetRowsDeleted') or k == 'numOutputRows' and r.operation != 'MERGE'} if r.operation != 'WRITE' or r.operationParameters['mode'] == 'Append' else '') for r in s.sql('describe history hi1').collect()]
+s.sql('drop table hi1')
+s.sql('create table hi1 (a int) using parquet')
+s.sql('describe history hi1')
+s.sql('drop table hi1')

@@ -1,5 +1,5 @@
 """DataFrame programs, answered by the engine alone and by real Spark. The engine may refuse, but never differ.
-usage: frames.py servers.json"""
+usage: frames.py servers.json [--old]   (--old: with spark.sql.ansi.enabled = false)"""
 import math, datetime, decimal, functools, json, os, signal, sys, traceback
 from concurrent.futures import ThreadPoolExecutor
 from pyspark.sql import Row, Window, functions as F, types as Y
@@ -178,7 +178,7 @@ t.select("score", "note")._show_string(20, 4, False)
 [r.id for r in t.orderBy("id").toLocalIterator()]
 """.strip().split("\n")
 # Programs that belong together. `issues` are the reports of users of Spark on GitHub.
-for name in ("types", "thousands", "functions", "large", "japanese", "variant", "decimals", "python", "issues", "grammar", "manual", "joins", "lambdas", "queries"): PROGRAMS += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".txt")).read().strip().split("\n")
+for name in ("types", "thousands", "functions", "large", "japanese", "variant", "decimals", "python", "issues", "grammar", "manual", "joins", "lambdas", "queries", "chains", "sums", "broken"): PROGRAMS += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".txt")).read().strip().split("\n")
 
 TYPED = """SELECT * FROM VALUES
  (1, DATE '2024-01-31', TIMESTAMP '2024-01-31 10:20:30.5', cast(1.10 AS decimal(10,2)), array('b', 'a'), named_struct('x', 'p', 'y', 1), 'hello world'),
@@ -188,6 +188,7 @@ TYPED = """SELECT * FROM VALUES
 
 
 STARTED, REASONS, KEEP = [], {}, []
+OLD = "--old" in sys.argv
 
 
 def agree(a, b):
@@ -235,7 +236,7 @@ def main():
     for k in ("FERROROD_BOOK", "FERROROD_SPARK"): os.environ.pop(k, None)
     os.environ["FERROROD_BOOK"] = "/nonexistent"
     # Spark always says the same, so it is asked once; --fresh asks again.
-    book = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spark_answers.json")
+    book = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spark_answers_old.json" if OLD else "spark_answers.json")
     known = json.load(open(book)) if os.path.exists(book) and "--fresh" not in sys.argv else {}
     rivals = "--rivals" in sys.argv
     if rivals: known = {}
@@ -245,6 +246,7 @@ def main():
     def ask(name, port, programs):
         p, s, _ = serve(servers[name], port); STARTED.append(p.pid)
         s.conf.set("spark.sql.session.timeZone", "UTC")
+        if OLD: s.conf.set("spark.sql.ansi.enabled", "false")
         # Sail cannot make a table from the data of this client, so with rivals all get theirs from SQL.
         if rivals: t, u = s.sql(FROM_SQL), s.sql("SELECT * FROM VALUES ('a',1),('b',25),('c',3) AS v(grp,w)")
         else: t, u = s.createDataFrame(T, SCHEMA), s.createDataFrame([("a", 1), ("b", 25), ("c", 3)], "grp string, w int")
@@ -259,7 +261,7 @@ def main():
         return out
 
     with ThreadPoolExecutor(len(names)) as pool:
-        jobs = {n: pool.submit(ask, n, 15050 + i, missing if n == "spark" else PROGRAMS) for i, n in enumerate(names)}
+        jobs = {n: pool.submit(ask, n, 15050 + 20 * OLD + i, missing if n == "spark" else PROGRAMS) for i, n in enumerate(names)}
         got = {n: j.result() for n, j in jobs.items()}
     known.update(zip(missing, got.get("spark", [])))
     if not rivals: json.dump({p: known[p] for p in PROGRAMS}, open(book, "w"), indent=0)
@@ -269,6 +271,7 @@ def main():
     same = refused = wrong = other = 0
     for p, a, b in zip(PROGRAMS, got["ours"], got["spark"]):
         # Where in Java it happened is not part of the answer.
+        if OLD and "old:" + p in meant: meant[p] = meant["old:" + p]
         if p in meant:
             if json.loads(json.dumps(a)) == meant[p][1]: other += 1
             else: wrong += 1; print("WRONG  ", p); differences(meant[p][1], a)
@@ -283,7 +286,7 @@ def main():
         for n in ("ours", "sail"):
             c = [sum(json.dumps(got[n][i]) == json.dumps(got["spark"][i]) for i in shared), sum(loose(got[n][i]) == loose(got["spark"][i]) for i in shared), sum(got[n][i][0] == "error" != got["spark"][i][0] for i in shared)]
             print(f"  {n}: of {len(shared)} without createDataFrame {c[0]} the same, {c[1]} when nullable does not count, {c[2]} fail where Spark answers")
-    print(f"frames: {len(PROGRAMS)} programs: {same} the same as Spark, {refused} refused, {other} right where Spark is not or cannot, {wrong} wrong")
+    print(f"frames{' without ANSI' if OLD else ''}: {len(PROGRAMS)} programs: {same} the same as Spark, {refused} refused, {other} right where Spark is not or cannot, {wrong} wrong")
     sys.stdout.flush()
     stop()
     os._exit(wrong > 0)

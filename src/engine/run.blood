@@ -32,7 +32,12 @@ pub const NEEDS_ROWS: str = "\0rows needed"
 
 /// What a table of Delta held from the time `at` on, in microseconds. The last version is what it holds now.
 @derive(Eq)
-pub struct Version { pub at: i64, pub table: Table }
+pub struct Version { pub at: i64, pub table: Table, pub deed: Doing }
+
+/// What made a version, as DESCRIBE HISTORY tells it. `words`: its parameters. `counts`: the rows it touched.
+/// `blind`: whether it only added rows without reading any; `None` when that is not known.
+@derive(Eq)
+pub struct Doing { pub name: str, pub words: Vec<(str, Option<str>)> = [], pub counts: Vec<(str, u64)> = [], pub blind: Option<bool> = .Some(true) }
 
 priv struct Win { name: str, args: Vec<Expr>, partition: Vec<Expr>, order: Vec<Order>, frame: Option<Frame> }
 
@@ -119,9 +124,17 @@ priv fn sorted(keys_of: Vec<Vec<Value>>, keys: Vec<Key>) -> Vec<u64> {
 }
 
 /// What an aggregate has seen so far.
-priv struct Tally { count: i64, whole: i64, big: Option<std.bigint.BigInt>, scale: i64, double: f64, best: Value, any: bool, seen: Map<str, bool>, list: Vec<Value>, numbers: Vec<f64>, table: u64 = 16 }
+priv struct Tally { count: i64, whole: i64, big: Option<std.bigint.BigInt>, scale: i64, double: f64, best: Value, any: bool, seen: Map<str, bool>, list: Vec<Value>, numbers: Vec<f64>, table: u64 = 16, old: bool = false, part: u64 = 0, before: f64 = 0.0, stops: Vec<u64> = [] }
 
-priv fn Tally.new() -> Tally { Tally { count: 0, whole: 0, big: .None, scale: 0, double: 0.0, best: .Null, any: false, seen: Map.new(), list: [], numbers: [] } }
+priv fn Tally.new(old: bool) -> Tally { Tally { old, count: 0, whole: 0, big: .None, scale: 0, double: 0.0, best: .Null, any: false, seen: Map.new(), list: [], numbers: [] } }
+
+/// The rows that follow are in this partition. Spark adds up DOUBLE in each partition, and then the sums.
+priv fn Tally.turn(mut t: Tally, name: str, part: u64) {
+    if t.stops.len() > 0 && t.part == part { return }
+    t.part = part
+    t.stops.push(if is_pair(name) { t.list.len() } else { t.numbers.len() })
+    if name != "product" { t.before += t.double; t.double = 0.0 }
+}
 
 priv fn Tally.add(mut t: Tally, name: str, v: Value) fails { SqlError } {
     if is_sketch(name) { t.best = v.clone(); if v is .Record(x) { if !(x[0] is .Null) { t.list.push(v.clone()) } }; return }
@@ -170,6 +183,7 @@ priv fn Tally.add(mut t: Tally, name: str, v: Value) fails { SqlError } {
             if more is .Some(n) { t.whole = t.whole.checked_add(n) catch { std.Overflow => { t.add_big(v); return } } } else { t.add_big(v) }
         },
         "sum" => match v {
+            .Whole(n) if t.old => { t.whole = t.whole.wrapping_add(n) },
             .Whole(n) => { t.whole = t.whole.checked_add(n) catch { std.Overflow => fail overflow(.Long) } },
             _ => { t.double += as_double(v) },
         },
@@ -187,7 +201,7 @@ priv fn Tally.result(t: Tally, name: str, kind: Type) -> Value needs { std.tasks
     if is_sketch(name) { return sketch_result(name, t.list, t.best, t.any)? }
     if name == "count" || name == "count_if" { return .Whole(t.count) }
     if name == "array_agg" { return .List(t.list.clone()) }
-    if is_pair(name) { return pair_result(name, t.list) }
+    if is_pair(name) { return pair_result(name, t.list, t.stops) }
     if name.starts_with("collect") {
         if name == "collect_set" && t.list.len() > 1 { return .List(as_hashed(t.list, t.table, if kind is .List { of, .. } { of.view().to_owned() } else { kind.clone() })?) }
         return .List(t.list.clone())
@@ -207,8 +221,9 @@ priv fn Tally.result(t: Tally, name: str, kind: Type) -> Value needs { std.tasks
     if name == "schema_of_variant_agg" && t.count == 0 { return .Text("VOID") }
     if t.count == 0 { return .Null }
     if kind is .Span { from, to } { if name == "sum" || name == "try_sum" { return .Span { n: t.whole, from, to } }; if name == "avg" || name == "mean" || name == "try_avg" { return .Span { n: divided(t.whole, t.count), from, to } } }
-    if is_moment(name) { return spread(name, t.numbers) }
+    if is_moment(name) { return spread(name, t.numbers, t.stops) }
     if kind is .Decimal { precision, scale } { let all: Value = if t.big is .Some(b) { decimal_of(b.add(std.bigint.BigInt.from_i64(t.whole)), t.scale) } else { .Decimal { units: t.whole, scale: t.scale } }
+        if name == "sum" && t.old { return fitted_value(all, precision, scale) catch { e => if is_null_when_old(e) { .Null } else { fail e } } }
         if name == "sum" { return fitted_value(all, precision, scale)? }
         if name == "avg" || name == "mean" { return decimal_operate("/", all, .Whole(t.count), precision, scale)? }
     }
@@ -225,10 +240,10 @@ priv fn Tally.result(t: Tally, name: str, kind: Type) -> Value needs { std.tasks
             joined_list(plain, t.best)
         },
         "listagg" | "string_agg" => joined_list(t.list, t.best),
-        "try_avg" => .Double(t.double / t.count.to_f64()),
+        "try_avg" => .Double((t.before + t.double) / t.count.to_f64()),
         "try_sum" if t.any => .Null,
-        "sum" | "try_sum" => if kind is .Double { .Double(t.double) } else { .Whole(t.whole) },
-        "avg" | "mean" => .Double(t.double / t.count.to_f64()),
+        "sum" | "try_sum" => if kind is .Double { .Double(t.before + t.double) } else { .Whole(t.whole) },
+        "avg" | "mean" => .Double((t.before + t.double) / t.count.to_f64()),
         _ => t.best.clone(),
     }
 }
@@ -264,8 +279,39 @@ priv fn in_ways(a: Value, b: Value) -> std.Ordering {
 
 priv fn is_moment(name: str) -> bool { let n: Vec<str> = ["stddev", "stddev_samp", "std", "stddev_pop", "variance", "var_samp", "var_pop", "skewness", "kurtosis", "median"]; n.contains(name) }
 
+/// How many numbers there are, their mean, and how far they are from it, squared and so on, as Spark adds them up.
+priv struct Moments { n: f64, mean: f64, m2: f64, m3: f64, m4: f64 }
+
+priv fn Moments.add(mut m: Moments, x: f64) {
+    m.n += 1.0
+    let d = x - m.mean
+    let p = d / m.n
+    m.mean += p
+    m.m2 = m.m2 + d * (d - p)
+    let d2 = d * d
+    let p2 = p * p
+    m.m3 = m.m3 - 3.0 * p * m.m2 + d * (d2 - p2)
+    m.m4 = m.m4 - 4.0 * p * m.m3 - 6.0 * p2 * m.m2 + d * (d * d2 - p * p2)
+}
+
+priv fn Moments.merge(mut m: Moments, o: Moments) {
+    let a = m.n
+    let b = o.n
+    let all = a + b
+    let d = o.mean - m.mean
+    let p = if all == 0.0 { 0.0 } else { d / all }
+    let m2 = m.m2 + o.m2 + d * p * a * b
+    let m3 = m.m3 + o.m3 + p * p * d * a * b * (a - b) + 3.0 * p * (a * o.m2 - b * m.m2)
+    m.m4 = m.m4 + o.m4 + p * p * p * d * a * b * (a * a - a * b + b * b) + 6.0 * p * p * (a * a * o.m2 + b * b * m.m2) + 4.0 * p * (a * o.m3 - b * m.m3)
+    m.m2 = m2
+    m.m3 = m3
+    m.mean += p * b
+    m.n = all
+}
+
 /// How far numbers are from their mean, worked out the way Spark does for rows that are each in a partition of their own.
-priv fn spread(name: str, numbers: Vec<f64>) -> Value {
+/// `stops`: as for `pair_result`.
+priv fn spread(name: str, numbers: Vec<f64>, stops: Vec<u64>) -> Value {
     if name == "median" {
         let s = numbers.clone()
         s.sort_by(|a, b| { let c = compare_doubles(a, b); if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal } })
@@ -275,26 +321,18 @@ priv fn spread(name: str, numbers: Vec<f64>) -> Value {
         let high = s[s.len() / 2]
         return .Double((1.0 - (at - at.floor())) * low + (at - at.floor()) * high)
     }
-    let n = 0.0f64
-    let mean = 0.0f64
-    let m2 = 0.0f64
-    let m3 = 0.0f64
-    let m4 = 0.0f64
-    for x in numbers {
-        // The merge of what is known with one row more.
-        let n1 = n
-        let n2 = 1.0f64
-        n = n1 + n2
-        let delta = x - mean
-        let part = delta / n
-        let next = mean + part * n2
-        let old2 = m2
-        let old3 = m3
-        m2 = m2 + 0.0 + delta * part * n1 * n2
-        m3 = m3 + 0.0 + part * part * delta * n1 * n2 * (n1 - n2) + 3.0 * part * (n1 * 0.0 - n2 * old2)
-        m4 = m4 + 0.0 + part * part * part * delta * n1 * n2 * (n1 * n1 - n1 * n2 + n2 * n2) + 6.0 * part * part * (n1 * n1 * 0.0 + n2 * n2 * old2) + 4.0 * part * (n1 * 0.0 - n2 * old3)
-        mean = next
+    let all = Moments { n: 0.0, mean: 0.0, m2: 0.0, m3: 0.0, m4: 0.0 }
+    let part = Moments { n: 0.0, mean: 0.0, m2: 0.0, m3: 0.0, m4: 0.0 }
+    let next: u64 = 0
+    for i in 0..numbers.len() {
+        while next < stops.len() && stops[next] <= i { if stops[next] > 0 { all.merge(part); part = Moments { n: 0.0, mean: 0.0, m2: 0.0, m3: 0.0, m4: 0.0 } }; next += 1 }
+        part.add(numbers[i])
     }
+    if stops.len() > 0 { all.merge(part) } else { all = part }
+    let n = all.n
+    let m2 = all.m2
+    let m3 = all.m3
+    let m4 = all.m4
     // What is not finite has no distance from the others.
     for x in numbers { if x - x != 0.0 { m2 = x - x; m3 = m2; m4 = m2 } }
     match name {
@@ -333,6 +371,7 @@ priv fn mark_of(row: Vec<Value>) -> str {
 
 /// What an aggregate reads, bound: `count(*)` reads a number that is always there.
 priv fn argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlError } {
+    if scope.old && args.len() == 1 && takes_double(name) { let b = bind(args[0], scope)?; if b.kind is .Text { return bind(cast_again(b, .Double), scope)? } }
     if name == "count" && args.len() == 1 && args[0] == Expr.Star("") { return Bound { what: .Literal { value: .Whole(1), kind: .Int }, kind: .Int, nullable: false } }
     if name == "count" { for a in args { if a is .Star(of) { if of != "" && !of.contains("\0") { fail SqlError { class: "_LEGACY_ERROR_TEMP_1021", message: "count($of.*) is not allowed. Please use count(*) or expand the columns manually, e.g. count(col1, col2)" } } } } }
     for a in args { if a is .Star(_) { return argument(name, without_stars(args, scope)?, scope)? } }
@@ -519,6 +558,15 @@ fn aggregates_in(e: Expr) -> bool {
     }
 }
 
+/// How many of `n` rows are in each partition; all in one when that is not known.
+priv fn sizes_of(t: Table, n: u64, m: Memory) -> Vec<u64> fails { SqlError } {
+    if n <= 1 { return [n] }
+    let .Some(parts) = scanned(t, m)? else { return [n] }
+    let all: u64 = 0
+    for p in parts { all += p }
+    if all == n { parts } else { [n] }
+}
+
 /// One row for each group: its keys, and then its aggregates.
 priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory, mut born: Vec<u64>) -> (Vec<Col>, u64) needs { std.tasks.Tasks } fails { SqlError } {
     let keys: Vec<Col> = []
@@ -549,9 +597,11 @@ priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory, mut born:
             },
         }
         let kind = g.columns[keys.len() + i].kind.clone()
-        if !distinct { match totals(name, c, groups.of, count) { .Some(t) => { out.push(t); continue }, .None => () } }
+        // Only sums of DOUBLE show where the partitions are.
+        let parts: Vec<u64> = if !distinct && (kind is .Double || name.starts_with("regr")) { sizes_of(g.rows, n, m)? } else { [] }
+        if !distinct { match totals(name, c, groups.of, count, parts) { .Some(t) => { out.push(t); continue }, .None => () } }
         let tallies: Vec<Tally> = []
-        for _ in 0..count { tallies.push(Tally.new()) }
+        for _ in 0..count { tallies.push(Tally.new(m.zone.old)) }
         // mode() with `true` takes the least of the equals.
         if name == "mode" { if g.calls[i] is .Call { args: given, .. } { if given.len() == 2 && given[1] == (Expr.Literal { value: .Bool(true), kind: .Bool }) { for t in mut tallies { t.any = true } }; if given.len() == 2 && given[1] is .Literal { value: .Text(_), .. } { for t in mut tallies { t.scale = 1 } } } }
         if distinct {
@@ -559,6 +609,9 @@ priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory, mut born:
             let numbers: Vec<i64> = Vec.with_capacity(n)
             for x in groups.of { numbers.push(x.to_i64()) }
             for r in groups_of([Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }, c.clone()], n).first { tallies[groups.of[r]].add(name, c.at(r))? }
+        } else if parts.len() > 0 {
+            let r: u64 = 0
+            for p in 0..parts.len() { for _ in 0..parts[p] { let t = groups.of[r]; tallies[t].turn(name, p); tallies[t].add(name, c.at(r))?; r += 1 } }
         } else { for r in 0..n { tallies[groups.of[r]].add(name, c.at(r))? } }
         if name == "collect_set" {
             let large = false
@@ -593,7 +646,7 @@ priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory, mut born:
 }
 
 /// The usual aggregates over a whole column. `None` for everything else.
-priv fn totals(name: str, c: Col, of: Vec<u64>, count: u64) -> Option<Col> {
+priv fn totals(name: str, c: Col, of: Vec<u64>, count: u64, parts: Vec<u64> = []) -> Option<Col> {
     let n = of.len()
     if c.cells is .Any(_) { return .None }
     let open = c.holes.len() > 0
@@ -633,7 +686,17 @@ priv fn totals(name: str, c: Col, of: Vec<u64>, count: u64) -> Option<Col> {
         .Double(v) => {
             if name == "min" || name == "max" { return .None }
             let out: Vec<f64> = Vec.filled(count, 0.0)
-            for i in 0..n { if !(open && c.holes[i]) { out[of[i]] += v[i] } }
+            if parts.len() > 1 {
+                let part: Vec<f64> = Vec.filled(count, 0.0)
+                let met: Vec<bool> = Vec.filled(count, false)
+                let from: u64 = 0
+                for size in parts {
+                    let here: Vec<u64> = []
+                    for i in from..from + size { if !(open && c.holes[i]) { let g = of[i]; if !met[g] { met[g] = true; here.push(g) }; part[g] += v[i] } }
+                    for g in here { out[g] += part[g]; part[g] = 0.0; met[g] = false }
+                    from += size
+                }
+            } else { for i in 0..n { if !(open && c.holes[i]) { out[of[i]] += v[i] } } }
             if name != "sum" { for g in 0..count { if seen[g] > 0 { out[g] = out[g] / seen[g].to_f64() } } }
             .Some(Col { cells: .Double(out), holes })
         },
@@ -725,12 +788,12 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mu
         if w.name == "nth_value" { if w.args[1] is .Literal { value: .Whole(k), .. } { nth = k + 0 } else { fail unsupported("this nth_value") } }
         let skip_null = w.name == "nth_value" && w.args.len() == 3 && w.args[2] == Expr.Literal { value: .Bool(true), kind: .Bool }
         let kind = if moves { a.kind } else { type_of_aggregate(w.name, a.kind)? }
-        let reads = column(a.what, cols, n, mut m)?.values()
+        let reads = column(a.what, cols, n, mut m)?.values()?
         out = Vec.filled(n, .Null)
         if moves && w.args.len() == 3 {
             let d = bind(w.args[2], scope)?
             if d.kind != a.kind && !(d.kind is .Null) { if wider(a.kind, d.kind, true)? != a.kind { fail unsupported("this default of ${w.name}") } }
-            out = column(widened(d, a.kind), cols, n, mut m)?.values()
+            out = column(widened(d, a.kind), cols, n, mut m)?.values()?
             if d.nullable || time_lost(d.kind, a.kind) { a.nullable = true }
         }
         let whole = match w.frame { .Some(f) => !f.rows && f.to is .None, .None => false }
@@ -785,7 +848,7 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mu
                 }
                 let size = to - from
                 for i in 0..size {
-                    let t = Tally.new()
+                    let t = Tally.new(m.zone.old)
                     for j in 0..size {
                         let inside = match own[i] {
                             .None => (own[j] is .None) || (if j < i { f.from is .None } else { f.to is .None }),
@@ -802,14 +865,14 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mu
                 for i in from..to {
                     let first = match f.from { .Some(n) => i.to_i64() + n, .None => from.to_i64() }
                     let last = match f.to { .Some(n) => i.to_i64() + n, .None => to.to_i64() - 1 }
-                    let t = Tally.new()
+                    let t = Tally.new(m.zone.old)
                     let j = if first < from.to_i64() { from.to_i64() } else { first }
                     while j <= last && j < to.to_i64() { t.add(w.name, reads[places[j.to_u64()]])?; j += 1 }
                     out[places[i]] = t.result(w.name, kind)?
                 }
             } else {
                 // Up to the current row and all that are equal to it in order; without an order that is the whole partition.
-                let t = Tally.new()
+                let t = Tally.new(m.zone.old)
                 let i = from
                 while i < to {
                     let end = i + 1
@@ -900,7 +963,7 @@ priv fn values_of(rows: Vec<Vec<Expr>>, alias: str, mut m: Memory) -> Table fail
         if r.len() != columns.len() { fail SqlError { class: "INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH", message: "$early Expected ${columns.len()} columns but found ${r.len()} columns" } }
         let line: Vec<Bound> = []
         for i in 0..r.len() {
-            let b = bind(r[i], Scope.of([]))?
+            let b = bind(r[i], Scope.of([], m.zone.old))?
             // Here a FLOAT stays one beside whole numbers.
             columns[i].kind = if columns[i].kind is .Float && b.kind.is_whole() || columns[i].kind.is_whole() && b.kind is .Float { .Float } else {
                 wider_or(columns[i].kind, b.kind, false, SqlError { class: "INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE", message: "$early Found incompatible types in the column `${columns[i].name}` for inline table." })?
@@ -983,7 +1046,7 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
         .Range { args, alias } => {
             let n: Vec<i64> = []
             for a in args {
-                let b = bind(a, Scope.of([]))?
+                let b = bind(a, Scope.of([], Memory.of(views).zone.old))?
                 let m = Memory.of(views)
                 if eval(b.what, [], mut m)? is .Whole(x) { n.push(x) } else { fail unsupported("range() with these arguments") }
             }
@@ -1002,7 +1065,7 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
         .Named { name, alias } => {
             if name.starts_with(LAZY) {
                 let data = std.text.from_hex(name[LAZY.len()..name.len()]) catch { std.Malformed { .. } => fail not_found(name) }
-                let t = table_of(spark.connect.Relation.decode(data.view_of(), DEEP) catch { proto.Error { .. } => fail not_found(name) }, views, true)?
+                let t = table_of(spark.connect.Relation.decode(data.view_of(), DEEP) catch { proto.Error { .. } => fail not_found(name) }, views, true, .Some(r.again()))?
                 return t.only(t.columns, r)
             }
             let .Some(at) = place_of_view(views, name) else {
@@ -1034,7 +1097,7 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
         .Pivot { of, sums, by, values, alias } => pivoted_table(load(of.view(), views, Reads.everything())?.sound()?, sums, by, values, alias, views)?,
         .Unpivot { of, sets, called, key, names, keep, alias } => unpivoted_table(load(of.view(), views, Reads.everything())?.sound()?, sets, called, key, names, keep, alias, views)?,
         .Query { of, alias } => {
-            let t = run(of.view(), views, true)?
+            let t = run(of.view(), views, true, .Some(r.again()))?
             let columns: Vec<Column> = []
             for c in t.columns { columns.push(Column { of: if alias == SAME { c.of.clone() } else { alias.clone() }, name: c.name.clone(), kind: c.kind.clone(), nullable: c.nullable, notes: c.notes.clone() }) }
             t.columns = columns
@@ -1042,7 +1105,7 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
         },
         .Lateral { of, call, outer, alias, names } => { no_sql_call([call.clone()], "Generate", views)?; let m = Memory.of(views); expanded(load(of.view(), views, Reads.everything())?.sound()?, call, outer, alias, names, mut m)? },
         .Join { left, right, kind, on, using } => {
-            let inside = Reads { all: r.all, queries: r.queries, names: r.names.clone() }
+            let inside = r.again()
             if on is .Some(e) { inside.add(e) }
             for name in using { inside.names.push(name.lower()) }
             if right.view() is .Each(of) { return lateral_join(load(left.view(), views, Reads.everything())?.sound()?, .Query(of.view().to_owned()), kind, on, views)? }
@@ -1054,21 +1117,29 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
                 for c in a.columns { for d in b.columns { if same_name(c.name, d.name) && !both.contains(c.name) { both.push(c.name.clone()) } } }
                 return join_with_python(a, b, kind, on, both, r, views, mut m)?
             } }
-            let a = load(left.view(), views, inside)?
-            let b = load(right.view(), views, inside)?
-            let asks: Vec<Expr> = []
-            if on is .Some(e) { queries_in(e, mut asks) }
-            if asks.len() == 0 { return join_with_python(a, b, kind, on, using, r, views, mut m)? }
-            let what: Option<Expr> = if on is .Some(e) { .Some(changed(answered_on(e, mut a, mut b, views)?, .Queries(copies(views)))?) } else { .None }
-            let t = join_with_python(a, b, kind, what, using, r, views, mut m)?
-            let columns: Vec<Column> = []
-            let cols: Vec<Col> = []
-            for i in 0..t.columns.len() { if t.columns[i].of != ASKED { columns.push(t.columns[i].clone()); cols.push(t.cols[i].clone()) } }
-            t.columns = columns
-            t.cols = cols
-            t
+            // What the rows have to meet later may be asked of a side only if none of its rows can come back with NULL for the other.
+            let a = load(left.view(), views, if kind is .Right || kind is .Full { inside.unsifted() } else { inside })?
+            let b = load(right.view(), views, if kind is .Inner || kind is .Right { inside } else { inside.unsifted() })?
+            join_asking(a, b, kind, on, using, r, views, mut m)?
         },
     }
+}
+
+/// A join whose condition may hold queries. They are answered first, each for the rows of one side.
+fn join_asking(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, views: Vec<View>, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let asks: Vec<Expr> = []
+    if on is .Some(e) { queries_in(e, mut asks) }
+    if asks.len() == 0 { return join_with_python(a, b, kind, on, using, r, views, mut m)? }
+    let a = a.clone()
+    let b = b.clone()
+    let what: Option<Expr> = if on is .Some(e) { .Some(changed(answered_on(e, mut a, mut b, views)?, .Queries(copies(views)))?) } else { .None }
+    let t = join_with_python(a, b, kind, what, using, r, views, mut m)?
+    let columns: Vec<Column> = []
+    let cols: Vec<Col> = []
+    for i in 0..t.columns.len() { if t.columns[i].of != ASKED { columns.push(t.columns[i].clone()); cols.push(t.cols[i].clone()) } }
+    t.columns = columns
+    t.cols = cols
+    t
 }
 
 /// One part of a condition that says `something of the left = something of the right`. `nulls`: NULL is equal to NULL, as `<=>` has it.
@@ -1083,20 +1154,67 @@ priv fn is_within(e: Expr, from: u64, to: u64) -> bool {
 }
 
 /// The values of one side of a condition, for every row of its table. `before` and `after`: how many columns the other table has around it.
-priv fn matched_of(e: Expr, t: Table, before: u64, after: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
-    if e is .At(i) { return .Some(t.cols[i - before].clone()) }
+/// Spark works out the keys of every row, whether it meets another or not.
+priv fn matched_of(e: Expr, t: Table, before: u64, after: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    if e is .At(i) { let c = t.cols[i - before]; c.sound()?; return c.clone() }
+    column(e, wide_of(t, before, after), t.count, mut m)?
+}
+
+priv fn wide_of(t: Table, before: u64, after: u64) -> Vec<Col> {
     let cols: Vec<Col> = []
     for _ in 0..before { cols.push(Col { cells: .Unread(t.count), holes: [] }) }
     for c in t.cols { cols.push(c.clone()) }
     for _ in 0..after { cols.push(Col { cells: .Unread(t.count), holes: [] }) }
-    // Where it fails, it may be for a row that never meets another: then each pair is asked.
-    try { .Some(column(e, cols, t.count, mut m)?) } catch { SqlError { .. } => .None }
+    cols
 }
 
+/// The rows of one side of a join that meet what is asked later of this side alone.
+priv fn sifted_side(t: Table, scope: Scope, before: u64, after: u64, sift: Vec<Expr>, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let all: Option<Expr> = .None
+    let open: Vec<Expr> = []
+    for e in sift { parts_in(e, mut open) }
+    for e in open {
+        if !may_wait(e) || has_chance(e) { continue }
+        let b: Option<Expr> = try { .Some(bound_only(e, scope)?) } catch { SqlError { .. } => .None }
+        if b is .Some(x) { if is_within(x, before, before + t.columns.len()) { all = .Some(if all is .Some(y) { .Binary { op: "AND", left: Box.new(y.clone()), right: Box.new(x.clone()) } } else { x.clone() }) } }
+    }
+    let .Some(e) = all else { return t.clone() }
+    let kept = kept_by(e, wide_of(t, before, after), t.count, mut m)?
+    let out = t.pick(kept, t.loose)
+    out.parts = parts_left(t, kept)
+    out
+}
+
+/// True for a condition that is never true when all columns in it are NULL.
+priv fn sends_null_away(e: Expr) -> bool {
+    match e {
+        .Binary { op, left, right } => (op == "=" || op == "<>" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") && gives_null(left.view()) && gives_null(right.view()),
+        .IsNull { of, negated } => negated && gives_null(of.view()),
+        _ => false,
+    }
+}
+
+/// True for what is NULL when a column in it is.
+priv fn gives_null(e: Expr) -> bool {
+    match e {
+        .Name { .. } | .Attr { .. } | .At(_) | .Literal { .. } => true,
+        .Cast { of, .. } => gives_null(of.view()),
+        .Binary { op, left, right } => (op == "+" || op == "-" || op == "*") && gives_null(left.view()) && gives_null(right.view()),
+        _ => false,
+    }
+}
+
+priv fn parts_in(e: Expr, mut out: Vec<Expr>) {
+    if e is .Binary { op: "AND", left, right } { parts_in(left.view(), mut out); parts_in(right.view(), mut out); return }
+    out.push(e.clone())
+}
+
+priv fn has_wrong(t: Table) -> bool { for c in t.cols { if c.wrong.len() > 0 { return true } }; false }
+
 /// The equal sides in a condition. What cannot be one is left out, and asked for each pair.
-priv fn equal_sides(e: Expr, a: Table, b: Table, mut out: Vec<Matched>, mut m: Memory) needs { std.tasks.Tasks } {
+priv fn equal_sides(e: Expr, a: Table, b: Table, mut out: Vec<Matched>, mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
     let .Binary { op, left, right } = e else { return }
-    if op == "AND" { equal_sides(left.view(), a, b, mut out, mut m); equal_sides(right.view(), a, b, mut out, mut m); return }
+    if op == "AND" { equal_sides(left.view(), a, b, mut out, mut m)?; equal_sides(right.view(), a, b, mut out, mut m)?; return }
     if op != "=" && op != "<=>" { return }
     let split = a.columns.len()
     let all = split + b.columns.len()
@@ -1105,8 +1223,8 @@ priv fn equal_sides(e: Expr, a: Table, b: Table, mut out: Vec<Matched>, mut m: M
     let l = if turned { right.view() } else { left.view() }
     let r = if turned { left.view() } else { right.view() }
     if has_chance(l) || has_chance(r) { return }
-    let .Some(x) = matched_of(l, a, 0, b.columns.len(), mut m) else { return }
-    let .Some(y) = matched_of(r, b, split, 0, mut m) else { return }
+    let x = matched_of(l, a, 0, b.columns.len(), mut m)?
+    let y = matched_of(r, b, split, 0, mut m)?
     let known = if l is .At(i) { if r is .At(j) { a.columns[i].kind == b.columns[j - split].kind } else { false } } else { false }
     if known || can_meet(x, y) { out.push(Matched { left: x, right: y, nulls: op == "<=>" }) }
 }
@@ -1117,7 +1235,7 @@ const PAIRS: u64 = 262144
 /// Whether a query may name one of the keys that USING hides.
 priv fn Table.wants_behind(t: Table, r: Reads) -> bool {
     if t.behind.len() == 0 { return false }
-    if r.all || r.queries { return true }
+    if r.all || r.queries || r.own { return true }
     for c in t.behind { if r.names.contains(c.of[BEHIND.len()..c.of.len()].lower()) { return true } }
     false
 }
@@ -1145,10 +1263,26 @@ fn join(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r:
     out
 }
 
-priv fn join_all(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+priv fn join_all(given: Table, other: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let a = given.clone()
+    let b = other.clone()
     let all = a.columns.clone()
     for c in b.columns { all.push(c.clone()) }
-    let scope = Scope.of(all)
+    let scope = Scope.of(all, m.zone.old)
+    if has_wrong(a) || has_wrong(b) {
+        // Rows of a side that get NULL for the other one stay, unless what is asked later sends them away as well.
+        let strict: Vec<Expr> = []
+        for e in r.sift { parts_in(e, mut strict) }
+        strict.retain { e => sends_null_away(e) }
+        let left = if kind is .Right || kind is .Full { strict.clone() } else { r.sift.clone() }
+        let right = if kind is .Inner || kind is .Right { r.sift.clone() } else { strict }
+        if on is .Some(e) {
+            if kind is .Inner || kind is .Right || kind is .Semi { left.push(e.clone()) }
+            if !(kind is .Right || kind is .Full) { right.push(e.clone()) }
+        }
+        if has_wrong(a) { a = sifted_side(a, scope, 0, b.columns.len(), left, mut m)? }
+        if has_wrong(b) { b = sifted_side(b, scope, a.columns.len(), 0, right, mut m)? }
+    }
     let check: Option<Expr> = .None
     if on is .Some(e) {
         let x = bind(e, scope)?
@@ -1160,8 +1294,9 @@ priv fn join_all(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec
     let hidden: Vec<u64> = []
     for name in using {
         let missing = SqlError { class: "UNRESOLVED_USING_COLUMN_FOR_JOIN", message: "USING column `$name` cannot be resolved on one side of the join" }
-        let l = Scope.of(a.columns).find("", name) catch { e => fail if e.class.starts_with("UNRESOLVED") { missing } else { e } }
-        let r = (Scope.of(b.columns).find("", name) catch { e => fail if e.class.starts_with("UNRESOLVED") { missing } else { e } }) + a.columns.len()
+        let l = Scope.of(a.columns, m.zone.old).find("", name) catch { e => fail if e.class.starts_with("UNRESOLVED") { missing } else { e } }
+        let r = (Scope.of(b.columns, m.zone.old).find("", name) catch { e => fail if e.class.starts_with("UNRESOLVED") { missing } else { e } }) + a.columns.len()
+        if m.zone.old && (all[l].kind is .Bool) != (all[r].kind is .Bool) { fail unsupported("a join of BOOLEAN with another type without ANSI") }
         let _ = wider_or(all[l].kind, all[r].kind, true, SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "The left and right operands of the binary operator have incompatible types (\"${sql_name(all[l].kind)}\" and \"${sql_name(all[r].kind)}\")." })?
         keys.push(l)
         hidden.push(r)
@@ -1172,7 +1307,7 @@ priv fn join_all(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec
     }
     let only_left = kind is .Semi || kind is .Anti
     let sides: Vec<Matched> = []
-    if check is .Some(t) { equal_sides(t, a, b, mut sides, mut m) }
+    if check is .Some(t) { equal_sides(t, a, b, mut sides, mut m)? }
     // Rows that have the same key are candidates; what else the condition says is asked for each pair.
     let lefts: Vec<u64> = []
     let rights: Vec<u64> = []
@@ -1230,7 +1365,7 @@ priv fn join_all(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec
         for r in rights { used[r] = true }
     }
     // The keys were needed up to here only, unless USING gives them out.
-    let out_of = if using.len() == 0 { Reads { all: r.all, queries: r.queries, names: r.names.clone() } } else { Reads.everything() }
+    let out_of = if using.len() == 0 { r.again() } else { Reads.everything() }
     let cols: Vec<Col> = []
     let count: u64 = 0
     if only_left {
@@ -1268,7 +1403,7 @@ priv fn join_all(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec
     let from: Vec<u64> = []
     for k in 0..keys.len() {
         let c = all[if kind is .Right { hidden[k] } else { keys[k] }].clone()
-        if kind is .Full { c = Column { of: "", name: c.name.clone(), kind: wider(c.kind, all[hidden[k]].kind, true)?, nullable: true } }
+        if kind is .Full { c = Column { of: "", name: c.name.clone(), kind: wider(c.kind, all[hidden[k]].kind, true, m.zone.old)?, nullable: true } }
         columns.push(c)
         from.push(if kind is .Right { hidden[k] } else { keys[k] })
     }
@@ -1345,26 +1480,26 @@ fn plain_zero(v: Value) -> Value { if v is .Double(d) { if d == 0.0 { return .Do
 fn copy_of(t: Table) -> Table { Table { columns: t.columns.clone(), cols: t.cols.clone(), count: t.count, loose: t.loose, parts: t.parts.clone() } }
 
 /// All rows of `a` and then those of `b`, with the names of `a`.
-fn stacked(a: Table, b: Table, all: bool, zone: Zone) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn stacked(a: Table, b: Table, all: bool, m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     if a.columns.len() != b.columns.len() { fail SqlError { class: "NUM_COLUMNS_MISMATCH", message: "UNION needs the same number of columns: ${a.columns.len()} and ${b.columns.len()}" } }
     let columns: Vec<Column> = []
     for i in 0..a.columns.len() {
-        let kind = wider(a.columns[i].kind, b.columns[i].kind, true) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { SqlError { class: "INCOMPATIBLE_COLUMN_TYPE", message: "UNION can only be performed on tables with compatible column types. Column ${i + 1} of the second table is \"${sql_name(b.columns[i].kind)}\" type which is not compatible with \"${sql_name(a.columns[i].kind)}\" at the same column of the first table." } } else { e } }
-        columns.push(Column { of: a.columns[i].of.clone(), id: a.columns[i].id, name: a.columns[i].name.clone(), kind: kind.clone(), nullable: text_read(a.columns[i].kind, b.columns[i].kind) || time_lost(a.columns[i].kind, b.columns[i].kind) || a.columns[i].nullable || b.columns[i].nullable, notes: if a.columns[i].kind == kind { a.columns[i].notes.clone() } else { "" } })
+        let kind = wider(a.columns[i].kind, b.columns[i].kind, true, m.zone.old) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { SqlError { class: "INCOMPATIBLE_COLUMN_TYPE", message: "UNION can only be performed on tables with compatible column types. Column ${i + 1} of the second table is \"${sql_name(b.columns[i].kind)}\" type which is not compatible with \"${sql_name(a.columns[i].kind)}\" at the same column of the first table." } } else { e } }
+        columns.push(Column { of: a.columns[i].of.clone(), id: a.columns[i].id, name: a.columns[i].name.clone(), kind: kind.clone(), nullable: (!m.zone.old && text_read(a.columns[i].kind, b.columns[i].kind)) || time_lost(a.columns[i].kind, b.columns[i].kind) || a.columns[i].nullable || b.columns[i].nullable, notes: if a.columns[i].kind == kind { a.columns[i].notes.clone() } else { "" } })
     }
     if !all { no_maps(columns)? }
     let cols: Vec<Col> = []
     for i in 0..columns.len() {
         let values: Vec<Value> = Vec.with_capacity(a.count + b.count)
         let wrong: Vec<Wrong> = []
-        poured(a.cols[i], a.columns[i].kind, columns[i].kind, zone, mut values, mut wrong)?
-        poured(b.cols[i], b.columns[i].kind, columns[i].kind, zone, mut values, mut wrong)?
+        poured(a.cols[i], a.columns[i].kind, columns[i].kind, m.zone, mut values, mut wrong)?
+        poured(b.cols[i], b.columns[i].kind, columns[i].kind, m.zone, mut values, mut wrong)?
         let c = Col.of(values)
         c.wrong = wrong
         cols.push(c)
     }
     let t = Table { columns, cols, count: a.count + b.count, loose: a.loose || b.loose }
-    if a.parts is .Known(x) { if b.parts is .Known(y) { let p = x.clone(); for n in y { p.push(n + 0) }; t.parts = .Known(p) } }
+    if scanned(a, m)? is .Some(x) { if scanned(b, m)? is .Some(y) { let p = x.clone(); for n in y { p.push(n + 0) }; t.parts = .Known(p) } }
     if all { return t }
     for c in t.cols { c.sound()? }
     let once = t.pick(groups_of(t.cols, t.count).first, true)
@@ -1420,8 +1555,9 @@ priv fn names_only_in(names: Vec<str>, s: Scope) -> Vec<str> {
 }
 
 /// `late`: whoever gets the table knows of rows that are wrong. Everybody else gets the first of them as an error.
-pub fn run(q: Select, views: Vec<View>, late: bool = false) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    if q.with.len() == 0 { return run_all(q, views, late)? }
+/// `asked`: what somebody reads of the result, when that is known. The other columns need not be worked out, as in Spark.
+pub fn run(q: Select, views: Vec<View>, late: bool = false, asked: Option<Reads> = .None) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if q.with.len() == 0 { return run_all(q, views, late, asked)? }
     // A name of WITH hides a view of the same name, and those that follow can use it.
     let seen: Vec<View> = []
     // What the views in databases read has other names.
@@ -1437,22 +1573,22 @@ pub fn run(q: Select, views: Vec<View>, late: bool = false) -> Table needs { std
         seen.retain { v => v.home != "" || v.name.lower() != name }
         seen.push(View { name: w.name.clone(), table })
     }
-    run_all(q, seen, late)?
+    run_all(q, seen, late, asked)?
 }
 
-priv fn run_all(q: Select, views: Vec<View>, late: bool) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    if q.skip == 0 { return run_limited(q, views, q.limit, late)? }
-    let t = run_limited(q, views, if q.limit is .Some(n) { .Some(n + q.skip) } else { .None }, true)?
+priv fn run_all(q: Select, views: Vec<View>, late: bool, asked: Option<Reads>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if q.skip == 0 { return run_limited(q, views, q.limit, late, asked)? }
+    let t = run_limited(q, views, if q.limit is .Some(n) { .Some(n + q.skip) } else { .None }, true, asked)?
     let out = some_rows(t, q.skip, t.count)?
     if late { out } else { out.sound()? }
 }
 
-priv fn run_limited(q: Select, views: Vec<View>, limit: Option<u64>, late: bool) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    if q.more.len() == 0 { return run_one(q, views, q.order, limit, late)? }
+priv fn run_limited(q: Select, views: Vec<View>, limit: Option<u64>, late: bool, asked: Option<Reads>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if q.more.len() == 0 { return run_one(q, views, q.order, limit, late, asked)? }
     let t = run_one(q, views, [], .None, true)?
     for u in q.more {
         let other = run_one(u.of, views, [], .None, true)?
-        t = if u.how is .Add { stacked(t, other, u.all, Memory.of(views).zone)? } else { sifted(t, other, u.how is .Without, u.all, Memory.of(views).zone)? }
+        t = if u.how is .Add { stacked(t, other, u.all, Memory.of(views))? } else { sifted(t, other, u.how is .Without, u.all, Memory.of(views).zone)? }
     }
     if q.order.len() == 0 && limit is .None { return if late { t } else { t.sound()? } }
     let whole = Select { with: [], distinct: false, items: [Item { what: .Star(""), name: .None }], source: .Named { name: "\0union", alias: "" }, filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None }
@@ -1464,9 +1600,47 @@ priv fn run_limited(q: Select, views: Vec<View>, limit: Option<u64>, late: bool)
     run_one(whole, seen, q.order, limit, late)?
 }
 
-pub fn run_one(q: Select, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, late: bool = false) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+/// Whether nothing is lost when nobody works this out: no Python, nothing that is drawn, no rows that it makes.
+priv fn may_wait(e: Expr) -> bool {
+    match e {
+        .Name { .. } | .Attr { .. } | .At(_) | .Literal { .. } | .Known { .. } => true,
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => may_wait(of.view()),
+        .Binary { left, right, .. } => may_wait(left.view()) && may_wait(right.view()),
+        .Call { name, args, .. } => { if name.starts_with("\0") || is_generator(name) || aggregates().contains(name) { return false }; for a in args { if !may_wait(a) { return false } }; true },
+        .Case { whens, other, .. } => { for w in whens { if !may_wait(w.on) || !may_wait(w.then) { return false } }; may_wait(other.view()) },
+        .In { of, list } => { for a in list { if !may_wait(a) { return false } }; may_wait(of.view()) },
+        _ => false,
+    }
+}
+
+/// What a query reads of its source when only some of its items are asked for. `None`: as much as it names.
+fn reads_asked(q: Select, asked: Option<Reads>, views: Vec<View>) -> Option<Reads> {
+    let .Some(a) = asked else { return .None }
+    if a.all || a.queries { return .None }
+    let rest = Reads {}
+    if q.filter is .Some(e) { rest.add(e) }
+    for e in q.group { rest.add(e) }
+    let want = a.again()
+    let left = false
+    // An item can use the names of those before it.
+    for k in 0..q.items.len() {
+        let i = q.items[q.items.len() - 1 - k]
+        let name = i.name ?? (if i.what is .Name { name, .. } { name.clone() } else { "" })
+        if name != "" && !want.has(name) && may_wait(i.what) && !has_chance(i.what) && functions_called([i.what.clone()], views).len() == 0 { left = true; continue }
+        rest.add(i.what)
+        want.add(i.what)
+    }
+    if q.filter is .Some(e) { rest.sift = [e.clone()] }
+    if left { .Some(rest) } else { .None }
+}
+
+pub fn run_one(q: Select, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, late: bool = false, asked: Option<Reads> = .None) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let reads = Reads.of(q, sorting, true)
-    let input = load(q.source, views, reads)?
+    if q.filter is .Some(f) { reads.sift = [f.clone()] }
+    let less: Option<Reads> = if late && sorting.len() == 0 && !q.distinct && q.having is .None && q.qualify is .None { reads_asked(q, asked, views) } else { .None }
+    let input = load(q.source, views, less ?? reads.again())?
+    // Of rows that are part of the question everything is worked out.
+    if input.parts is .Local && !(less is .None) { input = load(q.source, views, reads)? }
     if input.wants_behind(reads) {
         let wide = own_select(q)
         wide.source = .Given(input.with_behind())
@@ -1485,7 +1659,7 @@ pub fn run_one(q: Select, views: Vec<View>, sorting: Vec<Order>, limit: Option<u
             return run_inner(own, further, order, limit, late)?
         }
     }
-    run_over(q, input, views, sorting, limit, late)?
+    run_over(q, input, views, sorting, limit, late, asked)?
 }
 
 /// The same for a query whose names all have a value or a column.
@@ -1557,7 +1731,7 @@ priv fn over_generated(q: Select, input: Table, sorting: Vec<Order>) -> Option<(
     .Some((groups, rest))
 }
 
-priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, late: bool) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, late: bool, asked: Option<Reads> = .None) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let input = given
     let m = Memory.of(views)
     if with_functions(q, sorting, views, input.columns)? is .Some(own) { let (next, order) = own; return run_over(next, input, views, order, limit, late)? }
@@ -1579,7 +1753,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         let wide = input.clone()
         if q.filter is .Some(f) { if has_chance(f) {
             let what = drawn_for(f, mut wide, alone, mut m)?
-            let b = bind(changed(what, queries)?, Scope.of(wide.columns))?
+            let b = bind(changed(what, queries)?, Scope.of(wide.columns, m.zone.old))?
             must_be_bool(b, "WHERE")?
             let kept = kept_by(b.what, wide.cols, wide.count, mut m)?
             let rest = input.pick(kept, input.loose)
@@ -1591,7 +1765,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         } }
         if q.filter is .Some(f) {
             // First what WHERE keeps, then what is drawn for it.
-            let b = bind(changed(f, queries)?, Scope.of(input.columns))?
+            let b = bind(changed(f, queries)?, Scope.of(input.columns, m.zone.old))?
             must_be_bool(b, "WHERE")?
             let kept = kept_by(b.what, input.cols, input.count, mut m)?
             let rest = input.pick(kept, input.loose)
@@ -1612,7 +1786,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             }
             if !has_chance(i.what) { items.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone(), made_up: i.made_up || i.name is .None && is_made_up(i.what) }); continue }
             if folds { fail if drawn_inside(i.what) { SqlError { class: "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION", message: "Non-deterministic expression should not appear in the arguments of an aggregate function." } } else { unsupported("what is drawn beside an aggregate") } }
-            let name = match i.name { .Some(n) => n.clone(), .None => title(i.what, Scope.of(input.columns))? }
+            let name = match i.name { .Some(n) => n.clone(), .None => title(i.what, Scope.of(input.columns, m.zone.old))? }
             items.push(Item { what: drawn_for(i.what, mut wide, alone, mut m)?, name: .Some(name), more: i.more.clone(), made_up: i.made_up || i.name is .None && is_made_up(i.what) })
         }
         let order: Vec<Order> = []
@@ -1638,7 +1812,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         let before = wide.columns.len()
         let filter: Option<Expr> = match q.filter { .Some(f) => .Some(answered(f, mut wide, views)?), .None => .None }
         if wide.columns.len() > before {
-            let b = bind(changed(filter ?? (fail unsupported("a query in WHERE")), queries)?, Scope.of(wide.columns))?
+            let b = bind(changed(filter ?? (fail unsupported("a query in WHERE")), queries)?, Scope.of(wide.columns, m.zone.old))?
             must_be_bool(b, "WHERE")?
             let kept = kept_by(b.what, wide.cols, wide.count, mut m)?
             let less = own_select(q)
@@ -1656,7 +1830,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
                 if q.group.len() > 0 { fail unsupported("a query that uses columns from around it, with GROUP BY") }
                 for i in 0..items.len() {
                     if items[i].what is .Star(_) { fail unsupported("* next to a query that uses columns from around it") }
-                    if items[i].name is .None && items[i].what != q.items[i].what { items[i].name = .Some(title(q.items[i].what, Scope.of(input.columns))?) }
+                    if items[i].name is .None && items[i].what != q.items[i].what { items[i].name = .Some(title(q.items[i].what, Scope.of(input.columns, m.zone.old))?) }
                 }
                 let less = own_select(q)
                 less.items = items
@@ -1681,7 +1855,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     }
     let waiting: Option<Expr> = .None
     if q.filter is .Some(f) {
-        let b = bind(changed(f, queries)?, Scope.of(input.columns))?
+        let b = bind(changed(f, queries)?, Scope.of(input.columns, m.zone.old))?
         must_be_bool(b, "WHERE")?
         // Large groups may be made and filtered in one go.
         if input.count >= MANY && only_groups(q) { waiting = .Some(b.what) } else { input = left_by(b.what, input, q, sorting, mut m)? }
@@ -1745,11 +1919,11 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
                 items.push(args[1].clone())
                 names.push(put.clone())
             }
-            if !found { let _ = Scope.of(input.columns).find("", put)? }
+            if !found { let _ = Scope.of(input.columns, m.zone.old).find("", put)? }
             continue
         } }
         let place: Option<u64> = if item.what is .At(i) { .Some(i + 0) } else { .None }
-        names.push(match item.name { .Some(n) => n.clone(), .None => match place { .Some(i) => input.columns[i].name.clone(), .None => title(if item.what is .Name { .. } { item.what.clone() } else if m.zone.steps.len() == 0 && has_times(item.what) { with_times(item.what, mut m)? } else { changed(item.what, .Naming { names: names.clone(), known: input.columns.clone() })? }, Scope.of(input.columns))? } })
+        names.push(match item.name { .Some(n) => n.clone(), .None => match place { .Some(i) => input.columns[i].name.clone(), .None => title(if item.what is .Name { .. } { item.what.clone() } else if m.zone.steps.len() == 0 && has_times(item.what) { with_times(item.what, mut m)? } else { changed(item.what, .Naming { names: names.clone(), known: input.columns.clone() })? }, Scope.of(input.columns, m.zone.old))? } })
         if !(item.name is .None) { renamed.push(items.len()) }
         if item.made_up || item.name is .None && is_made_up(item.what) { unnamed.push(items.len()) }
         items.push(item.what.clone())
@@ -1759,7 +1933,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     let origins: Vec<Option<u64>> = []
     for i in 0..items.len() {
         let from: Option<u64> = .None
-        if !renamed.contains(i) && (items[i] is .At(_) || items[i] is .Name { .. } || items[i] is .Attr { .. }) { try { if bound_only(items[i], Scope.of(input.columns))? is .At(c) { from = .Some(c + 0) } } catch { SqlError { .. } => () } }
+        if !renamed.contains(i) && (items[i] is .At(_) || items[i] is .Name { .. } || items[i] is .Attr { .. }) { try { if bound_only(items[i], Scope.of(input.columns, m.zone.old))? is .At(c) { from = .Some(c + 0) } } catch { SqlError { .. } => () } }
         origins.push(from)
     }
     // An item can use the names of those before it.
@@ -1790,9 +1964,9 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             let same: Vec<u64> = []
             for i in 0..names.len() { if same_name(names[i], name) { same.push(i) } }
             if same.len() > 1 { try {
-                let first = bound_only(items[same[0]], Scope.of(input.columns))?
+                let first = bound_only(items[same[0]], Scope.of(input.columns, m.zone.old))?
                 let one = first is .At(_)
-                for i in same { if bound_only(items[i], Scope.of(input.columns))? != first { one = false } }
+                for i in same { if bound_only(items[i], Scope.of(input.columns, m.zone.old))? != first { one = false } }
                 if one { by = .At(same[0]) }
             } catch { SqlError { .. } => () } }
         }
@@ -1804,7 +1978,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     for e in items { if aggregates_in(e) { grouped = true } }
     for e in sorts { if aggregates_in(e) { grouped = true } }
     if grouped {
-        let scope = Scope.of(input.columns)
+        let scope = Scope.of(input.columns, m.zone.old)
         let g = Grouping { scope, keys: [], calls: [], columns: [], reads: [] }
         let group = q.group.clone()
         // A column of this name comes first.
@@ -1837,7 +2011,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         if asked_last is .Some(l) { asked_last = .Some(over_groups(l, mut g, names)?) }
         for i in 0..sorts.len() { sorts[i] = over_groups(sorts[i], mut g, names)? }
         let quick = grouped_in_pieces(waiting, g, input.cols, input.count, m)
-        if quick is .None { if waiting is .Some(f) { input = left_by(f, input, q, sorting, mut m)? } }
+        if quick is .None { if waiting is .Some(f) { input = left_by(f, input, q, sorting, mut m)?; g.rows.count = input.count; g.rows.parts = input.parts.clone() } }
         // Its settings come with the rows.
         if input.count == 0 && g.keys.len() == 0 && !is_dry(views) { for c in g.calls { if c is .Call { name, .. } && name == "count_min_sketch" { fail unsupported("count_min_sketch of no rows") } } }
         let (cols, count) = if quick is .Some(done) { done.clone() } else if g.sets.len() == 0 { { let first: Vec<u64> = []; group_rows(g, input.cols, input.count, mut m, mut first)? } } else {
@@ -1851,11 +2025,11 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
                 let keys: Vec<Expr> = []
                 let id: i64 = 0
                 for i in 0..g.keys.len() { id = id * 2; if set.contains(i) { keys.push(g.keys[i].clone()) } else { id += 1; keys.push(.Literal { value: .Null, kind: .Null }) } }
-                let one = Grouping { scope: Scope.of([]), keys, calls: g.calls.clone(), columns: g.columns.clone(), reads: g.reads.clone(), rows: g.rows.clone() }
+                let one = Grouping { scope: Scope.of([], m.zone.old), keys, calls: g.calls.clone(), columns: g.columns.clone(), reads: g.reads.clone(), rows: g.rows.clone() }
                 let first: Vec<u64> = []
                 let (some, n) = group_rows(one, input.cols, input.count, mut m, mut first)?
                 for x in first { born.push(x) }
-                for i in 0..some.len() { for v in some[i].values() { all[i].push(v.clone()) } }
+                for i in 0..some.len() { for v in some[i].values()? { all[i].push(v.clone()) } }
                 for _ in 0..n { all[some.len()].push(.Whole(id)) }
                 total += n
             }
@@ -1885,24 +2059,24 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     if windows.len() > 0 && !input.loose {
         let same = true
         for w in windows { if w.partition != windows[0].partition || w.order != windows[0].order { same = false } }
-        for w in windows { numbers.push(number_late(w, Scope.of(input.columns), input.cols, input.count, same, mut m)?) }
+        for w in windows { numbers.push(number_late(w, Scope.of(input.columns, m.zone.old), input.cols, input.count, same, mut m)?) }
         for n in numbers { if n.line.len() > 0 && line is .None { line = .Some(n.line.clone()) } }
         if same && line is .None {
             let by: Vec<Col> = []
             let keys: Vec<Key> = []
-            for p in windows[0].partition { by.push(column(bound_only(p, Scope.of(input.columns))?, input.cols, input.count, mut m)?); keys.push(Key { down: false, nulls_first: true }) }
-            for o in windows[0].order { by.push(column(bound_only(o.by, Scope.of(input.columns))?, input.cols, input.count, mut m)?); keys.push(Key { down: o.down, nulls_first: o.nulls_first }) }
+            for p in windows[0].partition { by.push(column(bound_only(p, Scope.of(input.columns, m.zone.old))?, input.cols, input.count, mut m)?); keys.push(Key { down: false, nulls_first: true }) }
+            for o in windows[0].order { by.push(column(bound_only(o.by, Scope.of(input.columns, m.zone.old))?, input.cols, input.count, mut m)?); keys.push(Key { down: o.down, nulls_first: o.nulls_first }) }
             line = .Some(places_by(by, keys, input.count, .None))
         }
     }
-    if numbers.len() == 0 { for w in windows { numbers.push(number_late(w, Scope.of(input.columns), input.cols, input.count, false, mut m)?) } }
+    if numbers.len() == 0 { for w in windows { numbers.push(number_late(w, Scope.of(input.columns, m.zone.old), input.cols, input.count, false, mut m)?) } }
     for k in 0..windows.len() { wide.push(Column { of: WINDOWS, name: "$k", kind: numbers[k].kind.clone(), nullable: numbers[k].nullable }) }
     let all_read = !(having is .None) || !(qualify is .None) || order.len() > 0
 
     let columns: Vec<Column> = []
     let made: Vec<Expr> = []
     for i in 0..items.len() {
-        let b = bind(items[i], Scope.of(wide))?
+        let b = bind(items[i], Scope.of(wide, m.zone.old))?
         // What is only passed on keeps what is said about it, also under another name.
         // `a.b` can be a field of `a`, whose cast has no name of its own.
         let deep = if !renamed.contains(i) && items[i] is .Cast { of, .. } { if of.view() is .Name { of: table, .. } { table != "" && (if b.what is .Cast { of: own, .. } { !(own.view() is .At(_)) } else { !(b.what is .At(_)) }) } else { false } } else { false }
@@ -1923,14 +2097,20 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     let at_once = input.parts is .Local
     // A column that is only passed on is fetched when it is known which rows stay.
     let later = order.len() > 0 && !q.distinct && having is .None && qualify is .None
-    for e in made { out.push(if later && e is .At(_) { Col { cells: .Unread(input.count), holes: [] } } else if at_once { column(e, input.cols, input.count, mut m)? } else { column_late(e, input.cols, input.count, mut m)? }) }
+    // Nobody can miss what only the next step could have asked for.
+    let free = late && !at_once && !q.distinct && order.len() == 0 && having is .None && qualify is .None
+    for i in 0..made.len() {
+        let e = made[i]
+        let idle = if asked is .Some(r) { free && !(e is .At(_)) && !r.has(columns[i].name) } else { false }
+        out.push(if idle || later && e is .At(_) { Col { cells: .Unread(input.count), holes: [] } } else if at_once { column(e, input.cols, input.count, mut m)? } else { column_late(e, input.cols, input.count, mut m)? })
+    }
     let count = input.count
 
     for (what, condition) in [("HAVING", having), ("QUALIFY", qualify)] {
         let .Some(e) = condition else { continue }
         let all = wide.clone()
         for c in columns { all.push(c.clone()) }
-        let b = bind(e, Scope { columns: all, split: wide.len() })?
+        let b = bind(e, Scope { columns: all, split: wide.len(), old: m.zone.old })?
         must_be_bool(b, what)?
         let kept = kept_by(b.what, side_by_side(input.cols, out), count, mut m)?
         input.cols = picked(input.cols, kept)
@@ -1957,7 +2137,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         let keys: Vec<Key> = []
         let terms: Vec<Expr> = []
         for i in 0..order.len() {
-            let b = bind(order[i], Scope { columns: all.clone(), split: columns.len() })?
+            let b = bind(order[i], Scope { columns: all.clone(), split: columns.len(), old: m.zone.old })?
             no_variant(b.kind, "sortorder")?
             if has_map(b.kind) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "Maps have no order" } }
             terms.push(b.what)
@@ -2028,7 +2208,7 @@ priv fn Table.with_kind(t: Table, i: u64, kind: Type, zone: Zone) -> Table fails
     let cells: Vec<Value> = Vec.with_capacity(t.count)
     for r in 0..t.count { cells.push(cast_at(t.cols[i].at(r), kind, zone)?) }
     out.cols[i] = Col.of(cells)
-    out.columns[i].nullable = t.columns[i].nullable || text_read(t.columns[i].kind, kind)
+    out.columns[i].nullable = t.columns[i].nullable || (!zone.old && text_read(t.columns[i].kind, kind))
     out.columns[i].kind = kind.clone()
     out
 }
@@ -2043,7 +2223,7 @@ fn sifted(a: Table, b: Table, without: bool, all: bool, zone: Zone) -> Table nee
     for i in 0..columns.len() {
         let (x, y) = (a.columns[i].kind.clone(), b.columns[i].kind.clone())
         if same_shape(x, y) || (x.is_whole() && y.is_whole()) { continue }
-        let kind = wider(x, y, true) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { SqlError { class: "INCOMPATIBLE_COLUMN_TYPE", message: "${if without { "EXCEPT" } else { "INTERSECT" }} can only be performed on tables with compatible column types." } } else { e } }
+        let kind = wider(x, y, true, zone.old) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { SqlError { class: "INCOMPATIBLE_COLUMN_TYPE", message: "${if without { "EXCEPT" } else { "INTERSECT" }} can only be performed on tables with compatible column types." } } else { e } }
         if has_variant(kind) { fail unsupported("a set operation over different types") }
         return sifted(a.with_kind(i, kind, zone)?, b.with_kind(i, kind, zone)?, without, all, zone)?
     }
@@ -2053,12 +2233,12 @@ fn sifted(a: Table, b: Table, without: bool, all: bool, zone: Zone) -> Table nee
     }
     no_maps(columns)?
     let left: Map<str, i64> = Map.new()
-    for i in 0..b.count { let k = mark_of(b.row(i)); let n = match left.get_view(k) { .Some(x) => x + 0, .None => 0 }; left.insert(k, n + 1) }
+    for i in 0..b.count { let k = mark_of(b.row(i)?); let n = match left.get_view(k) { .Some(x) => x + 0, .None => 0 }; left.insert(k, n + 1) }
     let kept: Vec<u64> = []
     let from: Vec<u64> = []
     if all { for i in 0..a.count { from.push(i) } } else { from = groups_of(a.cols, a.count).first }
     for i in from {
-        let k = mark_of(a.row(i))
+        let k = mark_of(a.row(i)?)
         let n = match left.get_view(k) { .Some(x) => x + 0, .None => 0 }
         if (n > 0) != without { kept.push(i) }
         if all && n > 0 { left.insert(k, n - 1) }

@@ -113,7 +113,7 @@ fn pivoted_table(t: Table, sums: Vec<Item>, by: Expr, values: Vec<Item>, alias: 
     let m = Memory.of(views)
     for v in values {
         let name: str = match v.name { .Some(n) => n.clone(), .None => {
-            let b = bind(.Cast { of: Box.new(v.what.clone()), to: .Text, lenient: false }, Scope.of([])) catch { SqlError { .. } => fail SqlError { class: "NON_LITERAL_PIVOT_VALUES", message: "Literal expressions required for pivot values" } }
+            let b = bind(.Cast { of: Box.new(v.what.clone()), to: .Text, lenient: false }, Scope.of([], m.zone.old)) catch { SqlError { .. } => fail SqlError { class: "NON_LITERAL_PIVOT_VALUES", message: "Literal expressions required for pivot values" } }
             if eval(b.what, [], mut m)? is .Text(x) { x.clone() } else { "null" }
         } }
         list.push(Turned { what: v.what.clone(), name })
@@ -157,7 +157,7 @@ fn unpivoted(t: Table, ids: Vec<Item>, sets: Vec<Vec<Expr>>, called: Vec<Option<
         titles.push(match called[i] { .Some(c) => c.clone(), .None => title })
     }
     let rows: Vec<Vec<Value>> = []
-    for r in got.rows() {
+    for r in got.rows()? {
         for i in 0..sets.len() {
             let row: Vec<Value> = r[0..k].to_vec()
             row.push(.Text(titles[i].clone()))
@@ -177,7 +177,7 @@ fn unpivoted(t: Table, ids: Vec<Item>, sets: Vec<Vec<Expr>>, called: Vec<Option<
 /// UNPIVOT in SQL: what is not named in it stays.
 fn unpivoted_table(t: Table, sets: Vec<Vec<Expr>>, called: Vec<Option<str>>, key: str, names: Vec<str>, keep: bool, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let used: Vec<u64> = []
-    for s in sets { for e in s { if bound_only(e, Scope.of(t.columns))? is .At(i) { used.push(i + 0) } else { fail SqlError { class: "UNPIVOT_REQUIRES_ATTRIBUTES", message: "UNPIVOT requires all given value expressions to be columns" } } } }
+    for s in sets { for e in s { if bound_only(e, Scope.of(t.columns, false))? is .At(i) { used.push(i + 0) } else { fail SqlError { class: "UNPIVOT_REQUIRES_ATTRIBUTES", message: "UNPIVOT requires all given value expressions to be columns" } } } }
     let ids: Vec<Item> = []
     for i in 0..t.columns.len() { if !used.contains(i) { ids.push(Item { what: .At(i), name: .Some(t.columns[i].name.clone()) }) } }
     unpivoted(t, ids, sets, called, key, names, keep, alias, views)?
@@ -233,7 +233,7 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
     if found.len() > 1 { fail SqlError { class: "_LEGACY_ERROR_TEMP_1039", message: "Multiple time/session window expressions would result in a cartesian product of rows, therefore they are currently not supported." } }
     let .Call { name, args, .. } = found[0] else { return .None }
     for i in q.items { if i.what is .Star(_) { fail unsupported("$name next to *") } }
-    let scope = Scope.of(input.columns)
+    let scope = Scope.of(input.columns, m.zone.old)
     if args.len() == 0 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires parameters but the actual number is 0." } }
     let time = bind(args[0], scope)?
     let kind = time.kind.clone()
@@ -242,7 +242,7 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
     if kind is .Text || kind is .Date { time = bind(.Cast { of: Box.new(args[0].clone()), to: .Moment, lenient: false }, scope)?; kind = .Moment }
     if !(kind is .Moment || kind is .Local) { fail unsupported("$name of ${sql_name(kind)}") }
     let times: Vec<Value> = []
-    for v in column(time.what, input.cols, input.count, mut m)?.values() { times.push(if within { if v is .Record(x) { if x[1] is .Moment(n) { .Moment(n - 1) } else { .Null } } else { .Null } } else { v.clone() }) }
+    for v in column(time.what, input.cols, input.count, mut m)?.values()? { times.push(if within { if v is .Record(x) { if x[1] is .Moment(n) { .Moment(n - 1) } else { .Null } } else { .Null } } else { v.clone() }) }
     let places: Vec<u64> = []
     let made: Vec<Value> = []
     let slides = false
@@ -267,7 +267,7 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
     } else {
         if args.len() != 2 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `session_window` requires 2 parameters" } }
         if !q.group.contains(found[0]) { fail unsupported("session_window outside of GROUP BY") }
-        let gaps = column(bound_only(args[1], scope)?, input.cols, input.count, mut m)?.values()
+        let gaps = column(bound_only(args[1], scope)?, input.cols, input.count, mut m)?.values()?
         let ends: Vec<i64> = []
         let keep: Vec<u64> = []
         for r in 0..times.len() {

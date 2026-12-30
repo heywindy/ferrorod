@@ -171,7 +171,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
     let done: Bound = match name {
         "array" | "\0rows of stack" => {
             let kind: Type = .Null
-            for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(x.kind)}\"]." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } })? }
+            for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(x.kind)}\"]." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } }, s.old)? }
             let list: Vec<Expr> = []
             let open = any
             for x in b { if time_lost(x.kind, kind) { open = true }; list.push(widened(x, kind)) }
@@ -199,7 +199,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             let key: Type = .Null
             let value: Type = .Null
             let holes_in_values = false
-            for i in 0..n { if i % 2 == 0 { key = wider_or(key, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_KEY_DIFF_TYPES", message: "The given keys of function `map` should all be the same type, but they are [\"${sql_name(key)}\", \"${sql_name(b[i].kind)}\"]." })? } else { value = wider_or(value, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES", message: "The given values of function `map` should all be the same type, but they are [\"${sql_name(value)}\", \"${sql_name(b[i].kind)}\"]." })?; if b[i].nullable { holes_in_values = true } } }
+            for i in 0..n { if i % 2 == 0 { key = wider_or(key, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_KEY_DIFF_TYPES", message: "The given keys of function `map` should all be the same type, but they are [\"${sql_name(key)}\", \"${sql_name(b[i].kind)}\"]." }, s.old)? } else { value = wider_or(value, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES", message: "The given values of function `map` should all be the same type, but they are [\"${sql_name(value)}\", \"${sql_name(b[i].kind)}\"]." }, s.old)?; if b[i].nullable { holes_in_values = true } } }
             let list: Vec<Expr> = []
             for i in 0..n { if i % 2 == 1 && time_lost(b[i].kind, value) { holes_in_values = true }; list.push(widened(b[i], if i % 2 == 0 { key } else { value })) }
             Bound { what: call_of("map", list), kind: .Map { key: Box.new(key), value: Box.new(value), nulls: holes_in_values }, nullable: false }
@@ -278,7 +278,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             if n < 2 || n > 3 { fail bare }
             let kind = b[0].kind.clone()
             // A STRING beside whole numbers is read as BIGINT.
-            for x in b { kind = wider(kind, x.kind, true)? }
+            for x in b { kind = wider(kind, x.kind, true, s.old)? }
             if !kind.is_whole() { fail bare }
             let list: Vec<Expr> = []
             for x in b { if time_lost(x.kind, kind) { any = true }; list.push(widened(x, kind)) }
@@ -877,7 +877,7 @@ fn may_cast(from: Type, to: Type) -> bool {
 }
 
 /// The rows of a table with those that explode() and its kin make from each. The new columns come last.
-fn expanded(t: Table, call: Expr, outer: bool, alias: str, names: Vec<str>, mut m: Memory) -> Table fails { SqlError } {
+fn expanded(t: Table, call: Expr, outer: bool, alias: str, names: Vec<str>, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let plain = as_inline(call)?
     let .Call { name, args, .. } = plain else { fail unsupported("this LATERAL VIEW") }
     let kind = name.replace("_outer", "")
@@ -887,7 +887,7 @@ fn expanded(t: Table, call: Expr, outer: bool, alias: str, names: Vec<str>, mut 
     // Spark promises no value from stack().
     let stacked = if call is .Call { name: own, .. } { own == "stack" } else { false }
     if !is_generator(name) || args.len() != 1 { fail unsupported("the table function $name") }
-    let b = bind(args[0], Scope.of(t.columns))?
+    let b = bind(args[0], Scope.of(t.columns, m.zone.old))?
     let mapped = pairs && b.kind is .Map { .. }
     let (of, nulls): (Type, bool) = match b.kind {
         .List { of, nulls } => (of.view().to_owned(), nulls),
@@ -904,20 +904,37 @@ fn expanded(t: Table, call: Expr, outer: bool, alias: str, names: Vec<str>, mut 
         if names.len() != new.len() { fail SqlError { class: "UDTF_ALIAS_NUMBER_MISMATCH", message: "The number of aliases supplied in the AS clause does not match the number of columns output by the UDTF: ${names.len()} and ${new.len()}" } }
         for i in 0..names.len() { new[i].name = names[i].clone() }
     }
-    let rows: Vec<Vec<Value>> = []
-    for r in t.rows() {
-        let list = items_of(eval(b.what, r, mut m)?)
-        if list.len() == 0 && open { let row = r.clone(); for _ in new { row.push(.Null) }; rows.push(row) }
+    // Where each new row comes from. The columns that were there are only passed on, with what is wrong in them.
+    let from: Vec<u64> = []
+    let made: Vec<Vec<Value>> = []
+    for _ in new { made.push([]) }
+    let first: u64 = if kind == "posexplode" { 1 } else { 0 }
+    let split = kind == "inline" || mapped
+    let lists = column(b.what, t.cols, t.count, mut m)?
+    let ends: Vec<u64> = Vec.with_capacity(t.count)
+    for r in 0..t.count {
+        let list = items_of(lists.at(r))
+        if list.len() == 0 && open { from.push(r); for c in mut made { c.push(.Null) } }
         for i in 0..list.len() {
-            let row = r.clone()
-            if kind == "posexplode" { row.push(.Whole(i.to_i64())) }
-            if kind == "inline" || mapped { if list[i] is .Null { for _ in new { row.push(.Null) } } else { for x in items_of(list[i]) { row.push(x.clone()) } } } else { row.push(list[i].clone()) }
-            rows.push(row)
+            from.push(r)
+            if first == 1 { made[0].push(.Whole(i.to_i64())) }
+            if !split { made[first].push(list[i].clone()); continue }
+            if list[i] is .Null { for k in first..new.len() { made[k].push(.Null) } } else { let own = items_of(list[i]); for k in 0..own.len() { made[first + k].push(own[k].clone()) } }
         }
+        ends.push(from.len())
     }
-    let columns = t.columns.clone()
-    for c in new { columns.push(c.clone()) }
-    Table.of(columns, rows, t.loose)
+    let out = t.pick(from, t.loose)
+    for c in new { out.columns.push(c.clone()) }
+    for c in made { out.cols.push(Col.of(c.clone())) }
+    // The new rows stay in the partition of the old one.
+    if scanned(t, m)? is .Some(parts) {
+        let sizes: Vec<u64> = []
+        let at: u64 = 0
+        let before: u64 = 0
+        for n in parts { at += n; let end = if at == 0 { 0 } else { ends[at - 1] }; sizes.push(end - before); before = end }
+        out.parts = .Known(sizes)
+    }
+    out
 }
 
 /// stack() and json_tuple() as inline() of a list of structs.

@@ -298,7 +298,7 @@ fn Parser.identifier(mut p: Parser) -> Option<Vec<str>> needs { std.tasks.Tasks 
     let e = p.settled()?
     p.need_sign(")")?
     let m = Memory.new()
-    let b = bind(e, Scope.of([])) catch { SqlError { .. } => fail SqlError { class: "NOT_A_CONSTANT_STRING.NOT_CONSTANT", message: "The expression used for the routine or clause IDENTIFIER must be a constant STRING which is NOT NULL." } }
+    let b = bind(e, Scope.of([], m.zone.old)) catch { SqlError { .. } => fail SqlError { class: "NOT_A_CONSTANT_STRING.NOT_CONSTANT", message: "The expression used for the routine or clause IDENTIFIER must be a constant STRING which is NOT NULL." } }
     let v = eval(b.what, [], mut m)?
     let .Text(t) = v else { fail SqlError { class: "NOT_A_CONSTANT_STRING.WRONG_TYPE", message: "The expression used for the routine or clause IDENTIFIER must be a constant STRING which is NOT NULL." } }
     let inner = Parser { tokens: lex(t)?, at: 0 }
@@ -556,11 +556,11 @@ priv fn Parser.piped_sums(mut p: Parser, move of: Source) -> Select needs { std.
 
 /// The number after LIMIT or OFFSET. It may be worked out, but not from a row.
 priv fn row_count(e: Expr, what: str) -> u64 fails { SqlError } {
-    let b = bind(e, Scope.of([])) catch { x => {
-        if x.class.starts_with("UNRESOLVED_COLUMN") { fail SqlError { class: "INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE", message: "The limit like expression \"${shown(e, Scope.of([])) catch { _ => "" }}\" is invalid. The $what expression must evaluate to a constant value" } }
+    let b = bind(e, Scope.of([], false)) catch { x => {
+        if x.class.starts_with("UNRESOLVED_COLUMN") { fail SqlError { class: "INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE", message: "The limit like expression \"${shown(e, Scope.of([], false)) catch { _ => "" }}\" is invalid. The $what expression must evaluate to a constant value" } }
         fail x
     } }
-    let text = shown(e, Scope.of([])) catch { _ => "" }
+    let text = shown(e, Scope.of([], false)) catch { _ => "" }
     if !(b.kind is .Int || b.kind is .Tiny || b.kind is .Small) { fail SqlError { class: "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE", message: "The limit like expression \"$text\" is invalid. The $what expression must be integer type, but got \"${sql_name(b.kind)}\"" } }
     let m = Memory.new()
     let v = eval(b.what, [], mut m)?

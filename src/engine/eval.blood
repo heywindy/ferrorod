@@ -22,13 +22,15 @@ pub const WORLD: str = "\0world"
 /// Knows what the session has found out.
 pub fn Memory.of(views: Vec<View>) -> Memory {
     let m = Memory.new()
+    let old = false
     for v in views {
         if v.name != WORLD { continue }
         for i in 0..v.table.count {
-            let r = v.table.row(i)
+            let r = v.table.own_row(i)
             match text_of(r[0]) {
                 "now" => m.now = .Some(whole_of(r[2])),
                 "last" => m.last_wins = true,
+                "old" => old = true,
                 "delta" => m.delta = true,
                 "no zone" => m.no_zones.push(text_of(r[1])),
                 "cores" => m.cores = .Some(whole_of(r[2]).to_u64()),
@@ -42,6 +44,7 @@ pub fn Memory.of(views: Vec<View>) -> Memory {
             }
         }
     }
+    m.zone.old = old
     m
 }
 
@@ -104,7 +107,61 @@ priv fn holds_moment(v: Value) -> bool {
     match v { .Moment(_) => true, .List(x) | .Record(x) | .Map(x) => { for i in x { if holds_moment(i) { return true } }; false }, _ => false }
 }
 
-fn cast_at(v: Value, to: Type, z: Zone) -> Value fails { SqlError } { if z.steps.len() == 0 { cast(v, to)? } else { cast_there(v, to, z)? } }
+fn cast_at(v: Value, to: Type, z: Zone) -> Value fails { SqlError } { if z.old { return cast_old(v, to, z)? }; if z.steps.len() == 0 { cast(v, to)? } else { cast_there(v, to, z)? } }
+
+/// A cast without ANSI: what cannot be read is NULL, and what is too large loses its upper bits.
+fn cast_old(v: Value, to: Type, z: Zone) -> Value fails { SqlError } {
+    if v is .Null { return .Null }
+    if to is .Span { .. } || v is .Span { .. } || v is .Calendar { .. } { fail unsupported("a cast of intervals without ANSI") }
+    match to {
+        .List { of, .. } => if v is .List(x) { let out: Vec<Value> = []; for i in x { out.push(cast_old(i, of.view(), z)?) }; return .List(out) },
+        .Record(fields) => if v is .Record(x) { if x.len() == fields.len() { let out: Vec<Value> = []; for i in 0..x.len() { out.push(cast_old(x[i], fields[i].kind, z)?) }; return .Record(out) } },
+        .Map { .. } => fail unsupported("a cast of maps without ANSI"),
+        .Tiny | .Small | .Int | .Long => match v {
+            .Text(t) => return match whole_in(t) { .Some(n) => { let r = low_bits(n, to); if r == n { .Whole(n) } else { .Null } }, .None => .Null },
+            .Date(_) => return .Null,
+            .Double(d) => {
+                if d != d { return .Whole(0) }
+                let (least, most): (i64, i64) = if to is .Long { (std.i64.MIN, std.i64.MAX) } else { (-2147483648, 2147483647) }
+                return .Whole(low_bits(if d >= most.to_f64() { most } else if d <= least.to_f64() { least } else { d.to_i64() }, to))
+            },
+            _ => {
+                let n: Value = try { if z.steps.len() == 0 { cast(v, .Long)? } else { cast_there(v, .Long, z)? } } catch { e => fail if e.class == "CAST_OVERFLOW" { unsupported("a number beyond BIGINT as a whole number without ANSI") } else { e } }
+                return if n is .Whole(x) { .Whole(low_bits(x, to)) } else { n }
+            },
+        },
+        .Double | .Float | .Bool | .Decimal { .. } if v is .Date(_) => return .Null,
+        _ => (),
+    }
+    try { if z.steps.len() == 0 { cast(v, to)? } else { cast_there(v, to, z)? } } catch { e => if is_null_when_old(e) { .Null } else { fail e } }
+}
+
+/// The lower bits, as a whole number of this type.
+priv fn low_bits(n: i64, to: Type) -> i64 {
+    let size: i64 = match to { .Tiny => 256, .Small => 65536, .Int => 4294967296, _ => return n }
+    let r = n % size
+    if r >= size / 2 { r - size } else if r < -(size / 2) { r + size } else { r }
+}
+
+/// A whole number at the start of a text, with nothing but digits behind its point.
+priv fn whole_in(given: str) -> Option<i64> {
+    let t = given.trim()
+    let digits = t.clone()
+    let i = t.find(".") catch { std.NotFound { .. } => t.len() }
+    if i < t.len() {
+        for k in i + 1..t.len() { if !is_digit(t.byte(k)) { return .None } }
+        digits = t[0..i].clone()
+        if digits == "" || digits == "-" || digits == "+" { if t.len() == i + 1 && digits != "" { return .None }; return .Some(0) }
+    }
+    if digits.starts_with("+") { digits = digits[1..digits.len()].clone(); if digits.starts_with("-") || digits.starts_with("+") { return .None } }
+    try { .Some(std.num.parse_i64(digits)?) } catch { std.Malformed { .. } | std.Overflow => .None }
+}
+
+/// Errors of ANSI that are NULL without it.
+fn is_null_when_old(e: SqlError) -> bool {
+    let class = e.class.split(".")[0]
+    class == "CAST_INVALID_INPUT" || class == "CAST_OVERFLOW" || class == "NUMERIC_VALUE_OUT_OF_RANGE" || class == "DIVIDE_BY_ZERO" || class == "REMAINDER_BY_ZERO" || class == "INVALID_ARRAY_INDEX" || class == "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" || class == "DATETIME_FIELD_OUT_OF_BOUNDS" || class == "CANNOT_PARSE_TIMESTAMP" || class == "ILLEGAL_DAY_OF_WEEK"
+}
 
 /// A cast in a session that is not in UTC.
 priv fn cast_there(v: Value, to: Type, z: Zone) -> Value fails { SqlError } {
@@ -237,6 +294,12 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
         .Unary { op, of } => match eval(of.view(), row, mut m)? {
             .Bool(b) => .Bool(!b),
             .Whole(n) => {
+                if m.zone.old {
+                    if op == "INT" { return .Whole(low_bits(n, .Int)) }
+                    if op == "SMALLINT" { return .Whole(low_bits(n, .Small)) }
+                    if op == "TINYINT" { return .Whole(low_bits(n, .Tiny)) }
+                    return .Whole(0i64.wrapping_sub(n))
+                }
                 if op == "INT" {
                     if n > 2147483647 || n < -2147483648 { fail overflow(.Int) }
                     return .Whole(n)
@@ -266,6 +329,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
             let b = eval(right.view(), row, mut m)?
             if op == "<=>" { return .Bool(if a is .Null || b is .Null { a is .Null && b is .Null } else { compare(a, b) == 0 }) }
             if a is .Null || b is .Null { return .Null }
+            if m.zone.old { return operate_old(op, a, b)? }
             operate(op, a, b)?
         },
         .Case { whens, other, .. } => {
@@ -275,6 +339,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
         .Cast { of, to, lenient } => {
             let v = eval(of.view(), row, mut m)?
             if has_time(to) { v = m.without_zones(v, to)? }
+            if m.zone.old && !lenient { return cast_old(v, to, m.zone)? }
             if !m.is_utc() { return cast_there(v, to, m.zone) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } } }
             cast(v, to) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } }
         },
@@ -309,16 +374,26 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
                 let b = eval(args[1], row, mut m)?
                 if a is .Null || b is .Null { return .Null }
                 let .Literal { kind: .Decimal { precision, scale }, .. } = args[2] else { return .Null }
+                if name == "\0pmod" && m.zone.old { let zero = match b { .Decimal { units, .. } => units == 0, _ => false }; if zero { return .Null } }
                 if name == "\0pmod" {
                     let r = decimal_operate("%", a, b, 38, scale)?
                     let below = match r { .Decimal { units, .. } => units < 0, .Big { units, .. } => units.abs() != units, _ => false }
                     return if below { decimal_operate("%", decimal_operate("+", r, b, 38, scale)?, b, precision, scale)? } else { cast(r, .Decimal { precision, scale })? }
                 }
+                if m.zone.old { return decimal_operate(name[1..2], a, b, precision, scale) catch { e => if is_null_when_old(e) { .Null } else { fail e } } }
                 return decimal_operate(name[1..2], a, b, precision, scale)?
             }
             if is_folding(name) && args.len() > 1 { return call_folding(name, args, row, mut m)? }
             if args.len() > 1 { if args[1] is .Lambda { body, names } { return over_items(name, eval(args[0], row, mut m)?, names.len(), body.view(), row, mut m)? } }
             // What cannot be worked out is NULL here.
+            if name == "\0try" && m.zone.old {
+                // Only the operation itself has the rules of ANSI. What it is done to is worked out as everywhere else.
+                let own = with_values(args[0], row, mut m)?
+                m.zone.old = false
+                let v: std.Result<Value, SqlError> = try { .Ok(eval(own, row, mut m)?) } catch { e => .Err(e) }
+                m.zone.old = true
+                match v { .Ok(x) => return x, .Err(e) => if is_no_answer(e) { fail e } else { return .Null } }
+            }
             if name == "\0try" { return eval(args[0], row, mut m) catch { e => if is_no_answer(e) { fail e } else { .Null } } }
             // A TIMESTAMP_NTZ shows the same everywhere.
             if name == "\0plain" {
@@ -326,7 +401,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
                 if m.is_utc() { return eval(args[0], row, mut m)? }
                 // Only the operation itself has no zone. What it is done to has been worked out in the zone of the session.
                 let own = with_values(args[0], row, mut m)?
-                let zone = std.mem.replace(mut m.zone, Zone {})
+                let zone = std.mem.replace(mut m.zone, Zone { old: m.zone.old })
                 let v: std.Result<Value, SqlError> = try { .Ok(eval(own, row, mut m)?) } catch { e => .Err(e) }
                 m.zone = zone
                 match v { .Ok(x) => return x, .Err(e) => fail e }
@@ -344,10 +419,23 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
                 if name == "coalesce" { if !(v is .Null) { return v } } else if v is .Null && !keep { return .Null }
                 values.push(v)
             }
+            if m.zone.old {
+                return call(name, values, mut m) catch { e => {
+                    if e.class.starts_with("ARITHMETIC_OVERFLOW") { fail unsupported("$name beyond its range without ANSI") }
+                    if is_null_when_old(e) { .Null } else { fail e }
+                } }
+            }
             call(name, values, mut m)?
         },
         .Name { .. } | .Attr { .. } | .Window { .. } | .Star(_) | .Lambda { .. } | .Query { .. } | .Known { .. } => fail SqlError { class: "INTERNAL_ERROR", message: "an expression was not bound" },
     }
+}
+
+priv fn operate_old(op: str, a: Value, b: Value) -> Value fails { SqlError } {
+    if a is .Whole(x) { if b is .Whole(y) {
+        match op { "+" => return .Whole(x.wrapping_add(y)), "-" => return .Whole(x.wrapping_sub(y)), "*" => return .Whole(x.wrapping_mul(y)), _ => () }
+    } }
+    operate(op, a, b) catch { e => if is_null_when_old(e) { .Null } else { fail e } }
 }
 
 priv fn operate(op: str, a: Value, b: Value) -> Value fails { SqlError } {

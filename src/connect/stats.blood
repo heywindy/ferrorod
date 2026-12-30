@@ -161,7 +161,7 @@ fn quantiles_of(t: Table, cols: Vec<str>, places: Vec<f64>, eps: f64) -> Table f
         let i = place_of(t, c)? ?? (fail unknown_column(c))
         if !t.columns[i].kind.is_number() { fail unsupported("approxQuantile of a column that is no number") }
         let r = Ranks.new(eps)
-        for v in t.cols[i].values() { if !(v is .Null) { let x = as_double(cast(v, .Double)?); if x == x { r.add(x) } } }
+        for v in t.cols[i].values()? { if !(v is .Null) { let x = as_double(cast(v, .Double)?); if x == x { r.add(x) } } }
         let found: Vec<Value> = []
         for x in r.at(places) { found.push(.Double(x)) }
         all.push(.List(found))
@@ -232,7 +232,7 @@ fn fitted_to(t: Table, wanted: Vec<Column>, views: Vec<View>) -> Table needs { s
         if same_shape(own.kind, c.kind) { items.push(Item { what: .At(i), name: .Some(c.name.clone()) }); continue }
         if has_variant(c.kind) && fits_variant(own.kind, c.kind) {
             let values: Vec<Value> = []
-            for v in t.cols[i].values() { values.push(with_variants(v, own.kind, c.kind)?) }
+            for v in t.cols[i].values()? { values.push(with_variants(v, own.kind, c.kind)?) }
             whole.columns[i].kind = c.kind.clone()
             whole.cols[i] = Col.of(values)
             items.push(Item { what: .At(i), name: .Some(c.name.clone()) })
@@ -261,7 +261,7 @@ fn drawn_down(t: Table, most: i64, truncate: i64) -> str fails { SqlError } {
     for i in 0..t.count {
         if i >= n { break }
         let line: Vec<str> = []
-        for v in t.row(i) {
+        for v in t.row(i)? {
             let x = shortened(written(v, "NULL").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r"), truncate)
             if width_of(x) > wide { wide = width_of(x) }
             line.push(x)
@@ -300,7 +300,7 @@ fn table_function(name: str, args: Vec<Expr>, alias: str, views: Vec<View>) -> T
     if name == "range" {
         let n: Vec<i64> = []
         for a in own {
-            let b = bind(a, Scope.of([]))?
+            let b = bind(a, Scope.of([], m.zone.old))?
             if !b.kind.is_whole() { fail unsupported("range() with these arguments") }
             n.push(whole_of(eval(b.what, [], mut m)?))
         }

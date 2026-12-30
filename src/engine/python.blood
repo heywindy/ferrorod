@@ -34,7 +34,7 @@ fn named_sql(e: Expr, views: Vec<View>) -> Option<(str, str, str)> {
     if !name.starts_with(NO_ROUTINE) { return .None }
     if function_at(name, views) is .Some(i) {
         let v = views[i]
-        let row = v.table.row(0)
+        let row = v.table.own_row(0)
         let how = text_of(row[3])
         if how != SQL_TEXT && how != SQL_TEXT_IN_ZONE { return .None }
         let .Bytes(b) = row[0] else { return .None }
@@ -82,7 +82,7 @@ fn named_python(e: Expr, views: Vec<View>) -> Option<Expr> fails { SqlError } {
     for v in views {
         if v.name != want { continue }
         if distinct { fail unsupported("DISTINCT in a Python function") }
-        let row = v.table.row(0)
+        let row = v.table.own_row(0)
         let .Bytes(command) = row[0] else { return .None }
         let named: Vec<str> = []
         for a in args {
@@ -161,7 +161,7 @@ fn functions_called(all: Vec<Expr>, views: Vec<View>) -> Vec<View> {
 
 /// The text of a function of SQL, in small letters. Nothing for one in Python.
 fn sql_body(v: View) -> str {
-    let row = v.table.row(0)
+    let row = v.table.own_row(0)
     let how = text_of(row[3])
     if how != SQL_TEXT && how != SQL_TEXT_IN_ZONE { return "" }
     let .Bytes(b) = row[0] else { return "" }
@@ -222,7 +222,7 @@ fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec
         if e == i.what { continue }
         same = false
         // The column has the name of the call, not of what it becomes. A Python function says its name itself.
-        if i.name is .None { if has_sql_call(i.what, known) { i.name = .Some(full_names(title(changed(i.what, .Arranged(copies(known)))?, Scope.of(columns))?, known)) } }
+        if i.name is .None { if has_sql_call(i.what, known) { i.name = .Some(full_names(title(changed(i.what, .Arranged(copies(known)))?, Scope.of(columns, Memory.of(views).zone.old))?, known)) } }
         i.what = e
     }
     if out.filter is .Some(f) { out.filter = .Some(changed(f, c)?) }
@@ -271,7 +271,7 @@ fn no_sql_call(all: Vec<Expr>, part: str, views: Vec<View>) fails { SqlError } {
     if known.len() == 0 { return }
     for e in all { for c in sought(e, .Named) { if !(named_sql(c, known) is .None) {
         if part != "" { fail not_there(c, part, known) }
-        fail SqlError { class: "INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE", message: "Cannot evaluate the expression \"${title(e, Scope.of([]))?.replace(NO_ROUTINE, "")}\" in inline table definition." }
+        fail SqlError { class: "INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE", message: "Cannot evaluate the expression \"${title(e, Scope.of([], Memory.of(views).zone.old))?.replace(NO_ROUTINE, "")}\" in inline table definition." }
     } } }
 }
 
@@ -323,7 +323,7 @@ fn has_times(e: Expr) -> bool { sought(e, .Times).len() > 0 }
 
 fn with_times(given: Expr, mut m: Memory) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
     let e = given.clone()
-    for t in sought(given, .Times) { e = changed(e, .Put { what: t.clone(), by: .Literal { value: eval(bind(t, Scope.of([]))?.what, [], mut m)?, kind: .Moment } })? }
+    for t in sought(given, .Times) { e = changed(e, .Put { what: t.clone(), by: .Literal { value: eval(bind(t, Scope.of([], m.zone.old))?.what, [], mut m)?, kind: .Moment } })? }
     e
 }
 
@@ -375,7 +375,7 @@ priv fn python_column(call: Expr, t: Table, views: Vec<View>, mut m: Memory) -> 
     let given = Table { columns: [], cols: [], count: t.count }
     let places: Vec<str> = []
     for i in FIRST..args.len() {
-        let b = bind(unlabelled(args[i]), Scope.of(t.columns))?
+        let b = bind(unlabelled(args[i]), Scope.of(t.columns, m.zone.old))?
         if has_variant(b.kind) { fail unsupported("a VARIANT for a Python function") }
         places.push(place_of_argument(args[i], i - FIRST))
         given.columns.push(Column { of: "", name: "_${i - FIRST}", kind: b.kind, nullable: true })
@@ -411,7 +411,7 @@ fn plain_groups(q: Select, input: Table) -> Vec<Expr> fails { SqlError } {
     let out: Vec<Expr> = []
     for g in q.group {
         let e = at_number(g, items, "GROUP_BY_POS_OUT_OF_RANGE")?
-        if e is .Name { of: "", name } { if (try { let _ = bind(e, Scope.of(input.columns))?; false } catch { SqlError { .. } => true }) {
+        if e is .Name { of: "", name } { if (try { let _ = bind(e, Scope.of(input.columns, false))?; false } catch { SqlError { .. } => true }) {
             for i in q.items { if i.name is .Some(n) { if same_name(n, name) { e = i.what.clone(); break } } }
         } }
         out.push(e)
@@ -462,7 +462,7 @@ priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>
     let keys: Vec<Col> = []
     for g in q.group {
         let by = s.put(g, views, mut m)?
-        let b = bind(by, Scope.of(s.table.columns)) catch { SqlError { .. } => fail unsupported("GROUP BY of this with a Python aggregate") }
+        let b = bind(by, Scope.of(s.table.columns, m.zone.old)) catch { SqlError { .. } => fail unsupported("GROUP BY of this with a Python aggregate") }
         if g is .Literal { .. } { fail unsupported("GROUP BY of a number with a Python aggregate") }
         keys.push(column(b.what, s.table.cols, s.table.count, mut m)?)
         less.group.push(by)
@@ -478,7 +478,7 @@ priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>
         let places: Vec<str> = []
         for i in FIRST..args.len() {
             let e = s.put(unlabelled(args[i]), views, mut m)?
-            let b = bind(e, Scope.of(s.table.columns))?
+            let b = bind(e, Scope.of(s.table.columns, m.zone.old))?
             places.push(place_of_argument(args[i], i - FIRST))
             given.columns.push(Column { of: "", name: "_${i - FIRST}", kind: b.kind, nullable: true })
             given.cols.push(column(b.what, s.table.cols, s.table.count, mut m)?.pick(rows))
@@ -520,7 +520,7 @@ fn python_table(t: Table, command: Vec<u8>, kind: Type, how: str, keys: Option<V
         let by: Vec<Col> = []
         let at: Vec<str> = []
         for e in list {
-            let b = bind(e, Scope.of(t.columns))?
+            let b = bind(e, Scope.of(t.columns, m.zone.old))?
             let c = column(b.what, t.cols, t.count, mut m)?
             by.push(c.clone())
             if b.what is .At(k) { at.push("$k") } else { at.push("${given.columns.len()}"); given.columns.push(Column { of: "", name: "\0key${at.len()}", kind: b.kind, nullable: true }); given.cols.push(c) }
@@ -562,7 +562,7 @@ priv fn parted(e: Expr, mut plain: Option<Expr>, mut snakes: Option<Expr>) {
     if has_python(e) { snakes = and_also(snakes, e) } else { plain = and_also(plain, e) }
 }
 
-fn shown_name(i: Item, t: Table) -> Option<str> fails { SqlError } { .Some(match i.name { .Some(n) => n.clone(), .None => title(i.what, Scope.of(t.columns))? }) }
+fn shown_name(i: Item, t: Table) -> Option<str> fails { SqlError } { .Some(match i.name { .Some(n) => n.clone(), .None => title(i.what, Scope.of(t.columns, false))? }) }
 
 /// The answer to a query with Python functions, or `None` when it has none.
 fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, mut m: Memory) -> Option<Table> needs { std.tasks.Tasks } fails { SqlError } {
@@ -583,7 +583,7 @@ fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, l
         if snakes is .Some(e) {
             let s = Snakes { table: rest.clone() }
             let what = s.put(e, views, mut m)?
-            let b = bind(e, Scope.of(rest.columns))?
+            let b = bind(e, Scope.of(rest.columns, m.zone.old))?
             must_be_bool(b, "WHERE")?
             let wide = select_of([Item { what: .Star(""), name: .None }], s.table.clone(), [])
             wide.filter = .Some(what)
@@ -727,7 +727,7 @@ fn join_with_python(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: 
     for c in sought(e, .Python) {
         let own = [a.columns.clone(), b.columns.clone()].to_vec()
         let fits: Vec<bool> = []
-        for side in own { fits.push(try { let _ = bind(c, Scope.of(side))?; true } catch { _ => false }) }
+        for side in own { fits.push(try { let _ = bind(c, Scope.of(side, m.zone.old))?; true } catch { _ => false }) }
         if fits[0] == fits[1] { fail unsupported("a Python function of both sides in ON") }
         let s = if fits[0] { left.put(c, views, mut m)? } else { right.put(c, views, mut m)? }
         let .Name { name, .. } = s else { fail unsupported("this Python function in ON") }
