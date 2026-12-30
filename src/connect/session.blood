@@ -38,7 +38,7 @@ priv const SERVICE: str = "/spark.connect.SparkConnectService/"
 
 priv fn refused(e: SqlError) -> grpc.Status {
     let class = match e.class.split(".")[0] {
-        "PARSE_SYNTAX_ERROR" | "UNCLOSED_BRACKETED_COMMENT" | "MERGE_WITHOUT_WHEN" | "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION" => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "PARSE_SYNTAX_ERROR" | "INVALID_TYPED_LITERAL" | "UNCLOSED_BRACKETED_COMMENT" | "MERGE_WITHOUT_WHEN" | "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "DIVIDE_BY_ZERO" | "ARITHMETIC_OVERFLOW" | "CAST_OVERFLOW" | "CAST_OVERFLOW_IN_TABLE_INSERT" | "NUMERIC_VALUE_OUT_OF_RANGE" | "REMAINDER_BY_ZERO" | "BINARY_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
         "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => "java.lang.ArrayIndexOutOfBoundsException",
         "STRUCT_ARRAY_LENGTH_MISMATCH" | "INVALID_UTF8_STRING" | "INVALID_EMPTY_LOCATION" => "java.lang.IllegalArgumentException",
@@ -455,8 +455,8 @@ priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, 
     }
     if e.class == NEEDS_FILE {
         let w = wanted_of(e.message)?
+        w.zone = s.zone_now()?
         let t = table_on_disk(w)?
-        if s.engine.zone != "UTC" && w.format != "parquet" { for c in t.columns { if has_time(c.kind) && !(c.kind is .Date || c.kind is .Local) { fail unsupported("a TIMESTAMP in a file of text in another time zone than UTC") } } }
         s.engine.lay(e.message, t)
         return
     }
@@ -466,6 +466,8 @@ priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, 
     else { fail SqlError { class: e.class.clone(), message: e.message.clone() } }
     s.engine.learn_world(rows)
 }
+
+fn Session.zone_now(s: Session) -> Zone needs { std.sys.Fs } fails { SqlError } { if s.engine.zone == "UTC" { Zone {} } else { zone_on_disk(s.engine.zone)? } }
 
 priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     defer { s.engine.lift() }
@@ -480,7 +482,7 @@ priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest
             continue
         } }
         let place = ""
-        if s.engine.writing is .Some(x) { put_on_disk(x)?; place = x.to.lower() }
+        if s.engine.writing is .Some(x) { put_on_disk(x, s.zone_now()?)?; place = x.to.lower() }
         if place != "" { s.engine.writing = .None; s.engine.changed(place) }
         return a
     }

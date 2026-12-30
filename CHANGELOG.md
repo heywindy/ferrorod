@@ -1,5 +1,18 @@
 # Changes
 
+## 0.0.3
+
+Spark's own SQL tests, 14,000 queries from its source, now run against ferrorod too. They found answers that were wrong without a word:
+
+- `EXISTS`, `IN` and scalar subqueries that use a column of a join gave no rows, unless the query also read that column elsewhere.
+- Subqueries that use the row around them lost their `UNION`, `EXCEPT`, `INTERSECT`, `ORDER BY`, `LIMIT` and `OFFSET` when there were eight rows or more around them.
+- Outside of UTC, times in JSON, in CSV and inside of lists, maps and structs were read and written as UTC, and so was a DATE in a `UNION` with a TIMESTAMP. Files with times can be read in every time zone now.
+- `GROUPING SETS` with a key in several sets or by number, and with no rows; `count(DISTINCT *)`.
+- An item of the wrong type in JSON makes the whole list NULL, as in Spark. JSON writes milliseconds.
+- `var_pop` and the like of an infinity, `power(1, NaN)`, `try_to_binary` of a bad base64, `uniform` of NULL.
+
+Nothing that a query says may end the server. A new check calls every function of Spark with every number of arguments and with values at the edges, 88,000 calls; 651 of them ended the server before, among them `SELECT x + 1 FROM (SELECT rand() x)`.
+
 ## 0.0.2
 
 Found by running a large suite of PySpark tests that was not written for ferrorod, and by asking every example of Spark's manual.

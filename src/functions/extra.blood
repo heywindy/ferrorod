@@ -201,55 +201,58 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
 /// How the name of the column writes a call: the name and arguments that nobody has to give. `None` when nothing is special.
 fn shown_extra(name: str, parts: Vec<str>) -> Option<str> {
     let p = parts.clone()
+    // A call with too few arguments has a name too, before it is refused.
+    let q = parts.clone()
+    while q.len() < 2 { q.push("") }
     if shown_clock(name, p) is .Some(t) { return .Some(t.clone()) }
     match name {
-        "dateadd" => return .Some("date_add(${p[0]}, ${p[1]})"),
+        "dateadd" => return .Some("date_add(${q[0]}, ${q[1]})"),
         "pi" | "e" => return .Some("${name.upper()}()"),
-        "acosh" | "asinh" | "atanh" | "cot" | "csc" | "sec" | "degrees" | "radians" | "signum" => return .Some("${name.upper()}(${p[0]})"),
+        "acosh" | "asinh" | "atanh" | "cot" | "csc" | "sec" | "degrees" | "radians" | "signum" => return .Some("${name.upper()}(${q[0]})"),
         "percentile" if p.len() == 2 => p.push("1"),
         "sentences" => { while p.len() < 3 { p.push("") } },
-        "to_varchar" if p[1].lower() == "base64" || p[1].lower() == "hex" => return .Some("to_varchar(${p[0]})"),
-        "to_varchar" if p[1].lower() == "utf-8" => return .Some("to_varchar(${p[0]}, ${p[1]})"),
+        "to_varchar" if q[1].lower() == "base64" || q[1].lower() == "hex" => return .Some("to_varchar(${q[0]})"),
+        "to_varchar" if q[1].lower() == "utf-8" => return .Some("to_varchar(${q[0]}, ${q[1]})"),
         "make_dt_interval" | "make_interval" | "try_make_interval" => { let most: u64 = if name == "make_dt_interval" { 4 } else { 7 }; while p.len() < most { p.push(if p.len() == most - 1 { "0.000000" } else { "0" }) } },
         "make_ym_interval" if p.len() == 1 => p.push("0"),
-        "to_char" | "to_varchar" => return .Some(match p[1].lower() { "base64" => "base64(${p[0]})", "hex" => "hex(${p[0]})", "utf-8" => "decode(${p[0]}, ${p[1]})", _ => "to_char(${p[0]}, ${p[1]})" }),
+        "to_char" | "to_varchar" => return .Some(match q[1].lower() { "base64" => "base64(${q[0]})", "hex" => "hex(${q[0]})", "utf-8" => "decode(${q[0]}, ${q[1]})", _ => "to_char(${q[0]}, ${q[1]})" }),
         "percentile_approx" | "approx_percentile" if p.len() == 2 => p.push("10000"),
-        "approx_count_distinct" => return .Some("approx_count_distinct(${p[0]})"),
-        "shuffle" => return .Some("shuffle(${p[0]})"),
-        "random" | "rand" => return .Some("rand(${if p.len() > 0 { p[0] } else { "" }})"),
+        "approx_count_distinct" => return .Some("approx_count_distinct(${q[0]})"),
+        "shuffle" => return .Some("shuffle(${q[0]})"),
+        "random" | "rand" => return .Some("rand(${q[0]})"),
         "spark_partition_id" => return .Some("SPARK_PARTITION_ID()"),
-        "~" => return .Some("~${p[0]}"),
-        "&" | "|" | "^" | "<<" | ">>" | ">>>" | "div" if p.len() == 2 => return .Some("(${p[0]} $name ${p[1]})"),
-        "raise_error" if p.len() == 1 => return .Some("raise_error(USER_RAISED_EXCEPTION, map(errorMessage, ${p[0]}))"),
-        "positive" => return .Some("(+ ${p[0]})"),
-        "ilike" => return .Some("ilike(${p[0]}, ${p[1]})"),
+        "~" => return .Some("~${q[0]}"),
+        "&" | "|" | "^" | "<<" | ">>" | ">>>" | "div" if p.len() == 2 => return .Some("(${q[0]} $name ${q[1]})"),
+        "raise_error" if p.len() == 1 => return .Some("raise_error(USER_RAISED_EXCEPTION, map(errorMessage, ${q[0]}))"),
+        "positive" => return .Some("(+ ${q[0]})"),
+        "ilike" => return .Some("ilike(${q[0]}, ${q[1]})"),
         "current_database" => return .Some("current_schema()"),
         "from_unixtime" if p.len() == 1 => p.push("yyyy-MM-dd HH:mm:ss"),
         "months_between" if p.len() == 2 => p.push("true"),
         "overlay" if p.len() == 3 => p.push("-1"),
         "regexp_extract_all" if p.len() == 2 => p.push("1"),
         "regexp_instr" if p.len() == 2 => p.push("0"),
-        "regexp_like" => return .Some("REGEXP_LIKE(${p[0]}, ${p[1]})"),
-        "regexp" => return .Some("REGEXP(${p[0]}, ${p[1]})"),
+        "regexp_like" => return .Some("REGEXP_LIKE(${q[0]}, ${q[1]})"),
+        "regexp" => return .Some("REGEXP(${q[0]}, ${q[1]})"),
         "position" if p.len() == 2 => p.push("1"),
-        "mask" => { for d in ["X", "x", "n", "NULL"][p.len() - 1..4] { p.push(d.clone()) } },
-        "assert_true" if p.len() == 1 => p.push("'${p[0]}' is not true!"),
+        "mask" if p.len() > 0 && p.len() < 6 => { for d in ["X", "x", "n", "NULL"][p.len() - 1..4] { p.push(d.clone()) } },
+        "assert_true" if p.len() == 1 => p.push("'${q[0]}' is not true!"),
         "str_to_map" => { if p.len() < 2 { p.push(",") }; if p.len() < 3 { p.push(":") } },
         "listagg" | "string_agg" if p.len() == 1 => p.push("NULL"),
-        "array_agg" => return .Some("collect_list(${p[0]})"),
+        "array_agg" => return .Some("collect_list(${q[0]})"),
         "aggregate" | "reduce" if p.len() == 3 => p.push("lambdafunction(namedlambdavariable(), namedlambdavariable())"),
         "std" | "stddev_samp" => return .None,
         "unhex" | "unbase64" | "encode" | "decode" => return .None,
         "aes_encrypt" => { if p.len() < 3 { p.push("GCM") }; if p.len() < 4 { p.push("DEFAULT") }; if p.len() < 5 { p.push("") }; if p.len() < 6 { p.push("") } },
         "aes_decrypt" | "try_aes_decrypt" => { if p.len() < 3 { p.push("GCM") }; if p.len() < 4 { p.push("DEFAULT") }; if p.len() < 5 { p.push("") } },
         "bround" if p.len() == 1 => p.push("0"),
-        "hypot" => return .Some("HYPOT(${p[0]}, ${p[1]})"),
-        "extract" | "datepart" => return .Some("$name(${p[0]} FROM ${p[1]})"),
+        "hypot" => return .Some("HYPOT(${q[0]}, ${q[1]})"),
+        "extract" | "datepart" => return .Some("$name(${q[0]} FROM ${q[1]})"),
         "substr" | "substring" if p.len() == 2 => p.push("2147483647"),
-        "from_csv" | "from_json" => return .Some("$name(${p[0]})"),
-        "variant_get" | "try_variant_get" if p.len() > 1 => return .Some("$name(${p[0]}, ${p[1]})"),
-        "to_csv" => return .Some("$name(${p[0]})"),
-        "schema_of_json" | "schema_of_csv" => return .Some("$name(${p[0]})"),
+        "from_csv" | "from_json" => return .Some("$name(${q[0]})"),
+        "variant_get" | "try_variant_get" if p.len() > 1 => return .Some("$name(${q[0]}, ${q[1]})"),
+        "to_csv" => return .Some("$name(${q[0]})"),
+        "schema_of_json" | "schema_of_csv" => return .Some("$name(${q[0]})"),
         _ => return .None,
     }
     .Some("$name(${std.text.join(p, ", ")})")
@@ -452,7 +455,7 @@ fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError
                 let .Some(g) = m.find(t, at)? else { break }
                 let .Some(all) = g[0] else { break }
                 if name == "regexp_instr" { return .Whole(letters_before(t, all.lo) + 1) }
-                if name == "regexp_substr" { return .Text(t[all.lo..all.hi].clone()) }
+                if name == "regexp_substr" { return if all.hi == all.lo { .Null } else { .Text(t[all.lo..all.hi].clone()) } }
                 if group < 0 || group.to_u64() >= g.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", message: "Expects group index between 0 and ${g.len() - 1}, but got $group" } }
                 found.push(match g[group.to_u64()] { .Some(s) => .Text(t[s.lo..s.hi].clone()), .None => .Text("") })
                 if all.hi > all.lo { at = all.hi } else { at = all.hi + 1; while at < t.len() && (t.byte(at) & 192) == 128 { at += 1 } }
@@ -550,7 +553,7 @@ fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError
         "array_prepend" => { if a[0] is .Null { return .Null }; let x: Vec<Value> = [a[1].clone()]; for i in items_of(a[0]) { x.push(i.clone()) }; .List(x) },
         "array_compact" => { let x: Vec<Value> = []; for i in items_of(a[0]) { if !(i is .Null) { x.push(i.clone()) } }; .List(x) },
         "array_remove" => { let x: Vec<Value> = []; for i in items_of(a[0]) { if i is .Null || !same(i, a[1]) { x.push(i.clone()) } }; .List(x) },
-        "array_repeat" => { if a[1] is .Null { return .Null }; let n = whole_of(a[1]); .List(if n <= 0 { [] } else { Vec.filled(n.to_u64(), a[0].clone()) }) },
+        "array_repeat" => { if a[1] is .Null { return .Null }; let n = whole_of(a[1]); .List(if n <= 0 { [] } else { small_enough(n, 1)?; Vec.filled(n.to_u64(), a[0].clone()) }) },
         "array_insert" => {
             if a[0] is .Null || a[1] is .Null { return .Null }
             let x = items_of(a[0])
@@ -601,6 +604,7 @@ fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError
             if a[1] is .Text(p) { return .Text(figure_text(a[0], look_of(p) ?? (fail unsupported("format_number with the pattern $p")))?) }
             let d = whole_of(a[1])
             if d < 0 { return .Null }
+            if d > 340 { fail unsupported("format_number with $d places") }
             .Text(figure_text(a[0], Look { least: 1, group: 3, least_after: d.to_u64(), most_after: d.to_u64() })?)
         },
         _ => fail no_function(name),

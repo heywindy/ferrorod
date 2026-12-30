@@ -129,7 +129,8 @@ fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
     let s = text.trim()
     let at: u64 = 0
     let .Some(d) = read_date(s, mut at) else { return .None }
-    let out = d * DAY
+    // Years go further than what a time can hold.
+    let out = d.checked_mul(DAY) catch { std.Overflow => return .None }
     if at == s.len() { return .Some((out, .None)) }
     if s.byte(at) != ' ' && s.byte(at) != 'T' { return .None }
     at += 1
@@ -162,7 +163,7 @@ fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
         own = .Some(if z.steps.len() == 0 { 0 } else { z.steps[0] })
     }
     if h > 23 || m > 59 || sec > 59 { return .None }
-    .Some((out + ((h * 60 + m) * 60 + sec) * 1000000 + part, own))
+    .Some((out.checked_add(((h * 60 + m) * 60 + sec) * 1000000 + part) catch { std.Overflow => return .None }, own))
 }
 
 /// The start of the year, quarter, month, week, day, hour, minute or second.

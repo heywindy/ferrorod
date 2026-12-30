@@ -62,7 +62,7 @@ fn pivoted(t: Table, keys: Vec<Item>, by: Expr, values: Option<Vec<Turned>>, sum
         let kind = sorted.columns[0].kind.clone()
         for i in 0..sorted.count {
             let v = sorted.cols[0].at(i)
-            let shown = cast(v, .Text)?
+            let shown = cast_at(v, .Text, Memory.of(views).zone)?
             turned.push(Turned { name: if shown is .Text(x) { x.clone() } else { "null" }, what: .Known { value: v, kind: kind.clone(), nullable: true } })
         }
     }
@@ -234,6 +234,7 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
     let .Call { name, args, .. } = found[0] else { return .None }
     for i in q.items { if i.what is .Star(_) { fail unsupported("$name next to *") } }
     let scope = Scope.of(input.columns)
+    if args.len() == 0 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires parameters but the actual number is 0." } }
     let time = bind(args[0], scope)?
     let kind = time.kind.clone()
     let within = false

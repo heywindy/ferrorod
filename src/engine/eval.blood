@@ -80,6 +80,8 @@ priv fn holds_moment(v: Value) -> bool {
     match v { .Moment(_) => true, .List(x) | .Record(x) | .Map(x) => { for i in x { if holds_moment(i) { return true } }; false }, _ => false }
 }
 
+fn cast_at(v: Value, to: Type, z: Zone) -> Value fails { SqlError } { if z.steps.len() == 0 { cast(v, to)? } else { cast_there(v, to, z)? } }
+
 /// A cast in a session that is not in UTC.
 priv fn cast_there(v: Value, to: Type, z: Zone) -> Value fails { SqlError } {
     match to {
@@ -92,7 +94,13 @@ priv fn cast_there(v: Value, to: Type, z: Zone) -> Value fails { SqlError } {
             if x is .Moment(t) { return .Moment(z.to_utc(t)) }
             return x
         },
-        .List { .. } | .Record(_) | .Map { .. } => if has_time(to) { fail unsupported("a cast of nested times in another time zone than UTC") },
+        .List { of, .. } => if v is .List(x) { let out: Vec<Value> = []; for i in x { out.push(if i is .Null { .Null } else { cast_there(i, of.view(), z)? }) }; return .List(out) },
+        .Record(fields) => if v is .Record(x) { if x.len() == fields.len() { let out: Vec<Value> = []; for i in 0..x.len() { out.push(if x[i] is .Null { .Null } else { cast_there(x[i], fields[i].kind, z)? }) }; return .Record(out) } },
+        .Map { key, value, .. } => if v is .Map(x) {
+            let out: Vec<Value> = []
+            for i in x { if i is .Record(p) { out.push(.Record([cast_there(p[0], key.view(), z)?, if p[1] is .Null { .Null } else { cast_there(p[1], value.view(), z)? }])) } }
+            return map_of(out, false)?
+        },
         _ => (),
     }
     cast(v, to)?
@@ -110,7 +118,7 @@ priv fn call_there(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { 
         "\0between" | "\0times" => return call_span(name, args, m.zone)?,
         "from_unixtime" => { let t = whole_of(a[0]).checked_mul(1000000) catch { std.Overflow => fail overflow(.Long) }; a[0] = .Whole(m.zone.to_local(t).div_floor(1000000)) },
         "\0read" => back = true,
-        "to_json" | "to_csv" => if holds_moment(a[0]) { fail unsupported("$name of a TIMESTAMP in another time zone than UTC") },
+        "to_csv" => return csv_line(a[0], wanted_with("csv", a[1], m.zone))?,
         "\0+shift" | "\0-shift" | "timestampadd" | "\0ago" => {
             let at: u64 = if name.starts_with("\0") && name != "\0ago" { 0 } else { 2 }
             if at == 0 { return shifted(name, a, m.zone)? }
@@ -128,7 +136,6 @@ priv fn call_there(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { 
         _ => (),
     }
     let v = call_plain(name, a, mut m)?
-    if name == "from_json" || name == "from_csv" { if holds_moment(v) { fail unsupported("$name with a TIMESTAMP in another time zone than UTC") } }
     if back { if v is .Moment(t) { return .Moment(m.zone.to_utc(t)) } }
     v
 }
@@ -251,7 +258,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
         },
         .Call { name, args, distinct: _ } => {
             if name == FOUND || name == MAYBE { let v = eval(args[0], row, mut m)?; return if v is .Null { .Bool(name == MAYBE) } else { v } }
-            if (name == "from_json" || name == "from_csv") && args.len() == 3 { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, .. } { return read_text(name, text_of(v), kind, eval(args[2], row, mut m)?)? } }
+            if (name == "from_json" || name == "from_csv") && args.len() == 3 { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, .. } { return read_text(name, text_of(v), kind, eval(args[2], row, mut m)?, m.zone)? } }
             if name == "greatest" || name == "least" {
                 let best: Value = .Null
                 for a in args {
@@ -263,7 +270,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
                 }
                 return best
             }
-            if name == "to_json" { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, value } { return .Text(json_of(v, kind, !(value is .Null))?) } }
+            if name == "to_json" { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, value } { return .Text(json_of(v, kind, !(value is .Null), m.zone)?) } }
             if name.len() == 2 && name.byte(0) == 0 {
                 let a = eval(args[0], row, mut m)?
                 let b = eval(args[1], row, mut m)?
@@ -277,6 +284,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
             if name == "\0try" { return eval(args[0], row, mut m) catch { e => if is_no_answer(e) { fail e } else { .Null } } }
             // A TIMESTAMP_NTZ shows the same everywhere.
             if name == "\0plain" {
+                if args.len() == 2 && !m.is_utc() { fail unsupported("a cast of a TIMESTAMP together with a TIMESTAMP_NTZ in another time zone than UTC") }
                 if m.is_utc() { return eval(args[0], row, mut m)? }
                 // Only the operation itself has no zone. What it is done to has been worked out in the zone of the session.
                 let own = with_values(args[0], row, mut m)?
@@ -430,7 +438,7 @@ priv fn call(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { SqlErr
 }
 
 priv fn call_plain(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
-    if args.len() > 0 { if args[0] is .Bytes(x) { if on_bytes(name, x, args) is .Some(v) { return v } } }
+    if args.len() > 0 { if args[0] is .Bytes(x) { if on_bytes(name, x, args)? is .Some(v) { return v } } }
     match name {
         n if is_span_run(n) => call_span(n, args, Zone {})?,
         n if is_wire(n) || n == "unhex\0" || n == "unbase64\0" || n == "encode\0" || n == "\0bround" || n == "\0seconds" => call_wire(name, args)?,
@@ -709,7 +717,7 @@ priv fn bytes_cut(x: Vec<u8>, from: i64, count: i64) -> Vec<u8> {
 }
 
 /// The functions on texts that also work on bytes.
-priv fn on_bytes(name: str, x: Vec<u8>, args: Vec<Value>) -> Option<Value> {
+priv fn on_bytes(name: str, x: Vec<u8>, args: Vec<Value>) -> Option<Value> fails { SqlError } {
     let other = if args.len() > 1 { bytes_in(args[1]) } else { [] }
     match name {
         "length" | "octet_length" => .Some(.Whole(x.len().to_i64())),
@@ -731,6 +739,7 @@ priv fn on_bytes(name: str, x: Vec<u8>, args: Vec<Value>) -> Option<Value> {
             if n <= size { return .Some(.Bytes(if n <= 0 { [] } else { x[0..n.to_u64()].to_vec() })) }
             let with = bytes_in(args[2])
             if with.len() == 0 { return .Some(.Bytes(x.clone())) }
+            small_enough(n, 1)?
             let more: Vec<u8> = []
             for i in 0..(n - size).to_u64() { more.push(with[i % with.len()]) }
             let b = std.bytes.Bytes.new()

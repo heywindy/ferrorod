@@ -45,6 +45,7 @@ fn sketch_argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { Sq
                 if !(x >= 0.0 && x <= 1.0) { fail SqlError { class: "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE", message: "The percentage must be between [0.0, 1.0]" } }
             }
         }
+        if name == "approx_count_distinct" && !(b.kind is .Double || b.kind is .Decimal { .. }) { fail SqlError { class: "_LEGACY_ERROR_TEMP_1104", message: "The second argument should be a double literal." } }
         let shape: Type = if b.kind is .List { .. } { list_of(.Double, false) } else if i == 1 || name != "count_min_sketch" { .Double } else { .Double }
         list.push(.Known { value: if name == "count_min_sketch" && i == 3 { v } else { cast(v, shape)? }, kind: if name == "count_min_sketch" && i == 3 { b.kind } else { shape }, nullable: false })
     }
@@ -157,8 +158,10 @@ priv fn reaches(sums: Vec<i64>, n: i64) -> u64 { let low: u64 = 0; let high = su
 
 /// HyperLogLog++ as Spark has it. Between few and many it corrects itself with tables of measurements, which are not here.
 priv fn near_count(values: Vec<Value>, kind: str, error: f64) -> Value fails { SqlError } {
-    let p = (2.0 * (1.106 / error).ln() / 2.0f64.ln()).ceil().to_i64().to_u64()
-    if p < 4 { fail SqlError { class: "_LEGACY_ERROR_TEMP_3230", message: "HLL++ requires at least 4 bits for addressing. Use a lower error, at most 39%." } }
+    let wanted_bits = (2.0 * (1.106 / error).ln() / 2.0f64.ln()).ceil().to_i64()
+    if wanted_bits < 4 { fail SqlError { class: "_LEGACY_ERROR_TEMP_3230", message: "HLL++ requires at least 4 bits for addressing. Use a lower error, at most 39%." } }
+    if wanted_bits > 24 { fail unsupported("approx_count_distinct with so small an error") }
+    let p = wanted_bits.to_u64()
     let m = 1u64 << p
     let seen: Vec<u64> = Vec.filled(m, 0)
     for v in values {

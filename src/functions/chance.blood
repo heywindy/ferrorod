@@ -233,14 +233,15 @@ fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { 
         let own: Vec<Bound> = []
         for a in args[0..first] { own.push(bind(a, Scope.of(columns))?) }
         let fixed: Vec<Value> = []
-        if name == "uniform" || name == "randstr" { for b in own { fixed.push(eval(b.what, [], mut m) catch { SqlError { .. } => fail unsupported("$name with arguments that are not fixed") }) } }
+        if name == "uniform" || name == "randstr" { for b in own { if !needs_no_row(b.what) { fail unsupported("$name with arguments that are not fixed") }; fixed.push(eval(b.what, [], mut m) catch { SqlError { .. } => fail unsupported("$name with arguments that are not fixed") }) } }
         match name {
             "uniform" => {
                 if !own[0].kind.is_number() || !own[1].kind.is_number() { fail unsupported("uniform of these types") }
                 if own[0].kind is .Decimal { .. } || own[1].kind is .Decimal { .. } { fail unsupported("uniform of a DECIMAL") }
-                kind = wider(own[0].kind, own[1].kind)?
+                kind = if (own[0].kind is .Float || own[1].kind is .Float) && !(own[0].kind is .Double || own[1].kind is .Double) { .Float } else { wider(own[0].kind, own[1].kind)? }
+                nullable = fixed[0] is .Null || fixed[1] is .Null
             },
-            "randstr" => { kind = .Text; if !own[0].kind.is_whole() || fixed[0] is .Null || whole_of(fixed[0]) < 0 { fail unsupported("randstr of this length") } },
+            "randstr" => { kind = .Text; if !own[0].kind.is_whole() || fixed[0] is .Null || whole_of(fixed[0]) < 0 { fail unsupported("randstr of this length") }; small_enough(whole_of(fixed[0]), 1)? },
             "shuffle" => { kind = own[0].kind.clone(); nullable = own[0].nullable; if !(kind is .List { .. }) { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The first parameter of `shuffle` requires the \"ARRAY\" type" } } },
             "uuid" => { kind = .Text },
             "monotonically_increasing_id" => { kind = .Long },
@@ -258,6 +259,7 @@ fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { 
                     "randn" => .Double(dice.gaussian()),
                     "spark_partition_id" => .Whole(p.to_i64()),
                     "monotonically_increasing_id" => .Whole((p.to_i64() << 33) + k.to_i64()),
+                    "uniform" if fixed[0] is .Null || fixed[1] is .Null => { let _ = dice.double(); .Null },
                     "uniform" => {
                         let low = as_double(cast(fixed[0], .Double)?)
                         cast(.Double(low + (as_double(cast(fixed[1], .Double)?) - low) * dice.double()), kind)?
@@ -358,7 +360,7 @@ fn sorted_inside(t: Table, order: Vec<Order>, views: Vec<View>) -> Table needs {
         from += n
         let q = query([Item { what: .Star(""), name: .None }], t.pick(places, t.loose))
         let part = run_one(q, views, order, .None)?
-        out = match out { .Some(o) => .Some(stacked(o, part, true)?), .None => .Some(part) }
+        out = match out { .Some(o) => .Some(stacked(o, part, true, Zone {})?), .None => .Some(part) }
     }
     let all = out ?? t.clone()
     all.columns = t.columns.clone()

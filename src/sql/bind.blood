@@ -361,12 +361,19 @@ fn casting(what: Expr, from: Type, to: Type, lenient: bool) -> Expr fails { SqlE
     if from is .Variant && !(to is .Variant) { from_variant_to(to)?; return of_variant(what, to, lenient) }
     if has_variant(to) && from != to && !(from is .Null) { fail unsupported("a cast to ${sql_name(to)}") }
     // The clock of a TIMESTAMP_NTZ is the same in every time zone.
-    if holds_local(from) && !(to is .Moment) { return call_of("\0plain", [.Cast { of: Box.new(what.clone()), to: to.clone(), lenient }]) }
+    if holds_local(from) && !(to is .Moment) { let e: Expr = .Cast { of: Box.new(what.clone()), to: to.clone(), lenient }; return if holds_both(from) { call_of("\0plain", [e, .Literal { value: .Text("both"), kind: .Text }]) } else { call_of("\0plain", [e]) } }
     if to is .Text { if from is .Float { return .Call { name: "\0float", args: [what.clone()], distinct: false } }; if has_float(from) { fail unsupported("this value with FLOATs as text") } }
     .Cast { of: Box.new(what.clone()), to: to.clone(), lenient }
 }
 
-priv fn holds_local(t: Type) -> bool {
+/// A TIMESTAMP next to a TIMESTAMP_NTZ: the values do not say which is which.
+priv fn holds_both(t: Type) -> bool { holds_local(t) && holds_zoned(t) }
+
+priv fn holds_zoned(t: Type) -> bool {
+    match t { .Moment => true, .List { of, .. } => holds_zoned(of.view()), .Record(f) => { for x in f { if holds_zoned(x.kind) { return true } }; false }, .Map { key, value, .. } => holds_zoned(key.view()) || holds_zoned(value.view()), _ => false }
+}
+
+fn holds_local(t: Type) -> bool {
     match t { .Local => true, .List { of, .. } => holds_local(of.view()), .Record(f) => { for x in f { if holds_local(x.kind) { return true } }; false }, .Map { key, value, .. } => holds_local(key.view()) || holds_local(value.view()), _ => false }
 }
 

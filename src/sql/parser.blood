@@ -1274,7 +1274,9 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
         loop {
             p.argument_name(name, args.len())?
             if p.lambda() is .Some(names) { args.push(lambda_of(names, p.expr()?)?) } else if p.sign("*") { args.push(p.star("")?) } else { args.push(p.expr()?) }
-            if p.word("AS") {
+            // A name may also follow without AS.
+            let bare = name == "struct" && match p.peek() { .Name(_) => true, .Word(w) => !["ORDER", "IGNORE", "RESPECT", "FROM", "AS"].to_vec().contains(w.upper()) && !is_reserved(w), _ => false }
+            if bare || p.word("AS") {
                 if name != "struct" { fail unsupported("names for arguments") }
                 let label = p.name()?
                 let last = args.len() - 1

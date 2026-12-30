@@ -134,7 +134,7 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
         },
         "to_csv" => {
             let .Record(fields) = b[0].kind else { fail bare }
-            for f in fields { if f.kind is .Binary || has_time(f.kind) && !(f.kind is .Date || f.kind is .Moment || f.kind is .Local) { fail unsupported("to_csv of ${sql_name(f.kind)}") } }
+            for f in fields { if f.kind is .Binary || holds_local(f.kind) && !(f.kind is .Local) { fail unsupported("to_csv of ${sql_name(f.kind)}") } }
             Bound { what: call_of(name, [whats[0].clone(), options_of(args, 1, name)?]), kind: .Text, nullable: true }
         },
         "from_csv" | "from_json" => {
@@ -185,10 +185,10 @@ priv fn options_of(args: Vec<Expr>, at: u64, name: str) -> Expr fails { SqlError
     .Literal { value: .List(list), kind: .Text }
 }
 
-priv fn wanted_with(format: str, options: Value) -> Wanted {
+fn wanted_with(format: str, options: Value, zone: Zone) -> Wanted {
     let o: Vec<(str, str)> = []
     for x in items_of(options) { if x is .Record(p) { o.push((text_of(p[0]), text_of(p[1]))) } }
-    Wanted { format: format.clone(), columns: .None, options: o, paths: [] }
+    Wanted { format: format.clone(), columns: .None, options: o, paths: [], zone: zone.clone() }
 }
 
 /// A schema as from_json takes it: `a INT, b STRING`, a type, JSON, or the answer of schema_of_json.
@@ -211,6 +211,7 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
     match name {
         "unhex" | "unhex\0" => match unhexed(text_of(a[0])) { .Some(b) => .Bytes(b), .None => { if name == "unhex" { return .Null }; fail SqlError { class: "CONVERSION_INVALID_INPUT", message: "The value '${text_of(a[0])}' (\"STRING\") cannot be converted to \"BINARY\" because its format is malformed." } } },
         "unbase64" | "unbase64\0" => {
+            if name == "unbase64\0" && !is_strict_base64(text_of(a[0])) { fail SqlError { class: "CONVERSION_INVALID_INPUT", message: "The value '${text_of(a[0])}' ('BASE64') cannot be converted to \"BINARY\" because it is malformed." } }
             let t = text_of(a[0]).replace("\r", "").replace("\n", "").replace(" ", "")
             .Bytes(std.enc.base64_decode_vec_with(std.bytes.of_str(t).view_of(), .Standard, .Lenient) catch { std.Malformed { .. } => fail SqlError { class: "CONVERSION_INVALID_INPUT", message: "The value '${text_of(a[0])}' (\"STRING\") cannot be converted to \"BINARY\" because its format is malformed." } })
         },
@@ -239,7 +240,7 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
         "make_valid_utf8" => .Text(mended(bytes_in(a[0]))),
         "try_validate_utf8" => .Text(std.bytes.to_str(bytes_in(a[0]).view_of()) catch { std.Malformed { .. } => return .Null }),
         "validate_utf8" => .Text(std.bytes.to_str(bytes_in(a[0]).view_of()) ?? (fail SqlError { class: "INVALID_UTF8_STRING", message: "Invalid UTF8 byte sequence found in string: ${shown_bytes(bytes_in(a[0]))}." })),
-        "bitmap_bit_position" => { let n = whole_of(a[0]); .Whole(if n > 0 { (n - 1) % 32768 } else { (-n) % 32768 }) },
+        "bitmap_bit_position" => { let n = whole_of(a[0]); .Whole(if n > 0 { (n - 1) % 32768 } else { -(n % 32768) }) },
         "bitmap_bucket_number" => { let n = whole_of(a[0]); .Whole(if n > 0 { 1 + (n - 1) / 32768 } else { n / 32768 }) },
         "bitmap_count" => { let c: i64 = 0; for x in bytes_in(a[0]) { let y = x + 0; while y > 0 { c += (y & 1).to_i64(); y = y >> 1 } }; .Whole(c) },
         "url_encode" => {
@@ -288,11 +289,11 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
             let unit = power(scale - digits)?
             let q = units.div_floor(unit)
             let r = units.rem_floor(unit)
-            if r * 2 > unit || (r * 2 == unit && q % 2 != 0) { q += 1 }
+            if r > unit - r || (r == unit - r && q % 2 != 0) { q += 1 }
             match a[0] {
-                .Decimal { .. } => if digits < 0 { .Decimal { units: q * power(-digits)?, scale: 0 } } else { .Decimal { units: q, scale: digits } },
-                .Double(_) => .Double(std.num.parse_f64(if digits < 0 { "${q * power(-digits)?}" } else { decimal_text(q, digits) }) ?? 0.0),
-                _ => .Whole(q * power(-digits)?),
+                .Decimal { .. } => if digits < 0 { .Decimal { units: scaled_up(q, -digits)?, scale: 0 } } else { .Decimal { units: q, scale: digits } },
+                .Double(_) => .Double(std.num.parse_f64(if digits < 0 { "${scaled_up(q, -digits)?}" } else { decimal_text(q, digits) }) ?? 0.0),
+                _ => .Whole(scaled_up(q, -digits)?),
             }
         },
         "hypot" => {
@@ -319,7 +320,7 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
             if at < 0 || at >= size { fail SqlError { class: "INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE", message: "The value of parameter(s) `pos` in `$name` is invalid: Expects an integer value in [0, $size), but got $at." } }
             .Whole((whole_of(a[0]) >> at) & 1)
         },
-        "to_csv" => csv_line(a[0], wanted_with("csv", a[1]))?,
+        "to_csv" => csv_line(a[0], wanted_with("csv", a[1], Zone {}))?,
         "json_object_keys" => json_keys(text_of(a[0]))?,
         "\0jsonfield" => json_field(text_of(a[0]), text_of(a[1]))?,
         _ => fail unsupported("the function $name"),
@@ -349,8 +350,8 @@ priv fn mended(b: Vec<u8>) -> str {
 }
 
 /// from_json and from_csv need the type, which stands in the place of the second argument.
-fn read_text(name: str, text: str, kind: Type, options: Value) -> Value fails { SqlError } {
-    let w = wanted_with(if name == "from_json" { "json" } else { "csv" }, options)
+fn read_text(name: str, text: str, kind: Type, options: Value, zone: Zone) -> Value fails { SqlError } {
+    let w = wanted_with(if name == "from_json" { "json" } else { "csv" }, options, zone)
     if kind is .Variant {
         return call_variant("\0parsed", [.Text(text.clone())], .Variant, Zone {}) catch { SqlError { .. } => {
             // Only the mode FAILFAST says what is wrong.
@@ -792,4 +793,24 @@ priv fn one_block_back(move s: Vec<u8>, k: Keys) -> Vec<u8> {
         } }
     }
     s
+}
+
+/// A number with so many zeros after it.
+priv fn scaled_up(x: i64, zeros: i64) -> i64 fails { SqlError } {
+    let by = power(zeros)?
+    x.checked_mul(by) catch { std.Overflow => fail SqlError { class: "ARITHMETIC_OVERFLOW", message: "[ARITHMETIC_OVERFLOW] Overflow." } }
+}
+
+/// RFC 4648: groups of four signs, white space between them, and at most two `=` to fill the last one.
+priv fn is_strict_base64(t: str) -> bool {
+    let signs: u64 = 0
+    let pads: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '/' || c == '+' { if pads > 0 { return false }; signs += 1 }
+        else if c == '=' { pads += 1; if pads > 2 || signs % 4 < 2 { return false } }
+        else if c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { if pads > 0 { return false } }
+        else { return false }
+    }
+    if pads > 0 { (signs + pads) % 4 == 0 } else { signs % 4 != 1 }
 }

@@ -141,6 +141,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
     let n = b.len()
     if is_clock(name) { return .Some(bind_clock(name, args, b, any, s)?) }
     let wrong = SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` does not take $n parameters" }
+    if name == "mask" && n == 0 { fail SqlError { class: "REQUIRED_PARAMETER_NOT_FOUND", message: "Cannot invoke routine `mask` because the parameter named `str` is required, but the routine call did not supply a value." } }
     if name == "left" && n == 2 { if b[0].kind is .Binary { if !b[1].kind.is_whole() { fail unsupported("left with these arguments") }; return .Some(Bound { what: call_of("substring", [whats[0].clone(), .Literal { value: .Whole(1), kind: .Int }, whats[1].clone()]), kind: .Binary, nullable: any }) } }
     if name == "overlay" && (n == 3 || n == 4) { if b[0].kind is .Binary && b[1].kind is .Binary {
         if !b[2].kind.is_whole() || (n == 4 && !b[3].kind.is_whole()) { fail unsupported("overlay with these arguments") }
@@ -393,6 +394,7 @@ fn over_items(name: str, list: Value, names: u64, body: Expr, row: Vec<Value>, m
 
 /// Patterns with a fixed width, so that there is one way to read them.
 priv fn check_pattern(form: str) fails { SqlError } {
+    for i in 0..form.len() { if form.byte(i) > 127 { fail unsupported("the date pattern $form") } }
     let i: u64 = 0
     while i < form.len() {
         let c = form.byte(i)
@@ -681,7 +683,7 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
             for l in letters(text_of(a[0]).lower()) { out.push(if start { l.upper() } else { l.clone() }); start = l == " " }
             .Text(out)
         },
-        "repeat" => { let n = whole_of(a[1]); .Text(if n <= 0 { "" } else { std.text.join(Vec.filled(n.to_u64(), text_of(a[0])), "") }) },
+        "repeat" => { let n = whole_of(a[1]); .Text(if n <= 0 { "" } else { small_enough(n, text_of(a[0]).len())?; std.text.join(Vec.filled(n.to_u64(), text_of(a[0])), "") }) },
         "left" => .Text(if whole_of(a[1]) <= 0 { "" } else { part(text_of(a[0]), 1, whole_of(a[1])) }),
         "right" => { let n = whole_of(a[1]); let l = letters(text_of(a[0])).len().to_i64(); .Text(if n <= 0 { "" } else if n >= l { text_of(a[0]) } else { part(text_of(a[0]), -n, n) }) },
         "lpad" | "rpad" => {
@@ -691,6 +693,7 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
             let size = l.len().to_i64()
             if n <= size { return .Text(if n <= 0 { "" } else { part(text_of(a[0]), 1, n) }) }
             if with.len() == 0 { return a[0].clone() }
+            small_enough(n, 1)?
             let more = ""
             for i in 0..(n - size).to_u64() { more.push(with[i % with.len()]) }
             .Text(if name == "lpad" { "$more${text_of(a[0])}" } else { "${text_of(a[0])}$more" })
@@ -791,30 +794,30 @@ priv fn json_text(t: str) -> str fails { SqlError } {
 }
 
 /// A value as to_json writes it: a field that is NULL is left out, an item that is NULL is null.
-fn json_of(v: Value, kind: Type, nulls: bool) -> str fails { SqlError } {
+fn json_of(v: Value, kind: Type, nulls: bool, zone: Zone) -> str fails { SqlError } {
     match v {
         .Text(t) => json_text(t)?,
         .Double(d) => if d - d != 0.0 { "\"${java_double(d)}\"" } else if kind is .Float { java_float(d) } else { java_double(d) },
         .Date(d) => "\"${date_text(d)}\"",
         // A TIMESTAMP_NTZ is in no zone.
-        .Moment(t) => "\"${formatted(t, if floor_mod(t, 1000) == 0 { "yyyy-MM-dd'T'HH:mm:ss.SSS" } else { "yyyy-MM-dd'T'HH:mm:ss.SSSSSS" })?}${if kind is .Local { "" } else { "Z" }}\"",
+        .Moment(t) => { let s = moment_in_file(t, if kind is .Local { Zone {} } else { zone })?; "\"${if kind is .Local { s[0..s.len() - 1].clone() } else { s }}\"" },
         .List(x) => {
             let .List { of, .. } = kind else { fail unsupported("this value as JSON") }
             let p: Vec<str> = []
-            for i in x { p.push(json_of(i, of.view(), nulls)?) }
+            for i in x { p.push(json_of(i, of.view(), nulls, zone)?) }
             "[${std.text.join(p, ",")}]"
         },
         .Record(x) => {
             let .Record(fields) = kind else { fail unsupported("this value as JSON") }
             let p: Vec<str> = []
-            for i in 0..x.len() { if nulls || !(x[i] is .Null) { p.push("${json_text(fields[i].name)?}:${json_of(x[i], fields[i].kind, nulls)?}") } }
+            for i in 0..x.len() { if nulls || !(x[i] is .Null) { p.push("${json_text(fields[i].name)?}:${json_of(x[i], fields[i].kind, nulls, zone)?}") } }
             "{${std.text.join(p, ",")}}"
         },
         .Span { .. } | .Calendar { .. } => "\"${written(v, "")}\"",
         .Map(x) => {
             let .Map { key, value, .. } = kind else { fail unsupported("this value as JSON") }
             let p: Vec<str> = []
-            for i in x { if i is .Record(pair) { if pair[0] is .Record(_) || pair[0] is .List(_) || pair[0] is .Map(_) { fail unsupported("to_json of a MAP with such keys") }; p.push("${json_text(if key.view() is .Text { text_of(pair[0]) } else { written(pair[0], "null") })?}:${json_of(pair[1], value.view(), nulls)?}") } }
+            for i in x { if i is .Record(pair) { if pair[0] is .Record(_) || pair[0] is .List(_) || pair[0] is .Map(_) { fail unsupported("to_json of a MAP with such keys") }; p.push("${json_text(if key.view() is .Text { text_of(pair[0]) } else { written(pair[0], "null") })?}:${json_of(pair[1], value.view(), nulls, zone)?}") } }
             "{${std.text.join(p, ",")}}"
         },
         _ => written(v, "null"),
@@ -941,6 +944,7 @@ priv fn as_inline(call: Expr) -> Expr fails { SqlError } {
         if args.len() < 2 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `stack` requires > 1 parameters" } }
         let .Literal { value: .Whole(rows), .. } = args[0] else { fail unsupported("stack with this number of rows") }
         if rows < 1 { fail SqlError { class: "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE", message: "The number of rows must be between (0, 2147483647]" } }
+        if rows > 100000 { fail unsupported("stack with so many rows") }
         let n = rows.to_u64()
         let wide = (args.len() - 1 + n - 1) / n
         let list: Vec<Expr> = []
@@ -958,6 +962,11 @@ priv fn as_inline(call: Expr) -> Expr fails { SqlError } {
         return call_of("inline", [call_of("array", [call_of("struct", row)])])
     }
     call.clone()
+}
+
+/// Refuses a value that would take the memory of the machine: `n` times `size` bytes.
+fn small_enough(n: i64, size: u64) -> () fails { SqlError } {
+    if size > 0 && n > 67108864 / size.to_i64() { fail unsupported("a single value of more than 64 MB") }
 }
 
 fn is_generator(name: str) -> bool { name == "variant_explode" || name == "variant_explode_outer" || name == "stack" || name == "json_tuple" || name == "explode" || name == "explode_outer" || name == "posexplode" || name == "posexplode_outer" || name == "inline" || name == "inline_outer" }
