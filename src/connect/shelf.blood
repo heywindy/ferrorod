@@ -56,6 +56,8 @@ enum Statement {
     MakeView { name: str, replace: bool, names: Vec<str>, text: str },
     Drop { name: str, view: bool, if_there: bool },
     DropFunction { name: str, if_there: bool },
+    /// `text`: from the parameters on.
+    MakeFunction { name: str, replace: bool, routine: Routine, text: str },
     /// `itself`: it reads from the table that it writes over.
     Insert { name: str, columns: Vec<str>, of: Select, over: bool, itself: bool },
     Empty(str),
@@ -211,6 +213,14 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             return .Some(.MakeFolder { name, if_new, place, about })
         }
         if p.word("TEMPORARY") || p.word("TEMP") {
+            if p.word("FUNCTION") {
+                if p.if_word(true)? { fail SqlError { class: "INVALID_SQL_SYNTAX.CREATE_TEMP_FUNC_WITH_IF_NOT_EXISTS", message: "Invalid SQL syntax: CREATE TEMPORARY FUNCTION with IF NOT EXISTS is not allowed." } }
+                let name = p.name()?
+                if p.peek() != Token.Sign("(") { fail bare }
+                let routine = p.routine(name)?
+                let from = after_name(sql, name) ?? (fail bare)
+                return .Some(.MakeFunction { name, replace, routine, text: from })
+            }
             p.need_word("VIEW")?
             let name = p.name()?
             let names: Vec<str> = []
@@ -280,6 +290,21 @@ priv fn Parser.names_delta(p: Parser) -> bool {
 }
 
 /// The query behind `CREATE VIEW name AS`.
+/// The text of a function from its parameters on.
+priv fn after_name(sql: str, name: str) -> Option<str> {
+    let at = sql.lower().find("function") catch { std.NotFound => return .None }
+    if sql.lower().len() != sql.len() { return .None }
+    let i = at + 8
+    // The name may stand in quotes and hold a bracket itself.
+    let quoted = false
+    while i < sql.len() {
+        if sql.byte(i) == '`' { quoted = !quoted }
+        if sql.byte(i) == '(' && !quoted { return .Some(sql[i..sql.len()].clone()) }
+        i += 1
+    }
+    .None
+}
+
 priv fn after_as(sql: str) -> Option<str> {
     let up = sql.upper()
     if up.len() != sql.len() { return .None }
@@ -818,8 +843,23 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             if names.len() > 0 { r = spark.connect.Relation { rel_type: .Some(.ToDf(Box.new(spark.connect.ToDF { input: .Some(Box.new(r)), column_names: names.clone() }))) } }
             s.name_view(name, r, replace, true)?
         },
+        .MakeFunction { name, replace, routine, text } => {
+            let old = s.has_function(name)
+            if (old || is_function(name)) && !replace { fail already_there(name) }
+            let known: Vec<View> = []
+            for v in s.views { if v.home == FUNCTION { known.push(v.again()) } }
+            let how = if s.zone == "UTC" { SQL_TEXT } else { SQL_TEXT_IN_ZONE }
+            let v = function_view(std.bytes.of_str(text), .Text, name, how)
+            if is_function(name) || (old && named_sql(call_of("$NO_ROUTINE$name", []), known) is .None) { fail SqlError { class: "USER_DEFINED_FUNCTIONS.CANNOT_REPLACE_NON_SQL_UDF_WITH_SQL_UDF", message: "User defined function is invalid: Cannot replace the non-SQL function $name with a SQL function." } }
+            check_routine(name, routine, text, how, known)?
+            s.forget_function(name)
+            s.born += 1
+            v.id = s.born + 0
+            s.views.push(v)
+            s.follow("$FUNCTION${name.lower()}")
+        },
         .DropFunction { name, if_there } => {
-            if !s.has_function(name) && !if_there { fail unsupported("DROP of a function that is not there") }
+            if !s.has_function(name) && !if_there { fail SqlError { class: "ROUTINE_NOT_FOUND", message: "The routine `$name` cannot be found. Verify the spelling and correctness of the schema and catalog." } }
             s.forget_function(name)
             s.follow("$FUNCTION${name.lower()}")
         },

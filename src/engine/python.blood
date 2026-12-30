@@ -28,6 +28,21 @@ fn function_view(command: Vec<u8>, kind: Type, name: str, how: str) -> View {
     View { name: "$FUNCTION${name.lower()}", table: Table.of([loose_column("command", .Binary), loose_column("result", kind), loose_column("name", .Text), loose_column("how", .Text)], [row], false), home: FUNCTION }
 }
 
+/// The name, the text and the kind of the SQL function that a call means.
+fn named_sql(e: Expr, views: Vec<View>) -> Option<(str, str, str)> {
+    let .Call { name, .. } = e else { return .None }
+    if !name.starts_with(NO_ROUTINE) { return .None }
+    let want = "$FUNCTION${name[NO_ROUTINE.len()..name.len()].lower()}"
+    for v in views { if v.name == want {
+        let row = v.table.row(0)
+        let how = text_of(row[3])
+        if how != SQL_TEXT && how != SQL_TEXT_IN_ZONE { return .None }
+        let .Bytes(b) = row[0] else { return .None }
+        return .Some((text_of(row[2]), std.bytes.to_str(b) catch { std.Malformed => "" }, how))
+    } }
+    .None
+}
+
 /// The call that a name without a routine stands for.
 fn named_python(e: Expr, views: Vec<View>) -> Option<Expr> fails { SqlError } {
     let .Call { name, args, distinct } = e else { return .None }
@@ -43,14 +58,21 @@ fn named_python(e: Expr, views: Vec<View>) -> Option<Expr> fails { SqlError } {
 }
 
 /// The query with the functions that have a name put in, or `None` when it has none.
-fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>) -> Option<(Select, Vec<Order>)> needs { std.tasks.Tasks } fails { SqlError } {
+fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec<Column>) -> Option<(Select, Vec<Order>)> needs { std.tasks.Tasks } fails { SqlError } {
     let known: Vec<View> = []
     for v in views { if v.home == FUNCTION { known.push(v.again()) } }
     if known.len() == 0 { return .None }
-    let c: Change = .Functions(known)
+    let c: Change = .Functions(copies(known))
     let out = own_select(q)
     let same = true
-    for i in mut out.items { let e = changed(i.what, c)?; if e != i.what { same = false; i.what = e } }
+    for i in mut out.items {
+        let e = changed(i.what, c)?
+        if e == i.what { continue }
+        same = false
+        // The column has the name of the call, not of what it becomes. A Python function says its name itself.
+        if i.name is .None { if has_sql_call(i.what, known) { i.name = .Some(title(i.what, Scope.of(columns))?.replace(NO_ROUTINE, "")) } }
+        i.what = e
+    }
     if out.filter is .Some(f) { out.filter = .Some(changed(f, c)?) }
     if out.having is .Some(f) { out.having = .Some(changed(f, c)?) }
     if out.qualify is .Some(f) { out.qualify = .Some(changed(f, c)?) }
@@ -59,6 +81,17 @@ fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>) -> Option<(S
     for o in sorting { let by = changed(o.by, c)?; if by != o.by { same = false }; order.push(Order { by, down: o.down, nulls_first: o.nulls_first }) }
     if same && out.filter == q.filter && out.having == q.having && out.qualify == q.qualify && out.group == q.group { return .None }
     .Some((out, order))
+}
+
+priv fn has_sql_call(e: Expr, views: Vec<View>) -> bool {
+    match e {
+        .Call { args, .. } => { if !(named_sql(e, views) is .None) { return true }; for a in args { if has_sql_call(a, views) { return true } }; false },
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => has_sql_call(of.view(), views),
+        .Binary { left, right, .. } => has_sql_call(left.view(), views) || has_sql_call(right.view(), views),
+        .In { of, list } => { for a in list { if has_sql_call(a, views) { return true } }; has_sql_call(of.view(), views) },
+        .Case { whens, other, .. } => { for w in whens { if has_sql_call(w.on, views) || has_sql_call(w.then, views) { return true } }; has_sql_call(other.view(), views) },
+        _ => false,
+    }
 }
 
 /// What a walk through an expression collects.

@@ -1312,7 +1312,7 @@ priv fn by_all(sorting: Vec<Order>, many: u64) -> Vec<Order> {
 priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let input = given
     let m = Memory.of(views)
-    if with_functions(q, sorting, views)? is .Some(own) { let (next, order) = own; return run_over(next, input, views, order, limit)? }
+    if with_functions(q, sorting, views, input.columns)? is .Some(own) { let (next, order) = own; return run_over(next, input, views, order, limit)? }
     if with_python(q, input, views, sorting, limit, mut m)? is .Some(t) { return t.clone() }
     if q.filter is .Some(f) {
         if aggregates_in(f) { fail SqlError { class: "INVALID_WHERE_CONDITION", message: "The WHERE condition contains invalid expressions. Rewrite the query to avoid window functions, aggregate functions, and generator functions in the WHERE clause." } }
@@ -1736,7 +1736,7 @@ priv fn own_select(q: Select) -> Select {
     Select { with: [], distinct: q.distinct, items, source: .Nothing, filter: q.filter.clone(), group: q.group.clone(), having: q.having.clone(), qualify: q.qualify.clone(), more: [], order: [], limit: q.limit, sets: q.sets.clone() }
 }
 
-priv fn copies(views: Vec<View>) -> Vec<View> { let out: Vec<View> = []; for v in views { out.push(v.again()) }; out }
+fn copies(views: Vec<View>) -> Vec<View> { let out: Vec<View> = []; for v in views { out.push(v.again()) }; out }
 
 /// The rows of `a` that `b` does not have, or those that both have. With `all` every row counts for one.
 fn sifted(a: Table, b: Table, without: bool, all: bool) -> Table needs { std.tasks.Tasks } fails { SqlError } {

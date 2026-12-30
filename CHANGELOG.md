@@ -1,5 +1,10 @@
 # Changes
 
+## Next
+
+- Functions in SQL: `CREATE TEMPORARY FUNCTION f(x INT, y INT DEFAULT 5) RETURNS INT RETURN x * y`.
+- Queries in the condition of a join, in `GROUP BY` and in `ORDER BY`.
+
 ## 0.0.3
 
 Spark's own SQL tests, 14,000 queries from its source, now run against ferrorod too. They found answers that were wrong without a word:

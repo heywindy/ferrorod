@@ -1,0 +1,93 @@
+/// Functions that are written in SQL: `CREATE TEMPORARY FUNCTION f(x INT) RETURNS INT RETURN x + 1`.
+/// A call becomes what stands after RETURN, with the arguments in place of the names.
+namespace ferrorod
+
+/// How a view of a function says that its text is SQL. With `IN_ZONE` the session is not in UTC.
+const SQL_TEXT: str = "\0sql"
+const SQL_TEXT_IN_ZONE: str = "\0sqlzone"
+
+struct Parameter { name: str, kind: Type, usual: Option<Expr> }
+
+struct Routine { parameters: Vec<Parameter>, returns: Option<Type>, body: Expr }
+
+/// What follows the name of the function.
+fn Parser.routine(mut p: Parser, name: str) -> Routine needs { std.tasks.Tasks } fails { SqlError } {
+    let parameters: Vec<Parameter> = []
+    p.need_sign("(")?
+    if !p.sign(")") {
+        loop {
+            let own = p.name()?
+            let kind = p.kind()?
+            let usual: Option<Expr> = if p.word("DEFAULT") { .Some(p.expr()?) } else { .None }
+            if p.word("COMMENT") { let _ = p.text()? }
+            for x in parameters { if same_name(x.name, own) { fail SqlError { class: "DUPLICATE_ROUTINE_PARAMETER_NAMES", message: "Found duplicate name(s) in the parameter list of the user-defined routine $name: `${own.lower()}`." } } }
+            if usual is .None && parameters.len() > 0 { if !(parameters[parameters.len() - 1].usual is .None) { fail unsupported("a parameter without a default after one that has one") } }
+            parameters.push(Parameter { name: own, kind, usual })
+            if !p.sign(",") { break }
+        }
+        p.need_sign(")")?
+    }
+    let returns: Option<Type> = .None
+    if p.word("RETURNS") {
+        if p.word("TABLE") { fail unsupported("a function that returns a table") }
+        returns = .Some(p.kind()?)
+    }
+    loop {
+        if p.word("COMMENT") { let _ = p.text()?; continue }
+        if p.word("LANGUAGE") { p.need_word("SQL")?; continue }
+        if p.word("CONTAINS") { p.need_word("SQL")?; continue }
+        if p.word("READS") { p.need_word("SQL")?; p.need_word("DATA")?; continue }
+        if p.word("DETERMINISTIC") { continue }
+        break
+    }
+    // Other languages, and classes of Java.
+    if !p.word("RETURN") { fail unsupported("a function that is not SQL") }
+    let body = p.expr()?
+    let asks: Vec<Expr> = []
+    queries_in(body, mut asks)
+    if asks.len() > 0 { fail unsupported("a query in a function of SQL") }
+    Routine { parameters, returns, body }
+}
+
+/// The same from what a view keeps, which is the text from the parameters on.
+priv fn routine_in(name: str, text: str, how: str) -> Routine needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Parser { tokens: lex(text)?, at: 0, there: how == SQL_TEXT_IN_ZONE }
+    p.routine(name)?
+}
+
+/// A call of the function. `views`: the functions that its text may name.
+fn called_routine(name: str, text: str, how: str, args: Vec<Expr>, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    let r = routine_in(name, text, how)?
+    let names: Vec<str> = []
+    let values: Vec<Expr> = []
+    for i in 0..r.parameters.len() {
+        let x = Parameter { name: r.parameters[i].name.clone(), kind: r.parameters[i].kind.clone(), usual: r.parameters[i].usual.clone() }
+        let value: Option<Expr> = if i < args.len() { .Some(args[i].clone()) } else { x.usual }
+        let .Some(v) = value else { break }
+        names.push(x.name)
+        values.push(.Cast { of: Box.new(v), to: x.kind, lenient: false })
+    }
+    if args.len() > r.parameters.len() || values.len() < r.parameters.len() {
+        fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires ${r.parameters.len()} parameters but the actual number is ${args.len()}." }
+    }
+    // Without itself, so that nothing goes round in a circle.
+    let others: Vec<View> = []
+    for v in views { if v.name != "$FUNCTION${name.lower()}" { others.push(v.again()) } }
+    let body = changed(changed(r.body, .Functions(others))?, .Parameters { of: name.clone(), names, values })?
+    if r.returns is .Some(t) { .Cast { of: Box.new(body), to: t.clone(), lenient: false } } else { body }
+}
+
+/// Fails when the function cannot be made.
+fn check_routine(name: str, r: Routine, text: str, how: str, views: Vec<View>) needs { std.tasks.Tasks } fails { SqlError } {
+    let columns: Vec<Column> = []
+    for x in r.parameters { columns.push(Column { of: "", name: x.name.clone(), kind: x.kind.clone(), nullable: true }) }
+    let args: Vec<Expr> = []
+    for x in r.parameters { args.push(.Name { of: "", name: x.name.clone() }) }
+    let what = called_routine(name, text, how, args, views)?
+    let windows: Vec<Win> = []
+    let _ = take_windows(what, mut windows)?
+    if aggregates_in(what) || windows.len() > 0 { fail SqlError { class: "USER_DEFINED_FUNCTIONS.CANNOT_CONTAIN_COMPLEX_FUNCTIONS", message: "User defined function is invalid: SQL scalar function cannot contain aggregate/window/generate functions" } }
+    let _ = bind(what, Scope.of(columns))?
+}
+
+fn already_there(name: str) -> SqlError { SqlError { class: "ROUTINE_ALREADY_EXISTS", message: "Cannot create the routine `$name` because a routine of that name already exists. Choose a different name, drop or replace the existing routine." } }
