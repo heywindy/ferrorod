@@ -5,6 +5,7 @@
 - Views in a database: `CREATE VIEW`, `CREATE GLOBAL TEMPORARY VIEW`, `ALTER VIEW`, `SHOW VIEWS`. `DESCRIBE QUERY`.
 - `localCheckpoint()`, `sql("… {df}", df=df)` and subqueries of DataFrames with more than 48 steps, which PySpark could not send.
 - Names of zones in a text that becomes a time: `CAST('2026-01-02 00:00:00 Asia/Tokyo' AS TIMESTAMP)`.
+- On a Mac a second session of a program could fail to start its server.
 - The name of a zone counts with its capitals, also on a Mac.
 
 ## 0.0.4
