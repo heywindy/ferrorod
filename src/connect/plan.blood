@@ -2,7 +2,11 @@
 namespace ferrorod
 
 /// What is known while a plan is worked out: the columns of every DataFrame in it by the number of its plan.
-priv struct Planner { known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None }
+priv struct Planner { known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None, steps: Vec<Step> = [], from: Option<u64> = .None }
+
+/// A plan of which the columns are known, and what the planner knew after it. A program makes a DataFrame from the one before it, and with this
+/// only the new step is worked out.
+struct Step { id: i64, of: Vec<u8>, columns: Vec<Column>, from: Option<u64>, known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64 }
 
 /// What observe() saw.
 struct Noted { name: str, columns: Vec<Column>, row: Vec<Value> }
@@ -113,11 +117,58 @@ priv fn views_then(r: spark.connect.Relation, views: Vec<View>) -> Option<Vec<Vi
     .Some(out)
 }
 
+/// The columns of a plan. If the next plan can start from it, it is a step more.
+fn columns_after(r: spark.connect.Relation, views: Vec<View>, mut steps: Vec<Step>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone, steps: std.mem.replace(mut steps, []) }
+    let done: std.Result<Table, SqlError> = try { .Ok(p.table(r, views)?.sound()?) } catch { e => .Err(e) }
+    steps = std.mem.replace(mut p.steps, [])
+    let t = match done { .Ok(t) => t, .Err(e) => fail e }
+    // What stands apart from the plan or is observed is not in the columns.
+    if p.apart.len() == 0 && p.noted.len() == 0 && r.common is .Some(c) { if c.plan_id is .Some(id) {
+        steps.push(Step { id: id + 0, of: r.encode(), columns: t.columns.clone(), from: p.from, known: std.mem.replace(mut p.known, Map.new()), twice: p.twice.clone(), next: p.next })
+    } }
+    keep_notes(mut t)
+    t
+}
+
+/// The columns of this plan if it is the first that is asked and was worked out before.
+priv fn Planner.step(mut p: Planner, r: spark.connect.Relation) -> Option<Table> {
+    if p.steps.len() == 0 || p.next != 1 || p.known.len() > 0 || p.apart.len() > 0 { return .None }
+    let .Some(c) = r.common else { return .None }
+    let .Some(id) = c.plan_id else { return .None }
+    let at = p.steps.len()
+    while at > 0 {
+        at -= 1
+        if p.steps[at].id != id { continue }
+        if p.steps[at].of != r.encode() { return .None }
+        p.asked = .None
+        p.from = .Some(at)
+        p.twice = p.steps[at].twice.clone()
+        p.next = p.steps[at].next
+        let t = Table.of(p.steps[at].columns.clone(), [], false)
+        t.parts = .Known([0])
+        return .Some(t)
+    }
+    .None
+}
+
+/// The columns of an earlier plan, also of those before the step from which this one starts.
+priv fn Planner.columns_of_plan(p: Planner, id: i64) -> Option<Vec<Column>> {
+    if p.known.get_view(id) is .Some(c) { return .Some(c.to_owned()) }
+    let from = p.from
+    loop {
+        let .Some(at) = from else { return .None }
+        if p.steps[at].known.get_view(id) is .Some(c) { return .Some(c.to_owned()) }
+        from = p.steps[at].from
+    }
+}
+
 priv fn Planner.table(mut p: Planner, r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if p.step(r) is .Some(t) { return t }
     let t = if names_tables(r) && views_then(r, views) is .Some(then) { p.made(r, then)? } else { p.made(r, views)? }
     for c in mut t.columns { if c.id == 0 { c.id = p.next; p.next += 1 } }
     if r.common is .Some(c) { if c.plan_id is .Some(id) {
-        if !(p.known.get_view(id) is .None) { p.twice.push(id) }
+        if !(p.columns_of_plan(id) is .None) { p.twice.push(id) }
         p.known.insert(id, t.columns.clone())
     } }
     t
@@ -176,10 +227,10 @@ fn query(items: Vec<Item>, move of: Table) -> Select {
 
 /// Rows `skip` to `skip + take`.
 fn some_rows(t: Table, skip: u64, take: u64) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    if t.loose && (skip > 0 || take < t.count) && take > 0 { fail unsupported("LIMIT where the order of the rows is open") }
+    let open = t.loose && (skip > 0 || take < t.count) && take > 0
     let places: Vec<u64> = []
     for i in skip..t.count { if i - skip < take { places.push(i) } }
-    let out = t.pick(places, t.loose)
+    let out = if open { Table { columns: t.columns.clone(), cols: left_open(t.cols, t.count, "LIMIT where the order of the rows is open"), count: t.count, loose: true }.pick(places, true) } else { t.pick(places, t.loose) }
     out.parts = if t.parts is .Handed { .Handed } else if t.parts is .Local { .Local } else { .Known([out.count]) }
     out
 }
@@ -800,7 +851,7 @@ priv fn Planner.expr(p: Planner, e: spark.connect.Expression) -> Expr needs { st
             let .Some(plan) = a.plan_id else { return if parts.len() == 1 { .Name { of: "", name: parts[0].clone() } } else { .Name { of: parts[0].clone(), name: parts[1].clone() } } }
             if p.twice.contains(plan) { fail unsupported("a column of a DataFrame that is used twice") }
             let name = parts[parts.len() - 1].clone()
-            let .Some(columns) = p.known.get_view(plan) else { fail SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column `$name`" } }
+            let .Some(columns) = p.columns_of_plan(plan) else { fail SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column `$name`" } }
             let found: Option<u64> = .None
             for c in columns {
                 if !same_name(c.name, name) || (parts.len() == 2 && !same_name(c.of, parts[0])) { continue }

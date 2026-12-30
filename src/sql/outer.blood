@@ -279,6 +279,79 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr nee
     out
 }
 
+/// The expression as names show it: a query with the column from around it that it uses, such as `scalarsubquery(a)`.
+fn with_users(e: Expr, columns: Vec<Column>, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    let found: Vec<Expr> = []
+    queries_in(e, mut found)
+    let out = e.clone()
+    for q in found {
+        let (inner, word) = match q {
+            .Query { .. } => (q.clone(), "scalarsubquery"),
+            .Call { args, .. } => (args[0].clone(), "exists"),
+            .In { list, .. } => (list[0].clone(), "listquery"),
+            _ => continue,
+        }
+        let .Query { of, .. } = inner else { continue }
+        let used: Vec<str> = []
+        for k in 0..columns.len() {
+            let rest: Vec<Column> = []
+            let nothing: Vec<Value> = []
+            for i in 0..columns.len() { if i != k { rest.push(columns[i].clone()); nothing.push(.Null) } }
+            let without = try { let _ = run(of.view().to_owned(), around(views, rest, nothing))?; true } catch { x => !is_missing(x) }
+            if !without { used.push(columns[k].name.clone()) }
+        }
+        if used.len() == 0 { continue }
+        // Spark lists several in the order in which the query has them.
+        if used.len() > 1 || !named_once(of.view(), used[0], columns) { fail unsupported("this item without an alias") }
+        let shown: Expr = .Call { name: TITLED, args: [.Literal { value: .Text("$word(${used[0]})"), kind: .Text }], distinct: false }
+        out = changed(out, .Put { what: if word == "exists" { q.clone() } else { inner.clone() }, by: shown })?
+    }
+    out
+}
+
+/// Whether the query names the column from around it in one place only. Spark shows it once for every place.
+priv fn named_once(q: Select, name: str, columns: Vec<Column>) -> bool {
+    let all: Vec<Expr> = []
+    for i in q.items { names_of(i.what, mut all) }
+    if q.filter is .Some(e) { names_of(e, mut all) }
+    for e in q.group { names_of(e, mut all) }
+    if q.having is .Some(e) { names_of(e, mut all) }
+    if q.qualify is .Some(e) { names_of(e, mut all) }
+    for o in q.order { names_of(o.by, mut all) }
+    let certain: u64 = 0
+    let open: u64 = 0
+    for e in all {
+        match e {
+            .Name { of, name: here } => {
+                if !same_name(here, name) { continue }
+                if of == "" { open += 1; continue }
+                for c in columns { if same_name(c.name, name) && c.is_of(of) { certain += 1; break } }
+            },
+            // Another query inside, or something else that may name it.
+            _ => return false,
+        }
+    }
+    certain + open == 1
+}
+
+/// Every name in an expression, as often as it is there, and every query.
+priv fn names_of(e: Expr, mut out: Vec<Expr>) {
+    match e {
+        .Name { .. } | .Attr { .. } | .Query { .. } => out.push(e.clone()),
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => names_of(of.view(), mut out),
+        .Binary { left, right, .. } => { names_of(left.view(), mut out); names_of(right.view(), mut out) },
+        .Call { args, .. } => for a in args { names_of(a, mut out) },
+        .Case { whens, other, .. } => { for w in whens { names_of(w.on, mut out); names_of(w.then, mut out) }; names_of(other.view(), mut out) },
+        .In { of, list } => { names_of(of.view(), mut out); for a in list { names_of(a, mut out) } },
+        .Lambda { body, .. } => names_of(body.view(), mut out),
+        .Window { args, partition, order, .. } => { for a in args { names_of(a, mut out) }; for a in partition { names_of(a, mut out) }; for o in order { names_of(o.by, mut out) } },
+        _ => (),
+    }
+}
+
+/// A part of an expression that is only there to be shown.
+const TITLED: str = "\0titled"
+
 /// The columns that hold the answers of queries.
 const ASKED: str = "\0asked"
 

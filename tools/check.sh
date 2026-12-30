@@ -7,7 +7,7 @@ out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 "$py" tests/fields.py
 blood check --all-errors </dev/null
 blood test </dev/null
-blood build ferrorod.main --release -o build/ferrorod </dev/null
+blood build ferrorod.main --release --lto full -o build/ferrorod </dev/null
 printf '{"ours": ["sh", "-c", "exec %s/build/ferrorod $PORT"]}' "$here" >"$out/servers.json"
 # The recorded answers are from a Spark with ten cores.
 export FERROROD_CORES=10 TZ=UTC PYSPARK_PYTHON="$(command -v "$py")"

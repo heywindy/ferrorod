@@ -125,7 +125,7 @@ priv fn sorted(keys_of: Vec<Vec<Value>>, keys: Vec<Key>) -> Vec<u64> {
 }
 
 /// What an aggregate has seen so far.
-priv struct Tally { count: i64, whole: i64, big: Option<std.bigint.BigInt>, scale: i64, double: f64, best: Value, any: bool, seen: Map<str, bool>, list: Vec<Value>, numbers: Vec<f64>, table: u64 = 16, old: bool = false, part: u64 = 0, before: f64 = 0.0, stops: Vec<u64> = [] }
+priv struct Tally { count: i64, whole: i64, big: Option<std.bigint.BigInt>, scale: i64, double: f64, best: Value, any: bool, seen: Map<str, bool>, list: Vec<Value>, numbers: Vec<f64>, table: u64 = 16, old: bool = false, loose: bool = false, part: u64 = 0, before: f64 = 0.0, stops: Vec<u64> = [] }
 
 priv fn Tally.new(old: bool) -> Tally { Tally { old, count: 0, whole: 0, big: .None, scale: 0, double: 0.0, best: .Null, any: false, seen: Map.new(), list: [], numbers: [] } }
 
@@ -148,10 +148,9 @@ priv fn Tally.add(mut t: Tally, name: str, v: Value) fails { SqlError } {
             t.count += 1
             if t.best is .Record(old) {
                 let c = compare(pair[1], old[1])
-                if c == 0 && !same(pair[0], old[0]) { t.any = true }
-                if c == 0 || (c > 0) != (name == "max_by") { return }
+                // Of several that are the best Spark takes the last one.
+                if c == 0 { if !same(pair[0], old[0]) { t.any = true } } else if (c > 0) != (name == "max_by") { return } else { t.any = false }
             }
-            t.any = false
             t.best = v.clone()
             return
         },
@@ -208,7 +207,7 @@ priv fn Tally.result(t: Tally, name: str, kind: Type) -> Value needs { std.tasks
         return .List(t.list.clone())
     }
     if name == "max_by" || name == "min_by" {
-        if t.any { fail unsupported("$name where several rows are the best") }
+        if t.any && t.loose { fail unsupported("$name where several rows are the best and their order is open") }
         return if t.best is .Record(pair) { pair[0].clone() } else { .Null }
     }
     if name.starts_with("bitmap_") {
@@ -653,11 +652,21 @@ priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory, mut born:
             }
         }
         let values: Vec<Value> = Vec.with_capacity(count)
-        for t in tallies { values.push(t.result(name, kind)?) }
-        out.push(Col.of(values))
+        let wrong: Vec<Wrong> = []
+        // The groups with several best rows may be those that nobody reads.
+        let open = (name == "max_by" || name == "min_by") && (g.rows.loose || beside_distinct(g.calls))
+        for t in mut tallies {
+            if open && t.any { let e = unsupported("$name where several rows are the best and their order is open"); wrong.push(Wrong { row: values.len(), class: e.class, message: e.message }); values.push(.Null) } else { values.push(t.result(name, kind)?) }
+        }
+        let made = Col.of(values)
+        made.wrong = wrong
+        out.push(made)
     }
     (out, count)
 }
+
+/// A DISTINCT beside them brings the rows of a group in another order.
+priv fn beside_distinct(calls: Vec<Expr>) -> bool { for c in calls { if c is .Call { distinct: true, .. } { return true } }; false }
 
 /// The usual aggregates over a whole column. `None` for everything else.
 priv fn totals(name: str, c: Col, of: Vec<u64>, count: u64, parts: Vec<u64> = []) -> Option<Col> {
@@ -731,13 +740,13 @@ priv fn first_like(code: [u64], k: u64, shift: u64) -> u64 {
 }
 
 /// The same, but what goes wrong counts only when somebody reads it.
-priv fn number_late(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mut m: Memory) -> Numbered needs { std.tasks.Tasks } fails { SqlError } {
-    let done: std.Result<Numbered, SqlError> = try { .Ok(number_rows(w, scope, cols, n, stay, mut m)?) } catch { x => .Err(x) }
+priv fn number_late(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, loose: bool, mut m: Memory) -> Numbered needs { std.tasks.Tasks } fails { SqlError } {
+    let done: std.Result<Numbered, SqlError> = try { .Ok(number_rows(w, scope, cols, n, stay, loose, mut m)?) } catch { x => .Err(x) }
     match done {
         .Ok(x) => Numbered { values: x.values.clone(), kind: x.kind.clone(), nullable: x.nullable, line: x.line.clone() },
         .Err(x) => {
             if x.class.starts_with("\0") || n == 0 { fail x.clone() }
-            let none = number_rows(w, scope, picked(cols, []), 0, stay, mut m)?
+            let none = number_rows(w, scope, picked(cols, []), 0, stay, loose, mut m)?
             let all: Vec<Wrong> = []
             for k in 0..n { all.push(Wrong { row: k, class: x.class.clone(), message: x.message.clone() }) }
             Numbered { values: Col { cells: .Any(Vec.filled(n, .Null)), holes: [], wrong: all }, kind: none.kind.clone(), nullable: none.nullable }
@@ -746,7 +755,7 @@ priv fn number_late(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mu
 }
 
 /// `stay`: the rows are going to be put in the order of the window.
-priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mut m: Memory) -> Numbered needs { std.tasks.Tasks } fails { SqlError } {
+priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, loose: bool, mut m: Memory) -> Numbered needs { std.tasks.Tasks } fails { SqlError } {
     let by: Vec<Expr> = []
     let keys: Vec<Key> = []
     for p in w.partition { by.push(bound_only(p, scope)?); keys.push(Key { down: false, nulls_first: true }) }
@@ -863,6 +872,7 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mu
                 let size = to - from
                 for i in 0..size {
                     let t = Tally.new(m.zone.old)
+                    t.loose = loose
                     for j in 0..size {
                         let inside = match own[i] {
                             .None => (own[j] is .None) || (if j < i { f.from is .None } else { f.to is .None }),
@@ -880,6 +890,7 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mu
                     let first = match f.from { .Some(n) => i.to_i64() + n, .None => from.to_i64() }
                     let last = match f.to { .Some(n) => i.to_i64() + n, .None => to.to_i64() - 1 }
                     let t = Tally.new(m.zone.old)
+                    t.loose = loose
                     let j = if first < from.to_i64() { from.to_i64() } else { first }
                     while j <= last && j < to.to_i64() { t.add(w.name, reads[places[j.to_u64()]])?; j += 1 }
                     out[places[i]] = t.result(w.name, kind)?
@@ -887,6 +898,7 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, mu
             } else {
                 // Up to the current row and all that are equal to it in order; without an order that is the whole partition.
                 let t = Tally.new(m.zone.old)
+                t.loose = loose
                 let i = from
                 while i < to {
                     let end = i + 1
@@ -1717,6 +1729,33 @@ priv fn run_inner(q: Select, views: Vec<View>, sorting: Vec<Order>, limit: Optio
     run_over(q, t.clone(), views, sorting, limit, late)?
 }
 
+/// The items with the columns in place of `*` and of what SET puts among them, so that columns which come later are not taken for them.
+priv fn without_star(items: Vec<Item>, columns: Vec<Column>, mut m: Memory) -> Vec<Item> needs { std.tasks.Tasks } fails { SqlError } {
+    let out: Vec<Item> = []
+    for item in items {
+        if item.what is .Star(of) {
+            let (table, _) = star_of(of)
+            let known = false
+            for c in columns { known = known || c.is_of(table) }
+            if known { for k in starred(of, columns)? { out.push(Item { what: .At(k), name: .None }) }; continue }
+        }
+        if item.what is .Call { name, args, .. } { if name == PUT {
+            let put = text_of(eval(args[0], [], mut m)?)
+            let some: Vec<Item> = []
+            let found = false
+            for i in 0..columns.len() {
+                if columns[i].of.starts_with(BEHIND) { continue }
+                let here = same_name(columns[i].name, put)
+                found = found || here
+                some.push(if here { Item { what: args[1].clone(), name: .Some(put.clone()) } } else { Item { what: .At(i), name: .None } })
+            }
+            if found { for i in some { out.push(i.clone()) }; continue }
+        } }
+        out.push(item.clone())
+    }
+    out
+}
+
 /// The rows that WHERE keeps. What only it had to see ends here.
 priv fn left_by(what: Expr, input: Table, q: Select, sorting: Vec<Order>, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let kept = kept_by(what, input.cols, input.count, mut m)?
@@ -1881,12 +1920,13 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         // The queries of the items. The rows that WHERE drops do not ask.
         if q.filter is .None {
             let items: Vec<Item> = []
-            for i in q.items { items.push(Item { what: answered(i.what, mut wide, views)?, name: i.name.clone(), more: i.more.clone(), made_up: i.made_up || i.name is .None && is_made_up(i.what) }) }
+            let plain = without_star(q.items, input.columns, mut m)?
+            for i in plain { items.push(Item { what: answered(i.what, mut wide, views)?, name: i.name.clone(), more: i.more.clone(), made_up: i.made_up || i.name is .None && is_made_up(i.what) }) }
             if wide.columns.len() > before {
                 if q.group.len() > 0 { fail unsupported("a query that uses columns from around it, with GROUP BY") }
                 for i in 0..items.len() {
                     if items[i].what is .Star(_) { fail unsupported("* next to a query that uses columns from around it") }
-                    if items[i].name is .None && items[i].what != q.items[i].what { items[i].name = .Some(title(q.items[i].what, Scope.of(input.columns, m.zone.old))?) }
+                    if items[i].name is .None && items[i].what != plain[i].what { items[i].name = .Some(title(with_users(plain[i].what, input.columns, views)?, Scope.of(input.columns, m.zone.old))?) }
                 }
                 let less = own_select(q)
                 less.items = items
@@ -2064,7 +2104,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             g.keys.push(b.what)
         }
         for s in q.sets { let own: Vec<u64> = []; for i in s { if !own.contains(places[i]) { own.push(places[i]) } }; g.sets.push(own) }
-        g.rows = Table { columns: [], cols: [], count: input.count, parts: input.parts.clone() }
+        g.rows = Table { columns: [], cols: [], count: input.count, loose: input.loose, parts: input.parts.clone() }
         if g.sets.len() > 0 { for i in 0..g.keys.len() { for s in g.sets { if !s.contains(i) { g.columns[i].nullable = true } } } }
         let none: Vec<str> = []
         items = all_over_groups(items, mut g, none)?
@@ -2124,7 +2164,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     if windows.len() > 0 && !input.loose {
         let same = true
         for w in windows { if w.partition != windows[0].partition || w.order != windows[0].order { same = false } }
-        for w in windows { numbers.push(number_late(w, Scope.of(input.columns, m.zone.old), input.cols, input.count, same, mut m)?) }
+        for w in windows { numbers.push(number_late(w, Scope.of(input.columns, m.zone.old), input.cols, input.count, same, false, mut m)?) }
         for n in numbers { if n.line.len() > 0 && line is .None { line = .Some(n.line.clone()) } }
         if same && line is .None {
             let by: Vec<Col> = []
@@ -2134,7 +2174,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             line = .Some(places_by(by, keys, input.count, .None))
         }
     }
-    if numbers.len() == 0 { for w in windows { numbers.push(number_late(w, Scope.of(input.columns, m.zone.old), input.cols, input.count, false, mut m)?) } }
+    if numbers.len() == 0 { for w in windows { numbers.push(number_late(w, Scope.of(input.columns, m.zone.old), input.cols, input.count, false, input.loose, mut m)?) } }
     for k in 0..windows.len() { wide.push(Column { of: WINDOWS, name: "$k", kind: numbers[k].kind.clone(), nullable: numbers[k].nullable }) }
     let all_read = !(having is .None) || !(qualify is .None) || order.len() > 0
 
@@ -2239,7 +2279,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         count = places.len()
     }
     if limit is .Some(n) { if n < count {
-        if loose { fail unsupported("LIMIT where the order of the rows is open") }
+        if loose { out = left_open(out, count, "LIMIT where the order of the rows is open") }
         let first: Vec<u64> = []
         for i in 0..n { first.push(i) }
         out = picked(out, first)

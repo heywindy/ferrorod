@@ -138,6 +138,46 @@ def written_below():
     s.sql("drop table below"); s.sql("drop table other")
     return seen
 ask("a table below views that were read", written_below)
+# A DataFrame is made from the one before it, and between the two something changes.
+def types(d): return [(f.name, f.dataType.simpleString(), f.nullable) for f in d.schema.fields]
+def steps(what, change):
+    s.sql("select 1 a, 'x' b").createOrReplaceTempView("sv")
+    d = s.table("sv"); e = d.filter(F.col("a") > 0).withColumn("c", F.col("a") / 2)
+    ask(what + ": before", lambda: types(e))
+    change()
+    ask(what + ": the old one goes on", lambda: types(e.withColumn("e", F.col("a") + 1)))
+    ask(what + ": its rows", lambda: e.withColumn("e", F.col("a") + 1).collect())
+    ask(what + ": a new one", lambda: types(s.table("sv").withColumn("c", F.col("a") * 2)))
+    ask(what + ": both", lambda: types(e.join(s.table("sv").select(F.col("a").alias("k")), F.col("k") == e.a, "left").select(e.a, e.c, "k")))
+    ask(what + ": columns of earlier ones", lambda: types(e.filter(d.a > 0).select(d.a, e.c, d.b)))
+steps("view replaced", lambda: s.sql("select 1.5D a, 2 b, 3 z").createOrReplaceTempView("sv"))
+steps("view replaced by SQL", lambda: s.sql("create or replace temp view sv as select 7L a, 'y' b"))
+steps("view dropped and made", lambda: (s.catalog.dropTempView("sv"), s.sql("select date'2024-01-01' b, 5 a").createOrReplaceTempView("sv")))
+steps("precision", lambda: s.conf.set("spark.sql.decimalOperations.allowPrecisionLoss", "true"))
+steps("case", lambda: s.conf.set("spark.sql.caseSensitive", "true"))
+ask("case: other letters", lambda: types(s.table("sv").select("A")))
+s.conf.set("spark.sql.caseSensitive", "false")
+ask("case: other letters again", lambda: types(s.table("sv").select("A")))
+b = s.range(3).withColumn("x", F.col("id") * 2)
+left, right = b.filter("x > 0"), b.withColumn("y", F.lit("q"))
+ask("two ways from one", lambda: (types(left.join(right, "id")), types(left.withColumn("y", F.lit(1))), types(right.drop("x")), types(left)))
+ask("a wrong step, then a good one", lambda: types(left.select("nothing")))
+ask("a good one after it", lambda: types(left.select("x", left.id)))
+# `*` and SET beside a query that uses columns from around it.
+s.sql("select * from values (0, 1), (1, 2) t(x, y)").createOrReplaceTempView("st"); s.sql("select * from values (1, 10), (1, 11), (2, 5) o(a, b)").createOrReplaceTempView("so")
+for q in ("table st |> set y = (select max(a) from so where x = a)", "table st |> set y = (select max(a) from so where x = a), x = x + 1", "table st |> set x = 9, y = (select max(b) from so where a = x)", "table st |> extend (select max(b) from so where x = a) z",
+    "select * except (y), (select max(b) from so where a = x) q from st", "select *, (select max(b) from so where a = x) q from st", "select st.*, 1 + (select max(b) from so where a = x) q from st where y > (select min(a) from so where a <= x + 1)", "table st |> drop y |> extend (select max(b) from so where a = x) q |> where q > 1"): ask(q, lambda: s.sql(q))
+# Of several rows that are the best the last one counts, and nobody minds an open order that nobody reads.
+m = s.createDataFrame([("a", "x", 1), ("b", "z", 2), ("b", "w", 2), ("c", "p", None), ("c", "q", None), ("d", "r", None), ("d", "s", 3)], "g string, v string, n int")
+m.createOrReplaceTempView("m")
+m.join(m.select("g"), "g").createOrReplaceTempView("mj")
+for q in ("select g, max_by(v, n) r from m group by g having count(*) = 1", "select g, max_by(v, n) r, min_by(v, n) q from m group by g", "select max_by(v, n) r, min_by(v, n) q from m", "select g, v, max_by(v, n) over (partition by g) r from m",
+    "select g, max_by(v, n) r from (select distinct * from m) group by g having count(*) = 1", "select g, count(*) c from (select g, max_by(v, n) r from m group by g) group by g", "select g, max_by(v, struct(n, 1)) r from m group by g", "select g, max_by(v, n) filter (where v <> 'w') r from m group by g",
+    "select k % 3 g, max_by(k, k % 7) a, min_by(k, k % 7) b from range(100) t(k) group by 1", "select k, max_by(k, k % 7) over (order by k rows between 3 preceding and current row) r from range(20) t(k)",
+    "select count(*) c from (select * from mj limit 2)", "select o from (select g, 1 o from mj limit 2)", "select * from (select g, 1 o from mj limit 2) where o = 2", "select (select 1 from mj limit 1) x", "select g from mj where exists (select 1 from mj limit 1) and g = 'a'"): ask(q, lambda: s.sql(q))
+none = m.where("n > 9")
+for name, d in {"join": m.join(m.select("g"), "g"), "group": m.groupBy("g").count(), "distinct": m.distinct(), "union": m.union(m).distinct(), "duplicates": m.dropDuplicates(["g"]), "empty group": none.groupBy("g").count(), "empty join": none.join(m, "g"), "except": m.exceptAll(none), "intersect": m.intersect(m)}.items():
+    ask("isEmpty of " + name, lambda: (d.isEmpty(), d.limit(2).count(), d.limit(100).count(), d.select(F.lit(1).alias("o")).take(2), d.offset(1).count()))
 # A column that fails, and that nobody reads, fails nothing.
 def unread():
     bad = s.createDataFrame([(1, "7"), (2, "z")], "k int, v string").withColumn("n", F.expr("cast(v as int)")).withColumn("p", F.expr("parse_json(v)"))

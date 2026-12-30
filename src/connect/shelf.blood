@@ -695,7 +695,7 @@ priv fn View.needs_others(v: View) -> bool { v.waits || v.text || v.reads.len() 
 
 /// Spark works a view out when it is asked for, so it shows what a table holds now.
 fn Service.changed(mut s: Service, name: str) needs { std.tasks.Tasks } {
-    s.last = .None
+    s.unsettle()
     let others: Vec<str> = []
     for i in 0..s.views.len() {
         let kind = s.views[i].home.clone()
@@ -760,7 +760,7 @@ pub fn Service.renew(mut s: Service, name: str) needs { std.tasks.Tasks } {
 
 /// Temporary views made by a command in SQL are read again, once somebody asks, when a view that they name is another one now, or gone.
 fn Service.follow(mut s: Service, name: str) needs { std.tasks.Tasks } {
-    s.last = .None
+    s.unsettle()
     // A view may call it through another function, which its text does not say.
     if name.starts_with(FUNCTION) { s.read_all_again() }
     let changed: Vec<str> = [name.lower()]
@@ -780,7 +780,7 @@ fn Service.read_all_again(mut s: Service) { for v in mut s.views { if v.home == 
 
 /// Works out again which views one that was made in SQL reads, and whether that still goes.
 priv fn Service.read_again(mut s: Service, name: str) needs { std.tasks.Tasks } {
-    s.last = .None
+    s.unsettle()
     let found: Option<u64> = .None
     for i in 0..s.views.len() { if s.views[i].home == "" && s.views[i].text && same_name(s.views[i].name, name) { found = .Some(i) } }
     let .Some(i) = found else { return }
@@ -1575,7 +1575,7 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
 priv fn Service.enter(mut s: Service, f: str) fails { SqlError } {
     s.need_folder(f)?
     s.here = f.clone()
-    s.last = .None
+    s.unsettle()
     for v in mut s.views { v.here = v.is_in(f) }
 }
 
@@ -1628,9 +1628,12 @@ fn Service.name_view(mut s: Service, name: str, r: spark.connect.Relation, repla
 priv const NEW_VIEW: str = "\0new view"
 
 /// The columns of a DataFrame, or its rows when the columns depend on them. The last is true when there are only columns.
-fn Service.planned(s: Service, r: spark.connect.Relation) -> (Table, Option<(str, str)>, bool) needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.planned(mut s: Service, r: spark.connect.Relation) -> (Table, Option<(str, str)>, bool) needs { std.tasks.Tasks } fails { SqlError } {
     let text = if s.views.len() > 8 { lower_text(r.encode().view_of()) } else { "" }
-    let done: std.Result<Table, SqlError> = try { .Ok(table_of(r, without_rows(s.views, false, text))?) } catch { e => .Err(e) }
+    if s.steps.len() >= STEPS { s.steps = [] }
+    let steps = std.mem.replace(mut s.steps, [])
+    let done: std.Result<Table, SqlError> = try { .Ok(columns_after(r, without_rows(s.views, false, text), mut steps)?) } catch { e => .Err(e) }
+    s.steps = steps
     match done {
         .Ok(t) => (t, .None, true),
         .Err(e) => {

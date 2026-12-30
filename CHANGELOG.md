@@ -6,6 +6,13 @@
 - **Wrong before:** `overwriteSchema` lost the properties and the comment of a table, and kept its partitions. In Delta it is the other way round.
 - **Wrong before:** the order inside a `collect_set` of more than eleven values, after groups, windows, `repartition` or beside a `count(DISTINCT …)`. Spark's order tells how the rows were spread over partitions, and ferrorod now follows each row through filters, joins, groups, UNION, `explode` and saved tables. In 1,614 programs with one, two and four cores it is the same as in Spark; 116 of them are refused, and none is wrong.
 - A large `collect_set` after a JOIN, over a saved table and as the first question of a session, which were refused.
+- `max_by` and `min_by` where several rows are the best: the last of them, as in Spark. Where the order of the rows is open, only those who read the value get an error, so `HAVING count(*) = 1` can drop such groups.
+- `df.isEmpty()`, `df.limit(n).count()` and the like after a join, a group, DISTINCT or UNION. LIMIT without an order is refused only for columns that somebody reads and that differ between the rows.
+- Each DataFrame made from another one is about three times faster (2.4 to 0.7 ms with 40 to 50 columns). PySpark was asked for the types twice for each, and each time the
+  whole chain was worked out again. Now it is once, and only the new step.
+- A query that uses a column from around it and has no alias is named after that column, `scalarsubquery(a)`, as in Spark. With several such columns it is refused.
+- **Wrong before:** `|> SET y = (…)` with a query that uses columns from around it gave one more column.
+- `*` beside a query that uses columns from around it.
 - A query as the argument of a Python function: `my_udf((SELECT max(x) FROM t))`, also one that uses columns from around it.
 
 ## 0.0.12

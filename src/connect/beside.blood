@@ -107,16 +107,36 @@ def connect_session_module(m):
 
 def dataframe_module(m):
     # With a JVM a mistake is found where it is made, and not when somebody wants the rows.
-    before = m.DataFrame.__init__
+    kind = m.DataFrame
+    before = kind.__init__
+    # PySpark makes a copy of the types for everyone who asks. For the names, and to find a mistake, none is needed.
+    own = '_schema' if hasattr(kind, '_schema') else 'schema'
     def init(self, plan, session):
+        # `__new__` has called this already, and Python calls it again.
+        if self.__dict__.get('_plan') is plan and self.__dict__.get('_session') is session: return
         before(self, plan, session)
         if type(plan).__name__ in ('LocalRelation', 'CachedLocalRelation', 'Range'): return
-        try: self.schema
+        try: getattr(self, own)
         except Exception as e:
             # A mistake in the rows is found when somebody wants them.
             from pyspark.errors import AnalysisException
             if isinstance(e, AnalysisException) and 'UNSUPPORTED_FEATURE' not in str(e): raise
-    m.DataFrame.__init__ = init
+    kind.__init__ = init
+    if own == 'schema': return
+    kind.columns = property(lambda self: [f.name for f in self._schema.fields])
+    if '_cached_schema_serialized' not in before.__code__.co_names: return
+    # The bytes from which copies are made are written when somebody wants the first copy.
+    whole = kind.schema.fget
+    def types(self):
+        if self._cached_schema is None: self._cached_schema = self._session.client.schema(self._plan.to_proto(self._session.client))
+        return self._cached_schema
+    def schema(self):
+        if self._cached_schema_serialized is None:
+            from pyspark.serializers import CPickleSerializer
+            try: self._cached_schema_serialized = CPickleSerializer().dumps(self._schema)
+            except Exception: pass
+        return whole(self)
+    kind._schema, kind.schema = property(types), property(schema)
 
 def plan_module(m):
     # The server keeps the views that a DataFrame was made from, with their rows, for as long as the program has the DataFrame.

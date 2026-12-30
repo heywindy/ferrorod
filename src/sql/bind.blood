@@ -594,6 +594,7 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
         .Ready { .. } => fail unsupported("this item without an alias"),
         .Name { of: "\0lambda", .. } => "namedlambdavariable()",
         .Lambda { names, body } => { let n: Vec<str> = []; for _ in names { n.push("namedlambdavariable()") }; "lambdafunction(${shown(body.view(), s)?}, ${std.text.join(n, ", ")})" },
+        .Call { name: "\0titled", args, .. } => is_text(args[0]) ?? "",
         .Query { one, .. } => if one { "scalarsubquery()" } else { "listquery()" },
         .Known { .. } => fail unsupported("this item without an alias"),
         // The table of a column is not shown, but the struct of a field is.
