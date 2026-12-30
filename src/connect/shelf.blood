@@ -554,8 +554,9 @@ priv fn Service.tables_below(s: Service, own: str) -> Vec<str> {
     let out: Vec<str> = []
     if text.contains("/") { out.push("/") }
     let seen = s.seen_by(own)
+    let sieve = Sieve.of(text)
     for v in s.views {
-        if v.home != "" && !v.home.starts_with("\0") { let n = v.name.lower(); if !out.contains(n) && mentions(text, n) { out.push(n) } }
+        if v.home != "" && !v.home.starts_with("\0") { if sieve.mentions(text, v.name) { let n = v.name.lower(); if !out.contains(n) { out.push(n) } } }
         if v.id > 0 && seen.contains(v.id) { for n in v.reads { if !out.contains(n) { out.push(n.clone()) } } }
     }
     out
@@ -765,13 +766,13 @@ fn is_built(text: str) -> bool { text.contains("identifier") || text.contains("i
 /// The numbers of the views and functions that a plan with this text may read. When in doubt, it does.
 priv fn Service.seen_by(s: Service, text: str) -> Vec<u64> {
     let all = is_built(text)
+    let sieve = Sieve.of(text)
     let out: Vec<u64> = []
     for v in s.views {
         if v.id == 0 || !(v.home == "" || v.home == FUNCTION || v.home == KEPT_HOME) { continue }
-        let name = v.name.lower()
-        if v.home == FUNCTION { name = name[FUNCTION.len()..name.len()].clone() }
-        if v.home == KEPT_HOME { name = name[KEPT.len()..name.len()].clone() }
-        if all || name.contains("`") || mentions(text, name) { out.push(v.id + 0) }
+        let from: u64 = if v.home == FUNCTION { FUNCTION.len() } else if v.home == KEPT_HOME { KEPT.len() } else { 0 }
+        let name = v.name[from..v.name.len()]
+        if all || name.contains("`") || sieve.mentions(text, name) { out.push(v.id + 0) }
     }
     s.functions_below(mut out)
     out
@@ -798,6 +799,7 @@ priv fn Service.views_of(s: Service, of: View) -> Vec<View> {
     let rest: Option<Table> = .None
     let text = with_kept_views(lower_text(of.made.view_of()), s.views)
     let all = is_built(text) || text.contains("`")
+    let sieve = Sieve.of(text)
     for v in s.views {
         if of.sees.contains(v.id) && v.id > 0 {
             if done.contains(v.id) { continue }
@@ -813,7 +815,7 @@ priv fn Service.views_of(s: Service, of: View) -> Vec<View> {
         if v.home == PAST && !of.olds.contains(v.id) { continue }
         if v.name == WORLD { rest = .Some(v.table.clone()); continue }
         if v.home == "" || (v.home == FUNCTION && !v.is_kept_function()) || v.home == KEPT_HOME || v.home == HIDDEN_VIEW { continue }
-        if !v.home.starts_with("\0") && !all && !mentions(text, v.name.lower()) { continue }
+        if !v.home.starts_with("\0") && !all && !sieve.mentions(text, v.name) { continue }
         let x = v.again()
         x.here = v.is_in(of.base)
         out.push(x)

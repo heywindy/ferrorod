@@ -35,10 +35,12 @@ priv fn keep_notes(mut t: Table) { for c in mut t.columns { if c.notes.starts_wi
 fn without_rows(views: Vec<View>, asking: bool, text: str = "") -> Vec<View> {
     let out: Vec<View> = []
     let all = text == "" || is_built(text)
-    let text = with_kept_views(text, views)
+    let text = with_bodies(with_kept_views(text, views), views)
+    let sieve = Sieve.of(text)
     for v in views {
+        if v.home == FUNCTION && !all && !may_call(text, sieve, v) { continue }
         if v.home.starts_with("\0") || v.name.starts_with("\0") { if v.home != HIDDEN_VIEW { out.push(v.again()) }; continue }
-        if !all && !v.name.contains("`") && !mentions(text, v.name.lower()) { continue }
+        if !all && !v.name.contains("`") && !sieve.mentions(text, v.name) { continue }
         out.push(v.as_columns())
     }
     out.push(View { name: DRY, table: Table.of([], [], false), home: DRY })

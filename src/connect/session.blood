@@ -107,7 +107,8 @@ priv fn refused(e: SqlError) -> grpc.Status {
 /// The names that matter for a question: those it contains, and those that their definitions contain.
 priv fn Session.matters(s: Session, text: str, all: bool) -> Vec<str> {
     let out: Vec<str> = []
-    for n in s.named { if all || mentions(text, n.name) { out.push(n.name.clone()) } }
+    let sieve = Sieve.of(text)
+    for n in s.named { if all || sieve.mentions(text, n.name) { out.push(n.name.clone()) } }
     let at: u64 = 0
     while at < out.len() {
         let more: Vec<str> = []
@@ -136,7 +137,8 @@ priv fn Session.learn(mut s: Session, effect: Effect, key: str, question: [u8], 
         .Makes { name, kind, .. } => {
             let uses: Vec<str> = []
             let text = lower_text(question)
-            for n in s.named { if n.name != name && mentions(text, n.name) { uses.push(n.name.clone()) } }
+            let sieve = Sieve.of(text)
+            for n in s.named { if n.name != name && sieve.mentions(text, n.name) { uses.push(n.name.clone()) } }
             s.named.retain { n => n.name != name || n.kind != kind }
             s.named.push(Named { name: name.clone(), kind: kind.clone(), digest: key.clone(), uses, own })
             s.named.sort_by(|a, b| { if a.name < b.name || (a.name == b.name && a.kind is .Temporary) { .Less } else if a.name == b.name && a.kind == b.kind { .Equal } else { .Greater } })
@@ -172,7 +174,8 @@ priv fn Session.may_use_engine(s: Session, question: [u8]) -> bool {
     // Once such a setting is taken back, the engine answers again.
     for (k, v) in s.confs { if !is_harmless(k, v) { return false } }
     let text = lower_text(question)
-    for n in s.named { if n.kind is .Function && mentions(text, n.name) && !s.engine.has_function(n.name) && !(n.own && !s.engine.strange) { return false } }
+    let sieve = Sieve.of(text)
+    for n in s.named { if n.kind is .Function && sieve.mentions(text, n.name) && !s.engine.has_function(n.name) && !(n.own && !s.engine.strange) { return false } }
     true
 }
 
