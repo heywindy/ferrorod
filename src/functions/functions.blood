@@ -106,6 +106,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
         let made = with_field(of.what, of.kind, path, new)?
         return .Some(Bound { what: made.what, kind: made.kind, nullable: of.nullable })
     }
+    if name == "struct" { for a in raw { if a is .Star(_) { return bind_more(name, without_stars(args, s)?, s)? } } }
     if name == "struct" || name == "named_struct" {
         let fields: Vec<Field> = []
         if name == "named_struct" && args.len() % 2 != 0 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `named_struct` requires 2n (n > 0) parameters" } }
@@ -115,7 +116,6 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             let label = if name == "named_struct" { is_text(args[i]) ?? (fail unsupported("a field without a fixed name")) }
                 else if args[i] is .Call { name: "\0as", args: pair, .. } { is_text(pair[1]) ?? "" }
                 else if raw[i] is .Name { name: own, .. } { own.clone() } else if raw[i] is .Attr { name: own, .. } { own.clone() } else { "col${i + 1}" }
-            if raw[at] is .Star(_) { fail unsupported("* in a struct") }
             let x = bind(raw[at], s)?
             fields.push(Field { name: label, kind: x.kind.clone(), nullable: x.nullable })
             whats.push(x.what)
@@ -141,6 +141,12 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
     let n = b.len()
     if is_clock(name) { return .Some(bind_clock(name, args, b, any, s)?) }
     let wrong = SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` does not take $n parameters" }
+    if name == "left" && n == 2 { if b[0].kind is .Binary { if !b[1].kind.is_whole() { fail unsupported("left with these arguments") }; return .Some(Bound { what: call_of("substring", [whats[0].clone(), .Literal { value: .Whole(1), kind: .Int }, whats[1].clone()]), kind: .Binary, nullable: any }) } }
+    if name == "overlay" && (n == 3 || n == 4) { if b[0].kind is .Binary && b[1].kind is .Binary {
+        if !b[2].kind.is_whole() || (n == 4 && !b[3].kind.is_whole()) { fail unsupported("overlay with these arguments") }
+        return .Some(Bound { what: call_of(name, whats), kind: .Binary, nullable: any })
+    } }
+    if name == "bin" && n == 1 { if b[0].kind.is_number() && !b[0].kind.is_whole() { return .Some(Bound { what: call_of(name, [.Cast { of: Box.new(whats[0].clone()), to: .Long, lenient: false }]), kind: .Text, nullable: true }) } }
     if (name == "lpad" || name == "rpad") && n > 1 { if b[0].kind is .Binary {
         if n > 3 || !b[1].kind.is_whole() { fail unsupported("$name with these arguments") }
         if n == 3 { if !(b[2].kind is .Binary) { fail unsupported("$name with these arguments") } } else { whats.push(.Literal { value: .Bytes([0]), kind: .Binary }) }
@@ -315,7 +321,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             if n != 2 || !b[0].kind.is_number() { return .None }
             let digits = number_of(args[1]) ?? (fail bare)
             let d = if b[0].kind is .Double { (30i64, 15i64) } else if b[0].kind is .Float { (14i64, 7i64) } else { digits_of(b[0].kind) }
-            if digits < 0 { fail bare }
+            if digits < -18 { fail bare }
             Bound { what: call_of(if name == "floor" { "\0floor" } else { "\0ceil" }, [whats[0].clone(), .Literal { value: .Whole(if digits > d.1 { d.1 } else { digits }), kind: .Int }]), kind: scaled(d.0, d.1, digits), nullable: true }
         },
         "pmod" => {
@@ -325,7 +331,11 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
         },
         "typeof" => Bound { what: .Literal { value: .Text(sql_name(b[0].kind).lower().replace(": ", ":").replace(", ", ",")), kind: .Text }, kind: .Text, nullable: false },
         "isnan" => { if n != 1 || !(b[0].kind is .Double) { fail bare }; Bound { what: call_of(name, whats), kind: .Bool, nullable: false } },
-        "nanvl" => { if n != 2 || !(b[0].kind is .Double) || !(b[1].kind is .Double) { fail bare }; Bound { what: call_of(name, whats), kind: .Double, nullable: any } },
+        "nanvl" => {
+            if n != 2 || !(b[0].kind.is_number() || b[0].kind is .Null) || !(b[1].kind.is_number() || b[1].kind is .Null) { fail bare }
+            if b[0].kind is .Float && b[1].kind is .Float { return .Some(Bound { what: call_of(name, whats), kind: .Float, nullable: any }) }
+            Bound { what: call_of(name, [given(b[0], .Double, name)?, given(b[1], .Double, name)?]), kind: .Double, nullable: any }
+        },
         "round" => {
             if n > 2 || !b[0].kind.is_number() { fail bare }
             if n == 1 && !(b[0].kind is .Decimal { .. }) { return .None }
@@ -352,11 +362,9 @@ priv fn bind_lambda(name: str, args: Vec<Expr>, s: Scope) -> Bound fails { SqlEr
     let .Lambda { names, body } = args[1] else { fail unsupported("$name without a lambda") }
     let .List { of, nulls } = list.kind else { fail unsupported("$name of ${sql_name(list.kind)}") }
     if names.len() > 2 || (names.len() == 2 && !(name == "transform" || name == "filter")) { fail unsupported("$name with ${names.len()} names") }
-    for c in s.columns { if c.of == LAMBDA { fail unsupported("a lambda inside a lambda") } }
-    let columns = s.columns.clone()
-    columns.push(Column { of: LAMBDA, name: names[0].clone(), kind: of.view().to_owned(), nullable: nulls })
-    if names.len() == 2 { columns.push(Column { of: LAMBDA, name: names[1].clone(), kind: .Int, nullable: false }) }
-    let b = bind(body.view(), Scope { split: columns.len(), columns })?
+    let kinds: Vec<(Type, bool)> = [(of.view().to_owned(), nulls)]
+    if names.len() == 2 { kinds.push((.Int, false)) }
+    let b = bind(body.view(), with_names(s, names, kinds)?)?
     if name != "transform" && !(b.kind is .Bool || b.kind is .Null) { fail mismatch(name, b.kind) }
     let kind: Type = match name { "transform" => list_of(b.kind, b.nullable), "filter" => list.kind.clone(), _ => .Bool }
     Bound { what: call_of(name, [list.what, .Lambda { names: names.clone(), body: Box.new(b.what) }]), kind, nullable: list.nullable || ((name == "exists" || name == "forall") && b.nullable) }
@@ -436,7 +444,7 @@ fn map_of(pairs: Vec<Value>, last: bool) -> Value fails { SqlError } {
 }
 
 /// Whether an item may be NULL. Spark looks into a list that is written out. `first` is the number of the first item.
-priv fn item_may_miss(args: Vec<Expr>, first: i64, s: Scope) -> bool fails { SqlError } {
+fn item_may_miss(args: Vec<Expr>, first: i64, s: Scope) -> bool fails { SqlError } {
     let .Call { name: "array", args: items, .. } = args[0] else { return true }
     let .Literal { value: .Whole(n), .. } = args[1] else { return true }
     let i = if first == 1 && n < 0 { items.len().to_i64() + n } else { n - first }
@@ -643,6 +651,7 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
             let unit = power(scale - digits)?
             let q = units.div_floor(unit)
             if name == "\0ceil" && units.rem_floor(unit) != 0 { q += 1 }
+            if digits < 0 { return .Decimal { units: q * power(-digits)?, scale: 0 } }
             .Decimal { units: q, scale: digits }
         },
         "\0round" => {
@@ -783,7 +792,8 @@ fn json_of(v: Value, kind: Type, nulls: bool) -> str fails { SqlError } {
         .Text(t) => json_text(t)?,
         .Double(d) => if d - d != 0.0 { "\"${java_double(d)}\"" } else if kind is .Float { java_float(d) } else { java_double(d) },
         .Date(d) => "\"${date_text(d)}\"",
-        .Moment(t) => "\"${formatted(t, if floor_mod(t, 1000) == 0 { "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'" } else { "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'" })?}\"",
+        // A TIMESTAMP_NTZ is in no zone.
+        .Moment(t) => "\"${formatted(t, if floor_mod(t, 1000) == 0 { "yyyy-MM-dd'T'HH:mm:ss.SSS" } else { "yyyy-MM-dd'T'HH:mm:ss.SSSSSS" })?}${if kind is .Local { "" } else { "Z" }}\"",
         .List(x) => {
             let .List { of, .. } = kind else { fail unsupported("this value as JSON") }
             let p: Vec<str> = []
@@ -800,7 +810,7 @@ fn json_of(v: Value, kind: Type, nulls: bool) -> str fails { SqlError } {
         .Map(x) => {
             let .Map { key, value, .. } = kind else { fail unsupported("this value as JSON") }
             let p: Vec<str> = []
-            for i in x { if i is .Record(pair) { p.push("${json_text(if key.view() is .Text { text_of(pair[0]) } else { written(pair[0], "null") })?}:${json_of(pair[1], value.view(), nulls)?}") } }
+            for i in x { if i is .Record(pair) { if pair[0] is .Record(_) || pair[0] is .List(_) || pair[0] is .Map(_) { fail unsupported("to_json of a MAP with such keys") }; p.push("${json_text(if key.view() is .Text { text_of(pair[0]) } else { written(pair[0], "null") })?}:${json_of(pair[1], value.view(), nulls)?}") } }
             "{${std.text.join(p, ",")}}"
         },
         _ => written(v, "null"),

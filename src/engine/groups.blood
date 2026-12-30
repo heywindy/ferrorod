@@ -85,7 +85,7 @@ priv fn only_when(e: Expr, by: Expr, value: Expr) -> Expr fails { SqlError } {
     match e {
         .Call { name, args, distinct } if aggregates().contains(name) => {
             let own: Vec<Expr> = []
-            for a in args { own.push(when_equal(by, value, if a is .Star(_) { .Literal { value: .Whole(1), kind: .Int } } else { a.clone() })) }
+            for a in args { own.push(when_equal(by, value, if a == Expr.Star("") { .Literal { value: .Whole(1), kind: .Int } } else { a.clone() })) }
             if name == "first" || name == "last" || name == "first_value" || name == "last_value" || name == "any_value" { return .Call { name: "$name\0", args: own, distinct } }
             .Call { name: name.clone(), args: own, distinct }
         },

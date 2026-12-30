@@ -34,7 +34,7 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
         "to_binary" | "try_to_binary" => {
             if n > 2 { fail wrong }
             let form = if n == 2 { (is_text(args[1]) ?? (fail bare)).lower() } else { "hex" }
-            if !["hex", "utf-8", "utf8", "base64"].to_vec().contains(form) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ARG_VALUE", message: "The `fmt` value must be one of hex, utf-8, utf8 and base64" } }
+            if !["hex", "utf-8", "utf8", "base64"].to_vec().contains(form) { if name == "try_to_binary" { return Bound { what: .Literal { value: .Null, kind: .Binary }, kind: .Binary, nullable: true } }; fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ARG_VALUE", message: "The `fmt` value must be one of hex, utf-8, utf8 and base64" } }
             let what = call_of(match form { "hex" => "unhex\0", "base64" => "unbase64\0", _ => "encode\0" }, [given(b[0], .Text, name)?])
             if name == "to_binary" { return Bound { what, kind: .Binary, nullable: any || form != "base64" } }
             Bound { what: call_of("\0try", [what]), kind: .Binary, nullable: true }
@@ -60,6 +60,7 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
             let what = call_of(if seals { name.clone() } else { "aes_decrypt" }, list)
             Bound { what: if name == "try_aes_decrypt" { call_of("\0try", [what]) } else { what }, kind: .Binary, nullable: true }
         },
+        "is_valid_utf8" | "make_valid_utf8" | "validate_utf8" | "try_validate_utf8" if n == 1 && b[0].kind is .Binary => Bound { what: call_of(name, whats), kind: if name.starts_with("is") { .Bool } else { .Text }, nullable: true },
         "is_valid_utf8" => { if n != 1 { fail wrong }; Bound { what: call_of(name, [given(b[0], .Text, name)?]), kind: .Bool, nullable: true } },
         // A text that is no UTF-8 never gets this far.
         "make_valid_utf8" | "validate_utf8" | "try_validate_utf8" => { if n != 1 || !(b[0].kind is .Text) { fail bare }; Bound { what: b[0].what.clone(), kind: .Text, nullable: true } },
@@ -122,6 +123,7 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
         },
         "width_bucket" => {
             if n != 4 { fail wrong }
+            if is_span(b[0].kind) && is_span(b[1].kind) && is_span(b[2].kind) { return Bound { what: call_of(name, [whats[0].clone(), whats[1].clone(), whats[2].clone(), given(b[3], .Long, name)?]), kind: .Long, nullable: true } }
             for i in 0u64..3 { if !(b[i].kind.is_number() || b[i].kind is .Null) { fail bare } }
             Bound { what: call_of(name, [given(b[0], .Double, name)?, given(b[1], .Double, name)?, given(b[2], .Double, name)?, given(b[3], .Long, name)?]), kind: .Long, nullable: true }
         },
@@ -139,7 +141,7 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
             if n < 2 || n > 3 { fail wrong }
             let kind = shape_in(args[1])?
             if name == "from_csv" && !(kind is .Record(_)) { fail bare }
-            if !(kind is .Record(_) || kind is .List { .. } || kind is .Map { .. }) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA", message: "Input schema \"${sql_name(kind)}\" must be a struct, an array, a map or a variant." } }
+            if !(kind is .Record(_) || kind is .List { .. } || kind is .Map { .. } || kind is .Variant) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA", message: "Input schema \"${sql_name(kind)}\" must be a struct, an array, a map or a variant." } }
             Bound { what: call_of(name, [given(b[0], .Text, name)?, .Literal { value: .Null, kind: opened(kind) }, options_of(args, 2, name)?]), kind: opened(kind), nullable: any || name == "from_json" }
         },
         "schema_of_json" | "schema_of_csv" => {
@@ -198,7 +200,7 @@ fn shape_in(e: Expr) -> Type fails { SqlError } {
     let t = is_text(e) ?? (fail SqlError { class: "INVALID_SCHEMA.NON_STRING_LITERAL", message: "The input expression must be string literal and not null." })
     if t.trim().starts_with("{") { return type_of_json_text(t)? }
     let low = t.trim().lower()
-    if low.starts_with("struct<") || low.starts_with("array<") || low.starts_with("map<") || is_type_word(low) { return parse_kind(t)? }
+    if low.starts_with("struct<") || low.starts_with("array<") || low.starts_with("map<") || is_type_word(low) || low == "variant" { return parse_kind(t)? }
     let fields: Vec<Field> = []
     for c in columns_of(t)? { fields.push(Field { name: c.name.clone(), kind: c.kind.clone(), nullable: true }) }
     .Record(fields)
@@ -232,7 +234,11 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
         },
         "aes_encrypt" => .Bytes(sealed(bytes_in(a[0]), bytes_in(a[1]), text_of(a[2]).upper(), text_of(a[3]).upper(), bytes_in(a[4]), bytes_in(a[5]))?),
         "aes_decrypt" => .Bytes(opened_up(bytes_in(a[0]), bytes_in(a[1]), text_of(a[2]).upper(), text_of(a[3]).upper(), bytes_in(a[4]))?),
+        "is_valid_utf8" if a[0] is .Bytes(_) => .Bool(try { let _ = std.bytes.to_str(bytes_in(a[0]).view_of())?; true } catch { std.Malformed { .. } => false }),
         "is_valid_utf8" => .Bool(true),
+        "make_valid_utf8" => .Text(mended(bytes_in(a[0]))),
+        "try_validate_utf8" => .Text(std.bytes.to_str(bytes_in(a[0]).view_of()) catch { std.Malformed { .. } => return .Null }),
+        "validate_utf8" => .Text(std.bytes.to_str(bytes_in(a[0]).view_of()) ?? (fail SqlError { class: "INVALID_UTF8_STRING", message: "Invalid UTF8 byte sequence found in string: ${shown_bytes(bytes_in(a[0]))}." })),
         "bitmap_bit_position" => { let n = whole_of(a[0]); .Whole(if n > 0 { (n - 1) % 32768 } else { (-n) % 32768 }) },
         "bitmap_bucket_number" => { let n = whole_of(a[0]); .Whole(if n > 0 { 1 + (n - 1) / 32768 } else { n / 32768 }) },
         "bitmap_count" => { let c: i64 = 0; for x in bytes_in(a[0]) { let y = x + 0; while y > 0 { c += (y & 1).to_i64(); y = y >> 1 } }; .Whole(c) },
@@ -299,9 +305,9 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
         },
         "\0seconds" => .Decimal { units: micros_in(a[0]).rem_floor(60000000), scale: 6 },
         "width_bucket" => {
-            let v = as_double(a[0])
-            let low = as_double(a[1])
-            let high = as_double(a[2])
+            let v = length_in(a[0])
+            let low = length_in(a[1])
+            let high = length_in(a[2])
             let n = whole_of(a[3])
             if n <= 0 || n == 9223372036854775807 || v != v || low == high || low - low != 0.0 || high - high != 0.0 { return .Null }
             if low < high { return .Whole(if v < low { 0 } else if v >= high { n + 1 } else { (n.to_f64() * (v - low) / (high - low)).to_i64() + 1 }) }
@@ -320,9 +326,38 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
     }
 }
 
+priv fn length_in(x: Value) -> f64 { if x is .Span { n, .. } { n.to_f64() } else { as_double(x) } }
+
+priv fn shown_bytes(b: Vec<u8>) -> str { let out: Vec<str> = []; for x in b { out.push("\\x${std.enc.hex_str([x]).upper()}") }; std.text.join(out, "") }
+
+/// Bytes as a text, with the sign of what cannot be read for each part that is no letter.
+priv fn mended(b: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let size: u64 = if c < 128 { 1 } else if c >= 194 && c < 224 { 2 } else if c >= 224 && c < 240 { 3 } else if c >= 240 && c < 245 { 4 } else { 0 }
+        let k: u64 = 1
+        // The second byte has narrower limits after some of the first.
+        let low: u8 = if c == 224 { 160 } else if c == 240 { 144 } else { 128 }
+        let high: u8 = if c == 237 { 159 } else if c == 244 { 143 } else { 191 }
+        while k < size && i + k < b.len() { let x = b[i + k]; if x < (if k == 1 { low } else { 128 }) || x > (if k == 1 { high } else { 191 }) { break }; k += 1 }
+        if k == size { for j in 0..size { out.push_byte(b[i + j]) } } else { out.push_str("\u{FFFD}") }
+        i += k
+    }
+    out.to_str() ?? ""
+}
+
 /// from_json and from_csv need the type, which stands in the place of the second argument.
 fn read_text(name: str, text: str, kind: Type, options: Value) -> Value fails { SqlError } {
     let w = wanted_with(if name == "from_json" { "json" } else { "csv" }, options)
+    if kind is .Variant {
+        return call_variant("\0parsed", [.Text(text.clone())], .Variant, Zone {}) catch { SqlError { .. } => {
+            // Only the mode FAILFAST says what is wrong.
+            if text.trim() != "" { let _ = from_json(text, .Record([]), w)? }
+            return .Null
+        } }
+    }
     if name == "from_json" { from_json(text, kind, w)? } else { from_csv(text, kind, w)? }
 }
 

@@ -19,7 +19,7 @@ fn shape_extra(name: str) -> Option<Shape> {
         "find_in_set" => shape([.Text, .Text], .Int),
         "levenshtein" => loosely([.Text, .Text, .Int], 2, .Int, false),
         "overlay" => loosely([.Text, .Text, .Int, .Int], 3, .Text, false),
-        "split_part" => shape([.Text, .Text, .Int], .Text),
+        "split_part" => loosely([.Text, .Text, .Int], 3, .Text, true),
         "mask" => loosely([.Text, .Text, .Text, .Text, .Text], 1, .Text, true),
         "regexp_count" => shape([.Text, .Text], .Int),
         "regexp_instr" => loosely([.Text, .Text, .Int], 2, .Int, false),
@@ -42,7 +42,7 @@ fn shape_extra(name: str) -> Option<Shape> {
 
 /// Functions whose types depend on their arguments.
 fn is_extra(name: str) -> bool {
-    let n: Vec<str> = ["to_char", "to_varchar", "to_number", "try_to_number", "sentences", "xpath", "xpath_boolean", "xpath_short", "xpath_int", "xpath_long", "xpath_float", "xpath_double", "xpath_number", "xpath_string", "raise_error", "&", "|", "^", "bit_count", "~", "shiftleft", "shiftright", "shiftrightunsigned", "hex", "positive", "elt", "equal_null", "nullifzero", "zeroifnull", "ilike", "timestamp_seconds",
+    let n: Vec<str> = ["len", "space", "luhn_check", "div", "<<", ">>", ">>>", "to_char", "to_varchar", "to_number", "try_to_number", "sentences", "xpath", "xpath_boolean", "xpath_short", "xpath_int", "xpath_long", "xpath_float", "xpath_double", "xpath_number", "xpath_string", "raise_error", "&", "|", "^", "bit_count", "~", "shiftleft", "shiftright", "shiftrightunsigned", "hex", "positive", "elt", "equal_null", "nullifzero", "zeroifnull", "ilike", "timestamp_seconds",
         "array_append", "array_prepend", "array_compact", "array_insert", "array_remove", "array_repeat", "arrays_overlap", "arrays_zip", "current_catalog", "current_database", "current_schema", "current_timezone",
         "assert_true", "try_add", "try_subtract", "try_multiply", "try_mod", "try_element_at", "str_to_map", "format_number", "spark_partition_id"]
     n.contains(name)
@@ -69,6 +69,9 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
     let holes = if b[0].kind is .List { nulls, .. } { nulls } else { false }
     let own = b[0].kind is .List { .. }
     match name {
+        "len" => { if n != 1 { fail bare }; bind(call_of("length", args), s)? },
+        "space" => { if n != 1 || !b[0].kind.is_whole() { fail bare }; Bound { what: call_of("repeat", [.Literal { value: .Text(" "), kind: .Text }, given(b[0], .Int, name)?]), kind: .Text, nullable: any } },
+        "luhn_check" => { if n != 1 { fail bare }; Bound { what: call_of(name, [given(b[0], .Text, name)?]), kind: .Bool, nullable: true } },
         "bit_count" => { if n != 1 || !(whole_kind(b[0].kind) || b[0].kind is .Bool) { fail bare }; Bound { what: call_of(name, whats), kind: .Int, nullable: any } },
         "&" | "|" | "^" => {
             if n != 2 || !whole_kind(b[0].kind) || !whole_kind(b[1].kind) { fail bare }
@@ -110,6 +113,13 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
             Bound { what: call_of(name, [given(b[0], .Text, name)?]), kind: .Null, nullable: true }
         },
         "~" => { if n != 1 || !whole_kind(b[0].kind) { fail bare }; Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } },
+        "div" => {
+            if n != 2 { fail bare }
+            let both = wider(if b[0].kind is .Text { .Long } else { b[0].kind.clone() }, if b[1].kind is .Text { .Long } else { b[1].kind.clone() })?
+            if !(whole_kind(both) || both is .Decimal { .. }) { fail bare }
+            Bound { what: call_of(name, [widened(b[0], both), widened(b[1], both)]), kind: .Long, nullable: true }
+        },
+        "<<" | ">>" | ">>>" => bind_extra(match name { "<<" => "shiftleft", ">>" => "shiftright", _ => "shiftrightunsigned" }, args, b, any, s)?,
         "shiftleft" | "shiftright" | "shiftrightunsigned" => {
             if n != 2 || !whole_kind(b[0].kind) || !whole_kind(b[1].kind) { fail bare }
             Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?, .Literal { value: .Whole(if b[0].kind is .Int { 32 } else { 64 }), kind: .Int }]), kind: b[0].kind.clone(), nullable: any }
@@ -128,14 +138,14 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
         "ilike" if n == 3 => { if !(b[0].kind is .Text) || !(b[1].kind is .Text) || !(b[2].kind is .Text) { fail bare }; Bound { what: call_of("like", [call_of("lower", [whats[0].clone()]), call_of("lower", [whats[1].clone()]), whats[2].clone()]), kind: .Bool, nullable: any } },
         "ilike" => { if n != 2 || !(b[0].kind is .Text) || !(b[1].kind is .Text) { fail bare }; Bound { what: call_of("like", [call_of("lower", [whats[0].clone()]), call_of("lower", [whats[1].clone()])]), kind: .Bool, nullable: any } },
         "timestamp_seconds" => {
-            if n != 1 || !(whole_kind(b[0].kind) || b[0].kind.is_float()) { fail bare }
+            if n != 1 || !(whole_kind(b[0].kind) || b[0].kind.is_float() || (b[0].kind is .Decimal { .. } && digits_of(b[0].kind).1 <= 6)) { fail bare }
             Bound { what: call_of(name, whats), kind: .Moment, nullable: any || b[0].kind.is_float() }
         },
         "array_append" | "array_prepend" => {
             if n != 2 || !own { fail bare }
             let kind = wider(of, b[1].kind)?
             if kind != of { fail bare }
-            Bound { what: call_of(name, [whats[0].clone(), widened(b[1], kind)]), kind: list_of(of, holes || b[1].nullable), nullable: b[0].nullable }
+            Bound { what: call_of(name, [whats[0].clone(), widened(b[1], kind)]), kind: list_of(of, true), nullable: b[0].nullable }
         },
         "array_compact" => { if n != 1 || !own { fail bare }; Bound { what: call_of(name, whats), kind: list_of(of, false), nullable: any } },
         "array_insert" => {
@@ -173,7 +183,7 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
         "try_element_at" => {
             if own { if args.len() == 2 { if args[1] is .Literal { value: .Whole(0), .. } { fail SqlError { class: "INVALID_INDEX_OF_ZERO", message: "The index 0 is invalid" } } } }
             let x = bind(call_of("element_at", args), s)?
-            Bound { what: call_of("\0try", [x.what]), kind: x.kind, nullable: true }
+            Bound { what: call_of("\0try", [x.what]), kind: x.kind, nullable: args.len() != 2 || item_may_miss(args, 1, s)? }
         },
         "str_to_map" => {
             if n > 3 { fail bare }
@@ -181,7 +191,7 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
             Bound { what: call_of(name, whats), kind: .Map { key: Box.new(.Text), value: Box.new(.Text), nulls: true }, nullable: any }
         },
         "format_number" => {
-            if n != 2 || !(whole_kind(b[0].kind) || b[0].kind is .Double) || !(b[1].kind is .Int) { fail bare }
+            if n != 2 || !(b[0].kind.is_number() || b[0].kind is .Null) || !(b[1].kind.is_whole() || b[1].kind is .Text) { fail bare }
             Bound { what: call_of(name, whats), kind: .Text, nullable: true }
         },
         _ => fail bare,
@@ -198,6 +208,10 @@ fn shown_extra(name: str, parts: Vec<str>) -> Option<str> {
         "acosh" | "asinh" | "atanh" | "cot" | "csc" | "sec" | "degrees" | "radians" | "signum" => return .Some("${name.upper()}(${p[0]})"),
         "percentile" if p.len() == 2 => p.push("1"),
         "sentences" => { while p.len() < 3 { p.push("") } },
+        "to_varchar" if p[1].lower() == "base64" || p[1].lower() == "hex" => return .Some("to_varchar(${p[0]})"),
+        "to_varchar" if p[1].lower() == "utf-8" => return .Some("to_varchar(${p[0]}, ${p[1]})"),
+        "make_dt_interval" | "make_interval" | "try_make_interval" => { let most: u64 = if name == "make_dt_interval" { 4 } else { 7 }; while p.len() < most { p.push(if p.len() == most - 1 { "0.000000" } else { "0" }) } },
+        "make_ym_interval" if p.len() == 1 => p.push("0"),
         "to_char" | "to_varchar" => return .Some(match p[1].lower() { "base64" => "base64(${p[0]})", "hex" => "hex(${p[0]})", "utf-8" => "decode(${p[0]}, ${p[1]})", _ => "to_char(${p[0]}, ${p[1]})" }),
         "percentile_approx" | "approx_percentile" if p.len() == 2 => p.push("10000"),
         "approx_count_distinct" => return .Some("approx_count_distinct(${p[0]})"),
@@ -205,7 +219,7 @@ fn shown_extra(name: str, parts: Vec<str>) -> Option<str> {
         "random" | "rand" => return .Some("rand(${if p.len() > 0 { p[0] } else { "" }})"),
         "spark_partition_id" => return .Some("SPARK_PARTITION_ID()"),
         "~" => return .Some("~${p[0]}"),
-        "&" | "|" | "^" if p.len() == 2 => return .Some("(${p[0]} $name ${p[1]})"),
+        "&" | "|" | "^" | "<<" | ">>" | ">>>" | "div" if p.len() == 2 => return .Some("(${p[0]} $name ${p[1]})"),
         "raise_error" if p.len() == 1 => return .Some("raise_error(USER_RAISED_EXCEPTION, map(errorMessage, ${p[0]}))"),
         "positive" => return .Some("(+ ${p[0]})"),
         "ilike" => return .Some("ilike(${p[0]}, ${p[1]})"),
@@ -307,12 +321,6 @@ fn unit_of(name: str) -> (i64, i64) fails { SqlError } {
         "HOUR" => (0, 3600000000), "MINUTE" => (0, 60000000), "SECOND" => (0, 1000000), "MILLISECOND" => (0, 1000), "MICROSECOND" => (0, 1),
         _ => fail unsupported("the unit $name"),
     }
-}
-
-priv fn grouped(t: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..t.len() { if i > 0 && (t.len() - i) % 3 == 0 { out.push_str(",") }; out.push_byte(t.byte(i)) }
-    std.bytes.to_str(out.view_of()) ?? ""
 }
 
 fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
@@ -464,6 +472,19 @@ fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError
         "months_between" => .Double(months_between(micros_in(a[0]), micros_in(a[1]), a.len() < 3 || a[2] == Value.Bool(true))),
         "date_from_unix_date" => .Date(whole_of(a[0])),
         "unix_date" => .Whole(days_in(a[0])),
+        "timestamp_seconds" if a[0] is .Decimal { .. } || a[0] is .Big { .. } => { let v = moved_value(a[0], 6)?; if v is .Decimal { units, .. } { .Moment(units) } else { fail unsupported("seconds beyond the calendar") } },
+        "luhn_check" => {
+            let t = text_of(a[0])
+            let sum: i64 = 0
+            for i in 0..t.len() {
+                let c = t.byte(t.len() - 1 - i)
+                if !is_digit(c) { return .Bool(false) }
+                let d = (c - '0').to_i64()
+                if i % 2 == 1 { d = d * 2; if d > 9 { d -= 9 } }
+                sum += d
+            }
+            .Bool(t.len() > 0 && sum % 10 == 0)
+        },
         "timestamp_seconds" => if a[0] is .Double(d) { if d - d != 0.0 { .Null } else { .Moment((d * 1000000.0).to_i64()) } } else { .Moment(whole_of(a[0]).checked_mul(1000000) catch { std.Overflow => fail unsupported("seconds beyond any time") }) },
         "timestamp_millis" => .Moment(whole_of(a[0]).checked_mul(1000) catch { std.Overflow => fail overflow(.Long) }),
         "timestamp_micros" => .Moment(whole_of(a[0])),
@@ -498,6 +519,12 @@ fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError
             .Whole(((whole_of(a[0]).to_u64() >> at.to_u64()) & 1).to_i64())
         },
         "~" => .Whole(-1 - whole_of(a[0])),
+        "div" => {
+            // Both have one scale, so it falls out.
+            let (up, down) = if a[0] is .Whole(p) { if a[1] is .Whole(q) { (p + 0, q + 0) } else { fail unsupported("div of these values") } } else if a[0] is .Decimal { units, .. } { if a[1] is .Decimal { units: by, .. } { (units + 0, by + 0) } else { fail unsupported("div of such large values") } } else { fail unsupported("div of such large values") }
+            if down == 0 { fail divided_by_zero() }
+            if down == -1 { .Whole(0i64.checked_sub(up) catch { std.Overflow => fail SqlError { class: "ARITHMETIC_OVERFLOW", message: "Overflow in integral divide." } }) } else { .Whole(up / down) }
+        },
         "&" => .Whole(whole_of(a[0]) & whole_of(a[1])),
         "|" => .Whole(whole_of(a[0]) | whole_of(a[1])),
         "^" => .Whole(whole_of(a[0]) ^ whole_of(a[1])),
@@ -571,17 +598,15 @@ fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError
             map_of(pairs, m.last_wins)?
         },
         "format_number" => {
+            if a[1] is .Text(p) { return .Text(figure_text(a[0], look_of(p) ?? (fail unsupported("format_number with the pattern $p")))?) }
             let d = whole_of(a[1])
             if d < 0 { return .Null }
-            if a[0] is .Whole(n) {
-                let t = "$n"
-                let bare = if n < 0 { t[1..t.len()].clone() } else { t }
-                return .Text("${if n < 0 { "-" } else { "" }}${grouped(bare)}${if d > 0 { "." } else { "" }}${std.text.join(Vec.filled(d.to_u64(), "0"), "")}")
-            }
-            fail unsupported("format_number of DOUBLE")
+            .Text(figure_text(a[0], Look { least: 1, group: 3, least_after: d.to_u64(), most_after: d.to_u64() })?)
         },
         _ => fail no_function(name),
     }
 }
 
 priv fn raw_of(v: Value) -> Vec<u8> { bytes_in(v) }
+
+fn divided_by_zero() -> SqlError { SqlError { class: "DIVIDE_BY_ZERO", message: "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead." } }

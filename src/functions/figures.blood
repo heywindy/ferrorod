@@ -1,0 +1,91 @@
+/// Numbers as `format_number` writes them, the way of java.text.DecimalFormat.
+namespace ferrorod
+
+/// What a pattern such as `#,##0.00` asks for.
+struct Look { least: u64, group: u64, least_after: u64, most_after: u64 }
+
+/// None for a pattern with more in it than places for digits.
+fn look_of(pattern: str) -> Option<Look> {
+    if pattern == "" { return .Some(Look { least: 1, group: 3, least_after: 0, most_after: 0 }) }
+    let l = Look { least: 0, group: 0, least_after: 0, most_after: 0 }
+    let after = false
+    let comma = false
+    let since: u64 = 0
+    let places: u64 = 0
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if c == '.' { if after { return .None }; after = true; continue }
+        if c == ',' { if after { return .None }; comma = true; since = 0; continue }
+        if c != '#' && c != '0' { return .None }
+        if after {
+            if c == '0' { if l.most_after != l.least_after { return .None }; l.least_after += 1 }
+            l.most_after += 1
+        } else {
+            if c == '0' { l.least += 1 } else if l.least > 0 { return .None }
+            since += 1
+            places += 1
+        }
+    }
+    // A point without any zero around it: the place beside it counts as one.
+    if after && l.least == 0 && l.least_after == 0 { if places > 0 { l.least = 1 } else { l.least_after = 1; if l.most_after == 0 { return .None } } }
+    // The point would stay, with nothing behind it.
+    if pattern.ends_with(".") { return .None }
+    if comma { if since == 0 { return .None }; l.group = since }
+    .Some(l)
+}
+
+/// The number in so many digits after the point, and whether it is less than zero. Halves go to the even digit.
+priv fn rounded_figure(v: Value, digits: u64) -> (std.bigint.BigInt, bool) fails { SqlError } {
+    let one = std.bigint.BigInt.one()
+    let top = std.bigint.BigInt.zero()
+    let below = std.bigint.BigInt.one()
+    let minus = false
+    if v is .Double(d) {
+        // A DOUBLE is a whole number times a power of two, and that is what is rounded.
+        let bits = d.to_bits()
+        minus = (bits >> 63) == 1
+        let e = ((bits >> 52) & 2047).to_i64()
+        let m = bits & 4503599627370495
+        if e == 0 { e = 1 } else { m = m | 4503599627370496 }
+        e -= 1075
+        top = std.bigint.BigInt.from_i64(m.to_i64())
+        let two = std.bigint.BigInt.from_i64(2)
+        for _ in 0..(if e < 0 { -e } else { e }).to_u64() { if e < 0 { below = below.mul(two) } else { top = top.mul(two) } }
+        top = top.mul(big_power(digits.to_i64()))
+    } else {
+        let (units, scale) = big_parts(v)
+        minus = units.is_neg()
+        top = units.abs().mul(big_power(digits.to_i64()))
+        below = big_power(scale)
+    }
+    let (q, r) = top.div_rem(below) catch { std.DivByZero => fail unsupported("this number") }
+    let side = r.add(r).sub(below)
+    let (_, odd) = q.div_rem(std.bigint.BigInt.from_i64(2)) catch { std.DivByZero => fail unsupported("this number") }
+    if side.is_pos() || (side.is_zero() && !odd.is_zero()) { q = q.add(one) }
+    (q, minus)
+}
+
+fn figure_text(v: Value, l: Look) -> str fails { SqlError } {
+    if v is .Double(d) { if d != d { return "NaN" }; if d - d != 0.0 { return if d < 0.0 { "-\u{221E}" } else { "\u{221E}" } } }
+    let (units, minus) = rounded_figure(v, l.most_after)?
+    let t = units.to_str()
+    while t.len() <= l.most_after { t = "0$t" }
+    let point = t.len() - l.most_after
+    let front = t[0..point].clone()
+    let back = t[point..t.len()].clone()
+    while back.len() > l.least_after && back.ends_with("0") { back = back[0..back.len() - 1].clone() }
+    if front == "0" && l.least == 0 && back != "" { front = "" }
+    while front.len() < l.least { front = "0$front" }
+    let out = std.bytes.Bytes.new()
+    if minus { out.push_byte('-') }
+    for i in 0..front.len() { if i > 0 && l.group > 0 && (front.len() - i) % l.group == 0 { out.push_byte(',') }; out.push_byte(front.byte(i)) }
+    if back != "" { out.push_byte('.'); out.push_str(back) }
+    out.to_str() ?? ""
+}
+
+priv fn show_figure(d: f64, p: str) -> str { try { if look_of(p) is .Some(l) { figure_text(.Double(d), l)? } else { "?" } } catch { SqlError { .. } => "!" } }
+
+test "numbers with a pattern" {
+    assert show_figure(12332.123456, "#,##0.0000") == "12,332.1235" && show_figure(0.5, "#.#") == "0.5" && show_figure(0.5, "#.0") == ".5" && show_figure(-0.4, "0") == "-0" && show_figure(2.5, "#") == "2" && show_figure(1.5, "000.00#") == "001.50"
+    assert look_of("0.0%") is .None
+}

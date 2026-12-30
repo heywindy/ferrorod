@@ -27,6 +27,7 @@ pub fn lex(sql: str) -> Vec<Token> fails { SqlError } {
             while i < n && sql.byte(i) != '\n' { i += 1 }
             continue
         }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' { i = after_comment(sql, i)?; continue }
         let from = i
         if is_letter(c) {
             while i < n && (is_letter(sql.byte(i)) || is_digit(sql.byte(i))) { i += 1 }
@@ -41,6 +42,9 @@ pub fn lex(sql: str) -> Vec<Token> fails { SqlError } {
                 i += 1
                 continue
             }
+            out.push(.Word(sql[from..i].clone()))
+        } else if is_digit(c) && name_from_digit(sql, i) is .Some(end) {
+            i = end + 0
             out.push(.Word(sql[from..i].clone()))
         } else if is_digit(c) || (c == '.' && i + 1 < n && is_digit(sql.byte(i + 1))) {
             while i < n && (is_digit(sql.byte(i)) || sql.byte(i) == '.') { i += 1 }
@@ -63,8 +67,10 @@ pub fn lex(sql: str) -> Vec<Token> fails { SqlError } {
         } else {
             if i + 2 < n && c == '<' && sql.byte(i + 1) == '=' && sql.byte(i + 2) == '>' { out.push(.Sign("<=>")); i += 3; continue }
             let two = if i + 1 < n && sql.byte(i + 1) < 128 { sql[i..i + 2].clone() } else { "" }
-            if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "->" || two == "==" { out.push(.Sign(two.clone())); i += 2 }
-            else if "()+-*/%,.<>=;[]:~&|^?".contains(sql[i..i + 1]) { out.push(.Sign(sql[i..i + 1].clone())); i += 1 }
+            if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "->" || two == "==" || two == "::" || two == "<<" || two == "|>" { out.push(.Sign(two.clone())); i += 2 }
+            else if two == "!>" { out.push(.Sign("<=")); i += 2 }
+            else if two == "!<" { out.push(.Sign(">=")); i += 2 }
+            else if "!()+-*/%,.<>=;[]:~&|^?".contains(sql[i..i + 1]) { out.push(.Sign(sql[i..i + 1].clone())); i += 1 }
             else { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${sql[i..i + 1]}'" } }
         }
     }
@@ -141,4 +147,37 @@ priv fn lex_text(sql: str, at: u64, mut out: Vec<Token>) -> u64 fails { SqlError
         i += 1
     }
     fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "a string has no end" }
+}
+
+/// Where a comment ends. There can be others inside of it.
+priv fn after_comment(sql: str, from: u64) -> u64 fails { SqlError } {
+    let hint = sql[from + 2..sql.len()].trim().upper()
+    // How the rows are shared out decides their order.
+    for w in ["REPARTITION", "REBALANCE"] { if hint.starts_with("+") && hint[1..hint.len()].trim().starts_with(w) { fail unsupported("the hint $w") } }
+    let depth: u64 = 0
+    let i = from
+    while i + 1 < sql.len() {
+        if sql.byte(i) == '/' && sql.byte(i + 1) == '*' { depth += 1; i += 2; continue }
+        if sql.byte(i) == '*' && sql.byte(i + 1) == '/' { depth -= 1; i += 2; if depth == 0 { return i }; continue }
+        i += 1
+    }
+    fail SqlError { class: "UNCLOSED_BRACKETED_COMMENT", message: "Found an unclosed bracketed comment. Please, append */ at the end of the comment." }
+}
+
+/// Where a name ends that starts with a digit, as `2024_sales`. None for a number.
+priv fn name_from_digit(sql: str, from: u64) -> Option<u64> {
+    let end = from
+    while end < sql.len() && (is_letter(sql.byte(end)) || is_digit(sql.byte(end))) { end += 1 }
+    let i = from
+    while i < end && is_digit(sql.byte(i)) { i += 1 }
+    if i == end { return .None }
+    let rest = sql[i..end].lower()
+    // 1e5, 1e-5 and 1e5bd.
+    if rest.starts_with("e") {
+        let at: u64 = 1
+        while at < rest.len() && is_digit(rest.byte(at)) { at += 1 }
+        if at > 1 { rest = rest[at..rest.len()].clone() } else if rest.len() == 1 && end + 1 < sql.len() && (sql.byte(end) == '-' || sql.byte(end) == '+') && is_digit(sql.byte(end + 1)) { return .None }
+    }
+    for known in ["", "l", "s", "y", "d", "f", "bd"] { if rest == known { return .None } }
+    .Some(end)
 }

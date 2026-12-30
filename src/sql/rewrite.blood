@@ -21,6 +21,40 @@ pub enum Change {
     Functions(Vec<View>),
 }
 
+/// One row of a query of several columns, as IN takes them.
+fn known_row(t: Table, i: u64) -> Expr {
+    let cells: Vec<Expr> = []
+    for c in 0..t.columns.len() { cells.push(.Known { value: t.cols[c].at(i), kind: t.columns[c].kind.clone(), nullable: t.columns[c].nullable }) }
+    call_of("struct", cells)
+}
+
+/// `(a, b) IN` with rows of as many columns. Each pair is compared as `=` does, so that a NULL leaves it open.
+fn in_rows(of: Expr, rows: Vec<Expr>) -> Expr fails { SqlError } {
+    let sides: Vec<Expr> = []
+    if of is .Call { name: "named_struct", args, .. } { for i in 0..args.len() { if i % 2 == 1 { sides.push(args[i].clone()) } } } else { sides.push(of.clone()) }
+    let tests: Vec<Expr> = []
+    for r in rows {
+        let .Call { args, .. } = r else { continue }
+        if args.len() != sides.len() { fail SqlError { class: "DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH", message: "The number of columns in the left hand side of an IN subquery does not match the number of columns in the output of subquery." } }
+        let same = binary("=", sides[0].clone(), args[0].clone())
+        for i in 1..args.len() { same = binary("AND", same, binary("=", sides[i].clone(), args[i].clone())) }
+        tests.push(same)
+    }
+    // Two by two, so that many rows make no deep tree.
+    while tests.len() > 1 {
+        let next: Vec<Expr> = []
+        let i: u64 = 0
+        while i < tests.len() { next.push(if i + 1 < tests.len() { binary("OR", tests[i].clone(), tests[i + 1].clone()) } else { tests[i].clone() }); i += 2 }
+        tests = next
+    }
+    if tests.len() == 0 {
+        // False, but of a type that may be NULL when a side may.
+        let none: Expr = .Literal { value: .Bool(false), kind: .Bool }
+        for s in sides { none = binary("AND", none.clone(), binary("=", s.clone(), s.clone())) }
+        none
+    } else { tests[0].clone() }
+}
+
 /// The namespace of the arguments of a lambda.
 const LAMBDA: str = "\0lambda"
 
@@ -76,6 +110,11 @@ priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tas
             } }
             let .Query { of, one } = e else { return .None }
             let t = run(of.view(), views) catch { x => fail if x.class.starts_with("UNRESOLVED_COLUMN") { unsupported("a query that uses columns from around it") } else { x } }
+            if !one && t.columns.len() > 1 {
+                let rows: Vec<Expr> = []
+                for i in 0..t.count { rows.push(known_row(t, i)) }
+                return .Some(call_of("\0manyrows", rows))
+            }
             if t.columns.len() != 1 { fail SqlError { class: "INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN", message: "A subquery here must return one column, not ${t.columns.len()}" } }
             let kind = t.columns[0].kind.clone()
             if one {
@@ -106,6 +145,10 @@ pub fn changed(e: Expr, c: Change) -> Expr needs { std.tasks.Tasks } fails { Sql
         },
         .In { of, list } => {
             let out = changed_all(list, c)?
+            if list.len() == 1 { if list[0] is .Query { .. } { if of.view() is .Call { name: "named_struct", args: sides, .. } { if out[0] is .Call { name: "\0rows", args, .. } { if args.len() > 0 && sides.len() != 2 {
+                fail SqlError { class: "DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH", message: "The number of columns in the left hand side of an IN subquery does not match the number of columns in the output of subquery." }
+            } } } } }
+            if out.len() == 1 { if out[0] is .Call { name: "\0manyrows", args, .. } { return in_rows(changed(of.view(), c)?, args)? } }
             // The rows of a query stand for themselves.
             if out.len() == 1 { if out[0] is .Call { name: "\0rows", args, .. } { return .In { of: Box.new(changed(of.view(), c)?), list: args.clone() } } }
             .In { of: Box.new(changed(of.view(), c)?), list: out }

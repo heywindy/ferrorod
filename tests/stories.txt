@@ -588,3 +588,26 @@ s.sql("SELECT * FROM par WHERE id = :x", {"x": 2})
 (s.conf.set('spark.sql.session.timeZone','Asia/Kolkata'), s.sql("SELECT concat('at ', CAST(t AS TIMESTAMP_NTZ)), string(greatest(n, CAST(t AS TIMESTAMP_NTZ))) FROM VALUES (TIMESTAMP'2024-07-01 23:30:00', TIMESTAMP_NTZ'2024-07-01 02:30:00', DATE'2024-07-01'), (TIMESTAMP'2024-01-15 01:10:00', TIMESTAMP_NTZ'2024-12-31 22:00:00', NULL) v(t, n, d)"))[1]
 (s.conf.set('spark.sql.session.timeZone','Asia/Kolkata'), s.sql("SELECT string(date_trunc('MONTH', CAST(t AS TIMESTAMP_NTZ))), string(hour(CAST(t AS TIMESTAMP_NTZ))) FROM VALUES (TIMESTAMP'2024-07-01 23:30:00', TIMESTAMP_NTZ'2024-07-01 02:30:00', DATE'2024-07-01'), (TIMESTAMP'2024-01-15 01:10:00', TIMESTAMP_NTZ'2024-12-31 22:00:00', NULL) v(t, n, d)"))[1]
 (s.conf.set('spark.sql.session.timeZone','Asia/Kolkata'), s.sql("SELECT string(CASE WHEN d IS NULL THEN CAST(t AS TIMESTAMP_NTZ) ELSE n END), string(coalesce(CAST(NULL AS TIMESTAMP_NTZ), CAST(t AS TIMESTAMP_NTZ))) FROM VALUES (TIMESTAMP'2024-07-01 23:30:00', TIMESTAMP_NTZ'2024-07-01 02:30:00', DATE'2024-07-01'), (TIMESTAMP'2024-01-15 01:10:00', TIMESTAMP_NTZ'2024-12-31 22:00:00', NULL) v(t, n, d)"))[1]
+
+s.sql("CREATE DATABASE bad1 COMMENT 'hi' LOCATION '/tmp/ferrorod_bad1'")
+s.sql("CREATE DATABASE IF NOT EXISTS bad1 LOCATION 'file:/tmp/elsewhere'")
+s.sql("CREATE SCHEMA bad2 LOCATION 'file:/tmp/ferrorod_bad2/' WITH DBPROPERTIES ('a' = 'b')")
+[(d.name, d.description, d.locationUri) for d in s.catalog.listDatabases() if d.name.startswith("bad")]
+s.catalog.databaseExists("bad1")
+s.sql("DROP DATABASE bad1")
+s.sql("DROP DATABASE bad2")
+s.sql("CREATE DATABASE bad1 LOCATION ''")
+[d.name for d in s.catalog.listDatabases() if d.name.startswith("bad")]
+s.sql("SELECT a, parse_json(a) v FROM VALUES ('{bad'), ('1') t(a)").createOrReplaceTempView("bad_v")
+s.table("bad_v").columns
+s.table("bad_v").select("v")
+s.sql("CREATE OR REPLACE TEMP VIEW bad_w AS SELECT 1 / 0 q")
+s.table("bad_w").schema.simpleString()
+s.table("bad_w")
+s.sql("SELECT q + 1 AS r FROM bad_w").columns
+s.sql("SELECT nope FROM bad_w").columns
+s.sql("SELECT 1 / 0").columns
+s.sql("SELECT nope, 1 / 0").columns
+s.sql("CREATE OR REPLACE TEMP VIEW bad_x AS SELECT nope")
+s.sql("SELECT CAST('x' AS INT) c, count(*) n FROM range(3) GROUP BY 1").schema.simpleString()
+s.createDataFrame([(0,)], "a int").selectExpr("1 / a AS b").columns

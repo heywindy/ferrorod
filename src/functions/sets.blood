@@ -1,0 +1,58 @@
+/// The order in which Spark gives out what collect_set found: that of the hash table of Scala in which it is kept.
+namespace ferrorod
+
+/// How large the table is once a part of `n` values was put into it. More parts do not make it larger, only a larger part does.
+fn table_for(n: u64) -> u64 { let size: u64 = 16; while size < (n + 1) * 4 / 3 { size = size * 2 }; size }
+
+/// The items as they stand in a table of this size: by their place in it, then by their hash.
+fn as_hashed(items: Vec<Value>, size: u64) -> Vec<Value> fails { SqlError } {
+    let marks: Vec<(u64, i64)> = []
+    for v in items {
+        let h = scala_hash(v)?
+        let mixed = h ^ (h >> 16)
+        let own = mixed.to_i64()
+        marks.push((mixed.to_u64() & (size - 1), if own >= 2147483648 { own - 4294967296 } else { own }))
+    }
+    let places: Vec<u64> = []
+    for i in 0..items.len() { places.push(i) }
+    places.sort_by(|a, b| {
+        let (x, y) = (marks[a], marks[b])
+        if x.0 != y.0 { if x.0 < y.0 { .Less } else { .Greater } } else if x.1 != y.1 { if x.1 < y.1 { .Less } else { .Greater } } else if a < b { .Less } else { .Greater }
+    })
+    let out: Vec<Value> = []
+    for p in places { out.push(items[p].clone()) }
+    out
+}
+
+priv fn folded(n: u64) -> u32 { low32(n ^ (n >> 32)) }
+
+/// What `##` gives in Scala. Numbers that are equal have one hash, whatever their type is.
+priv fn scala_hash(v: Value) -> u32 fails { SqlError } {
+    match v {
+        .Whole(n) | .Moment(n) | .Date(n) => if n >= -2147483648 && n <= 2147483647 { low32(n.to_u64()) } else { folded(n.to_u64()) },
+        .Bool(b) => if b { 1231 } else { 1237 },
+        .Text(_) => murmur_of(v, "STRING", 42)?,
+        .Double(d) => hash_of_double(d)?,
+        .Decimal { units, scale } => {
+            // Fewer digits than a DOUBLE holds, so that it stands for the number.
+            if units > 999999999999999 || units < -999999999999999 { fail unsupported("the order of collect_set of DECIMALs as large as these") }
+            hash_of_double(as_double(.Decimal { units, scale }))?
+        },
+        _ => fail unsupported("the order of collect_set of such values, unless it is sorted"),
+    }
+}
+
+priv fn hash_of_double(d: f64) -> u32 fails { SqlError } {
+    if d != d { fail unsupported("the order of collect_set with NaN") }
+    if d > -9000000000000000000.0 && d < 9000000000000000000.0 { let n = d.to_i64(); if n.to_f64() == d { return scala_hash(.Whole(n))? } }
+    let small = d.to_f32()
+    if small.to_f64() == d { return small.to_bits() }
+    folded(d.to_bits())
+}
+
+test "a set stands in the order of its hashes" {
+    let words = try { as_hashed([.Text("b"), .Text("a"), .Text("c")], 16)? } catch { SqlError { .. } => [] }
+    assert words.len() == 3 && table_for(11) == 16 && table_for(12) == 32 && table_for(23) == 32 && table_for(24) == 64
+    let numbers = try { as_hashed([.Whole(33), .Whole(2), .Whole(17), .Whole(1)], 16)? } catch { SqlError { .. } => [] }
+    assert numbers == [Value.Whole(1), Value.Whole(17), Value.Whole(33), Value.Whole(2)]
+}

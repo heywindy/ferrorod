@@ -4,7 +4,7 @@ namespace ferrorod
 fn is_pair(name: str) -> bool { let n: Vec<str> = ["corr", "covar_pop", "covar_samp", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2"]; n.contains(name) }
 fn is_ranking(name: str) -> bool { name == "row_number" || name == "rank" || name == "dense_rank" || name == "ntile" || name == "percent_rank" || name == "cume_dist" }
 /// Aggregates that give a value also when there are no rows.
-fn never_null(name: str) -> bool { name == "count" || name == "count_if" || name == "approx_count_distinct" || name == "count_min_sketch" || name == "regr_count" || name == "array_agg" || name.starts_with("bitmap_") || name.starts_with("collect") }
+fn never_null(name: str) -> bool { name == "count" || name == "count_if" || name == "approx_count_distinct" || name == "count_min_sketch" || name == "regr_count" || name == "array_agg" || name.starts_with("bitmap_") || name.starts_with("collect") || name == "schema_of_variant_agg" }
 
 /// The regr functions take the dependent number first. The sums are made the way Spark merges rows that are each in a partition of their own.
 fn pair_result(name: str, pairs: Vec<Value>) -> Value {
@@ -53,16 +53,16 @@ fn pair_result(name: str, pairs: Vec<Value>) -> Value {
 }
 
 /// The value that is there most often. Which one it is among equals, Spark leaves open.
-fn most_frequent(list: Vec<Value>, least: bool) -> Value needs { std.tasks.Tasks } fails { SqlError } {
+fn most_frequent(list: Vec<Value>, least: bool, most: bool) -> Value needs { std.tasks.Tasks } fails { SqlError } {
     let g = groups_of([Col.of(list.clone())], list.len())
     let many: Vec<u64> = Vec.filled(g.first.len(), 0)
     for x in g.of { many[x] += 1 }
     let best: u64 = 0
     let even = false
     for i in 1..many.len() { if many[i] > many[best] { best = i; even = false } else if many[i] == many[best] { even = true } }
-    if even && least {
+    if even && (least || most) {
         let low: Value = .Null
-        for i in 0..many.len() { if many[i] == many[best] { let v = list[g.first[i]].clone(); if low is .Null || compare(v, low) < 0 { low = v } } }
+        for i in 0..many.len() { if many[i] == many[best] { let v = list[g.first[i]].clone(); if low is .Null || (if most { compare(v, low) > 0 } else { compare(v, low) < 0 }) { low = v } } }
         return low
     }
     if even { fail unsupported("mode where several values are the most frequent") }
@@ -71,10 +71,12 @@ fn most_frequent(list: Vec<Value>, least: bool) -> Value needs { std.tasks.Tasks
 
 fn is_folding(name: str) -> bool { name == "aggregate" || name == "reduce" || name == "zip_with" || name == "map_zip_with" || name == "array_sort" || name == "map_filter" || name == "transform_keys" || name == "transform_values" }
 
-priv fn with_names(s: Scope, names: Vec<str>, kinds: Vec<(Type, bool)>) -> Scope fails { SqlError } {
-    for c in s.columns { if c.of == LAMBDA { fail unsupported("a lambda inside a lambda") } }
+/// The scope inside of a lambda. Its values stand behind those of the row, and behind those of the lambda around it.
+fn with_names(s: Scope, names: Vec<str>, kinds: Vec<(Type, bool)>) -> Scope fails { SqlError } {
     if names.len() != kinds.len() { fail SqlError { class: "INVALID_LAMBDA_FUNCTION_CALL.NUM_ARGS_MISMATCH", message: "A higher order function expects ${kinds.len()} arguments, but got ${names.len()}" } }
     let columns = s.columns.clone()
+    // The nearest lambda has the name.
+    for c in mut columns { if c.of == LAMBDA { for n in names { if n.lower() == c.name.lower() { c.name = "\0" } } } }
     for i in 0..names.len() { columns.push(Column { of: LAMBDA, name: names[i].clone(), kind: kinds[i].0.clone(), nullable: kinds[i].1 }) }
     Scope { split: columns.len(), columns }
 }

@@ -35,7 +35,9 @@ pub enum Expr {
     Query { of: Box<Select>, one: bool },
     /// A value whose type may be NULL although it is not.
     Known { value: Value, kind: Type, nullable: bool },
-    /// `*`, or `t.*` with the name of the table.
+    /// What `bind` has made of an expression already, inside of one that it has not seen. See `readied`.
+    Ready { what: Box<Expr>, kind: Type, nullable: bool },
+    /// `*`, or `t.*` with the name of the table. After it what EXCEPT leaves out, as `star_of` writes it.
     Star(str),
 }
 
@@ -115,7 +117,7 @@ pub fn parse(sql: str, there: bool = false, given: Vec<(str, Expr)> = []) -> Sel
 
 pub fn parse_item(text: str, there: bool = false) -> Item needs { std.tasks.Tasks } fails { SqlError } {
     let p = Parser { tokens: lex(text)?, at: 0, there }
-    if p.sign("*") { if !(p.peek() is .End) { fail p.wrong() }; return Item { what: .Star(""), name: .None } }
+    if p.sign("*") { let what = p.star("")?; if !(p.peek() is .End) { fail p.wrong() }; return Item { what, name: .None } }
     let what = p.expr()?
     let name = p.alias()?
     if !(p.peek() is .End) { fail p.wrong() }
@@ -164,6 +166,7 @@ pub const NO_ROUTINE: str = "\0none"
 fn Parser.peek(p: Parser) -> Token { p.tokens[p.at].clone() }
 
 fn Parser.wrong(p: Parser) -> SqlError {
+    if p.is_sign("|>") { return unsupported("the pipe |>") }
     let near = match p.peek() { .Word(w) | .Name(w) | .Text(w) | .Number(w) | .Sign(w) => "'$w'", .End => "end of input" }
     SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near $near" }
 }
@@ -186,16 +189,35 @@ fn Parser.need_sign(mut p: Parser, want: str) fails { SqlError } { if !p.sign(wa
 /// Words that end an expression, so they are no alias without AS.
 priv fn is_reserved(w: str) -> bool {
     let words: Vec<str> = ["FROM", "WHERE", "QUALIFY", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "EXCEPT", "MINUS", "INTERSECT", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "SEMI", "ANTI", "NATURAL",
-     "ON", "USING", "LATERAL", "WINDOW", "AND", "OR", "NOT", "IS", "ASC", "DESC", "NULLS", "AS", "THEN", "WHEN", "ELSE", "END", "PARTITION", "BETWEEN", "IN", "LIKE", "ILIKE", "RLIKE", "PLACING", "VERSION", "TIMESTAMP", "TABLESAMPLE", "PIVOT", "UNPIVOT", "SORT", "CLUSTER", "DISTRIBUTE", "OFFSET"]
+     "ON", "USING", "LATERAL", "WINDOW", "AND", "OR", "NOT", "IS", "ASC", "DESC", "NULLS", "AS", "THEN", "WHEN", "ELSE", "END", "PARTITION", "BETWEEN", "IN", "LIKE", "ILIKE", "RLIKE", "PLACING", "TABLESAMPLE", "PIVOT", "UNPIVOT", "SORT", "CLUSTER", "DISTRIBUTE", "OFFSET"]
     words.contains(w.upper())
+}
+
+/// Whether what is at this place can only come after a name: so `order` is one in `SELECT order, a`.
+priv fn Parser.closes(p: Parser, at: u64) -> bool {
+    if at >= p.tokens.len() { return true }
+    match p.tokens[at] { .End => true, .Sign(s) => s == "," || s == ")" || s == ";", _ => false }
+}
+
+/// A word between two expressions.
+priv fn Parser.infix(mut p: Parser, want: str) -> bool { !p.closes(p.at + 1) && p.word(want) }
+
+/// A word that starts an expression, and is no name by itself.
+priv fn Parser.opens(mut p: Parser, want: str) -> bool {
+    if p.closes(p.at + 1) { return false }
+    let name = match p.tokens[p.at + 1] { .Sign(s) => !(s == "(" || s == "-" || s == "+" || s == "~" || s == "!" || s == ":" || s == "?" || s == "*"), .Word(w) => w.upper() == "FROM" || w.upper() == "AS", _ => false }
+    !name && p.word(want)
 }
 
 /// WINDOW is a word of SQL only in `WINDOW w AS (…)`.
 priv fn Parser.reserved(p: Parser, w: str) -> bool {
+    if p.closes(p.at + 1) { return false }
     if w.upper() == "OFFSET" {
         // Spark takes it for a name wherever that makes sense.
         return p.at + 1 < p.tokens.len() && (match p.tokens[p.at + 1] { .Number(_) => true, .Sign(s) => s == "-" || s == ":" || s == "?" || s == "(", _ => false })
     }
+    // `t VERSION AS OF 1`, and otherwise a name as any other.
+    if w.upper() == "VERSION" || w.upper() == "TIMESTAMP" { return p.at + 2 < p.tokens.len() && (match p.tokens[p.at + 2] { .Word(x) => x.upper() == "OF", _ => false }) }
     if w.upper() != "WINDOW" { return is_reserved(w) }
     if p.at + 2 >= p.tokens.len() { return false }
     let named = match p.tokens[p.at + 1] { .Name(_) => true, .Word(x) => x.upper() != "AS", _ => false }
@@ -203,11 +225,51 @@ priv fn Parser.reserved(p: Parser, w: str) -> bool {
     named && after
 }
 
-/// A name after a dot, where every word can be one.
-priv fn Parser.part(mut p: Parser) -> str fails { SqlError } {
-    let word: Option<str> = match p.tokens[p.at] { .Word(w) => .Some(w.clone()), _ => .None }
-    if word is .Some(w) { p.at += 1; return w }
-    p.name()?
+/// `(a, b)` as a value: a struct with the names of its columns.
+priv fn in_round(all: Vec<Expr>) -> Expr {
+    let args: Vec<Expr> = []
+    for i in 0..all.len() {
+        let name = match all[i] { .Name { name, .. } => name.clone(), _ => "col${i + 1}" }
+        args.push(.Literal { value: .Text(name), kind: .Text })
+        args.push(all[i].clone())
+    }
+    .Call { name: "named_struct", args, distinct: false }
+}
+
+/// After `*`: what EXCEPT leaves out.
+priv fn Parser.star(mut p: Parser, of: str) -> Expr fails { SqlError } {
+    if !(match p.tokens[p.at] { .Word(w) => w.upper() == "EXCEPT", _ => false }) || p.closes(p.at + 1) || p.tokens[p.at + 1] != Token.Sign("(") { return .Star(of.clone()) }
+    if match p.tokens[p.at + 2] { .Word(w) => (w.upper() == "SELECT" || w.upper() == "WITH") && !p.closes(p.at + 3), .Sign(s) => s == "(", _ => false } { return .Star(of.clone()) }
+    p.at += 2
+    let out = of.clone()
+    let seen: Vec<str> = []
+    loop {
+        let name = p.name()?
+        while p.sign(".") { name = "$name\u{1}${p.name()?}" }
+        for s in seen { if s == name.lower() || name.lower().starts_with("$s\u{1}") || s.starts_with("${name.lower()}\u{1}") { fail SqlError { class: "EXCEPT_OVERLAPPING_COLUMNS", message: "Columns in an EXCEPT list must be distinct and non-overlapping, but got (${s.replace("\u{1}", ".")}, ${name.replace("\u{1}", ".")})." } } }
+        seen.push(name.lower())
+        out = "$out\0$name"
+        if !p.sign(",") { break }
+    }
+    p.need_sign(")")?
+    .Star(out)
+}
+
+/// IDENTIFIER('a.b'): a name that is worked out.
+priv fn Parser.identifier(mut p: Parser) -> Option<Vec<str>> needs { std.tasks.Tasks } fails { SqlError } {
+    if p.at + 1 >= p.tokens.len() || p.tokens[p.at + 1] != Token.Sign("(") || !p.word("IDENTIFIER") { return .None }
+    p.at += 1
+    let e = p.expr()?
+    p.need_sign(")")?
+    let m = Memory.new()
+    let b = bind(e, Scope.of([])) catch { SqlError { .. } => fail SqlError { class: "NOT_A_CONSTANT_STRING.NOT_CONSTANT", message: "The expression used for the routine or clause IDENTIFIER must be a constant STRING which is NOT NULL." } }
+    let v = eval(b.what, [], mut m)?
+    let .Text(t) = v else { fail SqlError { class: "NOT_A_CONSTANT_STRING.WRONG_TYPE", message: "The expression used for the routine or clause IDENTIFIER must be a constant STRING which is NOT NULL." } }
+    let inner = Parser { tokens: lex(t)?, at: 0 }
+    let names: Vec<str> = []
+    loop { names.push(inner.name()?); if !inner.sign(".") { break } }
+    if !(inner.peek() is .End) { fail inner.wrong() }
+    .Some(names)
 }
 
 /// `(a, b)` as a struct, or one expression.
@@ -226,11 +288,18 @@ priv fn Parser.one_or_many(mut p: Parser) -> Expr needs { std.tasks.Tasks } fail
 fn Parser.name(mut p: Parser) -> str fails { SqlError } {
     let got: Option<str> = match p.tokens[p.at] {
         .Name(n) => .Some(n.clone()),
-        .Word(w) => if p.reserved(w) { .None } else { .Some(w.clone()) },
+        // Where only a name can be, every word is one.
+        .Word(w) => .Some(w.clone()),
         _ => .None,
     }
     if got is .Some(n) { p.at += 1; return n }
     fail p.wrong()
+}
+
+/// The name of a table. The words of a join are none.
+priv fn Parser.table_alias(mut p: Parser) -> Option<str> fails { SqlError } {
+    if match p.tokens[p.at] { .Word(w) => ["ANTI", "CROSS", "EXCEPT", "FULL", "INNER", "INTERSECT", "JOIN", "LATERAL", "LEFT", "NATURAL", "ON", "RIGHT", "SEMI", "MINUS", "UNION", "USING"].to_vec().contains(w.upper()), _ => false } { return .None }
+    p.alias()?
 }
 
 fn Parser.alias(mut p: Parser) -> Option<str> fails { SqlError } {
@@ -242,12 +311,17 @@ fn Parser.alias(mut p: Parser) -> Option<str> fails { SqlError } {
 fn Parser.select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlError } {
     let with: Vec<With> = []
     if p.word("WITH") {
+        if match p.tokens[p.at] { .Word(w) => w.upper() == "RECURSIVE" && !(p.tokens[p.at + 1] is .Sign(_)), _ => false } { if !(match p.tokens[p.at + 1] { .Word(w) => w.upper() == "AS", _ => false }) { fail unsupported("WITH RECURSIVE") } }
         loop {
             let name = p.name()?
+            let names: Vec<str> = []
+            // `t(a, b) AS (…)`, but also `t (SELECT …)`.
+            if p.is_sign("(") && !p.starts_query(p.at + 1) { p.at += 1; loop { names.push(p.name()?); if !p.sign(",") { break } }; p.need_sign(")")? }
             let _ = p.word("AS")
             p.need_sign("(")?
             let of = p.select()?
             p.need_sign(")")?
+            if names.len() > 0 { of = all_of(.Renamed { of: Box.new(.Query { of: Box.new(of), alias: name.clone() }), names }) }
             with.push(With { name, of })
             if !p.sign(",") { break }
         }
@@ -256,13 +330,32 @@ fn Parser.select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlE
     q.with = with
     loop {
         let how: Setting = if p.word("UNION") { .Add } else if p.word("EXCEPT") || p.word("MINUS") { .Without } else if p.word("INTERSECT") { .Both } else { break }
-        // INTERSECT binds closer than what is before it.
-        if how is .Both && q.more.len() > 0 { if !(q.more[q.more.len() - 1].how is .Both) { fail unsupported("INTERSECT after another set operation") } }
         let all = p.word("ALL")
         if !all { let _ = p.word("DISTINCT") }
-        q.more.push(Union { all, of: p.one_select()?, how })
+        let of = p.one_select()?
+        // INTERSECT binds closer than what is before it.
+        if !(how is .Both) {
+            let inner: Vec<Union> = []
+            while p.word("INTERSECT") {
+                let every = p.word("ALL")
+                if !every { let _ = p.word("DISTINCT") }
+                inner.push(Union { all: every, of: p.one_select()?, how: .Both })
+            }
+            if inner.len() > 0 { of.more = inner; of = all_of(.Query { of: Box.new(of), alias: "" }) }
+        }
+        q.more.push(Union { all, of, how })
     }
-    if p.word("ORDER") { q.order = p.orders()? }
+    for w in ["SORT", "CLUSTER", "DISTRIBUTE"] { if p.word(w) { fail unsupported("$w BY") } }
+    if p.word("ORDER") {
+        let start = p.at
+        // ORDER BY ALL, unless something is made of a column with this name.
+        p.need_word("BY")?
+        let whole = p.word("ALL") && (p.closes(p.at) || (match p.tokens[p.at] { .Word(_) => true, _ => false }))
+        p.at = if whole { p.at - 1 } else { start }
+        if whole { p.tokens[p.at] = .Name("\0all"); p.at = start }
+        q.order = p.orders()?
+        if whole { q.order[0].by = .Star("\0all") }
+    }
     if p.word("LIMIT") {
         if !p.word("ALL") { q.limit = .Some(row_count(p.expr()?, "limit")?) }
     }
@@ -285,14 +378,39 @@ priv fn row_count(e: Expr, what: str) -> u64 fails { SqlError } {
     n.to_u64()
 }
 
+/// All that this source has.
+priv fn all_of(move source: Source) -> Select { Select { with: [], distinct: false, items: [Item { what: .Star(""), name: .None }], source, filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None } }
+
+/// Whether a query starts here, maybe after more parentheses.
+priv fn Parser.starts_query(p: Parser, from: u64) -> bool {
+    let at = from
+    while at < p.tokens.len() && p.tokens[at] == Token.Sign("(") { at += 1 }
+    if at >= p.tokens.len() || p.closes(at + 1) { return false }
+    match p.tokens[at] { .Word(w) => ["SELECT", "WITH", "VALUES", "FROM", "TABLE"].to_vec().contains(w.upper()) && !(p.tokens[at + 1] == Token.Sign(".")), _ => false }
+}
+
 /// Without what comes after a UNION.
 priv fn Parser.one_select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlError } {
+    if p.sign("(") {
+        let q = p.select()?
+        p.need_sign(")")?
+        let plain = q.with.len() == 0 && q.more.len() == 0 && q.order.len() == 0 && q.limit is .None && q.skip == 0
+        return if plain { q } else { all_of(.Query { of: Box.new(q), alias: "" }) }
+    }
+    if p.word("TABLE") { let of = p.source()?; if !(of is .Named { .. }) { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '('" } }; return all_of(of) }
+    // FROM may come first, and then be all of the query.
+    let source: Source = .Nothing
+    if p.word("FROM") {
+        source = p.sources()?
+        if !(match p.tokens[p.at] { .Word(w) => w.upper() == "SELECT", _ => false }) { return all_of(source) }
+    }
     if p.word("VALUES") { return Select { with: [], distinct: false, items: [Item { what: .Star(""), name: .None }], source: .Values { rows: p.values()?, alias: "" }, filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None } }
     p.need_word("SELECT")?
-    let distinct = p.word("DISTINCT")
+    let distinct = p.infix("DISTINCT")
+    if !distinct { let _ = p.opens("ALL") }
     let items: Vec<Item> = []
     loop {
-        if p.sign("*") { items.push(Item { what: .Star(""), name: .None }) }
+        if p.sign("*") { items.push(Item { what: p.star("")?, name: .None }) }
         else {
             let what = p.expr()?
             if p.tokens[p.at] is .Word(w) { if w.upper() == "AS" && p.tokens[p.at + 1] == Token.Sign("(") {
@@ -309,36 +427,7 @@ priv fn Parser.one_select(mut p: Parser) -> Select needs { std.tasks.Tasks } fai
         }
         if !p.sign(",") { break }
     }
-    let source: Source = .Nothing
-    if p.word("FROM") {
-        source = p.source()?
-        while p.joining()? is .Some(kind) {
-            let right = p.source()?
-            let using: Vec<str> = []
-            let on: Option<Expr> = if p.word("ON") { .Some(p.expr()?) } else { .None }
-            if on is .None && p.word("USING") {
-                p.need_sign("(")?
-                loop { using.push(p.name()?); if !p.sign(",") { break } }
-                p.need_sign(")")?
-            }
-            source = .Join { left: Box.new(source), right: Box.new(right), kind, on, using }
-        }
-        while p.word("LATERAL") {
-            p.need_word("VIEW")?
-            let outer = p.word("OUTER")
-            let call = p.primary()?
-            // Spark has it for FROM alone.
-            if call is .Call { name, .. } { if name.starts_with("variant_explode") { fail SqlError { class: "ROUTINE_NOT_FOUND", message: "The routine `default`.`$name` cannot be found. Verify the spelling and correctness of the schema and catalog." } } }
-            let next = match p.tokens[p.at] { .Name(_) => true, .Word(w) => !is_reserved(w), _ => false }
-            let alias = if next { p.name()? } else { "" }
-            let names: Vec<str> = []
-            if p.word("AS") { loop { names.push(p.name()?); if !p.sign(",") { break } } }
-            source = .Lateral { of: Box.new(source), call, outer, alias, names }
-        }
-        if p.word("PIVOT") { source = p.pivot(source)? } else if p.word("UNPIVOT") { source = p.unpivot(source)? }
-        for w in ["NATURAL", "PIVOT", "UNPIVOT", "TABLESAMPLE", "VERSION"] { if p.word(w) { fail unsupported("$w after FROM") } }
-        while p.sign(",") { source = .Join { left: Box.new(source), right: Box.new(p.source()?), kind: .Inner, on: .None, using: [] } }
-    }
+    if source is .Nothing { if p.word("FROM") { source = p.sources()? } }
     let filter: Option<Expr> = if p.word("WHERE") { .Some(p.expr()?) } else { .None }
     let group: Vec<Expr> = []
     let sets: Vec<Vec<u64>> = []
@@ -383,6 +472,50 @@ priv fn Parser.one_select(mut p: Parser) -> Select needs { std.tasks.Tasks } fai
     Select { with: [], distinct, items, source, filter, group, having, qualify, more: [], order: [], limit: .None, sets }
 }
 
+/// What comes after FROM.
+priv fn Parser.sources(mut p: Parser) -> Source needs { std.tasks.Tasks } fails { SqlError } {
+    let source = p.relation()?
+    while p.sign(",") { source = .Join { left: Box.new(source), right: Box.new(p.relation()?), kind: .Inner, on: .None, using: [] } }
+    while p.word("LATERAL") {
+        p.need_word("VIEW")?
+        let outer = p.word("OUTER")
+        let call = p.primary()?
+        // Spark has it for FROM alone.
+        if call is .Call { name, .. } { if name.starts_with("variant_explode") { fail SqlError { class: "ROUTINE_NOT_FOUND", message: "The routine `default`.`$name` cannot be found. Verify the spelling and correctness of the schema and catalog." } } }
+        let next = match p.tokens[p.at] { .Name(_) => true, .Word(w) => !p.reserved(w), _ => false }
+        let alias = if next { p.name()? } else { "" }
+        let names: Vec<str> = []
+        if p.word("AS") { loop { names.push(p.name()?); if !p.sign(",") { break } } }
+        source = .Lateral { of: Box.new(source), call, outer, alias, names }
+    }
+    if p.word("PIVOT") { source = p.pivot(source)? } else if p.word("UNPIVOT") { source = p.unpivot(source)? }
+    for w in ["TABLESAMPLE"] { if p.word(w) { fail unsupported("$w after FROM") } }
+    source
+}
+
+/// A table with what is joined to it.
+priv fn Parser.relation(mut p: Parser) -> Source needs { std.tasks.Tasks } fails { SqlError } {
+    let source = p.source()?
+    loop {
+        if p.word("PIVOT") { source = p.pivot(source)?; continue }
+        if p.word("UNPIVOT") { source = p.unpivot(source)?; continue }
+        let natural = p.word("NATURAL")
+        let .Some(kind) = p.joining()? else { if natural { fail p.wrong() }; return source }
+        let right = p.source()?
+        let using: Vec<str> = if natural { [NATURAL] } else { [] }
+        let on: Option<Expr> = if !natural && p.word("ON") { .Some(p.expr()?) } else { .None }
+        if on is .None && !natural && p.word("USING") {
+            p.need_sign("(")?
+            loop { using.push(p.name()?); if !p.sign(",") { break } }
+            p.need_sign(")")?
+        }
+        source = .Join { left: Box.new(source), right: Box.new(right), kind, on, using }
+    }
+}
+
+/// In place of the names after USING: all that both sides have.
+const NATURAL: str = "\0natural"
+
 priv fn Parser.joining(mut p: Parser) -> Option<Joining> fails { SqlError } {
     if p.word("JOIN") { return .Some(.Inner) }
     let kind: Joining = if p.word("INNER") || p.word("CROSS") { .Inner } else if p.word("RIGHT") { let _ = p.word("OUTER"); .Right } else if p.word("FULL") { let _ = p.word("OUTER"); .Full }
@@ -422,37 +555,45 @@ priv fn Parser.renamed(mut p: Parser, move of: Source) -> Source fails { SqlErro
 fn Parser.source(mut p: Parser) -> Source needs { std.tasks.Tasks } fails { SqlError } {
     if p.word("LATERAL") { return .Each(Box.new(p.source()?)) }
     if p.sign("(") {
-        if p.word("VALUES") {
+        if p.infix("VALUES") {
             let rows = p.values()?
-            p.need_sign(")")?
-            let alias = p.alias()? ?? ""
-            return p.renamed(.Values { rows, alias })?
+            // It may be the first of several queries.
+            if p.sign(")") { let alias = p.table_alias()? ?? ""; return p.renamed(.Values { rows, alias })? }
+            while p.at > 0 && !(match p.tokens[p.at] { .Word(w) => w.upper() == "VALUES", _ => false }) { p.at -= 1 }
         }
-        let q = p.select()?
-        p.need_sign(")")?
-        let alias = p.alias()? ?? ""
+        let start = p.at
+        if !p.starts_query(start) { let inner = p.sources()?; p.need_sign(")")?; return inner }
+        // `((SELECT …) a JOIN b)` starts as a query, and is none.
+        let q = try { let q = p.select()?; p.need_sign(")")?; q } catch { SqlError { class, message } => {
+            p.at = start
+            let inner = p.sources() catch { SqlError { .. } => fail SqlError { class, message } }
+            p.need_sign(")")?
+            return inner
+        } }
+        let alias = p.table_alias()? ?? ""
         return p.renamed(.Query { of: Box.new(q), alias })?
     }
-    if p.word("VALUES") {
+    if p.infix("VALUES") {
         let rows = p.values()?
-        let alias = p.alias()? ?? ""
+        let alias = p.table_alias()? ?? ""
         return p.renamed(.Values { rows, alias })?
     }
-    let name = p.name()?
+    let known = p.identifier()?
+    let name = if known is .Some(n) { std.text.join(n, "\0") } else { p.name()? }
     if p.sign("(") {
         let args: Vec<Expr> = []
         if !p.sign(")") {
-            loop { args.push(p.expr()?); if !p.sign(",") { break } }
+            loop { p.argument_name(name.lower(), args.len())?; args.push(p.expr()?); if !p.sign(",") { break } }
             p.need_sign(")")?
         }
-        let alias = p.alias()? ?? ""
+        let alias = p.table_alias()? ?? ""
         if name.lower() != "range" { return p.renamed(.Function { name: name.lower(), args, alias })? }
         return p.renamed(.Range { args, alias })?
     }
-    let last = name.clone()
+    let last = if known is .Some(n) { n[n.len() - 1].clone() } else { name.clone() }
     while p.sign(".") { last = p.name()?; name = "$name\0$last" }
-    if p.travel()? is .Some(when) { let alias = p.alias()? ?? last; return p.renamed(old_table(name, alias, when.0, when.1))? }
-    let alias = p.alias()? ?? last
+    if p.travel()? is .Some(when) { let alias = p.table_alias()? ?? last; return p.renamed(old_table(name, alias, when.0, when.1))? }
+    let alias = p.table_alias()? ?? last
     p.renamed(.Named { name, alias })?
 }
 
@@ -476,48 +617,88 @@ fn binary(op: str, move left: Expr, move right: Expr) -> Expr { .Binary { op: op
 
 pub fn Parser.expr(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
     let left = p.both()?
-    while p.word("OR") { left = binary("OR", left, p.both()?) }
+    while p.infix("OR") { left = binary("OR", left, p.both()?) }
     left
 }
 
 priv fn Parser.both(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
     let left = p.negation()?
-    while p.word("AND") { left = binary("AND", left, p.negation()?) }
+    while p.infix("AND") { left = binary("AND", left, p.negation()?) }
     left
 }
 
+/// `a IN (SELECT …)` is never NULL in Spark, because it becomes a join: what is unknown counts as not found.
+/// Behind NOT it counts as found, so that both are false.
+pub const FOUND: str = "\0found"
+pub const MAYBE: str = "\0maybe"
+/// Around what was rewritten in a way that shows in a name.
+const REWRITTEN: str = "\0rewritten"
+
+priv fn asks_in(e: Expr) -> bool {
+    match e {
+        .Call { name, .. } => name == FOUND || name == MAYBE || name == REWRITTEN,
+        .Unary { op: "NOT", of } => asks_in(of.view()),
+        .Binary { op, left, right } => (op == "AND" || op == "OR") && (asks_in(left.view()) || asks_in(right.view())),
+        _ => false,
+    }
+}
+
+/// `NOT e`. It goes down to the queries of IN, as Spark does it.
+fn turned_over(e: Expr) -> Expr {
+    if asks_in(e) {
+        match e {
+            .Call { name, args, .. } => {
+                if name == FOUND { return .Unary { op: "NOT", of: Box.new(call_of(MAYBE, args)) } }
+                if name == REWRITTEN { return turned_over(args[0]) }
+            },
+            .Unary { of, .. } => return if of.view() is .Call { name: "\0maybe", args, .. } { call_of(REWRITTEN, [call_of(FOUND, args)]) } else { call_of(REWRITTEN, [of.view().to_owned()]) },
+            .Binary { op, left, right } => return call_of(REWRITTEN, [binary(if op == "AND" { "OR" } else { "AND" }, turned_over(left.view()), turned_over(right.view()))]),
+            _ => (),
+        }
+    }
+    .Unary { op: "NOT", of: Box.new(e.clone()) }
+}
+
 priv fn Parser.negation(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
-    if p.word("NOT") { return .Unary { op: "NOT", of: Box.new(p.negation()?) } }
+    if p.sign("!") || p.opens("NOT") { return turned_over(p.negation()?) }
     let left = p.bits(0)?
     loop {
-        if p.word("IS") {
+        if p.infix("IS") {
             let negated = p.word("NOT")
-            p.need_word("NULL")?
-            left = .IsNull { of: Box.new(left), negated }
+            if p.word("NULL") { left = .IsNull { of: Box.new(left), negated }; continue }
+            if p.word("UNKNOWN") { left = .Call { name: if negated { "\0known" } else { "\0unknown" }, args: [left], distinct: false }; continue }
+            // These two know an answer for NULL.
+            if p.word("DISTINCT") { p.need_word("FROM")?; negated = !negated; left = binary("<=>", left, p.bits(0)?) }
+            else if p.word("TRUE") { left = binary("<=>", left, .Literal { value: .Bool(true), kind: .Bool }) }
+            else { p.need_word("FALSE")?; left = binary("<=>", left, .Literal { value: .Bool(false), kind: .Bool }) }
+            if negated { left = .Unary { op: "NOT", of: Box.new(left) } }
             continue
         }
-        let not = p.word("NOT")
+        let not = p.infix("NOT")
         let check: Option<Expr> = .None
-        if p.word("BETWEEN") {
+        if p.infix("BETWEEN") {
             let low = p.bits(0)?
             p.need_word("AND")?
             check = .Some(.Call { name: "between", args: [left.clone(), low, p.bits(0)?], distinct: false })
-        } else if p.word("IN") {
+        } else if p.infix("IN") {
             p.need_sign("(")?
-            if p.at_query() { let q = p.select()?; p.need_sign(")")?; let t: Expr = .In { of: Box.new(left.clone()), list: [.Query { of: Box.new(q), one: false }] }; left = if not { .Unary { op: "NOT", of: Box.new(t) } } else { t }; continue }
+            if p.starts_query(p.at) { let q = p.select()?; p.need_sign(")")?; let t = call_of(FOUND, [.In { of: Box.new(left.clone()), list: [.Query { of: Box.new(q), one: false }] }]); left = if not { turned_over(t) } else { t }; continue }
             let list: Vec<Expr> = []
             loop { list.push(p.expr()?); if !p.sign(",") { break } }
             p.need_sign(")")?
             check = .Some(.In { of: Box.new(left.clone()), list })
-        } else if p.word("ILIKE") {
+        } else if p.any_of(left, not)? is .Some(many) {
+            left = many.clone()
+            continue
+        } else if p.infix("ILIKE") {
             let list: Vec<Expr> = [left.clone(), p.bits(0)?]
             if p.word("ESCAPE") { list.push(p.bits(0)?) }
             check = .Some(.Call { name: "ilike", args: list, distinct: false })
-        } else if p.word("LIKE") {
+        } else if p.infix("LIKE") {
             let list: Vec<Expr> = [left.clone(), p.bits(0)?]
             if p.word("ESCAPE") { list.push(p.bits(0)?) }
             check = .Some(.Call { name: "like", args: list, distinct: false })
-        } else if p.word("RLIKE") || p.word("REGEXP") {
+        } else if p.infix("RLIKE") || p.infix("REGEXP") {
             check = .Some(.Call { name: "rlike", args: [left.clone(), p.bits(0)?], distinct: false })
         }
         if check is .Some(t) {
@@ -538,11 +719,51 @@ priv fn Parser.negation(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails {
 
 /// `a & b`, then `^`, then `|`: the first binds the tightest.
 priv fn Parser.bits(mut p: Parser, level: u64) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
-    if level == 3 { return p.sum()? }
+    if level == 3 { return p.shifts()? }
     let sign = ["|", "^", "&"][level]
     let left = p.bits(level + 1)?
     while p.sign(sign) { left = .Call { name: sign.clone(), args: [left, p.bits(level + 1)?], distinct: false } }
     left
+}
+
+/// LIKE ANY ('a%', 'b%') and its kin.
+priv fn Parser.any_of(mut p: Parser, left: Expr, not: bool) -> Option<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+    let start = p.at
+    let small = p.word("ILIKE")
+    if !small && !p.word("LIKE") { return .None }
+    let all = p.word("ALL")
+    if (!all && !p.word("ANY") && !p.word("SOME")) || !p.sign("(") { p.at = start; return .None }
+    let args: Vec<Expr> = [left.clone()]
+    if p.is_sign(")") { fail SqlError { class: "_LEGACY_ERROR_TEMP_0064", message: "Expected something between '(' and ')'." } }
+    loop { args.push(p.expr()?); if !p.sign(",") { break } }
+    p.need_sign(")")?
+    // Only texts that are written out have a function of their own.
+    let plain = true
+    for i in 1..args.len() { if !(args[i] is .Literal { kind: .Text, .. }) { plain = false } }
+    if small { for i in 0..args.len() { args[i] = call_of("lower", [args[i].clone()]) } }
+    if !plain {
+        let out: Option<Expr> = .None
+        for i in 1..args.len() {
+            let one = call_of("like", [args[0].clone(), args[i].clone()])
+            if not { one = .Unary { op: "NOT", of: Box.new(one) } }
+            out = .Some(match out { .Some(before) => binary(if all { "AND" } else { "OR" }, before.clone(), one), .None => one })
+        }
+        return out
+    }
+    .Some(call_of("${if not { "not" } else { "" }}${if all { "likeall" } else { "likeany" }}", args))
+}
+
+priv fn Parser.shifts(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    let left = p.sum()?
+    loop {
+        let name = ""
+        if p.sign("<<") { name = "<<" } else if p.is_sign(">") && p.tokens[p.at + 1] == Token.Sign(">") {
+            // One by one, as `array<array<int>>` needs them so.
+            p.at += 2
+            name = if p.sign(">") { ">>>" } else { ">>" }
+        } else { return left }
+        left = .Call { name, args: [left, p.sum()?], distinct: false }
+    }
 }
 
 priv fn Parser.sum(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
@@ -561,26 +782,27 @@ priv fn Parser.product(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
         if p.sign("*") { left = binary("*", left, p.unary()?) }
         else if p.sign("/") { left = binary("/", left, p.unary()?) }
         else if p.sign("%") { left = binary("%", left, p.unary()?) }
+        else if p.infix("DIV") { left = .Call { name: "div", args: [left, p.unary()?], distinct: false } }
         else { return left }
     }
 }
 
 priv fn Parser.unary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
     if p.sign("~") { return .Call { name: "~", args: [p.unary()?], distinct: false } }
+    if p.sign("+") { return .Call { name: "positive", args: [p.unary()?], distinct: false } }
+    let e: Expr = .Literal { value: .Null, kind: .Null }
     if p.sign("-") {
         // A minus and a number are one literal.
-        if p.peek() is .Number(n) {
-            let e = number("-$n")?
-            p.at += 1
-            return e
-        }
-        return .Unary { op: "-", of: Box.new(p.unary()?) }
-    }
-    let e = p.primary()?
+        let .Number(n) = p.peek() else { return .Unary { op: "-", of: Box.new(p.unary()?) } }
+        e = number("-$n")?
+        p.at += 1
+    } else { e = p.primary()? }
     loop {
+        if p.sign("::") { e = .Cast { of: Box.new(e), to: p.cast_kind()?, lenient: false }; continue }
+        if p.infix("COLLATE") { fail unsupported("COLLATE") }
         if p.sign("[") { let i = p.expr()?; p.need_sign("]")?; e = .Call { name: ITEM, args: [e, i], distinct: false } }
         else if p.sign(".") {
-            let n = p.part()?
+            let n = p.name()?
             // The database of a table says nothing more here.
             if e is .Name { of, name } { if of.lower() == "default" || (of.lower() == "spark_catalog" && name.lower() == "default") { e = .Name { of: name.clone(), name: n }; continue } }
             e = .Call { name: FIELD, args: [e, .Literal { value: .Text(n), kind: .Text }], distinct: false }
@@ -697,7 +919,7 @@ priv fn Parser.pivot(mut p: Parser, move of: Source) -> Source needs { std.tasks
     loop { values.push(p.named_item()?); if !p.sign(",") { break } }
     p.need_sign(")")?
     p.need_sign(")")?
-    let alias = ""
+    let alias = p.table_alias()? ?? ""
     .Pivot { of: Box.new(of), sums, by, values, alias }
 }
 
@@ -729,11 +951,17 @@ priv fn Parser.unpivot(mut p: Parser, move of: Source) -> Source needs { std.tas
     }
     p.need_sign(")")?
     p.need_sign(")")?
-    let alias = p.alias()? ?? ""
+    let alias = p.table_alias()? ?? ""
     .Unpivot { of: Box.new(of), sets, called, key, names, keep, alias }
 }
 
-priv fn Parser.at_query(p: Parser) -> bool { match p.tokens[p.at] { .Word(w) => w.upper() == "SELECT" || w.upper() == "WITH", _ => false } }
+priv fn Parser.at_query(p: Parser) -> bool { !p.is_sign("(") && p.starts_query(p.at) }
+
+/// The type of a cast, where a text has no length to keep to.
+priv fn Parser.cast_kind(mut p: Parser) -> Type fails { SqlError } {
+    for w in ["VARCHAR", "CHAR", "CHARACTER"] { if p.tokens[p.at + 1] == Token.Sign("(") && p.word(w) { p.need_sign("(")?; let _ = p.count()?; p.need_sign(")")?; return .Text } }
+    p.kind()?
+}
 
 /// Which field of an interval has this name, and -1 for none.
 priv fn field_number(name: str) -> i64 {
@@ -835,13 +1063,19 @@ priv fn Parser.primary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
             let all: Vec<Expr> = [e]
             while p.sign(",") { all.push(p.expr()?) }
             p.need_sign(")")?
-            return .Call { name: "struct", args: all, distinct: false }
+            return in_round(all)
         }
         p.need_sign(")")?
         return e
     }
     match p.peek() {
-        .Text(t) => { let x = t.clone(); p.at += 1; return .Literal { value: .Text(x), kind: .Text } },
+        .Text(t) => {
+            let x = t.clone()
+            p.at += 1
+            // Strings beside each other are one.
+            while true { let .Text(more) = p.peek() else { break }; x.push(more); p.at += 1 }
+            return .Literal { value: .Text(x), kind: .Text }
+        },
         .Number(n) => { p.at += 1; return number(n)? },
         .Sign(s) if s == ":" || s == "?" => {
             let name = ""
@@ -855,15 +1089,15 @@ priv fn Parser.primary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
     if p.word("NULL") { return .Literal { value: .Null, kind: .Null } }
     if p.word("TRUE") { return .Literal { value: .Bool(true), kind: .Bool } }
     if p.word("FALSE") { return .Literal { value: .Bool(false), kind: .Bool } }
-    for w in ["CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP"] { if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] != Token.Sign("(") && p.word(w) { return .Call { name: w.lower(), args: [], distinct: false } } }
-    if p.word("CASE") { return p.cases()? }
+    for w in ["CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP", "CURRENT_USER", "SESSION_USER"] { if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] != Token.Sign("(") && p.word(w) { return .Call { name: w.lower(), args: [], distinct: false } } }
+    if p.opens("CASE") { return p.cases()? }
     for w in ["LEFT", "RIGHT", "TIMESTAMP", "VERSION", "LIKE", "ILIKE", "RLIKE", "REGEXP"] { if p.tokens[p.at + 1] == Token.Sign("(") && p.word(w) { p.need_sign("(")?; return p.call(w.lower())? } }
     for w in ["CAST", "TRY_CAST"] {
-        if !p.word(w) { continue }
+        if p.tokens[p.at + 1] != Token.Sign("(") || !p.word(w) { continue }
         p.need_sign("(")?
         let of = p.expr()?
         p.need_word("AS")?
-        let to = p.kind()?
+        let to = p.cast_kind()?
         p.need_sign(")")?
         return .Cast { of: Box.new(of), to, lenient: w == "TRY_CAST" }
     }
@@ -873,33 +1107,45 @@ priv fn Parser.primary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
         for i in 0..t.len() { let c = t.byte(i); if !(is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { fail SqlError { class: "INVALID_TYPED_LITERAL", message: "The value of the typed literal \"X\" is invalid: '$t'" } } }
         return .Literal { value: call_wire("unhex", [.Text(t)])?, kind: .Binary }
     }
-    for w in ["DATE", "TIMESTAMP", "TIMESTAMP_NTZ"] {
+    for word in ["DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ"] {
         let literal = p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] is .Text(_)
-        if literal && p.word(w) {
+        let w = if word == "TIMESTAMP_LTZ" { "TIMESTAMP" } else { word }
+        if literal && p.word(word) {
             let .Text(t) = p.peek() else { fail p.wrong() }
             p.at += 1
             let bad = SqlError { class: "INVALID_TYPED_LITERAL", message: "The value of the typed literal \"$w\" is invalid: '$t'" }
+            let (clock, zone) = apart(t)
+            if zone != "" && w != "DATE" {
+                let .Some((at, _)) = read_moment(clock)? else { fail bad }
+                // A TIMESTAMP_NTZ takes no notice of the zone.
+                if w == "TIMESTAMP_NTZ" { return .Literal { value: .Moment(at), kind: .Local } }
+                return .Call { name: "\0at", args: [.Literal { value: .Moment(at), kind: .Moment }, .Literal { value: .Text(zone), kind: .Text }], distinct: false }
+            }
             if w == "TIMESTAMP" && p.there {
                 let .Some((t, own)) = read_moment(t)? else { fail bad }
-                if own is .Some(_) { fail unsupported("a TIMESTAMP with a zone of its own in a session that is not in UTC") }
+                if own is .Some(far) { return .Call { name: "\0at", args: [.Literal { value: .Moment(t - far), kind: .Moment }], distinct: false } }
                 return .Call { name: "\0here", args: [.Literal { value: .Moment(t), kind: .Local }], distinct: false }
             }
             return if w == "DATE" { .Literal { value: .Date(parse_date(t) ?? (fail bad)), kind: .Date } } else { .Literal { value: .Moment(parse_moment(t)? ?? (fail bad)), kind: if w == "TIMESTAMP" { .Moment } else { .Local } } }
         }
     }
-    if p.word("INTERVAL") { return p.interval()? }
-    if p.word("EXISTS") {
+    if p.opens("INTERVAL") { return p.interval()? }
+    if p.tokens[p.at + 1] == Token.Sign("(") && p.word("EXISTS") {
         p.need_sign("(")?
         if !p.at_query() { return p.call("exists")? }
         let q = p.select()?
         p.need_sign(")")?
         return .Call { name: "\0exists", args: [.Query { of: Box.new(q), one: false }], distinct: false }
     }
+    if p.identifier()? is .Some(names) {
+        if p.sign("(") { return p.call(names[names.len() - 1].lower())? }
+        return .Name { of: if names.len() > 1 { names[names.len() - 2].clone() } else { "" }, name: names[names.len() - 1].clone() }
+    }
     let first = p.name()?
     if p.sign("(") { return p.call(first.lower())? }
     if p.sign(".") {
-        if p.sign("*") { return .Star(first) }
-        let name = p.part()?
+        if p.sign("*") { return p.star(first)? }
+        let name = p.name()?
         return .Name { of: first, name }
     }
     .Name { of: "", name: first }
@@ -937,7 +1183,7 @@ fn Parser.kind(mut p: Parser) -> Type fails { SqlError } {
             .Decimal { precision, scale }
         },
         "array" => { p.need_sign("<")?; let of = p.kind()?; p.need_sign(">")?; .List { of: Box.new(of), nulls: true } },
-        "struct" => { p.need_sign("<")?; let f = p.fields()?; p.need_sign(">")?; .Record(f) },
+        "struct" => { if p.sign("<>") { return .Record([]) }; p.need_sign("<")?; let f = p.fields()?; p.need_sign(">")?; .Record(f) },
         "interval" => {
             let from = if p.peek() is .Word(w) { field_number(w) } else { -1 }
             if from < 0 { return .Calendar }
@@ -991,7 +1237,7 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
     if !is_function(name) && !ours.contains(name) { name = "$NO_ROUTINE$name" }
     let args: Vec<Expr> = []
     let distinct = false
-    if name == "trim" { for w in ["BOTH", "LEADING", "TRAILING"] { if p.word(w) { if w != "BOTH" { name = if w == "LEADING" { "ltrim" } else { "rtrim" } }; let chars = p.expr()?; p.need_word("FROM")?; let of = p.expr()?; p.need_sign(")")?; return .Call { name, args: [chars, of], distinct } } } }
+    if name == "trim" { for w in ["BOTH", "LEADING", "TRAILING"] { if p.word(w) { if w != "BOTH" { name = if w == "LEADING" { "ltrim" } else { "rtrim" } }; if p.word("FROM") { let of = p.expr()?; p.need_sign(")")?; return .Call { name, args: [of], distinct: false } }; let chars = p.expr()?; p.need_word("FROM")?; let of = p.expr()?; p.need_sign(")")?; return .Call { name, args: [chars, of], distinct } } } }
     if name == "timestampadd" || name == "timestampdiff" || name == "dateadd" || name == "datediff" || name == "date_add" || name == "date_diff" {
         // With three arguments the first one is a unit, written as a bare word.
         if p.peek() is .Word(unit) { if p.tokens.len() > p.at + 1 && ["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "DAYOFYEAR", "HOUR", "MINUTE", "SECOND", "MILLISECOND", "MICROSECOND"].to_vec().contains(unit.upper()) { if p.tokens[p.at + 1] == Token.Sign(",") {
@@ -1026,7 +1272,8 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
     if !p.sign(")") {
         distinct = p.word("DISTINCT")
         loop {
-            if p.lambda() is .Some(names) { args.push(lambda_of(names, p.expr()?)?) } else if p.sign("*") { args.push(.Star("")) } else { args.push(p.expr()?) }
+            p.argument_name(name, args.len())?
+            if p.lambda() is .Some(names) { args.push(lambda_of(names, p.expr()?)?) } else if p.sign("*") { args.push(p.star("")?) } else { args.push(p.expr()?) }
             if p.word("AS") {
                 if name != "struct" { fail unsupported("names for arguments") }
                 let label = p.name()?
@@ -1036,12 +1283,18 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
             if !p.sign(",") { break }
         }
         if name == "trim" && args.len() == 1 && !(args[0] is .Star(_)) && p.word("FROM") { args.push(p.expr()?) }
+        if (name == "substr" || name == "substring") && args.len() == 1 && p.word("FROM") { name = "substring"; args.push(p.expr()?); if p.word("FOR") { args.push(p.expr()?) } }
         if p.word("ORDER") { fail unsupported("more than arguments in $name") }
         if p.word("IGNORE") { p.need_word("NULLS")?; name = p.skipping(name)? } else if p.word("RESPECT") { p.need_word("NULLS")? }
         p.need_sign(")")?
     }
     if p.word("IGNORE") { p.need_word("NULLS")?; name = p.skipping(name)? } else if p.word("RESPECT") { p.need_word("NULLS")? }
     if (name == "first" || name == "last" || name == "first_value" || name == "last_value" || name == "any_value") && args.len() == 2 { if args[1] is .Literal { value: .Bool(yes), .. } { if yes { name = p.skipping(name)? }; args.truncate(1) } }
+    if p.word("WITHIN") {
+        if distinct { fail unsupported("DISTINCT and WITHIN GROUP") }
+        args = p.within_group(name, args)?
+        if name == "string_agg" { name = "listagg" }
+    } else if name == "percentile_cont" || name == "percentile_disc" { fail SqlError { class: "INVALID_WITHIN_GROUP_EXPRESSION.WITHIN_GROUP_MISSING", message: "Invalid function `$name` with WITHIN GROUP. WITHIN GROUP is required for the inverse distribution function." } }
     if aggregates().contains(name) && p.word("FILTER") {
         p.need_sign("(")?
         p.need_word("WHERE")?
@@ -1050,13 +1303,57 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
         if match p.peek() { .Word(w) => w.upper() == "OVER", _ => false } { fail unsupported("FILTER with OVER") }
         return .Call { name: "\0filter", args: [.Call { name: name.clone(), args, distinct }, on], distinct: false }
     }
-    for w in ["FILTER", "WITHIN"] { if p.word(w) { fail unsupported("$w after a function") } }
+    for w in ["FILTER"] { if p.word(w) { fail unsupported("$w after a function") } }
     if !p.word("OVER") {
         return called(name, args, distinct)
     }
     if distinct { fail unsupported("DISTINCT with OVER") }
     if !p.is_sign("(") { return .Window { name: name.clone(), args, partition: [.Name { of: "\0over", name: p.name()? }], order: [], frame: .None } }
     p.over(name, args)?
+}
+
+/// `collection => x`: the name of an argument in its usual place.
+priv fn Parser.argument_name(mut p: Parser, name: str, at: u64) fails { SqlError } {
+    if p.at + 2 >= p.tokens.len() || p.tokens[p.at + 1] != Token.Sign("=") || p.tokens[p.at + 2] != Token.Sign(">") { return }
+    let given = p.name()?
+    p.at += 2
+    let usual: Vec<str> = match name {
+        "explode" | "explode_outer" | "posexplode" | "posexplode_outer" => ["collection"],
+        "inline" | "inline_outer" | "variant_explode" | "variant_explode_outer" => ["input"],
+        "mask" => ["str", "upperchar", "lowerchar", "digitchar", "otherchar"],
+        "count_min_sketch" => ["column", "epsilon", "confidence", "seed"],
+        _ => fail unsupported("names for the arguments of $name"),
+    }
+    if at >= usual.len() || !usual.contains(given.lower()) { fail SqlError { class: "UNRECOGNIZED_PARAMETER_NAME", message: "Cannot invoke routine `$name` because the routine call included a named argument reference for the argument named `$given`, but this routine does not include any signature containing an argument with this name." } }
+    if usual[at] != given.lower() { fail unsupported("arguments of $name in another order") }
+}
+
+/// WITHIN GROUP (ORDER BY …): what sorts the values becomes arguments.
+priv fn Parser.within_group(mut p: Parser, name: str, args: Vec<Expr>) -> Vec<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+    p.need_word("GROUP")?
+    p.need_sign("(")?
+    p.need_word("ORDER")?
+    let sorts = p.orders()?
+    p.need_sign(")")?
+    let down: Expr = .Literal { value: .Bool(sorts[0].down), kind: .Bool }
+    match name {
+        "mode" => {
+            if args.len() != 0 || sorts.len() != 1 { fail unsupported("mode with arguments and WITHIN GROUP") }
+            [sorts[0].by.clone(), if sorts[0].down { .Literal { value: .Text("\0most"), kind: .Text } } else { .Literal { value: .Bool(true), kind: .Bool } }]
+        },
+        "percentile_cont" | "percentile_disc" => {
+            if args.len() != 1 || sorts.len() != 1 { fail SqlError { class: "INVALID_WITHIN_GROUP_EXPRESSION.WRONG_NUM_ORDERINGS", message: "Invalid function `$name` with WITHIN GROUP. The function requires 1 orderings in WITHIN GROUP but got ${sorts.len()}." } }
+            [sorts[0].by.clone(), args[0].clone(), down]
+        },
+        "listagg" | "string_agg" => {
+            if args.len() == 0 || args.len() > 2 { fail unsupported("$name with ${args.len()} arguments") }
+            let keys: Vec<Expr> = []
+            let ways = ""
+            for s in sorts { keys.push(s.by.clone()); ways.push(if s.down { "d" } else { "a" }); ways.push(if s.nulls_first { "f" } else { "l" }) }
+            [args[0].clone(), if args.len() == 2 { args[1].clone() } else { .Literal { value: .Null, kind: .Null } }, call_of("struct", keys), .Literal { value: .Text(ways), kind: .Text }]
+        },
+        _ => fail SqlError { class: "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX", message: "Invalid SQL syntax: The function `$name` does not support WITHIN GROUP (ORDER BY ...)." },
+    }
 }
 
 /// What is between the parentheses after OVER.
@@ -1084,6 +1381,8 @@ priv fn Parser.over(mut p: Parser, name: str, move args: Vec<Expr>) -> Expr need
 
 /// A call without OVER. Some functions are other expressions.
 fn called(name: str, args: Vec<Expr>, distinct: bool) -> Expr {
+    if (name == "isnull" || name == "isnotnull") && args.len() == 1 { return .IsNull { of: Box.new(args[0].clone()), negated: name == "isnotnull" } }
+    if name == "negative" && args.len() == 1 { return .Unary { op: "negative", of: Box.new(args[0].clone()) } }
     if name == "if" && args.len() == 3 { return .Case { whens: [When { on: args[0].clone(), then: args[1].clone() }], other: Box.new(args[2].clone()), style: .If } }
     if name == "nullif" && args.len() == 2 { return .Case { whens: [When { on: binary("=", args[0].clone(), args[1].clone()), then: .Literal { value: .Null, kind: .Null } }], other: Box.new(args[0].clone()), style: .NullIf } }
     .Call { name: name.clone(), args: args.clone(), distinct }

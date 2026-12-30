@@ -10,7 +10,7 @@ pub struct Shelf { pub version: u64, pub tables: Vec<View>, pub folders: Vec<str
 pub fn Shelf.new() -> Shelf { Shelf { version: 0, tables: [], folders: ["default"] } }
 
 fn View.again(v: View) -> View {
-    View { name: v.name.clone(), table: copy_of(v.table), home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, own: v.own, cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, table: copy_of(x.table) }) }; all } }
+    View { name: v.name.clone(), table: copy_of(v.table), home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, table: copy_of(x.table) }) }; all } }
 }
 
 pub fn Shelf.apply(mut s: Shelf, changes: Vec<Deed>) {
@@ -20,7 +20,7 @@ pub fn Shelf.apply(mut s: Shelf, changes: Vec<Deed>) {
         .Put(v) => { s.tables.retain { t => !(t.home == v.home && t.name == v.name) }; s.tables.push(v.again()) },
         .Gone { home, name } => s.tables.retain { t => !(t.home == home && t.name == name) },
         .Folder(f) => s.folders.push(f.clone()),
-        .NoFolder(f) => { s.folders.retain { x => x != f }; s.tables.retain { t => t.home != f } },
+        .NoFolder(f) => { s.folders.retain { x => x != f && !x.starts_with("$ABOUT$f\0") }; s.tables.retain { t => t.home != f } },
     } }
 }
 
@@ -59,7 +59,7 @@ enum Statement {
     Creation(str),
     Tables { home: str, like: str },
     Folders(str),
-    MakeFolder { name: str, if_new: bool },
+    MakeFolder { name: str, if_new: bool, place: str, about: str },
     DropFolder { name: str, if_there: bool, all: bool },
     Use(str),
     /// Something about a table of Delta that changes no rows.
@@ -189,7 +189,21 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         if replace { p.need_word("REPLACE")? }
         if p.word("DATABASE") || p.word("SCHEMA") || p.word("NAMESPACE") {
             let if_new = p.if_word(true)?
-            return .Some(.MakeFolder { name: p.whole_name()?, if_new })
+            let name = p.whole_name()?
+            let place = ""
+            let about = ""
+            loop {
+                if p.word("LOCATION") { place = p.text()?; if place == "" { fail SqlError { class: "INVALID_EMPTY_LOCATION", message: "The location name cannot be empty string, but `` was given." } } }
+                else if p.word("COMMENT") { about = p.text()? }
+                else if p.word("WITH") {
+                    if !p.word("DBPROPERTIES") { p.need_word("PROPERTIES")? }
+                    p.need_sign("(")?
+                    // Only DESCRIBE DATABASE tells them, which is not here.
+                    loop { let _ = p.text()?; let _ = p.sign("="); let _ = p.text()?; if !p.sign(",") { break } }
+                    p.need_sign(")")?
+                } else { break }
+            }
+            return .Some(.MakeFolder { name, if_new, place, about })
         }
         if p.word("TEMPORARY") || p.word("TEMP") {
             p.need_word("VIEW")?
@@ -358,7 +372,7 @@ fn answer_of(names: Vec<(str, Type, bool)>, rows: Vec<Vec<Value>>) -> Table {
     Table.of(columns, rows, false)
 }
 priv fn nothing() -> Table { Table.of([], [], false) }
-priv fn sorted_names(list: Vec<str>) -> Vec<str> { let l = list.clone(); l.sort_by(|a, b| { if a < b { .Less } else if a == b { .Equal } else { .Greater } }); l }
+priv fn sorted_names(list: Vec<str>) -> Vec<str> { let l = list.clone(); l.retain { x => !x.starts_with("\0") }; l.sort_by(|a, b| { if a < b { .Less } else if a == b { .Equal } else { .Greater } }); l }
 
 /// The database and the table that a name means, whether they are there or not.
 fn Service.address(s: Service, name: str) -> (str, str) fails { SqlError } {
@@ -393,7 +407,7 @@ fn Service.changed(mut s: Service, name: str) needs { std.tasks.Tasks } {
     for i in 0..s.views.len() {
         if s.views[i].home == PAST && mentions(lower_text(s.views[i].made.view_of()), name) { s.views[i].lost = true }
         if s.views[i].home != "" { continue }
-        let r = spark.connect.Relation.decode(s.views[i].made.view_of(), proto.Options {}) catch { proto.Error { .. } => { s.views[i].lost = true; continue } }
+        let r = spark.connect.Relation.decode(s.views[i].made.view_of(), DEEP) catch { proto.Error { .. } => { s.views[i].lost = true; continue } }
         let text = lower_text(s.views[i].made.view_of())
         if !mentions(text, name) && !(s.temporary(text, s.views[i].name)) { continue }
         // A view that was made from another view keeps the one of that time, which may be another one by now.
@@ -471,19 +485,24 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             if f == "spark_catalog" && parts.len() == 1 { fail unsupported("USE with a catalog") }
             s.enter(f)?
         },
-        .MakeFolder { name, if_new } => {
+        .MakeFolder { name, if_new, place, about } => {
             let f = name.lower()
             if f.contains("\0") { fail unsupported("schemas of another catalog") }
             if s.folders.contains(f) { if if_new { return nothing() }; fail SqlError { class: "SCHEMA_ALREADY_EXISTS", message: "Cannot create schema `$f` because it already exists." } }
             s.folders.push(f.clone())
-            s.changes.push(.Folder(f))
+            s.changes.push(.Folder(f.clone()))
+            if place != "" || about != "" {
+                let note = "$ABOUT$f\0${if place == "" { "" } else if place.starts_with("/") { "file:$place" } else if place.starts_with("file:/") { place.clone() } else { fail unsupported("a schema at the relative place $place") }}\0$about"
+                s.folders.push(note.clone())
+                s.changes.push(.Folder(note))
+            }
         },
         .DropFolder { name, if_there, all } => {
             let f = name.lower()
             if f == "default" || f.contains("\0") { fail unsupported("dropping this schema") }
             if !s.folders.contains(f) { if if_there { return nothing() }; s.need_folder(f)? }
             if !all { for v in s.views { if v.home == f { fail SqlError { class: "SCHEMA_NOT_EMPTY", message: "Cannot drop a schema `$f` because it contains objects." } } } }
-            s.folders.retain { x => x != f }
+            s.folders.retain { x => x != f && !x.starts_with("$ABOUT$f\0") }
             let gone: Vec<str> = []
             for v in s.views { if v.home == f { gone.push(v.name.clone()) } }
             s.views.retain { v => v.home != f }
@@ -632,13 +651,13 @@ priv fn Service.listed(s: Service, home: str, like: str) -> Vec<(str, str)> {
 }
 
 fn Service.name_view(mut s: Service, name: str, r: spark.connect.Relation, replace: bool) needs { std.tasks.Tasks } fails { SqlError } {
-    let table = table_of(r, s.views)?
+    let (table, _, wrong) = tried_out(r, s.views)?
     for old in s.views { if old.home == "" && old.name.lower() == name.lower() && !replace { fail SqlError { class: "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create the temporary view `$name` because it already exists" } } }
     // Whether the old view of this name is part of the new one matters only when a table changes.
     let made = r.encode()
     let itself = mentions(lower_text(made.view_of()), name.lower())
     s.forget(name)
-    s.views.push(View { name: name.clone(), table, made, own: itself })
+    s.views.push(View { name: name.clone(), table, made, own: itself, wrong })
 }
 
 priv fn row_of(v: View) -> Vec<Value> {
@@ -667,14 +686,14 @@ fn Service.catalog(mut s: Service, c: spark.connect.Catalog) -> Table needs { st
         .ListCatalogs(x) => answer_of([("name", .Text, false), ("description", .Text, true)], if fits(x.pattern ?? "*", "spark_catalog") { [[.Text("spark_catalog"), .Null]] } else { [] }),
         .ListDatabases(x) => {
             let rows: Vec<Vec<Value>> = []
-            for f in sorted_names(s.folders) { if fits(x.pattern ?? "*", f) { rows.push(folder(f)) } }
+            for f in sorted_names(s.folders) { if fits(x.pattern ?? "*", f) { rows.push(s.folder(f)) } }
             about_folders(rows)
         },
         .GetDatabase(x) => {
             let parts = name_parts(x.db_name)?
             let f = parts[parts.len() - 1].lower()
             s.need_folder(f)?
-            about_folders([folder(f)])
+            about_folders([s.folder(f)])
         },
         .DatabaseExists(x) => {
             let parts = name_parts(x.db_name)?
@@ -762,7 +781,19 @@ priv fn Service.keep(mut s: Service, name: str, yes: bool) fails { SqlError } {
     if s.views[at].home != "" { s.changes.push(.Put(s.views[at].again())) }
 }
 
-priv fn folder(f: str) -> Vec<Value> { [.Text(f.clone()), .Text("spark_catalog"), .Text(if f == "default" { "default database" } else { "" }), .Text("file:/spark-warehouse${if f == "default" { "" } else { "/$f.db" }}")] }
+/// What was said about a schema when it was made stands among the schemas, under a name that none can have.
+const ABOUT: str = "\0about\0"
+
+priv fn Service.folder(s: Service, f: str) -> Vec<Value> {
+    let place = "file:/spark-warehouse${if f == "default" { "" } else { "/$f.db" }}"
+    let about = if f == "default" { "default database" } else { "" }
+    for x in s.folders { if x.starts_with("$ABOUT$f\0") {
+        let parts = x.split("\0")
+        if parts[3] != "" { place = parts[3].clone(); if place.ends_with("/") { place = place[0..place.len() - 1].clone() } }
+        about = parts[4].clone()
+    } }
+    [.Text(f.clone()), .Text("spark_catalog"), .Text(about), .Text(place)]
+}
 priv fn about_folders(rows: Vec<Vec<Value>>) -> Table { answer_of([("name", .Text, false), ("catalog", .Text, true), ("description", .Text, true), ("locationUri", .Text, false)], rows) }
 
 /// `df.write.saveAsTable` and `df.write.insertInto`.
