@@ -43,7 +43,8 @@ pub enum Expr {
 
 /// `more`: the other names, when one item makes several columns.
 @derive(Eq)
-pub struct Item { pub what: Expr, pub name: Option<str>, pub more: Vec<str> = [] }
+/// `made_up`: its name is not from the query.
+pub struct Item { pub what: Expr, pub name: Option<str>, pub more: Vec<str> = [], pub made_up: bool = false }
 
 /// The rows around the current one that a window function sees. No number means no limit.
 @derive(Eq, Copy)
@@ -168,6 +169,7 @@ priv fn Parser.fields(mut p: Parser) -> Vec<Field> fails { SqlError } {
         let kind = p.kind()?
         let nullable = true
         if p.word("NOT") { p.need_word("NULL")?; nullable = false }
+        if p.word("COMMENT") { let _ = p.text()?; fail unsupported("comments of fields in a struct") }
         out.push(Field { name, kind, nullable })
         if !p.sign(",") { return out }
     }

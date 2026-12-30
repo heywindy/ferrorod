@@ -69,18 +69,21 @@ priv fn text_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key)
 fn columns_of_json(text: str) -> Vec<Column> fails { SqlError } {
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail unsupported("a schema that is no JSON") }
     let out: Vec<Column> = []
-    for f in fields_of_json(v)? { out.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable }) }
+    let notes: Vec<str> = []
+    for f in fields_of_json(v, mut notes)? { out.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable, notes: notes[out.len()].clone() }) }
     out
 }
 
-priv fn fields_of_json(v: std.json.Value) -> Vec<Field> fails { SqlError } {
+/// `notes`: what is said about each field, as JSON.
+priv fn fields_of_json(v: std.json.Value, mut notes: Vec<str>) -> Vec<Field> fails { SqlError } {
     let .Some(.List { items }) = v.get_view("fields") else { fail unsupported("a schema without fields") }
     let out: Vec<Field> = []
     for i in 0..items.len() {
         let f = items[i]
         let .Some(name) = text_in(f, "name") else { fail unsupported("a field without a name") }
         let .Some(kind) = f.get_view("type") else { fail unsupported("a field without a type") }
-        if f.get_view("metadata") is .Some(m) { if m is .Object { keys, .. } { if keys.len() > 0 { fail unsupported("metadata of a column") } } }
+        notes.push("")
+        if f.get_view("metadata") is .Some(m) { if m is .Object { keys, .. } { if keys.len() > 0 { notes[i] = std.json.encode(m) } } }
         let nullable = match f.get_view("nullable") { .Some(x) => x.as_bool() ?? true, .None => true }
         out.push(Field { name, kind: type_of_json(kind)?, nullable })
     }
@@ -94,7 +97,12 @@ priv fn type_of_json(v: std.json.Value) -> Type fails { SqlError } {
             let .Some(of) = v.get_view("elementType") else { fail unsupported("an array of nothing") }
             .List { of: Box.new(type_of_json(of)?), nulls: match v.get_view("containsNull") { .Some(x) => x.as_bool() ?? true, .None => true } }
         },
-        "struct" => .Record(fields_of_json(v)?),
+        "struct" => {
+            let notes: Vec<str> = []
+            let fields = fields_of_json(v, mut notes)?
+            for n in notes { if n != "" { fail unsupported("metadata of a field in a struct") } }
+            .Record(fields)
+        },
         "map" => {
             let .Some(key) = v.get_view("keyType") else { fail unsupported("a map of nothing") }
             let .Some(value) = v.get_view("valueType") else { fail unsupported("a map of nothing") }

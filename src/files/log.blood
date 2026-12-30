@@ -106,7 +106,7 @@ priv fn json_of_type(t: Type) -> str {
 
 priv fn json_of_columns(columns: Vec<Column>) -> str {
     let out: Vec<str> = []
-    for c in columns { out.push("{\"name\":${quoted(c.name)},\"type\":${json_of_type(c.kind)},\"nullable\":${c.nullable},\"metadata\":{}}") }
+    for c in columns { out.push("{\"name\":${quoted(c.name)},\"type\":${json_of_type(c.kind)},\"nullable\":${c.nullable},\"metadata\":${if c.notes == "" { "{}" } else { c.notes.clone() }}}") }
     "{\"type\":\"struct\",\"fields\":[${std.text.join(out, ",")}]}"
 }
 
@@ -131,7 +131,7 @@ fn put_delta(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, st
         for k in 0..c.name.len() { let b = c.name.byte(k); if b <= ' ' || b == ',' || b == ';' || b == '{' || b == '}' || b == '(' || b == ')' || b == '=' { fail SqlError { class: "DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES", message: "Found invalid character(s) in the column names of your schema." } } }
     }
     let rows = copy_of(x.table)
-    for c in mut rows.columns { c.of = ""; c.kind = opened(c.kind); c.nullable = true; c.notes = "" }
+    for c in mut rows.columns { c.of = ""; c.kind = opened(c.kind); c.nullable = true; if c.notes == MADE_UP { c.notes = "" } }
     let columns = rows.columns.clone()
     let by: Vec<str> = []
     for p in x.parts { for c in columns { if same_name(c.name, p) { by.push(c.name.clone()) } } }

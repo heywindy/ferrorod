@@ -14,6 +14,7 @@ pub const LAZY: str = "\0plan\0"
 fn work_out(r: spark.connect.Relation, views: Vec<View>) -> (Table, Vec<Noted>) needs { std.tasks.Tasks } fails { SqlError } {
     let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone }
     let t = p.table(r, views)?
+    keep_notes(mut t)
     let noted: Vec<Noted> = []
     for n in p.noted { noted.push(Noted { name: n.name.clone(), columns: n.columns.clone(), row: n.row.clone() }) }
     (t, noted)
@@ -21,8 +22,13 @@ fn work_out(r: spark.connect.Relation, views: Vec<View>) -> (Table, Vec<Noted>) 
 
 pub fn table_of(r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone }
-    p.table(r, views)?
+    let t = p.table(r, views)?
+    keep_notes(mut t)
+    t
 }
+
+/// No step follows, so the notes stay.
+priv fn keep_notes(mut t: Table) { for c in mut t.columns { if c.notes.starts_with(WHILE_LAST) { c.notes = c.notes[1..].clone() } } }
 
 /// The views, for finding out what columns something has: no rows are read. `asking`: but fail with the first view that waits.
 /// `text`: of the question, when only those are wanted that it may name. A session can have hundreds.
@@ -111,6 +117,16 @@ priv fn Planner.input(mut p: Planner, r: Option<Box<spark.connect.Relation>>, vi
     p.table(input.view(), views)?
 }
 
+/// Before the notes that a new column has from the one it is made of. Spark forgets them as soon as a later step names its columns.
+priv const WHILE_LAST: str = "\0"
+
+/// The input of such a step.
+priv fn Planner.named_input(mut p: Planner, r: Option<Box<spark.connect.Relation>>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let t = p.input(r, views)?
+    for c in mut t.columns { if c.notes.starts_with(WHILE_LAST) { c.notes = "" } }
+    t
+}
+
 priv fn everything() -> Vec<Item> { [Item { what: .Star(""), name: .None }] }
 
 /// How a request is read. Spark takes plans that are nested 1024 deep, and each step of a DataFrame makes several levels.
@@ -118,7 +134,7 @@ const DEEP: proto.Options = proto.Options { max_message_bytes: 134217728, max_de
 
 fn query(items: Vec<Item>, move of: Table) -> Select {
     let own: Vec<Item> = []
-    for i in items { own.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone() }) }
+    for i in items { own.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone(), made_up: i.made_up || i.name is .None && is_made_up(i.what) }) }
     Select { with: [], distinct: false, items: own, source: .Given(of), filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None }
 }
 
@@ -166,7 +182,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             let given = p.given_in(q)?
             run(parse(q.query, p.zone.steps.len() > 0, given)?, views)?
         },
-        .LocalRelation(l) => { let t = local(l)?; t.parts = .Local; unless_dry(t, views) },
+        .LocalRelation(l) => { let t = local(l, views)?; t.parts = .Local; unless_dry(t, views) },
         .Read(x) => {
             if x.read_type is .Some(.DataSource(f)) { if x.is_streaming || f.predicates.len() > 0 { fail unsupported("reading such a source") }; return load(file_source(f), views, Reads.everything())? }
             let .Some(.NamedTable(n)) = x.read_type else { fail unsupported("reading such a source") }
@@ -191,7 +207,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
         },
         .Hint(x) => p.input(x.view().input, views)?,
         .Project(x) => {
-            let t = if x.view().input is .None { Table { columns: [], cols: [], count: if is_dry(views) { 0 } else { 1 }, parts: .Known([1]) } } else { p.input(x.view().input, views)? }
+            let t = if x.view().input is .None { Table { columns: [], cols: [], count: if is_dry(views) { 0 } else { 1 }, parts: .Known([1]) } } else { p.named_input(x.view().input, views)? }
             let items: Vec<Item> = []
             let notes: Vec<(u64, str)> = []
             for e in x.view().expressions {
@@ -266,7 +282,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             some_rows(t, if n < t.count { t.count - n } else { 0 }, t.count)?
         },
         .Aggregate(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.named_input(x.view().input, views)?
             let items: Vec<Item> = []
             let group: Vec<Expr> = []
             for e in x.view().grouping_expressions {
@@ -340,14 +356,14 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             out
         },
         .ToDf(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.named_input(x.view().input, views)?
             let names = x.view().column_names.clone()
             if t.columns.len() != names.len() { fail SqlError { class: "ASSIGNMENT_ARITY_MISMATCH", message: "toDF needs ${t.columns.len()} names" } }
             for i in 0..names.len() { if t.columns[i].name != names[i] { t.columns[i].name = names[i].clone(); t.columns[i].id = 0; t.columns[i].of = "" } }
             t
         },
         .WithColumnsRenamed(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.named_input(x.view().input, views)?
             let pairs: Vec<(str, str)> = []
             for e in x.view().rename_columns_map { pairs.push((e.key.clone(), e.value.clone())) }
             for e in x.view().renames { pairs.push((e.col_name.clone(), e.new_col_name.clone())) }
@@ -370,7 +386,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             run_one(query(items, t), views, [], .None)?
         },
         .WithColumns(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.named_input(x.view().input, views)?
             let new: Vec<Item> = []
             let notes: Vec<(str, str)> = []
             for a in x.view().aliases {
@@ -387,6 +403,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             }
             for n in new { if place_of_any(t, n.name ?? "") is .None { items.push(Item { what: n.what.clone(), name: n.name.clone() }) } }
             let out = run_one(query(items, t), views, [], .None)?
+            for n in new { for c in mut out.columns { if c.name == (n.name ?? "") && c.notes != "" { c.notes = "$WHILE_LAST${c.notes}" } } }
             for (name, text) in notes { for c in mut out.columns { if c.name == name { c.notes = text.clone() } } }
             out
         },
@@ -839,7 +856,7 @@ priv fn function(name: str, args: Vec<Expr>, distinct: bool) -> Expr fails { Sql
     called(name, args, distinct)
 }
 
-priv fn local(l: spark.connect.LocalRelation) -> Table fails { SqlError } {
+priv fn local(l: spark.connect.LocalRelation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let wanted: Option<Vec<Column>> = match l.schema { .Some(s) => .Some(if s.trim().starts_with("{") { columns_of_json(s)? } else { columns_of(s)? }), .None => .None }
     let .Some(data) = l.data else {
         let .Some(columns) = wanted else { fail unsupported("a local relation without data") }
@@ -848,8 +865,15 @@ priv fn local(l: spark.connect.LocalRelation) -> Table fails { SqlError } {
     let t = from_arrow(data.view_of())?
     if wanted is .Some(columns) {
         if columns.len() != t.columns.len() { fail unsupported("data that does not fit its schema") }
+        let fits = true
+        for i in 0..columns.len() { if !same_shape(columns[i].kind, t.columns[i].kind) && !(t.columns[i].kind is .Null) { fits = false } }
+        if !fits {
+            // Its columns go by their places, whatever they are called.
+            let wanted = columns.clone()
+            for i in 0..columns.len() { wanted[i].name = "col_$i"; t.columns[i].name = "col_$i" }
+            t = fitted_to(t, wanted, views)?
+        }
         for i in 0..columns.len() {
-            if !same_shape(columns[i].kind, t.columns[i].kind) && !(t.columns[i].kind is .Null) { fail unsupported("data that does not fit its schema") }
             t.columns[i] = columns[i].clone()
         }
     }

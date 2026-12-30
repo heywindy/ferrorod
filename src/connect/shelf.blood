@@ -288,7 +288,6 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         let of: Option<Select> = .None
         if p.word("AS") || p.peek() is .Word(w) && is_word(w, "SELECT") { if columns.len() > 0 { fail bare }; of = .Some(p.select()?) }
         if delta { return .Some(.MakeDelta { name, columns, of, parts, how }) }
-        for c in columns { if c.notes != "" { fail unsupported("comments of columns") } }
         for c in mut columns { c.nullable = true }
         return .Some(.MakeTable { name, columns, of, if_new, parts, form })
     }
@@ -309,7 +308,6 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         let open = p.sign("(")
         let columns = p.new_columns()?
         if open { p.need_sign(")")? }
-        for c in columns { if c.notes != "" { fail unsupported("comments of columns") } }
         return .Some(.More { name, columns })
     }
     for w in ["DELETE", "UPDATE", "MERGE"] { if p.word(w) { return .Some(p.change(w)?) } }
@@ -492,6 +490,7 @@ fn Service.table_at(s: Service, name: str) -> u64 fails { SqlError } {
 
 /// Puts a table on the shelf and works out again what was made from its old rows.
 fn Service.put(mut s: Service, move v: View) needs { std.tasks.Tasks } {
+    if v.home != "" && v.home != "global_temp" { for c in mut v.table.columns { if c.notes == MADE_UP { c.notes = "" } } }
     s.changes.push(.Put(v.again()))
     s.views.retain { x => !(x.home == v.home && x.name == v.name) }
     let name = v.name.clone()
@@ -859,7 +858,7 @@ priv fn Service.make(mut s: Service, name: str, t: Table, parts: Vec<str>, bucke
     for i in end { first.push(i) }
     let columns: Vec<Column> = []
     let cols: Vec<Col> = []
-    for i in first { columns.push(Column { of: "", name: t.columns[i].name.clone(), kind: opened(t.columns[i].kind), nullable: true }); cols.push(t.cols[i].clone()) }
+    for i in first { columns.push(Column { of: "", name: t.columns[i].name.clone(), kind: opened(t.columns[i].kind), nullable: true, notes: t.columns[i].notes.clone() }); cols.push(t.cols[i].clone()) }
     let table = Table { columns, cols, count: t.count, loose: t.loose || t.count > 1 }
     if form != "" {
         if parts.len() + buckets.len() > 0 { fail unsupported("a table of $form with partitions") }
@@ -900,6 +899,7 @@ priv fn Service.keep_view(mut s: Service, home: str, last: str, text: str, names
         let which = if names.len() > t.columns.len() { "NOT_ENOUGH" } else { "TOO_MANY" }
         fail SqlError { class: "CREATE_VIEW_COLUMN_ARITY_MISMATCH.${which}_DATA_COLUMNS", message: "Cannot create view `spark_catalog`.`$home`.`$last`, the reason is ${which.lower().replace("_", " ")} data columns." }
     }
+    if !global { for c in t.columns { if c.notes == MADE_UP { fail SqlError { class: "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS", message: "Not allowed to create the permanent view `spark_catalog`.`$home`.`$last` without explicitly assigning an alias for the expression \"${c.name}\"." } } } }
     let columns: Vec<Column> = []
     for i in 0..t.columns.len() {
         let c = t.columns[i].clone()
@@ -1065,7 +1065,7 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
                 for o in v.table.columns { if same_name(o.name, c.name) { fail SqlError { class: "FIELD_ALREADY_EXISTS", message: "Cannot add column, because `${c.name}` already exists." } } }
                 v.table.cols.push(Col.of(Vec.filled(v.table.count, .Null)))
                 if delta && !c.nullable { fail unsupported("a new column that is NOT NULL") }
-                v.table.columns.push(Column { of: "", name: c.name.clone(), kind: c.kind.clone(), nullable: true })
+                v.table.columns.push(Column { of: "", name: c.name.clone(), kind: c.kind.clone(), nullable: true, notes: c.notes.clone() })
             }
             if delta { let now = s.commit_time(at)?; let t = copy_of(v.table); s.commit(at, now, t); return nothing() }
             s.put(v)
@@ -1084,7 +1084,6 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
         .Describe(name) => {
             let .Some(at) = place_of_view(s.views, name) else { fail not_found(name) }
             let delta = s.views[at].versions.len() > 0
-            if s.views[at].parts.len() > 0 && !delta { fail unsupported("DESCRIBE of a table with partitions") }
             let rows: Vec<Vec<Value>> = []
             for c in s.views[at].table.columns { rows.push([.Text(c.name.clone()), .Text(simple_name(c.kind)), comment_of(c)?]) }
             if s.views[at].parts.len() > 0 {
