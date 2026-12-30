@@ -229,7 +229,10 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
     match e {
         .Ready { what, .. } => eval(what.view(), row, mut m)?,
         .Literal { value, kind: _ } => value.clone(),
-        .At(i) => row[i].clone(),
+        .At(i) => {
+            if row[i] is .Variant(x) { if x.starts_with(WRONG_CELL) { fail said_in(x) } }
+            row[i].clone()
+        },
         .IsNull { of, negated } => { let v = eval(of.view(), row, mut m)?; .Bool((v is .Null) != negated) },
         .Unary { op, of } => match eval(of.view(), row, mut m)? {
             .Bool(b) => .Bool(!b),

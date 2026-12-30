@@ -257,7 +257,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
         },
         .Call { name, args, distinct } => {
             if name.starts_with(NO_ROUTINE) { fail no_function(name) }
-            if name == PYTHON { if args[1] is .Literal { kind, .. } { for i in 4..args.len() { let _ = bind(args[i], s)? }; return Bound { what: e.clone(), kind: kind.clone(), nullable: true } } }
+            if name == PYTHON { if args[1] is .Literal { kind, .. } { for i in 4..args.len() { let _ = bind(unlabelled(args[i]), s)? }; return Bound { what: e.clone(), kind: kind.clone(), nullable: true } } }
             if aggregates().contains(name) { fail SqlError { class: "INVALID_AGGREGATE", message: "$name is not allowed here" } }
             if distinct { fail unsupported("DISTINCT in $name") }
             if name == FOUND || name == MAYBE {
@@ -604,7 +604,7 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
         .Cast { of, to, lenient } => "${if lenient { "TRY_CAST" } else { "CAST" }}(${shown(of.view(), s)?} AS ${sql_name(to)})",
         .Call { name, args, distinct } => {
             if name == "count" && args.len() == 1 && !distinct && args[0] == Expr.Star("") { return "count(1)" }
-            if name == PYTHON { let own: Vec<str> = []; for i in 4..args.len() { own.push(shown(args[i], s)?) }; return "${is_text(args[2]) ?? ""}(${std.text.join(own, ", ")})" }
+            if name == PYTHON { let own: Vec<str> = []; for i in 4..args.len() { let label = match label_of(args[i]) { .Some(l) => "$l => ", .None => "" }; own.push("$label${shown(unlabelled(args[i]), s)?}") }; return "${is_text(args[2]) ?? ""}(${std.text.join(own, ", ")})" }
             let parts: Vec<str> = []
             for a in args { if a is .Star(_) { for x in without_stars([a.clone()], s)? { if x is .Name { name: own, .. } { parts.push(own.clone()) } } } else { parts.push(shown(a, s)?) } }
             // It is written in the zone of the session, which nobody knows here.

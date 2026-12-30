@@ -66,15 +66,22 @@ priv fn laid_out(v: Value, kind: Type) -> Vec<u8> fails { SqlError } {
                 let byte = start + i / 8
                 out[byte] = (out[byte].to_u32() | (1u32 << (i % 8).to_u32())).to_u8()
                 // Room for a long DECIMAL is kept in a row.
-                if row { if kinds[i] is .Decimal { precision, .. } { if precision > 18 { fail no_order() } } }
+                if row { if kinds[i] is .Decimal { precision, .. } { if precision > 18 { put(mut out, at, out.len() << 32, 8); for _ in 0..16 { out.push(0) } } } }
             },
             .Bool(b) => out[at] = if b { 1 } else { 0 },
             .Whole(n) | .Date(n) | .Moment(n) => put(mut out, at, n.to_u64(), place_for(kinds[i])),
             .Double(d) => if kinds[i] is .Float { put(mut out, at, d.to_f32().to_bits().to_u64(), 4) } else { put(mut out, at, d.to_bits(), 8) },
-            .Decimal { units, .. } => {
+            .Decimal { .. } | .Big { .. } => {
                 let .Decimal { precision, .. } = kinds[i] else { fail no_order() }
-                if precision > 18 { fail no_order() }
-                put(mut out, at, units.to_u64(), 8)
+                let units = big_parts(items[i]).0
+                if precision > 18 {
+                    // Always 16 bytes in a row, and in an array what it needs.
+                    let b = big_bytes(units)
+                    put(mut out, at, (out.len() << 32) | b.len(), 8)
+                    let end = out.len() + 16
+                    for x in b { out.push(x) }
+                    if row { while out.len() < end { out.push(0) } } else { filled_up(mut out) }
+                } else { put(mut out, at, (units.to_i64_checked() catch { std.Overflow => fail no_order() }).to_u64(), 8) }
             },
             .Text(_) => more = .Some(bytes_in(items[i])),
             .Bytes(b) => more = .Some(b.clone()),
@@ -102,13 +109,75 @@ priv fn scala_hash(v: Value) -> u32 fails { SqlError } {
         .Bool(b) => if b { 1231 } else { 1237 },
         .Text(_) => murmur_of(v, "STRING", 42)?,
         .Double(d) => hash_of_double(d)?,
-        .Decimal { units, scale } => {
-            // Fewer digits than a DOUBLE holds, so that it stands for the number.
-            if units > 999999999999999 || units < -999999999999999 { fail unsupported("the order of collect_set of DECIMALs as large as these") }
-            hash_of_double(as_double(.Decimal { units, scale }))?
-        },
+        .Decimal { units, scale } if units <= 999999999999999 && units >= -999999999999999 => hash_of_double(as_double(.Decimal { units, scale }))?,
+        .Decimal { .. } | .Big { .. } => hash_of_large(v)?,
         _ => fail no_order(),
     }
+}
+
+/// The same for a DECIMAL with more digits than every DOUBLE can hold: as a whole number, as a DOUBLE where one is written like it, or by its digits.
+priv fn hash_of_large(v: Value) -> u32 fails { SqlError } {
+    let (units, scale) = big_parts(v)
+    let ten = std.bigint.BigInt.from_i64(10)
+    while true {
+        let (q, r) = units.div_rem(ten) catch { std.DivByZero => fail no_order() }
+        if r.is_neg() || r.is_pos() { break }
+        units = q
+        scale -= 1
+    }
+    if scale <= 0 {
+        units = units.mul(big_power(-scale))
+        let n = units.to_i64_checked() catch { std.Overflow => return hash_of_big(units) }
+        return scala_hash(.Whole(n))?
+    }
+    let d = std.num.parse_f64(big_text(units, scale)) catch { std.Malformed { .. } => fail no_order() }
+    let (digits, power, _) = java_digits_of("${d.abs()}")
+    let shown = std.bigint.BigInt.parse_radix(digits, 10) catch { std.Malformed { .. } => fail no_order() }
+    let own = digits.len().to_i64() - power
+    let (a, b) = if own > scale { (units.abs().mul(big_power(own - scale)), shown) } else { (units.abs(), shown.mul(big_power(scale - own))) }
+    let apart = a.sub(b)
+    if !apart.is_neg() && !apart.is_pos() { return hash_of_double(d)? }
+    mix_last(hash_of_big(units), low32(scale.to_u64()))
+}
+
+/// hashCode of java.math.BigInteger.
+@overflow(wrap)
+priv fn hash_of_big(n: std.bigint.BigInt) -> u32 {
+    let b = plain_bytes(n.abs())
+    let h: u32 = 0
+    let word: u32 = 0
+    for i in 0..b.len() {
+        word = (word << 8) | b[i].to_u32()
+        if (b.len() - i) % 4 == 1 { h = h * 31 + word; word = 0 }
+    }
+    if n.is_neg() { 0u32 - h } else { h }
+}
+
+/// The bytes of a number that is not negative, the largest first.
+priv fn plain_bytes(n: std.bigint.BigInt) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let rest = n.clone()
+    let by = std.bigint.BigInt.from_i64(256)
+    while rest.is_pos() {
+        let (q, r) = rest.div_rem(by) catch { std.DivByZero => return out }
+        out.push((r.to_i64_checked() catch { std.Overflow => 0 }).to_u8())
+        rest = q
+    }
+    let turned: Vec<u8> = Vec.with_capacity(out.len())
+    let i = out.len()
+    while i > 0 { i -= 1; turned.push(out[i]) }
+    turned
+}
+
+/// toByteArray of java.math.BigInteger: the shortest form with a sign.
+priv fn big_bytes(n: std.bigint.BigInt) -> Vec<u8> {
+    let low = n.is_neg()
+    let b = plain_bytes(if low { n.abs().sub(std.bigint.BigInt.one()) } else { n.clone() })
+    let out: Vec<u8> = []
+    if b.len() == 0 || b[0] > 127 { out.push(0) }
+    for x in b { out.push(x) }
+    if low { for x in mut out { x = 255 - x } }
+    out
 }
 
 priv fn hash_of_double(d: f64) -> u32 fails { SqlError } {

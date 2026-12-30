@@ -22,8 +22,33 @@ pub enum Cells {
 }
 
 /// One column. `holes` says which rows are NULL, and is empty when none is; the cells of such rows mean nothing.
+/// `wrong`: the rows in which it could not be worked out, in order. That counts only when somebody reads one of them.
 @derive(Eq)
-pub struct Col { pub cells: Cells, pub holes: Vec<bool> }
+pub struct Col { pub cells: Cells, pub holes: Vec<bool>, pub wrong: Vec<Wrong> = [] }
+
+/// What went wrong in a row, as in `SqlError`.
+@derive(Eq)
+pub struct Wrong { pub row: u64, pub class: str, pub message: str }
+
+/// Fails if there is such a row.
+fn Col.sound(c: Col) fails { SqlError } { if c.wrong.len() > 0 { fail SqlError { class: c.wrong[0].class.clone(), message: c.wrong[0].message.clone() } } }
+
+/// The table, for those who read all of it.
+fn Table.sound(move t: Table) -> Table fails { SqlError } { for c in t.cols { c.sound()? }; t }
+
+/// Those of the wrong rows that are at `places` now. `there`: as in `pick_or_null`.
+priv fn Col.wrong_at(c: Col, places: [u64], there: [bool]) -> Vec<Wrong> {
+    let out: Vec<Wrong> = []
+    if c.wrong.len() == 0 { return out }
+    let which: Vec<u64> = Vec.filled(c.len(), 0)
+    for i in 0..c.wrong.len() { which[c.wrong[i].row] = i + 1 }
+    for i in 0..places.len() {
+        if there.len() > 0 && !there[i] { continue }
+        let k = which[places[i]]
+        if k > 0 { out.push(Wrong { row: i, class: c.wrong[k - 1].class.clone(), message: c.wrong[k - 1].message.clone() }) }
+    }
+    out
+}
 
 fn text_at(bytes: [u8], ends: [u64], i: u64) -> [u8] from { bytes } { bytes[(if i == 0 { 0 } else { ends[i - 1] })..ends[i]] }
 
@@ -104,7 +129,7 @@ pub fn Col.pick(c: Col, places: [u64]) -> Col needs { std.tasks.Tasks } {
         .Any(v) => { let out: Vec<Value> = Vec.with_capacity(places.len()); for p in places { out.push(v[p].clone()) }; .Any(out) },
         .Unread(_) => .Unread(places.len()),
     }
-    Col { cells, holes }
+    Col { cells, holes, wrong: c.wrong_at(places, []) }
 }
 
 /// The same, with NULL where `there` is false.
@@ -112,7 +137,8 @@ fn Col.pick_or_null(c: Col, places: [u64], there: [bool]) -> Col needs { std.tas
     if c.cells is .Unread(_) { return Col { cells: .Unread(places.len()), holes: [] } }
     if c.len() == 0 { return Col { cells: .Any(Vec.filled(places.len(), .Null)), holes: [] } }
     let out = c.pick(places)
-    if out.cells is .Any(v) { let own = v.clone(); for i in 0..own.len() { if !there[i] { own[i] = .Null } }; return Col { cells: .Any(own), holes: [] } }
+    if c.wrong.len() > 0 { out.wrong = c.wrong_at(places, there) }
+    if out.cells is .Any(v) { let own = v.clone(); for i in 0..own.len() { if !there[i] { own[i] = .Null } }; return Col { cells: .Any(own), holes: [], wrong: out.wrong.clone() } }
     let holes: Vec<bool> = Vec.with_capacity(places.len())
     for i in 0..places.len() { holes.push(!there[i] || (out.holes.len() > 0 && out.holes[i])) }
     out.holes = holes
@@ -243,7 +269,8 @@ fn few(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<(Groups, Col)> 
 
 /// The groups that one key makes, and the key of each.
 fn groups_by(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> (Groups, Col) needs { std.tasks.Tasks } fails { SqlError } {
-    match few(e, cols, n, mut m) {
+    let quick: Option<(Groups, Col)> = if reads_wrong(e, cols) { .None } else { few(e, cols, n, mut m) }
+    match quick {
         .Some((g, c)) => {
             let again = groups_of([c.clone()], g.first.len())
             let of: Vec<u64> = Vec.with_capacity(n)
@@ -263,6 +290,7 @@ fn groups_by(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> (Groups, Col) ne
 
 /// The values of an expression for all `n` rows.
 fn column(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    if reads_wrong(e, cols) { let c = cell_by_cell(e, cols, n, mut m)?; c.sound()?; return c }
     match few(e, cols, n, mut m) { .Some((g, c)) => return c.pick(g.of), .None => () }
     match fast(e, cols, n, mut m) { .Some(c) => return c, .None => () }
     if n >= SOME {
@@ -276,6 +304,68 @@ fn column(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { std.tas
         return row_by_row(once, cols, n, mut m)?
     }
     row_by_row(e, cols, n, mut m)?
+}
+
+/// The same for a column that maybe nobody reads: what goes wrong in a row is kept with it.
+/// Spark works a column out where it is used, so what a later step drops, filters away or never asks for cannot fail.
+fn column_late(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    if e is .At(i) { if i < cols.len() { return cols[i].clone() } }
+    if reads_wrong(e, cols) { return cell_by_cell(e, cols, n, mut m)? }
+    let whole: std.Result<Col, SqlError> = try { .Ok(column(e, cols, n, mut m)?) } catch { x => .Err(x) }
+    match whole {
+        .Ok(c) => c.clone(),
+        // What the session has to find out first is asked for at once.
+        .Err(x) => if x.class.starts_with("\0") { fail x.clone() } else { cell_by_cell(e, cols, n, mut m)? },
+    }
+}
+
+priv fn reads_wrong(e: Expr, cols: Vec<Col>) -> bool {
+    let any = false
+    for c in cols { if c.wrong.len() > 0 { any = true } }
+    if !any { return false }
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    for u in used { if u < cols.len() && cols[u].wrong.len() > 0 { return true } }
+    false
+}
+
+/// Stands for a cell that could not be worked out, and fails as soon as an expression reads it.
+const WRONG_CELL: str = "\0wrong\0"
+
+fn said_in(cell: str) -> SqlError {
+    let parts: Vec<str> = []
+    for p in cell.split("\0") { parts.push(p.clone()) }
+    let class = parts[2].clone()
+    SqlError { message: cell[WRONG_CELL.len() + class.len() + 1..cell.len()].clone(), class }
+}
+
+priv fn cell_by_cell(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col fails { SqlError } {
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    let next: Vec<u64> = Vec.filled(cols.len(), 0)
+    let row: Vec<Value> = Vec.filled(cols.len(), .Null)
+    let out: Vec<Value> = Vec.with_capacity(n)
+    let wrong: Vec<Wrong> = []
+    for i in 0..n {
+        for u in used {
+            if u >= cols.len() { continue }
+            row[u] = cols[u].at(i)
+            let k = next[u]
+            if k < cols[u].wrong.len() && cols[u].wrong[k].row == i { row[u] = .Variant("$WRONG_CELL${cols[u].wrong[k].class}\0${cols[u].wrong[k].message}"); next[u] = k + 1 }
+        }
+        let v: std.Result<Value, SqlError> = try { .Ok(eval(e, row, mut m)?) } catch { x => .Err(x) }
+        match v {
+            .Ok(x) => out.push(x.clone()),
+            .Err(x) => {
+                if x.class.starts_with("\0") { fail x.clone() }
+                out.push(.Null)
+                wrong.push(Wrong { row: i, class: x.class.clone(), message: x.message.clone() })
+            },
+        }
+    }
+    let c = Col.of(out)
+    c.wrong = wrong
+    c
 }
 
 /// From so many rows on it pays to look at an expression before it is worked out.

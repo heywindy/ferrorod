@@ -198,7 +198,7 @@ pub fn changed(e: Expr, c: Change) -> Expr needs { std.tasks.Tasks } fails { Sql
             .Window { name: name.clone(), args: changed_all(args, c)?, partition: changed_all(partition, c)?, order: sorts, frame: same_frame(frame) }
         },
         .Lambda { body, .. } if c is .Queries(_) && asks_inside(body.view()) => fail SqlError { class: "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.HIGHER_ORDER_FUNCTION", message: "Unsupported subquery expression: Subquery expressions are not supported within higher-order functions. Please remove all subquery expressions from higher-order functions and then try the query again." },
-        .Lambda { names, body } if c is .Functions(views) && has_sql_call(body.view(), views) => fail SqlError { class: "MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT", message: "Resolved attribute(s) \"${names[0]}\" missing from in operator !Project." },
+        .Lambda { names, body } if c is .Functions(views) && gives_own(body.view(), names, views) => fail SqlError { class: "MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT", message: "Resolved attribute(s) \"${names[0]}\" missing from in operator !Project." },
         .Lambda { names, body } => .Lambda { names: names.clone(), body: Box.new(changed(body.view(), c)?) },
         _ => e.clone(),
     }

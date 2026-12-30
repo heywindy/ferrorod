@@ -800,6 +800,7 @@ fn json_of(v: Value, kind: Type, nulls: bool, zone: Zone) -> str fails { SqlErro
             for i in x { if i is .Record(pair) { if pair[0] is .Record(_) || pair[0] is .List(_) || pair[0] is .Map(_) { fail unsupported("to_json of a MAP with such keys") }; p.push("${json_text(if key.view() is .Text { text_of(pair[0]) } else { written(pair[0], "null") })?}:${json_of(pair[1], value.view(), nulls, zone)?}") } }
             "{${std.text.join(p, ",")}}"
         },
+        .Variant(t) => written(.Variant(walled_variant(t, zone)), "null"),
         _ => written(v, "null"),
     }
 }

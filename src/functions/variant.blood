@@ -88,7 +88,7 @@ fn recast(v: Value, from: Type, to: Type, z: Zone) -> Value fails { SqlError } {
 
 fn can_be_variant(t: Type) fails { SqlError } {
     match t {
-        .Null | .Bool | .Tiny | .Small | .Int | .Long | .Double | .Text | .Decimal { .. } | .Variant | .Date | .Local | .Float | .Binary => (),
+        .Null | .Bool | .Tiny | .Small | .Int | .Long | .Double | .Text | .Decimal { .. } | .Variant | .Date | .Moment | .Local | .Float | .Binary => (),
         .List { of, .. } => can_be_variant(of.view())?,
         .Record(f) => { for x in f { can_be_variant(x.kind)? } },
         .Map { key, value, .. } => { if !(key.view() is .Text) { fail unsupported("a map without STRING keys as a VARIANT") }; can_be_variant(value.view())? },
@@ -359,14 +359,37 @@ priv fn tree_text(t: Tree, sorted: bool, show: bool) -> str {
 priv fn other_value(mark: str, of: str) -> Value {
     match mark {
         "d" => .Date(std.num.parse_i64(of) ?? 0),
-        "n" => .Moment(std.num.parse_i64(of) ?? 0),
+        "n" | "t" => .Moment(std.num.parse_i64(of) ?? 0),
         "f" => .Double(figure_of(of)),
         _ => .Bytes(std.text.from_hex(of) ?? []),
     }
 }
-priv fn other_kind(mark: str) -> Type { match mark { "d" => .Date, "n" => .Local, "f" => .Float, _ => .Binary } }
+priv fn other_kind(mark: str) -> Type { match mark { "d" => .Date, "n" => .Local, "t" => .Moment, "f" => .Float, _ => .Binary } }
+
+/// The same with every TIMESTAMP as the clock of a time zone shows it, for the one who writes it.
+priv fn walled(t: Tree, z: Zone) -> Tree {
+    match t {
+        .Other { mark: "t", of } => {
+            let at = std.num.parse_i64(of) ?? 0
+            let there = z.to_local(at)
+            .Other { mark: "w", of: "$there;${(there - at) / 60000000}" }
+        },
+        .List(x) => { let out: Vec<Tree> = []; for i in x { out.push(walled(i, z)) }; .List(out) },
+        .Object(f) => { let out: Vec<Member> = []; for m in f { out.push(Member { name: m.name.clone(), of: walled(m.of, z) }) }; .Object(out) },
+        _ => t.clone(),
+    }
+}
+
+fn walled_variant(t: str, z: Zone) -> str { if t.contains("@t") { try { kept(walled(inside_of(.Variant(t.clone()))?, z), false) } catch { SqlError { .. } => t.clone() } } else { t.clone() } }
 
 priv fn shown_other(mark: str, of: str) -> str {
+    if mark == "t" { return "\"${moment_text(std.num.parse_i64(of) ?? 0)}+00:00\"" }
+    if mark == "w" {
+        let parts = of.split(";")
+        let by = std.num.parse_i64(parts[1]) ?? 0
+        let size = by.abs()
+        return "\"${moment_text(std.num.parse_i64(parts[0]) ?? 0)}${if by < 0 { "-" } else { "+" }}${two_digits(size / 60)}:${two_digits(size % 60)}\""
+    }
     match other_value(mark, of) {
         .Date(d) => "\"${date_text(d)}\"",
         .Moment(t) => "\"${moment_text(t)}\"",
@@ -439,7 +462,7 @@ priv fn tree_as(t: Tree, to: Type, soft: bool, z: Zone) -> Value fails { SqlErro
     let v: Value = match t {
         .Null => return .Null,
         .Object(f) => match to {
-            .Text => return .Text(shown_tree(t)),
+            .Text => return .Text(shown_tree(walled(t, z))),
             .Record(want) => {
                 let out: Vec<Value> = []
                 for w in want { let v: Value = .Null; for x in f { if x.name == w.name { v = tree_as(x.of, w.kind, soft, z)? } }; out.push(v) }
@@ -453,7 +476,7 @@ priv fn tree_as(t: Tree, to: Type, soft: bool, z: Zone) -> Value fails { SqlErro
             _ => return none_or(soft, t, to)?,
         },
         .List(x) => match to {
-            .Text => return .Text(shown_tree(t)),
+            .Text => return .Text(shown_tree(walled(t, z))),
             .List { of, .. } => { let out: Vec<Value> = []; for i in x { out.push(tree_as(i, of.view(), soft, z)?) }; return .List(out) },
             _ => return none_or(soft, t, to)?,
         },
@@ -463,6 +486,7 @@ priv fn tree_as(t: Tree, to: Type, soft: bool, z: Zone) -> Value fails { SqlErro
             let own = other_kind(mark)
             let v = other_value(mark, of)
             if own == to { return v }
+            if to is .Double { if v is .Moment(n) { if own is .Moment { return .Double(n.to_f64() / 1000000.0) } } }
             if to is .Text && own is .Float { return .Text(java_float(as_double(v))) }
             v
         },
@@ -489,7 +513,7 @@ priv fn from_value(v: Value, kind: Type) -> Tree fails { SqlError } {
         .Whole(n) => .Number("$n"),
         .Double(d) => if kind is .Float { .Other { mark: "f", of: double_text(d) } } else { .Number(double_text(d)) },
         .Date(d) => .Other { mark: "d", of: "$d" },
-        .Moment(t) if kind is .Local => .Other { mark: "n", of: "$t" },
+        .Moment(t) => .Other { mark: if kind is .Local { "n" } else { "t" }, of: "$t" },
         .Bytes(b) => .Other { mark: "b", of: std.enc.hex_str(b.view_of()) },
         .Text(t) => .Text(t.clone()),
         .Decimal { units, scale } => .Number(if scale == 0 { "$units." } else { decimal_text(units, scale) }),
@@ -539,7 +563,7 @@ fn form_of_all(list: Vec<Value>) -> str fails { SqlError } {
 priv fn joined_forms(a: Mould, b: Mould) -> Mould fails { SqlError } {
     if a is .Void { return b.clone() }
     if b is .Void { return a.clone() }
-    if a is .Other(x) { if b is .Other(y) { if x == y { return a.clone() }; if x == "d" || y == "d" { fail unsupported("schema_of_variant of times of several kinds") } }; if b is .Double || b is .Whole || b is .Decimal { .. } { if x == "f" { fail unsupported("schema_of_variant of numbers of several kinds") } } }
+    if a is .Other(x) { if b is .Other(y) { if x == y { return a.clone() }; if x == "d" || y == "d" || x == "t" || y == "t" { fail unsupported("schema_of_variant of times of several kinds") } }; if b is .Double || b is .Whole || b is .Decimal { .. } { if x == "f" { fail unsupported("schema_of_variant of numbers of several kinds") } } }
     if b is .Other("f") { fail unsupported("schema_of_variant of numbers of several kinds") }
     match (a, b) {
         (.Bool, .Bool) | (.Whole, .Whole) | (.Double, .Double) | (.Text, .Text) => a.clone(),
@@ -609,7 +633,7 @@ priv fn put_tree(t: Tree, mut names: Vec<str>, mut out: std.bytes.Bytes) {
         .Number(n) => put_figure(n, mut out),
         .Other { mark, of } => match other_value(mark, of) {
             .Date(d) => { out.push_byte(44); put_number(mut out, d.to_u64(), 4) },
-            .Moment(t) => { out.push_byte(52); put_number(mut out, t.to_u64(), 8) },
+            .Moment(t) => { out.push_byte(if mark == "t" { 48 } else { 52 }); put_number(mut out, t.to_u64(), 8) },
             .Double(d) => { out.push_byte(56); put_number(mut out, d.to_f32().to_bits().to_u64(), 4) },
             .Bytes(b) => { out.push_byte(60); put_number(mut out, b.len(), 4); out.push_bytes(b.view_of()) },
             _ => out.push_byte(0),
@@ -819,6 +843,7 @@ priv fn tree_at_bytes(b: [u8], at: u64, names: Vec<str>, deep: u64) -> Tree fail
                 from_value(v, .Decimal { precision: 38, scale })?
             },
             11 => from_value(.Date(signed_at(b, from, 4)?), .Date)?,
+            12 => from_value(.Moment(signed_at(b, from, 8)?), .Moment)?,
             13 => from_value(.Moment(signed_at(b, from, 8)?), .Local)?,
             14 => from_value(.Double(f32.from_bits(number_at(b, from, 4)?.to_u32()).to_f64()), .Float)?,
             15 => { let n = number_at(b, from, 4)?; if from + 4 + n > b.len() { fail broken_variant() }; .Other { mark: "b", of: std.enc.hex_str(b[from + 4..from + 4 + n]) } },
@@ -833,3 +858,5 @@ test "a VARIANT keeps what its numbers are" {
     assert v == Value.Variant("{\"b\":1.50,\"a\":[1,1000.0E0,\"x\\n\",null]}")
     assert written(v, "null") == "{\"a\":[1,1000.0,\"x\\n\",null],\"b\":1.5}"
 }
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

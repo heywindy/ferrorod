@@ -11,24 +11,33 @@ struct Noted { name: str, columns: Vec<Column>, row: Vec<Value> }
 pub const LAZY: str = "\0plan\0"
 
 /// The table, and what was observed on the way.
-fn work_out(r: spark.connect.Relation, views: Vec<View>) -> (Table, Vec<Noted>) needs { std.tasks.Tasks } fails { SqlError } {
+fn work_out(r: spark.connect.Relation, views: Vec<View>, late: bool = false) -> (Table, Vec<Noted>) needs { std.tasks.Tasks } fails { SqlError } {
     let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone }
     let t = p.table(r, views)?
+    if !late { t = t.sound()? }
     keep_notes(mut t)
     let noted: Vec<Noted> = []
     for n in p.noted { noted.push(Noted { name: n.name.clone(), columns: n.columns.clone(), row: n.row.clone() }) }
     (t, noted)
 }
 
-pub fn table_of(r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+/// `late`: as for `run`.
+pub fn table_of(r: spark.connect.Relation, views: Vec<View>, late: bool = false) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone }
     let t = p.table(r, views)?
+    if !late { t = t.sound()? }
     keep_notes(mut t)
     t
 }
 
 /// No step follows, so the notes stay.
 priv fn keep_notes(mut t: Table) { for c in mut t.columns { if c.notes.starts_with(WHILE_LAST) { c.notes = c.notes[1..].clone() } } }
+
+/// With this view the rows of `createDataFrame` are handed over as a program with a master of its own does it:
+/// Spark reads them when it runs. From a client they are part of the question, and what is made of them is worked out at once.
+const HANDED: str = "\0handed"
+
+priv fn is_handed(views: Vec<View>) -> bool { for v in views { if v.name == HANDED { return true } }; false }
 
 /// The views, for finding out what columns something has: no rows are read. `asking`: but fail with the first view that waits.
 /// `text`: of the question, when only those are wanted that it may name. A session can have hundreds.
@@ -58,8 +67,8 @@ fn check_views(r: spark.connect.Relation, views: Vec<View>) needs { std.tasks.Ta
 }
 
 /// The same, and what goes wrong when somebody reads the rows. A mistake in the question itself fails at once.
-fn tried_out(r: spark.connect.Relation, views: Vec<View>) -> (Table, Vec<Noted>, Option<(str, str)>) needs { std.tasks.Tasks } fails { SqlError } {
-    let done: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, views)?) } catch { e => .Err(e) }
+fn tried_out(r: spark.connect.Relation, views: Vec<View>, late: bool = false) -> (Table, Vec<Noted>, Option<(str, str)>) needs { std.tasks.Tasks } fails { SqlError } {
+    let done: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, views, late)?) } catch { e => .Err(e) }
     match done {
         .Ok(x) => (x.0, x.1, .None),
         .Err(e) => {
@@ -114,7 +123,10 @@ priv fn Planner.table(mut p: Planner, r: spark.connect.Relation, views: Vec<View
     t
 }
 
-priv fn Planner.input(mut p: Planner, r: Option<Box<spark.connect.Relation>>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Planner.input(mut p: Planner, r: Option<Box<spark.connect.Relation>>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } { p.late_input(r, views)?.sound()? }
+
+/// The same for a step that takes rows along which are wrong, and fails only when it reads one.
+priv fn Planner.late_input(mut p: Planner, r: Option<Box<spark.connect.Relation>>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let .Some(input) = r else { fail unsupported("an empty relation") }
     p.table(input.view(), views)?
 }
@@ -124,7 +136,7 @@ priv const WHILE_LAST: str = "\0"
 
 /// The input of such a step.
 priv fn Planner.named_input(mut p: Planner, r: Option<Box<spark.connect.Relation>>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    let t = p.input(r, views)?
+    let t = p.late_input(r, views)?
     for c in mut t.columns { if c.notes.starts_with(WHILE_LAST) { c.notes = "" } }
     t
 }
@@ -146,7 +158,7 @@ fn some_rows(t: Table, skip: u64, take: u64) -> Table needs { std.tasks.Tasks } 
     let places: Vec<u64> = []
     for i in skip..t.count { if i - skip < take { places.push(i) } }
     let out = t.pick(places, t.loose)
-    out.parts = if t.parts is .Local { .Local } else { .Known([out.count]) }
+    out.parts = if t.parts is .Handed { .Handed } else if t.parts is .Local { .Local } else { .Known([out.count]) }
     out
 }
 
@@ -182,9 +194,9 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
     match kind {
         .Sql(q) => {
             let given = p.given_in(q)?
-            run(parse(q.query, p.zone.steps.len() > 0, given, outer_of([], views))?, views)?
+            run(parse(q.query, p.zone.steps.len() > 0, given, outer_of([], views))?, views, true)?
         },
-        .LocalRelation(l) => { let t = local(l, views)?; t.parts = .Local; unless_dry(t, views) },
+        .LocalRelation(l) => { let t = local(l, views)?; t.parts = if is_handed(views) { .Handed } else { .Local }; unless_dry(t, views) },
         .Read(x) => {
             if x.read_type is .Some(.DataSource(f)) { if x.is_streaming || f.predicates.len() > 0 { fail unsupported("reading such a source") }; return load(file_source(if (f.format ?? "") == "" && Memory.of(views).delta { let own = f.clone(); own.format = .Some("delta"); own } else { f.clone() }), views, Reads.everything())? }
             let .Some(.NamedTable(n)) = x.read_type else { fail unsupported("reading such a source") }
@@ -203,11 +215,11 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             unless_dry(t, views)
         },
         .SubqueryAlias(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             for c in mut t.columns { c.of = x.view().alias.clone() }
             t
         },
-        .Hint(x) => p.input(x.view().input, views)?,
+        .Hint(x) => p.late_input(x.view().input, views)?,
         .Project(x) => {
             let t = if x.view().input is .None { Table { columns: [], cols: [], count: if is_dry(views) { 0 } else { 1 }, parts: .Known([1]) } } else { p.named_input(x.view().input, views)? }
             let items: Vec<Item> = []
@@ -222,26 +234,26 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
                 }
                 items.push(p.item(e)?)
             }
-            let out = run_one(query(items, t), views, [], .None)?
+            let out = run_one(query(items, t), views, [], .None, true)?
             for (i, text) in notes { if out.columns.len() != items.len() { fail unsupported("metadata next to *") }; out.columns[i].notes = text.clone() }
             out
         },
         .Filter(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             let .Some(e) = x.view().condition else { fail unsupported("a filter without a condition") }
             let q = query(everything(), t)
             q.filter = .Some(p.expr(e)?)
-            run_one(q, views, [], .None)?
+            run_one(q, views, [], .None, true)?
         },
         .Sort(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             let order: Vec<Order> = []
             for o in x.view().order { order.push(p.order(o)?) }
-            if !(x.view().is_global ?? true) { return sorted_inside(t, order, views)? }
-            run_one(query(everything(), t), views, order, .None)?
+            if !(x.view().is_global ?? true) { return sorted_inside(t.sound()?, order, views)? }
+            run_one(query(everything(), t), views, order, .None, true)?
         },
         .Limit(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             some_rows(t, 0, x.view().limit.to_i64().to_u64())?
         },
         .Unpivot(x) => {
@@ -275,11 +287,11 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             python_table(t, command, kind, how, .Some(keys), views)?
         },
         .Offset(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             some_rows(t, x.view().offset.to_i64().to_u64(), t.count)?
         },
         .Tail(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             let n = x.view().limit.to_i64().to_u64()
             some_rows(t, if n < t.count { t.count - n } else { 0 }, t.count)?
         },
@@ -331,11 +343,11 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             if q.group.len() == 0 && q.items.len() == 0 { fail unsupported("an aggregation of nothing") }
             // Without columns to group by all rows are one group, also when no aggregate looks at them.
             if q.group.len() == 0 && q.sets.len() == 0 { q.having = .Some(.Literal { value: .Bool(true), kind: .Bool }) }
-            run_one(q, views, [], .None)?
+            run_one(q, views, [], .None, true)?
         },
         .Join(x) => {
-            let a = p.input(x.view().left, views)?
-            let b = p.input(x.view().right, views)?
+            let a = p.late_input(x.view().left, views)?
+            let b = p.late_input(x.view().right, views)?
             let how: Joining = match x.view().join_type { .Inner | .Cross => .Inner, .FullOuter => .Full, .LeftOuter => .Left, .RightOuter => .Right, .LeftAnti => .Anti, .LeftSemi => .Semi, _ => fail unsupported("this kind of join") }
             let on: Option<Expr> = match x.view().join_condition { .Some(e) => .Some(p.expr(e)?), .None => .None }
             let m = Memory.of(views)
@@ -343,13 +355,14 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
         },
         .SetOp(x) => p.set_operation(x.view(), views)?,
         .Deduplicate(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             if x.view().within_watermark ?? false { fail unsupported("watermarks") }
             let by: Vec<u64> = []
             for n in x.view().column_names { by.push(place_of(t, n)? ?? (fail unknown_column(n))) }
             if x.view().all_columns_as_keys ?? false { for i in 0..t.columns.len() { by.push(i) } }
             let keys: Vec<Col> = []
-            for i in by { keys.push(t.cols[i].clone()) }
+            for i in by { t.cols[i].sound()?; keys.push(t.cols[i].clone()) }
+            if t.loose { for c in t.cols { c.sound()? } }
             let kept = groups_of(keys, t.count).first
             // The first of them stays, and without an order that could be any.
             if t.loose && kept.len() != groups_of(t.cols, t.count).first.len() { fail unsupported("dropDuplicates where the rows with equal keys differ") }
@@ -373,7 +386,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             t
         },
         .Drop(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             let gone: Vec<u64> = []
             for n in x.view().column_names { for i in 0..t.columns.len() { if same_name(t.columns[i].name, n) { gone.push(i) } } }
             for e in x.view().columns {
@@ -385,7 +398,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             }
             let items: Vec<Item> = []
             for i in 0..t.columns.len() { if !gone.contains(i) { items.push(Item { what: .At(i), name: .None }) } }
-            run_one(query(items, t), views, [], .None)?
+            run_one(query(items, t), views, [], .None, true)?
         },
         .WithColumns(x) => {
             let t = p.named_input(x.view().input, views)?
@@ -404,7 +417,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
                 items.push(match by { .Some(k) => Item { what: new[k].what.clone(), name: new[k].name.clone() }, .None => Item { what: .At(i), name: .None } })
             }
             for n in new { if place_of_any(t, n.name ?? "") is .None { items.push(Item { what: n.what.clone(), name: n.name.clone() }) } }
-            let out = run_one(query(items, t), views, [], .None)?
+            let out = run_one(query(items, t), views, [], .None, true)?
             for n in new { for c in mut out.columns { if c.name == (n.name ?? "") && c.notes != "" { c.notes = "$WHILE_LAST${c.notes}" } } }
             for (name, text) in notes { for c in mut out.columns { if c.name == name { c.notes = text.clone() } } }
             out
@@ -426,7 +439,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             t.pick(kept, t.loose)
         },
         .FillNa(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             let values = x.view().values.clone()
             let cols = x.view().cols.clone()
             if values.len() != 1 && values.len() != cols.len() { fail unsupported("this fillna") }
@@ -449,7 +462,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
                 }
                 items.push(Item { what, name })
             }
-            run_one(query(items, t), views, [], .None)?
+            run_one(query(items, t), views, [], .None, true)?
         },
         .Repartition(x) => {
             let t = p.input(x.view().input, views)?
@@ -477,11 +490,11 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             sampled_by(t, p.expr(col)?, shares, x.view().seed ?? Memory.of(views).time()?, views)?
         },
         .CollectMetrics(x) => {
-            let t = p.input(x.view().input, views)?
+            let t = p.late_input(x.view().input, views)?
             let items: Vec<Item> = []
             for e in x.view().metrics { items.push(p.item(e)?) }
             let q = query(items, t.clone())
-            let seen = run_one(q, views, [], .None)?
+            let seen = run_one(q, views, [], .None, true)?
             if is_dry(views) { return t }
             if seen.count != 1 { fail unsupported("observing what is no aggregate") }
             p.noted.push(Noted { name: x.view().name.clone(), row: seen.row(0), columns: seen.columns.clone() })
@@ -505,7 +518,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
                     seen.push(View { name, table: t })
                 } else if r.common is .Some(c) { if c.plan_id is .Some(id) { p.apart.push((id, r.clone())) } }
             }
-            p.input(x.view().root, seen)?
+            p.late_input(x.view().root, seen)?
         },
         .UnresolvedTableValuedFunction(f) => table_function(f.function_name.lower(), p.all(f.arguments)?, "", views)?,
         .LateralJoin(x) => {
@@ -584,8 +597,8 @@ priv fn place_of_any(t: Table, name: str) -> Option<u64> {
 }
 
 priv fn Planner.set_operation(mut p: Planner, x: spark.connect.SetOperation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    let a = p.input(x.left_input, views)?
-    let b = p.input(x.right_input, views)?
+    let a = p.late_input(x.left_input, views)?
+    let b = p.late_input(x.right_input, views)?
     let all = x.is_all ?? false
     if x.by_name ?? false {
         let missing = x.allow_missing_columns ?? false
@@ -609,9 +622,9 @@ priv fn Planner.set_operation(mut p: Planner, x: spark.connect.SetOperation, vie
         if extra.len() > 0 {
             let wide = everything()
             for e in extra { wide.push(Item { what: e.what.clone(), name: e.name.clone() }) }
-            a = run_one(query(wide, a), views, [], .None)?
+            a = run_one(query(wide, a), views, [], .None, true)?
         }
-        b = run_one(query(items, b), views, [], .None)?
+        b = run_one(query(items, b), views, [], .None, true)?
     }
     if x.set_op_type is .Union { return stacked(a, b, all, Memory.of(views).zone)? }
     if !(x.set_op_type is .Except || x.set_op_type is .Intersect) { fail unsupported("this set operation") }
@@ -804,6 +817,7 @@ priv fn Planner.expr(p: Planner, e: spark.connect.Expression) -> Expr needs { st
             let .Some(query) = of else { fail unsupported("a query that is not there") }
             match q.subquery_type { .Scalar => query, .Exists => call_of("\0exists", [query]), _ => fail unsupported("a table as an argument") }
         },
+        .NamedArgumentExpression(a) => { let .Some(v) = a.view().value else { fail unsupported("a name without an argument") }; call_of(LABELLED, [.Literal { value: .Text(a.view().key.clone()), kind: .Text }, p.expr(v.view())?]) },
         _ => fail unsupported("this expression of a DataFrame"),
     }
 }

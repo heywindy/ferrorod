@@ -8,6 +8,8 @@ pub enum Parts {
     Unknown,
     /// Rows that came with the question. Spark works them out at once, as if in one partition, and spreads them only when it must.
     Local,
+    /// The same, but Spark reads them only when it runs.
+    Handed,
     /// Over all cores.
     Spread,
     /// What is left of so many rows that were spread over all cores.
@@ -23,7 +25,7 @@ fn split_evenly(n: u64, k: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0
 
 priv fn unknown_parts() -> SqlError { unsupported("what depends on the partitions of such a table") }
 
-priv fn cores_of(m: Memory) -> u64 fails { SqlError } { m.cores ?? (fail SqlError { class: NEEDS_CORES, message: "" }) }
+fn cores_of(m: Memory) -> u64 fails { SqlError } { m.cores ?? (fail SqlError { class: NEEDS_CORES, message: "" }) }
 
 /// How many of these rows are in every partition.
 priv fn counted(sizes: Vec<u64>, kept: [u64]) -> Vec<u64> {
@@ -43,7 +45,7 @@ priv fn counted(sizes: Vec<u64>, kept: [u64]) -> Vec<u64> {
 fn partitions_of(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
     match t.parts {
         .Unknown => .None,
-        .Local => .Some([t.count]),
+        .Local | .Handed => .Some([t.count]),
         .Spread => .Some(split_evenly(t.count, cores_of(m)?)),
         .Thinned { of, kept } => .Some(counted(split_evenly(of, cores_of(m)?), kept)),
         .Known(p) | .Mixed(p) => .Some(p.clone()),
@@ -52,7 +54,7 @@ fn partitions_of(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
 
 /// The partitions when something has to read the table.
 fn scanned(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
-    if t.parts is .Local {
+    if t.parts is .Local || t.parts is .Handed {
         if t.count <= 1 { return .Some([t.count]) }
         let n = cores_of(m)?
         return .Some(split_evenly(t.count, if t.count < n { t.count } else { n }))
@@ -60,10 +62,22 @@ fn scanned(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
     partitions_of(t, m)?
 }
 
+/// Two tables with one partition each are joined into one, whichever way Spark takes. Which row is where in it is open.
+fn parts_joined(a: Table, b: Table, count: u64, m: Memory) -> Parts { if in_one(a, m) && in_one(b, m) { .Mixed([count]) } else { .Unknown } }
+
+priv fn in_one(t: Table, m: Memory) -> bool {
+    match t.parts {
+        .Known(p) | .Mixed(p) => p.len() <= 1,
+        .Local | .Handed | .Spread | .Thinned { .. } => t.count <= 1 || m.cores == .Some(1),
+        .Unknown => false,
+    }
+}
+
 /// What is left of the partitions when only these rows stay, which keep their order.
 fn parts_left(t: Table, kept: [u64]) -> Parts {
     match t.parts {
         .Local => .Local,
+        .Handed => .Handed,
         .Known(p) => .Known(counted(p, kept)),
         // To remember more than this costs more than the question is likely to be worth.
         .Spread => if kept.len() > 100000 { .Unknown } else { .Thinned { of: t.count, kept: kept.to_vec() } },

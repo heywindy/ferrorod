@@ -40,7 +40,7 @@ pub const KEPT: str = "\0kept\0"
 const KEPT_HOME: str = "\0kept"
 
 pub fn Service.new(classic: bool) -> Service {
-    Service { classic, views: [], last: .None, here: "default", folders: ["default"], version: 0, changes: [], strange: false, lost: false, persisted: false, writing: .None }
+    Service { classic, views: if classic { [View { name: HANDED, table: Table.of([], [], false), home: HANDED }] } else { [] }, last: .None, here: "default", folders: ["default"], version: 0, changes: [], strange: false, lost: false, persisted: false, writing: .None }
 }
 
 /// After a command of which nobody knows what it did.
@@ -190,7 +190,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                     let name = v.name.lower()
                     if !v.replace && s.there("global_temp", name) { fail SqlError { class: "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create the temporary view `${v.name}` because it already exists." } }
                     check_views(input, s.views)?
-                    let table = table_of(input, s.views)?
+                    let table = table_of(input, s.views, true)?
                     s.keep_global(name, table)
                     return []
                 }
