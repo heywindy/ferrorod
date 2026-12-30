@@ -295,7 +295,7 @@ priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>
         if i.what is .Star(_) { fail unsupported("* with a Python aggregate") }
         let what = marked(i.what, marks)?
         for f in sought(i.what, .Folds) { if !is_python_fold(f) { fail SqlError { class: "INVALID_PANDAS_UDF_PLACEMENT", message: "The group aggregate pandas UDF `${is_text(first_call(folds)) ?? ""}` cannot be invoked together with as other, non-pandas aggregate functions." } } }
-        less.items.push(Item { what, name: shown_name(i, input)?, more: i.more.clone() })
+        less.items.push(Item { what, name: shown_name(i, input)?, more: i.more.clone(), made_up: i.name is .None && is_made_up(i.what) })
     }
     if q.having is .Some(e) { less.having = .Some(marked(e, marks)?) }
     let order: Vec<Order> = []
@@ -419,8 +419,8 @@ fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, l
             for k in starred(of, input.columns)? { items.push(Item { what: .At(k), name: .None }) }
             continue
         }
-        if !has_python(i.what) { items.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone() }); continue }
-        items.push(Item { what: s.put(i.what, views, mut m)?, name: if i.more.len() > 0 { i.name.clone() } else { shown_name(i, input)? }, more: i.more.clone() })
+        if !has_python(i.what) { items.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone(), made_up: i.name is .None && is_made_up(i.what) }); continue }
+        items.push(Item { what: s.put(i.what, views, mut m)?, name: if i.more.len() > 0 { i.name.clone() } else { shown_name(i, input)? }, more: i.more.clone(), made_up: i.name is .None && is_made_up(i.what) })
     }
     less.items = items
     less.group = []
@@ -472,7 +472,7 @@ priv fn over_folds(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order
     outer.items = []
     for i in 0..q.items.len() {
         if q.items[i].what is .Star(_) { fail unsupported("* with a Python function of aggregates") }
-        outer.items.push(Item { what: all[i].clone(), name: shown_name(q.items[i], input)?, more: q.items[i].more.clone() })
+        outer.items.push(Item { what: all[i].clone(), name: shown_name(q.items[i], input)?, more: q.items[i].more.clone(), made_up: q.items[i].name is .None && is_made_up(q.items[i].what) })
     }
     let at = q.items.len()
     if q.having is .Some(_) { outer.filter = .Some(all[at].clone()); at += 1 }
@@ -505,7 +505,7 @@ priv fn over_windows(q: Select, input: Table, windows: Vec<Expr>, views: Vec<Vie
     less.items = []
     for i in q.items {
         if i.what is .Star(_) { fail unsupported("* with a Python function of a window") }
-        less.items.push(Item { what: marked(i.what, marks)?, name: shown_name(i, input)?, more: i.more.clone() })
+        less.items.push(Item { what: marked(i.what, marks)?, name: shown_name(i, input)?, more: i.more.clone(), made_up: i.name is .None && is_made_up(i.what) })
     }
     less.source = .Given(run_one(first, views, [], .None)?)
     run_one(less, views, sorting, limit)?

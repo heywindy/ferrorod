@@ -5,10 +5,10 @@ namespace ferrorod
 fn table_for(n: u64) -> u64 { let size: u64 = 16; while size < (n + 1) * 4 / 3 { size = size * 2 }; size }
 
 /// The items as they stand in a table of this size: by their place in it, then by their hash.
-fn as_hashed(items: Vec<Value>, size: u64) -> Vec<Value> fails { SqlError } {
+fn as_hashed(items: Vec<Value>, size: u64, kind: Type) -> Vec<Value> fails { SqlError } {
     let marks: Vec<(u64, i64)> = []
     for v in items {
-        let h = scala_hash(v)?
+        let h = if v is .Record(_) || v is .List(_) || v is .Bytes(_) { murmur_of(.Bytes(laid_out(v, kind)?), "BINARY", 42)? } else { scala_hash(v)? }
         let mixed = h ^ (h >> 16)
         let own = mixed.to_i64()
         marks.push((mixed.to_u64() & (size - 1), if own >= 2147483648 { own - 4294967296 } else { own }))
@@ -24,6 +24,75 @@ fn as_hashed(items: Vec<Value>, size: u64) -> Vec<Value> fails { SqlError } {
     out
 }
 
+// ---- the bytes that Spark keeps a row or an array in, from which their hash comes ----
+
+priv fn put(mut out: Vec<u8>, at: u64, n: u64, size: u64) { for i in 0..size { out[at + i] = ((n >> (i * 8)) & 255).to_u8() } }
+
+priv fn filled_up(mut out: Vec<u8>) { while out.len() % 8 != 0 { out.push(0) } }
+
+/// How many bytes a value of this type has in an array.
+priv fn place_for(t: Type) -> u64 { match t { .Bool | .Tiny => 1, .Small => 2, .Int | .Float | .Date => 4, _ => 8 } }
+
+/// A struct has bits for what is NULL, 8 bytes for each field, and then what has no fixed length: in the 8 bytes is where, and how long.
+/// An array has its length first, and no more bytes for an item than it needs.
+priv fn laid_out(v: Value, kind: Type) -> Vec<u8> fails { SqlError } {
+    let items: Vec<Value> = []
+    let kinds: Vec<Type> = []
+    let row = false
+    match v {
+        .Record(x) => {
+            let .Record(fields) = kind else { fail no_order() }
+            if fields.len() != x.len() { fail no_order() }
+            for i in 0..x.len() { items.push(x[i].clone()); kinds.push(fields[i].kind.clone()) }
+            row = true
+        },
+        .List(x) => {
+            let .List { of, .. } = kind else { fail no_order() }
+            for i in x { items.push(i.clone()); kinds.push(of.view().to_owned()) }
+        },
+        .Bytes(b) => for x in b { items.push(.Whole(if x > 127 { x.to_i64() - 256 } else { x.to_i64() })); kinds.push(.Tiny) },
+        _ => fail no_order(),
+    }
+    let start: u64 = if row { 0 } else { 8 }
+    let bits = (items.len() + 63) / 64 * 8
+    let wide: u64 = if row || kinds.len() == 0 { 8 } else { place_for(kinds[0]) }
+    let out: Vec<u8> = Vec.filled(start + bits + (wide * items.len() + 7) / 8 * 8, 0)
+    if !row { put(mut out, 0, items.len(), 8) }
+    for i in 0..items.len() {
+        let at = start + bits + i * wide
+        let more: Option<Vec<u8>> = .None
+        match items[i] {
+            .Null => {
+                let byte = start + i / 8
+                out[byte] = (out[byte].to_u32() | (1u32 << (i % 8).to_u32())).to_u8()
+                // Room for a long DECIMAL is kept in a row.
+                if row { if kinds[i] is .Decimal { precision, .. } { if precision > 18 { fail no_order() } } }
+            },
+            .Bool(b) => out[at] = if b { 1 } else { 0 },
+            .Whole(n) | .Date(n) | .Moment(n) => put(mut out, at, n.to_u64(), place_for(kinds[i])),
+            .Double(d) => if kinds[i] is .Float { put(mut out, at, d.to_f32().to_bits().to_u64(), 4) } else { put(mut out, at, d.to_bits(), 8) },
+            .Decimal { units, .. } => {
+                let .Decimal { precision, .. } = kinds[i] else { fail no_order() }
+                if precision > 18 { fail no_order() }
+                put(mut out, at, units.to_u64(), 8)
+            },
+            .Text(_) => more = .Some(bytes_in(items[i])),
+            .Bytes(b) => more = .Some(b.clone()),
+            .Record(_) | .List(_) => more = .Some(laid_out(items[i], kinds[i])?),
+            _ => fail no_order(),
+        }
+        if more is .Some(b) {
+            let place = out.len()
+            put(mut out, at, (place << 32) | b.len(), 8)
+            for x in b { out.push(x) }
+            filled_up(mut out)
+        }
+    }
+    out
+}
+
+priv fn no_order() -> SqlError { unsupported("the order of collect_set of such values, unless it is sorted") }
+
 priv fn folded(n: u64) -> u32 { low32(n ^ (n >> 32)) }
 
 /// What `##` gives in Scala. Numbers that are equal have one hash, whatever their type is.
@@ -38,7 +107,7 @@ priv fn scala_hash(v: Value) -> u32 fails { SqlError } {
             if units > 999999999999999 || units < -999999999999999 { fail unsupported("the order of collect_set of DECIMALs as large as these") }
             hash_of_double(as_double(.Decimal { units, scale }))?
         },
-        _ => fail unsupported("the order of collect_set of such values, unless it is sorted"),
+        _ => fail no_order(),
     }
 }
 
@@ -51,8 +120,8 @@ priv fn hash_of_double(d: f64) -> u32 fails { SqlError } {
 }
 
 test "a set stands in the order of its hashes" {
-    let words = try { as_hashed([.Text("b"), .Text("a"), .Text("c")], 16)? } catch { SqlError { .. } => [] }
+    let words = try { as_hashed([.Text("b"), .Text("a"), .Text("c")], 16, .Text)? } catch { SqlError { .. } => [] }
     assert words.len() == 3 && table_for(11) == 16 && table_for(12) == 32 && table_for(23) == 32 && table_for(24) == 64
-    let numbers = try { as_hashed([.Whole(33), .Whole(2), .Whole(17), .Whole(1)], 16)? } catch { SqlError { .. } => [] }
+    let numbers = try { as_hashed([.Whole(33), .Whole(2), .Whole(17), .Whole(1)], 16, .Int)? } catch { SqlError { .. } => [] }
     assert numbers == [Value.Whole(1), Value.Whole(17), Value.Whole(33), Value.Whole(2)]
 }

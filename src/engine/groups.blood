@@ -295,11 +295,11 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
     }
     let wide = input.pick(places, input.loose)
     let shape: Type = .Record([Field { name: "start", kind: kind.clone(), nullable: true }, Field { name: "end", kind: kind.clone(), nullable: true }])
-    wide.columns.push(Column { of: "\0times", name: name.clone(), kind: shape, nullable: args.len() > 2 && name == "window" && slides })
+    wide.columns.push(Column { of: "\0times", name: name.clone(), kind: shape, nullable: args.len() > 2 && name == "window" && slides, notes: if name == "window" { "{\"spark.timeWindow\":true}" } else { "{\"spark.sessionWindow\":true}" } })
     wide.cols.push(Col.of(made))
     let put: Change = .Put { what: found[0].clone(), by: .Name { of: "\0times", name: name.clone() } }
     let items: Vec<Item> = []
-    for i in q.items { items.push(Item { what: changed(i.what, put)?, name: i.name.clone(), more: i.more.clone() }) }
+    for i in q.items { items.push(Item { what: changed(i.what, put)?, name: i.name.clone(), more: i.more.clone(), made_up: i.made_up || i.name is .None && is_made_up(i.what) }) }
     let next = select_of(items, wide, changed_all(q.group, put)?)
     next.distinct = q.distinct
     next.sets = q.sets.clone()

@@ -1,5 +1,17 @@
 # Changes
 
+## 0.0.7
+
+- What Spark notes about a column (`metadata`) goes with it through queries, tables, views, Delta and `createDataFrame`: comments, time windows, and the mark of a name that was made up. Before, SQL lost it, so that `df.schema == expected` could differ from Spark.
+- `delta.columnMapping.mode = name`, with `ALTER TABLE … RENAME COLUMN` and `DROP COLUMN`, and columns of any name.
+- `spark.sql.sources.default = delta`.
+- Casts to and from types that hold a VARIANT inside, such as `ARRAY<STRUCT<a: VARIANT>>`.
+- `COMMENT` on columns of tables that are not Delta. `DESCRIBE` of a table with partitions.
+- `collect_set` of structs, arrays and binaries, in the order of Spark.
+- `createDataFrame` with data that needs another type, such as an array of NumPy with a schema.
+- `CREATE VIEW` over an expression without a name is an error, as in Spark.
+- `GROUP BY all` where a column is called `all`. `typeof` of a struct.
+
 ## 0.0.6
 
 The versions 0.0.3 to 0.0.5 have a tag and no files: what they changed is in this one.

@@ -48,6 +48,43 @@ fn to_variant(what: Expr, from: Type) -> Expr { call_of("\0tovariant", [what.clo
 /// `CAST(variant AS x)`.
 fn of_variant(what: Expr, to: Type, lenient: bool) -> Expr { call_of("\0variantget", [what.clone(), .Literal { value: .Text("$$"), kind: .Text }, .Literal { value: if lenient { .Bool(true) } else { .Null }, kind: to.clone() }]) }
 
+/// A cast between types that hold a VARIANT somewhere inside.
+fn deep_variant(what: Expr, from: Type, to: Type, lenient: bool) -> Expr fails { SqlError } {
+    can_recast(from, to, lenient)?
+    let ends: Type = .Record([Field { name: "from", kind: from.clone(), nullable: true }, Field { name: "to", kind: to.clone(), nullable: true }])
+    call_of("\0variantdeep", [what.clone(), .Literal { value: .Null, kind: ends }])
+}
+
+priv fn can_recast(from: Type, to: Type, lenient: bool) fails { SqlError } {
+    let no = unsupported("a cast of ${sql_name(from)} to ${sql_name(to)}")
+    if from == to || from is .Null { return }
+    if to is .Variant { return can_be_variant(from)? }
+    if from is .Variant { return from_variant_to(to)? }
+    match to {
+        .List { of, .. } => { let .List { of: own, .. } = from else { fail no }; can_recast(own.view(), of.view(), lenient)? },
+        .Map { key, value, .. } => { let .Map { key: k, value: v, .. } = from else { fail no }; if k.view() != key.view() { fail no }; can_recast(v.view(), value.view(), lenient)? },
+        .Record(fields) => {
+            let .Record(own) = from else { fail no }
+            if own.len() != fields.len() { fail no }
+            for i in 0..own.len() { can_recast(own[i].kind, fields[i].kind, lenient)? }
+        },
+        // Of these the cast asks for neither the zone nor how a FLOAT is written.
+        _ => if lenient || has_time(from) || has_time(to) || from is .Float || from is .List { .. } || from is .Record(_) || from is .Map { .. } { fail no },
+    }
+}
+
+priv fn recast(v: Value, from: Type, to: Type, z: Zone) -> Value fails { SqlError } {
+    if v is .Null || from == to { return v.clone() }
+    if to is .Variant { return .Variant(kept(from_value(v, from)?, false)) }
+    if from is .Variant { return tree_as(inside_of(v), to, false, z)? }
+    match to {
+        .List { of, .. } => { let out: Vec<Value> = []; if from is .List { of: own, .. } { for x in items_of(v) { out.push(recast(x, own.view(), of.view(), z)?) } }; .List(out) },
+        .Record(fields) => { let out: Vec<Value> = []; if from is .Record(own) { if v is .Record(x) { for i in 0..x.len() { out.push(recast(x[i], own[i].kind, fields[i].kind, z)?) } } }; .Record(out) },
+        .Map { value, .. } => { let out: Vec<Value> = []; if from is .Map { value: own, .. } { if v is .Map(x) { for p in x { if p is .Record(q) { out.push(.Record([q[0].clone(), recast(q[1], own.view(), value.view(), z)?])) } } } }; .Map(out) },
+        _ => cast(v, to)?,
+    }
+}
+
 fn can_be_variant(t: Type) fails { SqlError } {
     match t {
         .Null | .Bool | .Tiny | .Small | .Int | .Long | .Double | .Text | .Decimal { .. } | .Variant | .Date | .Local | .Float | .Binary => (),
@@ -84,6 +121,7 @@ fn call_variant(name: str, a: Vec<Value>, kind: Type, z: Zone) -> Value fails { 
             fail SqlError { class: "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION", message: "Malformed records are detected in record parsing: $t.\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option 'mode' as 'PERMISSIVE'. " }
         },
         "\0tovariant" => .Variant(kept(from_value(a[0], kind)?, false)),
+        "\0variantdeep" => { let .Record(ends) = kind else { fail unsupported("$name") }; recast(a[0], ends[0].kind, ends[1].kind, z)? },
         "\0variantitems" => {
             let rows: Vec<Value> = []
             let whole = inside_of(a[0])

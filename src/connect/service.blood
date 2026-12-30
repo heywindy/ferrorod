@@ -168,7 +168,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 let text = if relation.rel_type is .Some(.Sql(x)) { x.query.clone() } else { "" }
                 if s.here != "default" { let low = text.lower(); if low.contains("current_database") || low.contains("current_schema") { fail unsupported("current_database() after USE") } }
                 let given: Vec<(str, Expr)> = if relation.rel_type is .Some(.Sql(x)) { given_to(x, Memory.of(s.views).zone)? } else { [] }
-                if text != "" { if statement_of(text, s.zone != "UTC", given)? is .Some(what) {
+                if text != "" { if statement_of(text, s.zone != "UTC", given, Memory.of(s.views).delta)? is .Some(what) {
                     // A view keeps its text, and the values would be lost.
                     if given.len() > 0 && (what is .MakeView { .. } || what is .KeepView { .. } || what is .ChangeView { .. }) { fail unsupported("a view with parameters") }
                     let t = s.obey(what)?

@@ -111,8 +111,8 @@ def plain(v):
 
 
 def schema(df):
-    """Names, types, and which of them may be NULL: tests compare all three."""
-    return [(f.name, f.dataType.simpleString(), re.findall("(?:nullable|containsNull|valueContainsNull)\": (true|false)", json.dumps(f.jsonValue()))) for f in df.schema.fields]
+    """Names, types, which of them may be NULL, and what is noted about them: tests compare all of it."""
+    return [(f.name, f.dataType.simpleString(), re.findall("(?:nullable|containsNull|valueContainsNull)\": (true|false)", json.dumps(f.jsonValue())), *([f.metadata] if f.metadata else [])) for f in df.schema.fields]
 
 
 def answer(spark, q):

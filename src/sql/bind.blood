@@ -359,7 +359,7 @@ priv fn to_text(b: Bound) -> Expr fails { SqlError } {
 fn casting(what: Expr, from: Type, to: Type, lenient: bool) -> Expr fails { SqlError } {
     if to is .Variant && !(from is .Null || from is .Variant) { can_be_variant(from)?; return to_variant(what, from) }
     if from is .Variant && !(to is .Variant) { from_variant_to(to)?; return of_variant(what, to, lenient) }
-    if has_variant(to) && from != to && !(from is .Null) { fail unsupported("a cast to ${sql_name(to)}") }
+    if (has_variant(to) || has_variant(from)) && from != to && !(from is .Null) && !(to is .Text) { return deep_variant(what, from, to, lenient)? }
     // The clock of a TIMESTAMP_NTZ is the same in every time zone.
     if holds_local(from) && !(to is .Moment) { let e: Expr = .Cast { of: Box.new(what.clone()), to: to.clone(), lenient }; return if holds_both(from) { call_of("\0plain", [e, .Literal { value: .Text("both"), kind: .Text }]) } else { call_of("\0plain", [e]) } }
     if to is .Text { if from is .Float { return .Call { name: "\0float", args: [what.clone()], distinct: false } }; if has_float(from) { fail unsupported("this value with FLOATs as text") } }

@@ -15,7 +15,7 @@ fn View.again(v: View) -> View { v.with(copy_of(v.table)) }
 fn View.as_columns(v: View) -> View { v.with(Table.of(v.table.columns.clone(), [], false)) }
 
 priv fn View.with(v: View, move table: Table) -> View {
-    View { name: v.name.clone(), form: v.form.clone(), stale: v.stale, exact: v.exact, reads: v.reads.clone(), query: v.query.clone(), first: v.first.clone(), table, home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, id: v.id, waits: v.waits, sees: v.sees.clone(), olds: v.olds.clone(), text: v.text, names: v.names.clone(), broken: v.broken.clone(), was: v.was.clone(), base: v.base.clone(), world: v.world.clone(), cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, table: copy_of(x.table) }) }; all } }
+    View { name: v.name.clone(), form: v.form.clone(), stale: v.stale, exact: v.exact, reads: v.reads.clone(), query: v.query.clone(), first: v.first.clone(), mapped: v.mapped, table, home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, id: v.id, waits: v.waits, sees: v.sees.clone(), olds: v.olds.clone(), text: v.text, names: v.names.clone(), broken: v.broken.clone(), was: v.was.clone(), base: v.base.clone(), world: v.world.clone(), cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, table: copy_of(x.table) }) }; all } }
 }
 
 pub fn Shelf.apply(mut s: Shelf, changes: Vec<Deed>) {
@@ -48,7 +48,11 @@ fn place_of_view(views: Vec<View>, name: str) -> Option<u64> {
 fn not_found(name: str) -> SqlError { SqlError { class: "TABLE_OR_VIEW_NOT_FOUND", message: "The table or view `${name.replace("\0", "`.`")}` cannot be found. Verify the spelling and correctness of the schema and catalog." } }
 
 enum Statement {
-    MakeDelta { name: str, columns: Vec<Column>, of: Option<Select>, parts: Vec<str>, how: Making },
+    MakeDelta { name: str, columns: Vec<Column>, of: Option<Select>, parts: Vec<str>, how: Making, mapped: bool },
+    /// The names of the columns are no longer those in the files, so they can change.
+    Mapped(str),
+    Recall { name: str, from: str, to: str },
+    Without { name: str, columns: Vec<str>, if_there: bool },
     Delete { name: str, alias: str, filter: Option<Expr> },
     Update { name: str, alias: str, sets: Vec<(str, Expr)>, filter: Option<Expr> },
     Merge { name: str, alias: str, from: Source, on: Expr, whens: Vec<Clause> },
@@ -130,8 +134,8 @@ fn opened(t: Type) -> Type {
 }
 
 /// A command about tables, or `None` for a query.
-fn statement_of(sql: str, there: bool = false, given: Vec<(str, Expr)> = []) -> Option<Statement> needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Parser { tokens: lex(sql)?, at: 0, there, given: given.clone() }
+fn statement_of(sql: str, there: bool = false, given: Vec<(str, Expr)> = [], delta: bool = false) -> Option<Statement> needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Parser { tokens: lex(sql)?, at: 0, there, given: given.clone(), delta }
     let s = p.statement(sql)?
     if s is .None { return .None }
     let _ = p.sign(";")
@@ -273,7 +277,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         if replace && !p.names_delta() { let what = "REPLACE TABLE"; while !(p.peek() is .End) { if p.word("AS") { what = "REPLACE TABLE AS SELECT" }; if !(p.peek() is .End) { p.at += 1 } }; return .Some(.Never { name, what }) }
         let columns: Vec<Column> = []
         if p.sign("(") { columns = p.new_columns()?; p.need_sign(")")? }
-        let delta = false
+        let delta = p.delta
         let form = ""
         if p.word("USING") { form = p.name()?.lower(); delta = form == "delta"; if !delta && form != "parquet" && form != "orc" && form != "csv" && form != "json" { fail unsupported("tables made with USING $form") } }
         if form != "csv" && form != "json" { form = "" }
@@ -287,8 +291,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         if delta { p.about_delta()? }
         let of: Option<Select> = .None
         if p.word("AS") || p.peek() is .Word(w) && is_word(w, "SELECT") { if columns.len() > 0 { fail bare }; of = .Some(p.select()?) }
-        if delta { return .Some(.MakeDelta { name, columns, of, parts, how }) }
-        for c in columns { if c.notes != "" { fail unsupported("comments of columns") } }
+        if delta { return .Some(.MakeDelta { name, columns, of, parts, how, mapped: p.mapping == "name" }) }
         for c in mut columns { c.nullable = true }
         return .Some(.MakeTable { name, columns, of, if_new, parts, form })
     }
@@ -304,12 +307,26 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         }
         p.need_word("TABLE")?
         let name = p.whole_name()?
-        if p.word("SET") { p.need_word("TBLPROPERTIES")?; p.properties()?; return .Some(.Note(name)) }
+        if p.word("SET") { p.need_word("TBLPROPERTIES")?; p.properties()?; return .Some(if p.mapping == "name" { .Mapped(name) } else if p.mapping == "" { .Note(name) } else { fail unsupported("column mapping that ends") }) }
+        if p.word("RENAME") {
+            p.need_word("COLUMN")?
+            let from = p.whole_name()?
+            p.need_word("TO")?
+            return .Some(.Recall { name, from, to: p.name()? })
+        }
+        if p.word("DROP") {
+            if !p.word("COLUMNS") && !p.word("COLUMN") { fail bare }
+            let if_there = p.if_word(false)?
+            let open = p.sign("(")
+            let columns: Vec<str> = []
+            loop { columns.push(p.whole_name()?); if !p.sign(",") { break } }
+            if open { p.need_sign(")")? }
+            return .Some(.Without { name, columns, if_there })
+        }
         if !p.word("ADD") || !(p.word("COLUMNS") || p.word("COLUMN")) { fail bare }
         let open = p.sign("(")
         let columns = p.new_columns()?
         if open { p.need_sign(")")? }
-        for c in columns { if c.notes != "" { fail unsupported("comments of columns") } }
         return .Some(.More { name, columns })
     }
     for w in ["DELETE", "UPDATE", "MERGE"] { if p.word(w) { return .Some(p.change(w)?) } }
@@ -323,7 +340,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         let _ = p.name()?
         let of: Option<Select> = .None
         if p.word("AS") { of = .Some(p.select()?) }
-        return .Some(.MakeDelta { name, columns, of, parts: [], how: .Replace })
+        return .Some(.MakeDelta { name, columns, of, parts: [], how: .Replace, mapped: false })
     }
     for w in ["RESTORE", "SET", "RESET", "CACHE", "UNCACHE", "CLEAR", "REFRESH", "EXPLAIN", "ANALYZE", "COMMENT", "MSCK", "GRANT", "REVOKE", "CALL", "DECLARE", "EXECUTE", "OPTIMIZE", "VACUUM", "COPY", "LOAD", "ADD", "LIST"] { if p.word(w) { fail bare } }
     .None
@@ -332,7 +349,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
 /// Whether USING DELTA comes further on.
 priv fn Parser.names_delta(p: Parser) -> bool {
     for i in p.at..p.tokens.len() - 1 { if p.tokens[i] is .Word(w) { if is_word(w, "USING") { return match p.tokens[i + 1] { .Word(x) | .Name(x) => x.lower() == "delta", _ => false } } } }
-    false
+    p.delta
 }
 
 /// The query behind `CREATE VIEW name AS`.
@@ -492,6 +509,7 @@ fn Service.table_at(s: Service, name: str) -> u64 fails { SqlError } {
 
 /// Puts a table on the shelf and works out again what was made from its old rows.
 fn Service.put(mut s: Service, move v: View) needs { std.tasks.Tasks } {
+    if v.home != "" && v.home != "global_temp" { for c in mut v.table.columns { if c.notes == MADE_UP { c.notes = "" } } }
     s.changes.push(.Put(v.again()))
     s.views.retain { x => !(x.home == v.home && x.name == v.name) }
     let name = v.name.clone()
@@ -765,7 +783,7 @@ priv fn Service.views_of(s: Service, of: View) -> Vec<View> {
     out
 }
 
-priv fn is_setting(row: Vec<Value>) -> bool { let what = text_of(row[0]); what == "session" || what == "last" }
+priv fn is_setting(row: Vec<Value>) -> bool { let what = text_of(row[0]); what == "session" || what == "last" || what == "delta" }
 
 /// Works out the rows of a view that waits.
 pub fn Service.fill(mut s: Service, id: str) needs { std.tasks.Tasks } fails { SqlError } {
@@ -859,7 +877,7 @@ priv fn Service.make(mut s: Service, name: str, t: Table, parts: Vec<str>, bucke
     for i in end { first.push(i) }
     let columns: Vec<Column> = []
     let cols: Vec<Col> = []
-    for i in first { columns.push(Column { of: "", name: t.columns[i].name.clone(), kind: opened(t.columns[i].kind), nullable: true }); cols.push(t.cols[i].clone()) }
+    for i in first { columns.push(Column { of: "", name: t.columns[i].name.clone(), kind: opened(t.columns[i].kind), nullable: true, notes: t.columns[i].notes.clone() }); cols.push(t.cols[i].clone()) }
     let table = Table { columns, cols, count: t.count, loose: t.loose || t.count > 1 }
     if form != "" {
         if parts.len() + buckets.len() > 0 { fail unsupported("a table of $form with partitions") }
@@ -867,6 +885,9 @@ priv fn Service.make(mut s: Service, name: str, t: Table, parts: Vec<str>, bucke
     }
     s.put(View { name: last, table, home: home.clone(), here: home == s.here, parts: parts.clone(), buckets: buckets.clone(), form: form.clone() })
 }
+
+/// What tables and files are made of when nothing is said.
+fn Service.usual_form(s: Service) -> str { if Memory.of(s.views).delta { "delta" } else { "parquet" } }
 
 fn exists_already(home: str, name: str) -> SqlError { SqlError { class: "TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create table or view `$home`.`$name` because it already exists." } }
 
@@ -900,6 +921,7 @@ priv fn Service.keep_view(mut s: Service, home: str, last: str, text: str, names
         let which = if names.len() > t.columns.len() { "NOT_ENOUGH" } else { "TOO_MANY" }
         fail SqlError { class: "CREATE_VIEW_COLUMN_ARITY_MISMATCH.${which}_DATA_COLUMNS", message: "Cannot create view `spark_catalog`.`$home`.`$last`, the reason is ${which.lower().replace("_", " ")} data columns." }
     }
+    if !global { for c in t.columns { if c.notes == MADE_UP { fail SqlError { class: "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS", message: "Not allowed to create the permanent view `spark_catalog`.`$home`.`$last` without explicitly assigning an alias for the expression \"${c.name}\"." } } } }
     let columns: Vec<Column> = []
     for i in 0..t.columns.len() {
         let c = t.columns[i].clone()
@@ -947,9 +969,9 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             s.changes.push(.NoFolder(f))
             for g in gone { s.changed(g) }
         },
-        .MakeDelta { name, columns, of, parts, how } => {
+        .MakeDelta { name, columns, of, parts, how, mapped } => {
             let t = match of { .Some(q) => { let t = run(q, s.views)?; for c in mut t.columns { c.nullable = true }; t }, .None => Table.of(columns, [], false) }
-            s.make_delta(name, t, parts, how)?
+            s.make_delta(name, t, parts, how, mapped)?
         },
         .Delete { name, alias, filter } => return s.delete(name, alias, filter)?,
         .Update { name, alias, sets, filter } => return s.update(name, alias, sets, filter)?,
@@ -1065,11 +1087,21 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
                 for o in v.table.columns { if same_name(o.name, c.name) { fail SqlError { class: "FIELD_ALREADY_EXISTS", message: "Cannot add column, because `${c.name}` already exists." } } }
                 v.table.cols.push(Col.of(Vec.filled(v.table.count, .Null)))
                 if delta && !c.nullable { fail unsupported("a new column that is NOT NULL") }
-                v.table.columns.push(Column { of: "", name: c.name.clone(), kind: c.kind.clone(), nullable: true })
+                v.table.columns.push(Column { of: "", name: c.name.clone(), kind: c.kind.clone(), nullable: true, notes: c.notes.clone() })
             }
             if delta { let now = s.commit_time(at)?; let t = copy_of(v.table); s.commit(at, now, t); return nothing() }
             s.put(v)
         },
+        .Mapped(name) => {
+            let at = s.table_at(name)?
+            if s.views[at].versions.len() == 0 { fail unsupported("properties of such a table") }
+            s.views[at].mapped = true
+            let now = s.commit_time(at)?
+            let t = copy_of(s.views[at].table)
+            s.commit(at, now, t)
+        },
+        .Recall { name, from, to } => s.recall(name, from, to)?,
+        .Without { name, columns, if_there } => s.without(name, columns, if_there)?,
         .Note(name) => {
             let at = s.table_at(name)?
             if s.views[at].versions.len() == 0 { fail unsupported("properties of such a table") }
@@ -1084,7 +1116,6 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
         .Describe(name) => {
             let .Some(at) = place_of_view(s.views, name) else { fail not_found(name) }
             let delta = s.views[at].versions.len() > 0
-            if s.views[at].parts.len() > 0 && !delta { fail unsupported("DESCRIBE of a table with partitions") }
             let rows: Vec<Vec<Value>> = []
             for c in s.views[at].table.columns { rows.push([.Text(c.name.clone()), .Text(simple_name(c.kind)), comment_of(c)?]) }
             if s.views[at].parts.len() > 0 {
@@ -1257,7 +1288,7 @@ fn Service.catalog(mut s: Service, c: spark.connect.Catalog) -> Table needs { st
         },
         .CreateTable(x) => {
             if x.path is .Some(_) || x.options.len() > 0 || (x.description ?? "") != "" { fail unsupported("createTable with a path, options or a description") }
-            let how = (x.source ?? "parquet").lower()
+            let how = (x.source ?? s.usual_form()).lower()
             if how != "parquet" && how != "orc" && how != "csv" && how != "json" { fail unsupported("tables of $how") }
             let .Some(d) = x.schema else { fail bare }
             let .Record(fields) = type_of(d)? else { fail bare }
@@ -1339,7 +1370,7 @@ fn Service.save(mut s: Service, o: spark.connect.WriteOperation) needs { std.tas
     }
     if s.strange { fail unsupported("this command after one that only a real Spark could do") }
     let .Some(input) = o.input else { fail unsupported("writing nothing") }
-    let how = (o.source ?? "parquet").lower()
+    let how = (o.source ?? s.usual_form()).lower()
     let delta = how == "delta"
     if how != "" && how != "parquet" && how != "orc" && how != "json" && how != "csv" && !delta { fail unsupported("tables of $how") }
     if (o.options.len() > 0 && !delta) || o.clustering_columns.len() > 0 { fail unsupported("a table with options") }
@@ -1409,7 +1440,7 @@ priv fn Service.save_files(mut s: Service, o: spark.connect.WriteOperation, to: 
     if o.bucket_by is .Some(_) || o.sort_column_names.len() > 0 { fail unsupported("files in buckets") }
     let options: Vec<(str, str)> = []
     for x in o.options { if x.key.lower() != "path" { options.push((x.key.clone(), x.value.clone())) } }
-    let format = (o.source ?? "parquet").lower()
+    let format = (o.source ?? s.usual_form()).lower()
     let folder = format == "delta"
     let what = Wanted { format: if format == "" { "parquet" } else { format }, columns: .None, options, paths: [] }
     what.check_writer()?
