@@ -1,11 +1,11 @@
 /// VARIANT: a value of any form, from JSON or from a cast.
 ///
 /// Inside it is a text close to JSON, with its names in the order in which they came. A number tells what it is: `5` is a whole one,
-/// `5.` and `5.10` are DECIMALs, and with an `E` it is a DOUBLE. A `#` and a list in front are more names than the part needs.
+/// `5.` and `5.10` are DECIMALs, and with an `E` it is a DOUBLE. What JSON has no form for starts with an `@` and a letter. A `#` and a list in front are more names than the part needs.
 namespace ferrorod
 
 /// What such a text holds. A number keeps its text.
-enum Tree { Null, Bool(bool), Number(str), Text(str), List(Vec<Tree>), Object(Vec<Member>) }
+enum Tree { Null, Bool(bool), Number(str), Text(str), List(Vec<Tree>), Object(Vec<Member>), Other { mark: str, of: str } }
 struct Member { name: str, of: Tree }
 
 fn is_variant_call(name: str) -> bool { name == "parse_json" || name == "try_parse_json" || name == "variant_get" || name == "try_variant_get" || name == "is_variant_null" || name == "schema_of_variant" || name == "to_variant_object" || name == "\0variantitems" }
@@ -50,7 +50,7 @@ fn of_variant(what: Expr, to: Type, lenient: bool) -> Expr { call_of("\0variantg
 
 fn can_be_variant(t: Type) fails { SqlError } {
     match t {
-        .Null | .Bool | .Tiny | .Small | .Int | .Long | .Double | .Text | .Decimal { .. } | .Variant => (),
+        .Null | .Bool | .Tiny | .Small | .Int | .Long | .Double | .Text | .Decimal { .. } | .Variant | .Date | .Local | .Float | .Binary => (),
         .List { of, .. } => can_be_variant(of.view())?,
         .Record(f) => { for x in f { can_be_variant(x.kind)? } },
         .Map { key, value, .. } => { if !(key.view() is .Text) { fail unsupported("a map without STRING keys as a VARIANT") }; can_be_variant(value.view())? },
@@ -63,7 +63,7 @@ fn from_variant_to(t: Type) fails { SqlError } {
         .List { of, .. } => from_variant_to(of.view())?,
         .Record(f) => { for x in f { from_variant_to(x.kind)? } },
         .Map { key, value, .. } => { if !(key.view() is .Text) { fail unsupported("a VARIANT as a map without STRING keys") }; from_variant_to(value.view())? },
-        .Null | .Binary | .Span { .. } | .Calendar | .Float => fail unsupported("a VARIANT as ${sql_name(t)}"),
+        .Null | .Span { .. } | .Calendar => fail unsupported("a VARIANT as ${sql_name(t)}"),
         _ => (),
     }
 }
@@ -125,7 +125,7 @@ priv fn names_and_part(t: str) -> (Vec<str>, Tree) {
     (names, part)
 }
 
-priv fn next_tree(t: str, mut at: u64) -> Tree { (try { read_tree(t, mut at, 0)? } catch { SqlError { .. } => .None }) ?? .Null }
+priv fn next_tree(t: str, mut at: u64) -> Tree { (try { read_tree(t, mut at, 0, true)? } catch { SqlError { .. } => .None }) ?? .Null }
 
 /// What a VARIANT looks like as JSON.
 fn variant_text(t: str) -> str { shown_tree(inside_of(.Variant(t.clone()))) }
@@ -135,10 +135,11 @@ fn variant_text(t: str) -> str { shown_tree(inside_of(.Variant(t.clone()))) }
 /// The value of a text of JSON, or of the form from above. `None` when it is broken. Like Spark it does not look at what comes after it.
 priv fn tree_of(s: str) -> Option<Tree> fails { SqlError } {
     let at: u64 = 0
-    read_tree(s, mut at, 0)?
+    read_tree(s, mut at, 0, false)?
 }
 
-priv fn read_tree(s: str, mut at: u64, deep: u64) -> Option<Tree> fails { SqlError } {
+/// `own`: the form from above and not JSON.
+priv fn read_tree(s: str, mut at: u64, deep: u64, own: bool) -> Option<Tree> fails { SqlError } {
     if deep > 200 { fail unsupported("JSON as deep as this in a VARIANT") }
     blank(s, mut at)
     if at >= s.len() { return .None }
@@ -150,7 +151,7 @@ priv fn read_tree(s: str, mut at: u64, deep: u64) -> Option<Tree> fails { SqlErr
         blank(s, mut at)
         if at < s.len() && s.byte(at) == ']' { at += 1; return .Some(.List(items)) }
         loop {
-            let .Some(x) = read_tree(s, mut at, deep + 1)? else { return .None }
+            let .Some(x) = read_tree(s, mut at, deep + 1, own)? else { return .None }
             items.push(x)
             blank(s, mut at)
             if at >= s.len() { return .None }
@@ -171,7 +172,7 @@ priv fn read_tree(s: str, mut at: u64, deep: u64) -> Option<Tree> fails { SqlErr
             blank(s, mut at)
             if at >= s.len() || s.byte(at) != ':' { return .None }
             at += 1
-            let .Some(x) = read_tree(s, mut at, deep + 1)? else { return .None }
+            let .Some(x) = read_tree(s, mut at, deep + 1, own)? else { return .None }
             // A name that comes twice is an error in Spark.
             for f in fields { if f.name == name { return .None } }
             fields.push(Member { name, of: x })
@@ -185,6 +186,7 @@ priv fn read_tree(s: str, mut at: u64, deep: u64) -> Option<Tree> fails { SqlErr
     let from = at
     while at < s.len() && !(s.byte(at) == ',' || s.byte(at) == ']' || s.byte(at) == '}' || s.byte(at) == ' ' || s.byte(at) == '\n' || s.byte(at) == '\t' || s.byte(at) == '\r') { at += 1 }
     let word = s[from..at].clone()
+    if own && word.starts_with("@") { return .Some(.Other { mark: word[1..2].clone(), of: word[2..word.len()].clone() }) }
     match word { "null" => return .Some(.Null), "true" => return .Some(.Bool(true)), "false" => return .Some(.Bool(false)), _ => () }
     let .Some(n) = number_kept(word) else { return .None }
     .Some(.Number(n))
@@ -302,6 +304,7 @@ priv fn tree_text(t: Tree, sorted: bool, show: bool) -> str {
         .Null => "null",
         .Bool(b) => "$b",
         .Text(x) => quoted(x),
+        .Other { mark, of } => if show { shown_other(mark, of) } else { "@$mark$of" },
         .Number(n) => if !show { n.clone() } else if is_double(n) { if n.contains("n") || n.contains("N") { "\"$n\"" } else { number_text(n) } } else { number_text(n) },
         .List(x) => { let p: Vec<str> = []; for i in x { p.push(tree_text(i, sorted, show)) }; "[${std.text.join(p, ",")}]" },
         .Object(f) => {
@@ -309,6 +312,27 @@ priv fn tree_text(t: Tree, sorted: bool, show: bool) -> str {
             if sorted { for i in by_name(f) { p.push("${quoted(f[i].name)}:${tree_text(f[i].of, sorted, show)}") } } else { for x in f { p.push("${quoted(x.name)}:${tree_text(x.of, sorted, show)}") } }
             "{${std.text.join(p, ",")}}"
         },
+    }
+}
+
+/// The value of what JSON has no form for.
+priv fn other_value(mark: str, of: str) -> Value {
+    match mark {
+        "d" => .Date(std.num.parse_i64(of) ?? 0),
+        "n" => .Moment(std.num.parse_i64(of) ?? 0),
+        "f" => .Double(figure_of(of)),
+        _ => .Bytes(std.text.from_hex(of) ?? []),
+    }
+}
+priv fn other_kind(mark: str) -> Type { match mark { "d" => .Date, "n" => .Local, "f" => .Float, _ => .Binary } }
+
+priv fn shown_other(mark: str, of: str) -> str {
+    match other_value(mark, of) {
+        .Date(d) => "\"${date_text(d)}\"",
+        .Moment(t) => "\"${moment_text(t)}\"",
+        .Double(d) => { let t = java_float(d); if t.contains("n") || t.contains("N") { "\"$t\"" } else { t } },
+        .Bytes(b) => "\"${std.enc.base64_str(b.view_of(), .Standard)}\"",
+        _ => "null",
     }
 }
 
@@ -395,6 +419,13 @@ priv fn tree_as(t: Tree, to: Type, soft: bool, z: Zone) -> Value fails { SqlErro
         },
         .Text(x) => .Text(x.clone()),
         .Bool(b) => .Bool(b),
+        .Other { mark, of } => {
+            let own = other_kind(mark)
+            let v = other_value(mark, of)
+            if own == to { return v }
+            if to is .Text && own is .Float { return .Text(java_float(as_double(v))) }
+            v
+        },
         .Number(n) => {
             if to is .Text { return .Text(number_text(n)) }
             if is_double(n) { .Double(figure_of(n)) } else if !n.contains(".") { .Whole(std.num.parse_i64(n) ?? 0) } else {
@@ -402,7 +433,7 @@ priv fn tree_as(t: Tree, to: Type, soft: bool, z: Zone) -> Value fails { SqlErro
             }
         },
     }
-    let from: Type = match v { .Text(_) => .Text, .Bool(_) => .Bool, .Whole(_) => .Long, .Double(_) => .Double, .Decimal { .. } | .Big { .. } => .Decimal { precision: 38, scale: 0 }, _ => .Null }
+    let from: Type = if t is .Other { mark, .. } { other_kind(mark) } else { match v { .Text(_) => .Text, .Bool(_) => .Bool, .Whole(_) => .Long, .Double(_) => .Double, .Decimal { .. } | .Big { .. } => .Decimal { precision: 38, scale: 0 }, _ => .Null } }
     if !may_cast(from, to) { return none_or(soft, t, to)? }
     let out: std.Result<Value, SqlError> = try { .Ok((if z.steps.len() == 0 { cast(v, to)? } else { cast_there(v, to, z)? })) } catch { e => .Err(e) }
     match out { .Ok(x) => x.clone(), .Err(e) => if is_no_answer(e) { fail e } else { none_or(soft, t, to)? } }
@@ -416,7 +447,10 @@ priv fn from_value(v: Value, kind: Type) -> Tree fails { SqlError } {
         .Null => .Null,
         .Bool(b) => .Bool(b),
         .Whole(n) => .Number("$n"),
-        .Double(d) => .Number(double_text(d)),
+        .Double(d) => if kind is .Float { .Other { mark: "f", of: double_text(d) } } else { .Number(double_text(d)) },
+        .Date(d) => .Other { mark: "d", of: "$d" },
+        .Moment(t) if kind is .Local => .Other { mark: "n", of: "$t" },
+        .Bytes(b) => .Other { mark: "b", of: std.enc.hex_str(b.view_of()) },
         .Text(t) => .Text(t.clone()),
         .Decimal { units, scale } => .Number(if scale == 0 { "$units." } else { decimal_text(units, scale) }),
         .Big { units, scale } => .Number(if scale == 0 { "${units.to_str()}." } else { big_text(units, scale) }),
@@ -430,12 +464,13 @@ priv fn from_value(v: Value, kind: Type) -> Tree fails { SqlError } {
 
 // Shapes, for schema_of_variant
 
-enum Mould { Void, Bool, Whole, Double, Text, Variant, Decimal { precision: i64, scale: i64 }, List(Box<Mould>), Object(Vec<FormField>) }
+enum Mould { Other(str), Void, Bool, Whole, Double, Text, Variant, Decimal { precision: i64, scale: i64 }, List(Box<Mould>), Object(Vec<FormField>) }
 struct FormField { name: str, of: Mould }
 
 priv fn mould_of(t: Tree) -> Mould fails { SqlError } {
     match t {
         .Null => .Void,
+        .Other { mark, .. } => .Other(mark.clone()),
         .Bool(_) => .Bool,
         .Text(_) => .Text,
         .Number(n) => if is_double(n) { .Double } else if !n.contains(".") { .Whole } else {
@@ -454,9 +489,18 @@ priv fn mould_of(t: Tree) -> Mould fails { SqlError } {
     }
 }
 
+/// The form that holds all of them.
+fn form_of_all(list: Vec<Value>) -> str fails { SqlError } {
+    let all: Mould = .Void
+    for v in list { all = joined_forms(all, mould_of(inside_of(v))?)? }
+    form_text(all)
+}
+
 priv fn joined_forms(a: Mould, b: Mould) -> Mould fails { SqlError } {
     if a is .Void { return b.clone() }
     if b is .Void { return a.clone() }
+    if a is .Other(x) { if b is .Other(y) { if x == y { return a.clone() }; if x == "d" || y == "d" { fail unsupported("schema_of_variant of times of several kinds") } }; if b is .Double || b is .Whole || b is .Decimal { .. } { if x == "f" { fail unsupported("schema_of_variant of numbers of several kinds") } } }
+    if b is .Other("f") { fail unsupported("schema_of_variant of numbers of several kinds") }
     match (a, b) {
         (.Bool, .Bool) | (.Whole, .Whole) | (.Double, .Double) | (.Text, .Text) => a.clone(),
         (.Whole, .Decimal { precision, scale }) | (.Decimal { precision, scale }, .Whole) => both_decimals(20, 0, precision, scale)?,
@@ -483,6 +527,7 @@ priv fn both_decimals(p1: i64, s1: i64, p2: i64, s2: i64) -> Mould fails { SqlEr
 
 priv fn form_text(s: Mould) -> str {
     match s {
+        .Other(m) => sql_name(other_kind(m)),
         .Void => "VOID", .Bool => "BOOLEAN", .Whole => "BIGINT", .Double => "DOUBLE", .Text => "STRING", .Variant => "VARIANT",
         .Decimal { precision, scale } => "DECIMAL($precision,$scale)",
         .List(x) => "ARRAY<${form_text(x.view())}>",
@@ -522,6 +567,13 @@ priv fn put_tree(t: Tree, mut names: Vec<str>, mut out: std.bytes.Bytes) {
         .Bool(b) => out.push_byte(if b { 4 } else { 8 }),
         .Text(x) => { if x.len() < 64 { out.push_byte((x.len() * 4 + 1).to_u8()) } else { out.push_byte(64); put_number(mut out, x.len(), 4) }; out.push_str(x) },
         .Number(n) => put_figure(n, mut out),
+        .Other { mark, of } => match other_value(mark, of) {
+            .Date(d) => { out.push_byte(44); put_number(mut out, d.to_u64(), 4) },
+            .Moment(t) => { out.push_byte(52); put_number(mut out, t.to_u64(), 8) },
+            .Double(d) => { out.push_byte(56); put_number(mut out, d.to_f32().to_bits().to_u64(), 4) },
+            .Bytes(b) => { out.push_byte(60); put_number(mut out, b.len(), 4); out.push_bytes(b.view_of()) },
+            _ => out.push_byte(0),
+        },
         .List(x) => {
             let data = std.bytes.Bytes.new()
             let ends: Vec<u64> = [0]

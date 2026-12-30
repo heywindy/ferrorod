@@ -71,6 +71,9 @@ priv fn Planner.input(mut p: Planner, r: Option<Box<spark.connect.Relation>>, vi
 
 priv fn everything() -> Vec<Item> { [Item { what: .Star(""), name: .None }] }
 
+/// How a request is read. Spark takes plans that are nested 1024 deep, and each step of a DataFrame makes several levels.
+const DEEP: proto.Options = proto.Options { max_message_bytes: 134217728, max_depth: 1024, max_unknown_bytes: 134217728 }
+
 fn query(items: Vec<Item>, move of: Table) -> Select {
     let own: Vec<Item> = []
     for i in items { own.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone() }) }
@@ -255,7 +258,8 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             q.group = group
             q.sets = sets
             if q.group.len() == 0 && q.items.len() == 0 { fail unsupported("an aggregation of nothing") }
-            // A group without aggregates is still a group.
+            // Without columns to group by all rows are one group, also when no aggregate looks at them.
+            if q.group.len() == 0 && q.sets.len() == 0 { q.having = .Some(.Literal { value: .Bool(true), kind: .Bool }) }
             run_one(q, views, [], .None)?
         },
         .Join(x) => {
@@ -883,7 +887,7 @@ fn file_source(f: spark.connect.Read_DataSource) -> Source { .Named { name: "$NE
 pub fn wanted_of(name: str) -> Wanted fails { SqlError } {
     let bad = unsupported("reading such a source")
     let data = std.text.from_hex(name) catch { std.Malformed { .. } => fail bad }
-    let f = spark.connect.Read_DataSource.decode(data.view_of(), proto.Options {}) catch { proto.Error { .. } => fail bad }
+    let f = spark.connect.Read_DataSource.decode(data.view_of(), DEEP) catch { proto.Error { .. } => fail bad }
     let options: Vec<(str, str)> = []
     let paths = f.paths.clone()
     for o in f.options { if o.key.lower() == "path" { paths.push(o.value.clone()) } else { options.push((o.key.clone(), o.value.clone())) } }

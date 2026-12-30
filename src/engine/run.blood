@@ -26,13 +26,14 @@ priv fn take_windows(e: Expr, mut found: Vec<Win>) -> Expr fails { SqlError } {
             // The one frame that these functions have.
             let usual = frame == (Option<Frame>.Some(Frame { rows: true, from: .None, to: .Some(0) }))
             let moves = name == "lag" || name == "lead"
-            let sums: Vec<str> = ["count", "sum", "min", "max", "avg", "mean", "first", "last", "first_value", "last_value", "collect_list", "count_if", "bool_and", "bool_or", "max_by", "min_by", "first\0", "last\0", "first_value\0", "last_value\0", "nth_value", "stddev", "avg", "bit_and", "bit_or", "bit_xor", "product", "try_avg", "try_sum", "array_agg", "listagg", "string_agg", "mode", "corr", "covar_pop", "covar_samp"]
+            let sums: Vec<str> = ["count", "sum", "min", "max", "avg", "mean", "first", "last", "first_value", "last_value", "collect_set", "collect_list", "count_if", "bool_and", "bool_or", "max_by", "min_by", "first\0", "last\0", "first_value\0", "last_value\0", "nth_value", "stddev", "avg", "bit_and", "bit_or", "bit_xor", "product", "try_avg", "try_sum", "array_agg", "listagg", "string_agg", "mode", "corr", "covar_pop", "covar_samp"]
             if frame is .Some(f) { if (ranks && !usual) || moves { fail unsupported("this frame in OVER") } }
             if !ranks && !moves && !sums.contains(name) { fail unsupported("$name with OVER") }
-            if ranks && args.len() > (if name == "ntile" { 1 } else { 0 }) { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "`$name` takes no arguments" } }
+            let free = name == "rank" || name == "dense_rank" || name == "percent_rank"
+            if ranks && !free && args.len() > (if name == "ntile" { 1 } else { 0 }) { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "`$name` takes no arguments" } }
             if order.len() == 0 && name == "nth_value" { fail SqlError { class: "_LEGACY_ERROR_TEMP_1037", message: "Window function nth_value() requires window to be ordered, please add ORDER BY clause." } }
             if order.len() == 0 && (ranks || moves) { fail SqlError { class: "INVALID_WINDOW_SPEC", message: "Window function $name() requires window to be ordered" } }
-            found.push(Win { name: name.clone(), args: args.clone(), partition: partition.clone(), order: order.clone(), frame: same_frame(frame) })
+            found.push(Win { name: name.clone(), args: if free { [] } else { args.clone() }, partition: partition.clone(), order: order.clone(), frame: same_frame(frame) })
             .Name { of: WINDOWS, name: "${found.len() - 1}" }
         },
         .Unary { op, of } => .Unary { op: op.clone(), of: Box.new(take_windows(of.view(), mut found)?) },
@@ -94,7 +95,7 @@ priv fn sorted(keys_of: Vec<Vec<Value>>, keys: Vec<Key>) -> Vec<u64> {
 }
 
 /// What an aggregate has seen so far.
-priv struct Tally { count: i64, whole: i64, big: Option<std.bigint.BigInt>, scale: i64, double: f64, best: Value, any: bool, seen: Map<str, bool>, list: Vec<Value>, numbers: Vec<f64> }
+priv struct Tally { count: i64, whole: i64, big: Option<std.bigint.BigInt>, scale: i64, double: f64, best: Value, any: bool, seen: Map<str, bool>, list: Vec<Value>, numbers: Vec<f64>, table: u64 = 16 }
 
 priv fn Tally.new() -> Tally { Tally { count: 0, whole: 0, big: .None, scale: 0, double: 0.0, best: .Null, any: false, seen: Map.new(), list: [], numbers: [] } }
 
@@ -120,7 +121,7 @@ priv fn Tally.add(mut t: Tally, name: str, v: Value) fails { SqlError } {
     }
     if v is .Null { return }
     if is_pair(name) { if v is .Record(p) { if !(p[0] is .Null) && !(p[1] is .Null) { t.count += 1; t.list.push(v.clone()) } }; return }
-    if name == "listagg" || name == "string_agg" { if v is .Record(p) { if !(p[0] is .Null) { t.count += 1; t.list.push(p[0].clone()); t.best = p[1].clone() } }; return }
+    if name == "listagg" || name == "string_agg" { if v is .Record(p) { if !(p[0] is .Null) { t.count += 1; t.list.push(if p.len() > 2 { v.clone() } else { p[0].clone() }); t.best = v.clone() } }; return }
     if name.ends_with("\0") { if name.starts_with("last") || !t.any { t.best = v.clone(); t.any = true }; t.count += 1; return }
     if is_moment(name) { t.count += 1; t.numbers.push(as_double(v)); return }
     if name == "count_if" { if v == Value.Bool(true) { t.count += 1 }; return }
@@ -131,14 +132,14 @@ priv fn Tally.add(mut t: Tally, name: str, v: Value) fails { SqlError } {
         "bool_or" | "some" | "any" => if t.best is .Null || v == Value.Bool(true) { t.best = v.clone() },
         "bit_and" | "bit_or" | "bit_xor" => { let x = whole_of(v); t.whole = if t.count == 1 { x } else if name == "bit_and" { t.whole & x } else if name == "bit_or" { t.whole | x } else { t.whole ^ x } },
         "product" => { t.double = (if t.count == 1 { 1.0 } else { t.double }) * as_double(v) },
-        "mode" | "array_agg" | "bitmap_construct_agg" | "bitmap_or_agg" => t.list.push(v.clone()),
+        "mode" | "schema_of_variant_agg" | "array_agg" | "bitmap_construct_agg" | "bitmap_or_agg" => t.list.push(v.clone()),
         "try_avg" => { t.double += as_double(v) },
         "try_sum" => match v {
-            .Whole(n) => { t.whole = t.whole.checked_add(n) catch { std.Overflow => fail unsupported("try_sum beyond BIGINT") } },
+            .Whole(n) => { t.whole = t.whole.checked_add(n) catch { std.Overflow => { t.any = true; 0 } } },
             _ => { t.double += as_double(v) },
         },
         "collect_list" | "collect_list_any" => t.list.push(v.clone()),
-        "collect_set" | "collect_set_any" => { let k = mark_of([v.clone()]); if t.seen.get_view(k) is .None { t.seen.insert(k, true); t.list.push(v.clone()) } },
+        "collect_set" | "collect_set_any" => { if (t.list.len() + 1) * 4 >= t.table * 3 { t.table = t.table * 2 }; let k = mark_of([v.clone()]); if t.seen.get_view(k) is .None { t.seen.insert(k, true); t.list.push(v.clone()) } },
         "sum" | "avg" | "mean" if v is .Decimal { .. } || v is .Big { .. } => {
             let (more, scale): (Option<i64>, i64) = match v { .Decimal { units, scale } => (.Some(units), scale), _ => (.None, big_parts(v).1) }
             t.scale = scale
@@ -164,7 +165,7 @@ priv fn Tally.result(t: Tally, name: str, kind: Type) -> Value needs { std.tasks
     if name == "array_agg" { return .List(t.list.clone()) }
     if is_pair(name) { return pair_result(name, t.list) }
     if name.starts_with("collect") {
-        if name == "collect_set" && t.list.len() > 1 { fail unsupported("the order of collect_set, unless it is sorted") }
+        if name == "collect_set" && t.list.len() > 1 { return .List(as_hashed(t.list, t.table)?) }
         return .List(t.list.clone())
     }
     if name == "max_by" || name == "min_by" {
@@ -179,6 +180,7 @@ priv fn Tally.result(t: Tally, name: str, kind: Type) -> Value needs { std.tasks
         }
         return .Bytes(map)
     }
+    if name == "schema_of_variant_agg" && t.count == 0 { return .Text("VOID") }
     if t.count == 0 { return .Null }
     if kind is .Span { from, to } { if name == "sum" || name == "try_sum" { return .Span { n: t.whole, from, to } }; if name == "avg" || name == "mean" || name == "try_avg" { return .Span { n: divided(t.whole, t.count), from, to } } }
     if is_moment(name) { return spread(name, t.numbers) }
@@ -189,14 +191,51 @@ priv fn Tally.result(t: Tally, name: str, kind: Type) -> Value needs { std.tasks
     match name {
         "bit_and" | "bit_or" | "bit_xor" => .Whole(t.whole),
         "product" => .Double(t.double),
-        "mode" => most_frequent(t.list, t.any)?,
-        "listagg" | "string_agg" if t.list[0] is .Bytes(_) => { let b = std.bytes.Bytes.new(); for i in 0..t.list.len() { if i > 0 { b.push_str(text_of(t.best)) }; b.push_bytes(bytes_in(t.list[i]).view_of()) }; .Bytes(b.into_vec()) },
-        "listagg" | "string_agg" => { let p: Vec<str> = []; for x in t.list { p.push(text_of(x)) }; .Text(std.text.join(p, text_of(t.best))) },
+        "mode" => most_frequent(t.list, t.any, t.scale == 1)?,
+        "schema_of_variant_agg" => .Text(form_of_all(t.list)?),
+        "listagg" | "string_agg" if t.list[0] is .Record(_) => {
+            let sorted = t.list.clone()
+            sorted.sort_by(|a, b| in_ways(a, b))
+            let plain: Vec<Value> = []
+            for x in sorted { if x is .Record(p) { plain.push(p[0].clone()) } }
+            joined_list(plain, t.best)
+        },
+        "listagg" | "string_agg" => joined_list(t.list, t.best),
         "try_avg" => .Double(t.double / t.count.to_f64()),
+        "try_sum" if t.any => .Null,
         "sum" | "try_sum" => if kind is .Double { .Double(t.double) } else { .Whole(t.whole) },
         "avg" | "mean" => .Double(t.double / t.count.to_f64()),
         _ => t.best.clone(),
     }
+}
+
+/// The texts of listagg one after the other. `last`: a struct with the separator.
+priv fn joined_list(list: Vec<Value>, last: Value) -> Value {
+    let by: Value = if last is .Record(p) { p[1].clone() } else { .Null }
+    if list[0] is .Bytes(_) {
+        let b = std.bytes.Bytes.new()
+        for i in 0..list.len() { if i > 0 { b.push_str(text_of(by)) }; b.push_bytes(bytes_in(list[i]).view_of()) }
+        return .Bytes(b.into_vec())
+    }
+    let p: Vec<str> = []
+    for x in list { p.push(text_of(x)) }
+    .Text(std.text.join(p, text_of(by)))
+}
+
+/// The order of WITHIN GROUP: of each key, `d` for the largest first and `f` for NULL first.
+priv fn in_ways(a: Value, b: Value) -> std.Ordering {
+    let .Record(x) = a else { return .Equal }
+    let .Record(y) = b else { return .Equal }
+    let .Record(k) = x[2] else { return .Equal }
+    let .Record(l) = y[2] else { return .Equal }
+    let ways = text_of(x[3])
+    for i in 0..k.len() {
+        let first = ways.byte(i * 2 + 1) == 'f'
+        if k[i] is .Null || l[i] is .Null { if k[i] is .Null && l[i] is .Null { continue }; return if (k[i] is .Null) == first { .Less } else { .Greater } }
+        let c = compare(k[i], l[i])
+        if c != 0 { return if (c < 0) == (ways.byte(i * 2) == 'a') { .Less } else { .Greater } }
+    }
+    .Equal
 }
 
 priv fn is_moment(name: str) -> bool { let n: Vec<str> = ["stddev", "stddev_samp", "std", "stddev_pop", "variance", "var_samp", "var_pop", "skewness", "kurtosis", "median"]; n.contains(name) }
@@ -268,7 +307,9 @@ priv fn mark_of(row: Vec<Value>) -> str {
 
 /// What an aggregate reads, bound: `count(*)` reads a number that is always there.
 priv fn argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlError } {
-    if name == "count" && args.len() == 1 && args[0] is .Star(_) { return Bound { what: .Literal { value: .Whole(1), kind: .Int }, kind: .Int, nullable: false } }
+    if name == "count" && args.len() == 1 && args[0] == Expr.Star("") { return Bound { what: .Literal { value: .Whole(1), kind: .Int }, kind: .Int, nullable: false } }
+    if name == "count" { for a in args { if a is .Star(of) { if of != "" && !of.contains("\0") { fail SqlError { class: "_LEGACY_ERROR_TEMP_1021", message: "count($of.*) is not allowed. Please use count(*) or expand the columns manually, e.g. count(col1, col2)" } } } } }
+    for a in args { if a is .Star(_) { return argument(name, without_stars(args, scope)?, scope)? } }
     if is_sketch(name) { return sketch_argument(name, args, scope)? }
     if (name == "max_by" || name == "min_by") && args.len() == 2 { return bind(call_of("struct", args), scope)? }
     if is_pair(name) && args.len() == 2 {
@@ -277,9 +318,19 @@ priv fn argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlE
         return bind(call_of("struct", list), scope)?
     }
     if name == "listagg" || name == "string_agg" {
+        if args.len() == 4 {
+            let b = argument(name, [args[0].clone(), args[1].clone()], scope)?
+            let .Call { args: two, .. } = b.what else { fail unsupported("this order of $name") }
+            let key = bind(args[2], scope)?
+            let .Record(own) = b.kind else { fail unsupported("this order of $name") }
+            let fields = own.clone()
+            fields.push(Field { name: "k", kind: key.kind, nullable: true })
+            fields.push(Field { name: "w", kind: .Text, nullable: false })
+            return Bound { what: call_of("struct", [two[0].clone(), two[1].clone(), key.what, args[3].clone()]), kind: .Record(fields), nullable: false }
+        }
         if args.len() > 2 || args.len() == 0 { fail unsupported("$name with ${args.len()} arguments") }
         let of = bind(args[0], scope)?.kind
-        if !(of is .Text || of is .Binary) { fail unsupported("$name of something else than STRING") }
+        if !(of is .Text || of is .Binary || of is .Null) { fail unsupported("$name of something else than STRING") }
         let by = if args.len() == 2 { if args[1] is .Literal { value, .. } { if value is .Text(t) { t.clone() } else if value is .Bytes(x) { std.bytes.to_str(x.view_of()) ?? (fail unsupported("this separator")) } else if value is .Null { "" } else { fail unsupported("this separator") } } else { fail unsupported("this separator") } } else { "" }
         return bind(call_of("struct", [args[0].clone(), .Literal { value: .Text(by), kind: .Text }]), scope)?
     }
@@ -289,7 +340,7 @@ priv fn argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlE
         for i in 1..args.len() { missing = binary("OR", missing, .IsNull { of: Box.new(args[i].clone()), negated: false }) }
         return bind(.Case { whens: [When { on: missing, then: .Literal { value: .Null, kind: .Null } }], other: Box.new(call_of("struct", args)), style: .Else }, scope)?
     }
-    if name == "mode" && args.len() == 2 { if args[1] is .Literal { value: .Bool(_), .. } { return bind(args[0], scope)? } }
+    if name == "mode" && args.len() == 2 { if args[1] is .Literal { value: .Text("\0most"), .. } { return bind(args[0], scope)? }; if args[1] is .Literal { value: .Bool(_), .. } { return bind(args[0], scope)? } }
     if args.len() != 1 { fail unsupported("$name with ${args.len()} arguments") }
     bind(args[0], scope)?
 }
@@ -297,7 +348,7 @@ priv fn argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlE
 priv const GROUPS: str = "\0group"
 
 /// What GROUP BY needs to rewrite expressions over rows into expressions over groups.
-priv struct Grouping { scope: Scope, keys: Vec<Expr>, calls: Vec<Expr>, columns: Vec<Column>, reads: Vec<Expr>, sets: Vec<Vec<u64>> = [] }
+priv struct Grouping { scope: Scope, keys: Vec<Expr>, calls: Vec<Expr>, columns: Vec<Column>, reads: Vec<Expr>, sets: Vec<Vec<u64>> = [], rows: Table = Table { columns: [], cols: [], count: 0 } }
 
 /// Puts the name of a group column in place of every key and every aggregate.
 priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails { SqlError } {
@@ -317,7 +368,7 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
     if e is .Call { name: "\0filter", args, .. } { if args[0] is .Call { name, args: own, distinct } {
         if name == "first" || name == "last" || name == "first_value" || name == "last_value" || name == "any_value" { fail unsupported("$name with FILTER") }
         let less: Vec<Expr> = []
-        for a in own { less.push(.Case { whens: [When { on: args[1].clone(), then: if a is .Star(_) { .Literal { value: .Whole(1), kind: .Int } } else { a.clone() } }], other: Box.new(.Literal { value: .Null, kind: .Null }), style: .If }) }
+        for a in own { less.push(.Case { whens: [When { on: args[1].clone(), then: if a == Expr.Star("") { .Literal { value: .Whole(1), kind: .Int } } else { a.clone() } }], other: Box.new(.Literal { value: .Null, kind: .Null }), style: .If }) }
         return over_groups(.Call { name: name.clone(), args: less, distinct }, mut g, outputs)?
     } }
     if e is .Call { name, args, .. } { if name == "grouping" || name == "grouping_id" {
@@ -340,9 +391,10 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
     } }
     if e is .Call { name, args, distinct } {
         if aggregates().contains(name) {
+            if name == "count" && (distinct || args.len() > 1) { for x in args { if x is .Star(_) { return over_groups(.Call { name: name.clone(), args: without_stars(args, g.scope)?, distinct }, mut g, outputs)? } } }
             for i in 0..g.calls.len() { if g.calls[i] == e { return .Name { of: GROUPS, name: "${g.keys.len() + i}" } } }
             let a = argument(name, args, g.scope)?
-            if distinct && !(name == "count" || name == "min" || name == "max" || name == "sum" || name == "listagg" || name == "string_agg") { fail unsupported("$name with DISTINCT") }
+            if distinct && !(name == "count" || name == "min" || name == "max" || name == "sum" || name == "listagg" || name == "string_agg" || name == "collect_set") { fail unsupported("$name with DISTINCT") }
             let place = g.keys.len() + g.calls.len()
             g.calls.push(e.clone())
             g.reads.push(a.what)
@@ -411,7 +463,7 @@ priv fn aggregates_in(e: Expr) -> bool {
 }
 
 /// One row for each group: its keys, and then its aggregates.
-priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory) -> (Vec<Col>, u64) needs { std.tasks.Tasks } fails { SqlError } {
+priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory, mut born: Vec<u64>) -> (Vec<Col>, u64) needs { std.tasks.Tasks } fails { SqlError } {
     let keys: Vec<Col> = []
     let groups = Groups { of: [], first: [] }
     if g.keys.len() == 1 { let (made, key) = groups_by(g.keys[0], cols, n, mut m)?; groups = made; keys.push(key) } else {
@@ -420,6 +472,7 @@ priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory) -> (Vec<C
         groups = groups_of(all, n)
         for k in all { keys.push(k.pick(groups.first)) }
     }
+    for x in groups.first { born.push(x) }
     // Without keys there is one group, also when there are no rows.
     let count = if keys.len() == 0 { 1 } else { groups.first.len() }
     let out: Vec<Col> = []
@@ -432,13 +485,36 @@ priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory) -> (Vec<C
         let tallies: Vec<Tally> = []
         for _ in 0..count { tallies.push(Tally.new()) }
         // mode() with `true` takes the least of the equals.
-        if name == "mode" { if g.calls[i] is .Call { args: given, .. } { if given.len() == 2 && given[1] == (Expr.Literal { value: .Bool(true), kind: .Bool }) { for t in mut tallies { t.any = true } } } }
+        if name == "mode" { if g.calls[i] is .Call { args: given, .. } { if given.len() == 2 && given[1] == (Expr.Literal { value: .Bool(true), kind: .Bool }) { for t in mut tallies { t.any = true } }; if given.len() == 2 && given[1] is .Literal { value: .Text(_), .. } { for t in mut tallies { t.scale = 1 } } } }
         if distinct {
             // The first row of each value in each group.
             let numbers: Vec<i64> = Vec.with_capacity(n)
             for x in groups.of { numbers.push(x.to_i64()) }
             for r in groups_of([Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }, c.clone()], n).first { tallies[groups.of[r]].add(name, c.at(r))? }
         } else { for r in 0..n { tallies[groups.of[r]].add(name, c.at(r))? } }
+        if name == "collect_set" {
+            let large = false
+            for t in mut tallies { t.table = 16; large = large || t.list.len() > 11 }
+            if large {
+                // How many values of a group are in one partition.
+                let open = unsupported("the order of a collect_set as large as this")
+                if distinct { fail open }
+                let parts = scanned(g.rows, m)? ?? (fail open)
+                let homes: Vec<i64> = Vec.with_capacity(n)
+                for p in 0..parts.len() { for _ in 0..parts[p] { homes.push(p.to_i64()) } }
+                if homes.len() != n { fail open }
+                let numbers: Vec<i64> = Vec.with_capacity(n)
+                for x in groups.of { numbers.push(x.to_i64()) }
+                let seen: Map<str, u64> = Map.new()
+                for r in groups_of([Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }, Col { cells: .Whole { of: homes.clone(), tag: .Whole }, holes: [] }, c.clone()], n).first {
+                    if c.is_hole(r) { continue }
+                    let k = "${groups.of[r]} ${homes[r]}"
+                    let many = (seen.get(k) ?? 0) + 1
+                    seen.insert(k, many)
+                    if table_for(many) > tallies[groups.of[r]].table { tallies[groups.of[r]].table = table_for(many) }
+                }
+            }
+        }
         let values: Vec<Value> = Vec.with_capacity(count)
         for t in tallies { values.push(t.result(name, kind)?) }
         out.push(Col.of(values))
@@ -764,7 +840,9 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
                 if eval(b.what, [], mut m)? is .Whole(x) { n.push(x) } else { fail unsupported("range() with these arguments") }
             }
             if n.len() == 0 || n.len() > 4 { fail unsupported("range() with ${n.len()} arguments") }
-            range_of(if n.len() == 1 { 0 } else { n[0] }, if n.len() == 1 { n[0] } else { n[1] }, if n.len() > 2 { n[2] } else { 1 }, alias)?
+            let t = range_of(if n.len() == 1 { 0 } else { n[0] }, if n.len() == 1 { n[0] } else { n[1] }, if n.len() > 2 { n[2] } else { 1 }, alias)?
+            if n.len() == 4 { t.parts = .Known(split_evenly(t.count, if n[3] > 0 { n[3].to_u64() } else { fail unsupported("range() with ${n[3]} partitions") })) }
+            t
         },
         .Renamed { of, names } => {
             let t = load(of.view(), views, Reads.everything())?
@@ -775,7 +853,7 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
         .Named { name, alias } => {
             if name.starts_with(LAZY) {
                 let data = std.text.from_hex(name[LAZY.len()..name.len()]) catch { std.Malformed { .. } => fail not_found(name) }
-                let t = table_of(spark.connect.Relation.decode(data.view_of(), proto.Options {}) catch { proto.Error { .. } => fail not_found(name) }, views)?
+                let t = table_of(spark.connect.Relation.decode(data.view_of(), DEEP) catch { proto.Error { .. } => fail not_found(name) }, views)?
                 return t.only(t.columns, r)
             }
             let .Some(at) = place_of_view(views, name) else {
@@ -809,6 +887,13 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
             for name in using { inside.names.push(name.lower()) }
             if right.view() is .Each(of) { return lateral_join(load(left.view(), views, Reads.everything())?, .Query(of.view().to_owned()), kind, on, views)? }
             let m = Memory.of(views)
+            if using.len() == 1 { if using[0] == NATURAL {
+                let a = load(left.view(), views, Reads.everything())?
+                let b = load(right.view(), views, Reads.everything())?
+                let both: Vec<str> = []
+                for c in a.columns { for d in b.columns { if c.name.lower() == d.name.lower() && !both.contains(c.name) { both.push(c.name.clone()) } } }
+                return join_with_python(a, b, kind, on, both, r, views, mut m)?
+            } }
             join_with_python(load(left.view(), views, inside)?, load(right.view(), views, inside)?, kind, on, using, r, views, mut m)?
         },
     }
@@ -1123,6 +1208,16 @@ priv fn only_groups(q: Select) -> bool {
     any
 }
 
+/// ORDER BY ALL: by every item in turn.
+priv fn by_all(sorting: Vec<Order>, many: u64) -> Vec<Order> {
+    let out: Vec<Order> = []
+    for o in sorting {
+        if o.by != Expr.Star("\0all") { out.push(Order { by: o.by.clone(), down: o.down, nulls_first: o.nulls_first }); continue }
+        for i in 0..many { out.push(Order { by: .Literal { value: .Whole((i + 1).to_i64()), kind: .Int }, down: o.down, nulls_first: o.nulls_first }) }
+    }
+    out
+}
+
 priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let input = given
     let m = Memory.of(views)
@@ -1167,7 +1262,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         let items: Vec<Item> = []
         for i in q.items {
             if i.what is .Star(of) {
-                for k in 0..input.columns.len() { if of == "" || input.columns[k].of.lower() == of.lower() { items.push(Item { what: .At(k), name: .None }) } }
+                for k in starred(of, input.columns)? { items.push(Item { what: .At(k), name: .None }) }
                 continue
             }
             if !has_chance(i.what) { items.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone() }); continue }
@@ -1271,24 +1366,21 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         if generated == .Some(at_item - 1) { for i in before..input.columns.len() { renamed.push(items.len()); items.push(.At(i)); names.push(input.columns[i].name.clone()) }; continue }
         if item.more.len() > 0 { fail unsupported("several names for one item") }
         if item.what is .Star(of) {
-            if of != "" {
-                let any = false
-                for i in 0..input.columns.len() {
-                    if input.columns[i].of.lower() != of.lower() { continue }
-                    any = true
-                    items.push(.At(i))
-                    names.push(input.columns[i].name.clone())
-                }
-                // The fields of a struct can be all that is meant.
-                if !any { for i in 0..before { if input.columns[i].name.lower() == of.lower() { if input.columns[i].kind is .Record(fields) {
-                    any = true
-                    for f in fields { renamed.push(items.len()); items.push(.Call { name: ITEM, args: [.At(i), .Literal { value: .Text(f.name.clone()), kind: .Text }], distinct: false }); names.push(f.name.clone()) }
-                } } } }
-                if !any { fail SqlError { class: "CANNOT_RESOLVE_STAR_EXPAND", message: "Cannot resolve `$of`.*" } }
-                continue
-            }
-            if before == 0 { fail SqlError { class: "INVALID_USAGE_OF_STAR_OR_REGEX", message: "Invalid usage of '*'" } }
-            for i in 0..before { items.push(.At(i)); names.push(input.columns[i].name.clone()) }
+            let (table, less) = star_of(of)
+            let known = false
+            for i in 0..before { if table == "" || input.columns[i].of.lower() == table.lower() { known = true } }
+            if known { for i in starred(of, input.columns[0..before].to_vec())? { items.push(.At(i)); names.push(input.columns[i].name.clone()) }; continue }
+            if table == "" { fail SqlError { class: "INVALID_USAGE_OF_STAR_OR_REGEX", message: "Invalid usage of '*'" } }
+            // The fields of a struct can be all that is meant.
+            for i in 0..before { if input.columns[i].name.lower() == table.lower() { if input.columns[i].kind is .Record(fields) {
+                known = true
+                let shape: Vec<Column> = []
+                for f in fields { shape.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: true }) }
+                let own = ""
+                for l in less { own.push("\0$l") }
+                for k in starred(own, shape)? { renamed.push(items.len()); items.push(.Call { name: ITEM, args: [.At(i), .Literal { value: .Text(fields[k].name.clone()), kind: .Text }], distinct: false }); names.push(fields[k].name.clone()) }
+            } } }
+            if !known { fail SqlError { class: "CANNOT_RESOLVE_STAR_EXPAND", message: "Cannot resolve `$table`.*" } }
             continue
         }
         let place: Option<u64> = if item.what is .At(i) { .Some(i + 0) } else { .None }
@@ -1310,6 +1402,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         items[i] = changed(changed(items[i], queries)?, before_it)?
     }
     let was = input.columns.clone()
+    let sorting = by_all(sorting, items.len())
     let sorts: Vec<Expr> = []
     for o in sorting { sorts.push(at_number(o.by, items, "ORDER_BY_POS_OUT_OF_RANGE")?) }
     let having: Option<Expr> = match q.having { .Some(h) => .Some(changed(h, queries)?), .None => .None }
@@ -1335,6 +1428,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             g.keys.push(b.what)
         }
         g.sets = q.sets.clone()
+        g.rows = Table { columns: [], cols: [], count: input.count, parts: input.parts.clone() }
         if g.sets.len() > 0 { for i in 0..g.keys.len() { for s in g.sets { if !s.contains(i) { g.columns[i].nullable = true } } } }
         let none: Vec<str> = []
         items = all_over_groups(items, mut g, none)?
@@ -1343,23 +1437,30 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         for i in 0..sorts.len() { sorts[i] = over_groups(sorts[i], mut g, names)? }
         let quick = grouped_in_pieces(waiting, g, input.cols, input.count, m)
         if quick is .None { if waiting is .Some(f) { input = left_by(f, input, q, sorting, mut m)? } }
-        let (cols, count) = if quick is .Some(done) { done.clone() } else if g.sets.len() == 0 { group_rows(g, input.cols, input.count, mut m)? } else {
+        let (cols, count) = if quick is .Some(done) { done.clone() } else if g.sets.len() == 0 { { let first: Vec<u64> = []; group_rows(g, input.cols, input.count, mut m, mut first)? } } else {
             let all: Vec<Vec<Value>> = []
             for _ in 0..g.columns.len() + 1 { all.push([]) }
             let total: u64 = 0
+            let born: Vec<u64> = []
             for set in g.sets {
                 let keys: Vec<Expr> = []
                 let id: i64 = 0
                 for i in 0..g.keys.len() { id = id * 2; if set.contains(i) { keys.push(g.keys[i].clone()) } else { id += 1; keys.push(.Literal { value: .Null, kind: .Null }) } }
-                let one = Grouping { scope: Scope.of([]), keys, calls: g.calls.clone(), columns: g.columns.clone(), reads: g.reads.clone() }
-                let (some, n) = group_rows(one, input.cols, input.count, mut m)?
+                let one = Grouping { scope: Scope.of([]), keys, calls: g.calls.clone(), columns: g.columns.clone(), reads: g.reads.clone(), rows: g.rows.clone() }
+                let first: Vec<u64> = []
+                let (some, n) = group_rows(one, input.cols, input.count, mut m, mut first)?
+                for x in first { born.push(x) }
                 for i in 0..some.len() { for v in some[i].values() { all[i].push(v.clone()) } }
                 for _ in 0..n { all[some.len()].push(.Whole(id)) }
                 total += n
             }
             g.columns.push(Column { of: GROUPS, name: "\0sets", kind: .Long, nullable: false })
             let cols: Vec<Col> = []
-            for a in all { cols.push(Col.of(a.clone())) }
+            // Every row meets its sets one after the other, so a group is as old as its first row.
+            let line: Vec<u64> = []
+            for i in 0..total { line.push(i) }
+            if born.len() == total { line.sort_by(|a, b| { if born[a] != born[b] { if born[a] < born[b] { .Less } else { .Greater } } else if a < b { .Less } else { .Greater } }) }
+            for a in all { cols.push(Col.of(a.clone()).pick(line)) }
             (cols, total)
         }
         input = Table { columns: g.columns.clone(), cols, count, loose: g.keys.len() > 0 }

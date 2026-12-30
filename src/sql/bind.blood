@@ -19,7 +19,9 @@ fn Scope.find(s: Scope, of: str, name: str) -> u64 fails { SqlError } {
         }
         if found is .Some(i) { return i }
     }
-    fail SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name $shown cannot be resolved" }
+    let known = false
+    for c in s.columns { if c.of != LAMBDA { known = true } }
+    fail SqlError { class: if known { "UNRESOLVED_COLUMN.WITH_SUGGESTION" } else { "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION" }, message: "A column, variable, or function parameter with name $shown cannot be resolved" }
 }
 
 /// The place of the column with this id.
@@ -41,7 +43,7 @@ priv fn Scope.find_id(s: Scope, id: u64, name: str) -> u64 fails { SqlError } {
 fn may_lose(from: Type, to: Type) -> bool {
     if from is .Null || from == to { return false }
     if from is .Variant { return true }
-    if to is .Variant { return from is .Text }
+    if to is .Variant { return from is .Text || from is .Date }
     if to is .Decimal { precision, scale } {
         if from is .Decimal { .. } || from.is_whole() || from is .Bool { let d = if from is .Bool { (1i64, 0i64) } else { digits_of(from) }; return !(precision - scale >= d.0 - d.1 && scale >= d.1) }
         return true
@@ -60,6 +62,16 @@ priv fn always_fits(from: Type, to: Type) -> bool { from == to || from is .Null 
 
 /// `nullable` is what Spark says of the type, whatever the rows are.
 pub struct Bound { pub what: Expr, pub kind: Type, pub nullable: bool }
+
+/// A struct with the names of another one: what they are called is nothing to a comparison.
+priv fn named_like(kind: Type, like: Type) -> Type {
+    let .Record(own) = kind else { return kind.clone() }
+    let .Record(names) = like else { return kind.clone() }
+    if own.len() != names.len() { return kind.clone() }
+    let out: Vec<Field> = []
+    for i in 0..own.len() { out.push(Field { name: names[i].name.clone(), kind: named_like(own[i].kind, names[i].kind), nullable: own[i].nullable }) }
+    .Record(out)
+}
 
 priv fn mismatch(what: str, got: Type) -> SqlError { SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve $what: it does not take $got" } }
 
@@ -83,6 +95,7 @@ priv fn operation(op: str, a: Bound, b: Bound) -> Bound fails { SqlError } {
     if a.kind is .Null && b.kind is .Decimal { .. } { return operation(op, Bound { what: a.what.clone(), kind: b.kind.clone(), nullable: true }, b)? }
     if b.kind is .Null && a.kind is .Decimal { .. } { return operation(op, a, Bound { what: b.what.clone(), kind: a.kind.clone(), nullable: true })? }
     if op != "AND" && op != "OR" { no_variant(a.kind, op)?; no_variant(b.kind, op)? }
+    if (a.kind is .Bool && b.kind.is_number()) || (b.kind is .Bool && a.kind.is_number()) { fail SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "The left and right operands of the binary operator have incompatible types (\"${sql_name(a.kind)}\" and \"${sql_name(b.kind)}\")." } }
     let both = wider(a.kind, b.kind)?
     if op != "+" && op != "-" && op != "*" && op != "/" && op != "%" && (has_map(a.kind) || has_map(b.kind)) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "Maps cannot be compared" } }
     if both is .Decimal { .. } && (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
@@ -133,6 +146,8 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
         .IsNull { of, negated } => Bound { what: .IsNull { of: Box.new(bound_only(of.view(), s)?), negated }, kind: .Bool, nullable: false },
         .Unary { op, of } => {
             let b = bind(of.view(), s)?
+            // A text becomes a number for a minus.
+            if op == "-" && b.kind is .Text { return bind(.Unary { op: "-", of: Box.new(.Cast { of: Box.new(of.view().to_owned()), to: .Double, lenient: false }) }, s)? }
             if b.kind is .Span { .. } && op != "NOT" { return Bound { what: call_of("\0spannegative", [b.what.clone()]), kind: b.kind.clone(), nullable: b.nullable } }
             let ok = b.kind is .Null || (if op == "NOT" { b.kind is .Bool } else { b.kind.is_number() })
             if !ok { fail mismatch(op, b.kind) }
@@ -188,8 +203,8 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let nullable = b.nullable
             let kind = b.kind.clone()
             no_variant(kind, "in")?
-            for e in list { kind = wider(kind, bind(e, s)?.kind)? }
-            for e in list { let x = bind(e, s)?; if x.nullable || time_lost(x.kind, kind) { nullable = true }; out.push(widened(x, kind)) }
+            for e in list { kind = wider(kind, named_like(bind(e, s)?.kind, b.kind))? }
+            for e in list { let x = bind(e, s)?; x.kind = named_like(x.kind, b.kind); if x.nullable || time_lost(x.kind, kind) { nullable = true }; out.push(widened(x, kind)) }
             if time_lost(b.kind, kind) { nullable = true }
             Bound { what: .In { of: Box.new(widened(b, kind)), list: out }, kind: .Bool, nullable }
         },
@@ -198,6 +213,16 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             if name == PYTHON { if args[1] is .Literal { kind, .. } { for i in 4..args.len() { let _ = bind(args[i], s)? }; return Bound { what: e.clone(), kind: kind.clone(), nullable: true } } }
             if aggregates().contains(name) { fail SqlError { class: "INVALID_AGGREGATE", message: "$name is not allowed here" } }
             if distinct { fail unsupported("DISTINCT in $name") }
+            if name.ends_with("likeany") || name.ends_with("likeall") {
+                let out: Option<Expr> = .None
+                for i in 1..args.len() {
+                    let one = call_of("like", [args[0].clone(), args[i].clone()])
+                    if name.starts_with("not") { one = .Unary { op: "NOT", of: Box.new(one) } }
+                    out = .Some(match out { .Some(before) => binary(if name.ends_with("all") { "AND" } else { "OR" }, before.clone(), one), .None => one })
+                }
+                let b = bind(out ?? (fail unsupported("$name of nothing")), s)?
+                return Bound { what: b.what, kind: .Bool, nullable: true }
+            }
             if name == "between" && args.len() == 3 {
                 let both = bind(binary("AND", binary(">=", args[0].clone(), args[1].clone()), binary("<=", args[0].clone(), args[2].clone())), s)?
                 // Spark works the first out once, so it no longer sees that it is written out.
@@ -224,13 +249,13 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             for a in args {
                 let b = bind(a, s)?
                 nullable = if skips { nullable && b.nullable } else { nullable || b.nullable }
-                if b.kind is .Binary && (name == "length" || name == "contains" || name == "startswith" || name == "endswith") { any_bytes = true; bound.push(b.what); kinds.push(b.kind); continue }
+                if b.kind is .Binary && (name == "length" || name == "substring" || name == "substr" || name == "contains" || name == "startswith" || name == "endswith") { any_bytes = true; bound.push(b.what); kinds.push(b.kind); continue }
                 if name == "concat" || (takes_text(name) && (kinds.len() == 0 || !name.starts_with("subst")) && kinds.len() < 2 && !(b.kind is .List { .. } || b.kind is .Record(_))) { bound.push(to_text(b)?); kinds.push(if b.kind is .Null { .Null } else { .Text }) } else { kinds.push(b.kind); bound.push(b.what) }
             }
             let kind = type_of_call(name, kinds)?
             if skips { for i in 0..bound.len() { bound[i] = widened(Bound { what: bound[i].clone(), kind: kinds[i].clone(), nullable }, kind) } }
             let what: Expr = .Call { name: name.clone(), args: bound, distinct: false }
-            if any_bytes && name != "length" { nullable = true }
+            if any_bytes && name != "length" && !name.starts_with("subst") { nullable = true }
             // Spark never promises a value for these.
             if name == "round" || name == "floor" || name == "ceil" || name == "ceiling" { nullable = true }
             if name == "abs" && kind.is_whole() && !(kind is .Long) { what = .Unary { op: sql_name(kind), of: Box.new(what) } }
@@ -240,13 +265,35 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
     }
 }
 
+/// The table that a star names, and what EXCEPT leaves out of it.
+fn star_of(star: str) -> (str, Vec<str>) { let parts = star.split("\0"); (parts[0].clone(), parts[1..parts.len()].to_vec()) }
+
+/// The places of the columns that a star stands for.
+fn starred(star: str, columns: Vec<Column>) -> Vec<u64> fails { SqlError } {
+    let (of, less) = star_of(star)
+    let s = Scope.of(columns)
+    let gone: Vec<u64> = []
+    for l in less {
+        let parts = l.split("\u{1}")
+        let last = parts[parts.len() - 1].clone()
+        if parts.len() == 1 { gone.push(s.find(of, last)?); continue }
+        let i = s.find(parts[parts.len() - 2], last) catch { e => {
+            let here = try { let _ = s.find("", parts[0])?; true } catch { SqlError { .. } => false }
+            fail if here { unsupported("* EXCEPT with a field of a struct") } else { e }
+        } }
+        gone.push(i)
+    }
+    let out: Vec<u64> = []
+    for i in 0..columns.len() { if (of == "" || columns[i].of.lower() == of.lower()) && !gone.contains(i) { out.push(i) } }
+    out
+}
+
 /// `*` in a function stands for all columns.
-priv fn without_stars(args: Vec<Expr>, s: Scope) -> Vec<Expr> fails { SqlError } {
+fn without_stars(args: Vec<Expr>, s: Scope) -> Vec<Expr> fails { SqlError } {
     let out: Vec<Expr> = []
     for a in args {
         let .Star(of) = a else { out.push(a.clone()); continue }
-        for i in 0..s.split {
-            if of != "" && s.columns[i].of.lower() != of.lower() { continue }
+        for i in starred(of, s.columns[0..s.split].to_vec())? {
             for j in 0..s.split { if i != j && s.columns[i].name.lower() == s.columns[j].name.lower() { fail unsupported("* in a function where two columns have one name") } }
             out.push(.Name { of: s.columns[i].of.clone(), name: s.columns[i].name.clone() })
         }
@@ -291,7 +338,26 @@ priv fn beside_text(kind: Type) -> Type fails { SqlError } {
 
 priv fn takes_text(name: str) -> bool { let n: Vec<str> = ["upper", "lower", "length", "trim", "ltrim", "rtrim", "like", "rlike", "contains", "startswith", "endswith", "substring", "substr", "regexp_extract", "regexp_replace"]; n.contains(name) }
 
-priv fn aggregates() -> Vec<str> { ["percentile", "percentile_approx", "approx_percentile", "approx_count_distinct", "histogram_numeric", "count_min_sketch", "bitmap_construct_agg", "bitmap_or_agg", "count", "sum", "min", "max", "avg", "mean", "count_if", "any_value", "first", "last", "bool_and", "bool_or", "collect_list", "collect_set", "collect_set_any", "collect_list_any", "every", "some", "any", "first_value", "last_value", "max_by", "min_by", "first\0", "last\0", "first_value\0", "last_value\0", "any_value\0", "stddev", "stddev_samp", "std", "stddev_pop", "variance", "var_samp", "var_pop", "skewness", "kurtosis", "median", "corr", "covar_pop", "covar_samp", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2", "bit_and", "bit_or", "bit_xor", "product", "try_avg", "try_sum", "array_agg", "listagg", "string_agg", "mode"] }
+/// How an aggregate over sorted values is written.
+priv fn within(name: str, args: Vec<Expr>, parts: Vec<str>) -> Option<str> {
+    if (name == "percentile_cont" || name == "percentile_disc") && parts.len() == 3 { return .Some("$name(${parts[1]}) WITHIN GROUP (ORDER BY ${parts[0]}${if args[2] == (Expr.Literal { value: .Bool(true), kind: .Bool }) { " DESC" } else { "" }})") }
+    if name == "listagg" && args.len() == 4 {
+        let .Literal { value: .Text(ways), .. } = args[3] else { return .None }
+        let sorts: Vec<str> = []
+        let .Call { args: keys, .. } = args[2] else { return .None }
+        // The names of what it sorts by, which the struct around them has put together.
+        if keys.len() != 1 { return .None }
+        let inside = parts[2].clone()
+        let start = "named_struct(".len()
+        let key = inside.find("(") catch { std.NotFound { .. } => return .None }
+        let _ = start
+        sorts.push("${inside[key + 1..inside.len() - 1]} ${if ways.byte(0) == 'd' { "DESC" } else { "ASC" }} NULLS ${if ways.byte(1) == 'f' { "FIRST" } else { "LAST" }}")
+        return .Some("listagg(${parts[0]}, ${parts[1]}) WITHIN GROUP (ORDER BY ${sorts[0]})")
+    }
+    .None
+}
+
+priv fn aggregates() -> Vec<str> { ["percentile_cont", "percentile_disc", "schema_of_variant_agg", "percentile", "percentile_approx", "approx_percentile", "approx_count_distinct", "histogram_numeric", "count_min_sketch", "bitmap_construct_agg", "bitmap_or_agg", "count", "sum", "min", "max", "avg", "mean", "count_if", "any_value", "first", "last", "bool_and", "bool_or", "collect_list", "collect_set", "collect_set_any", "collect_list_any", "every", "some", "any", "first_value", "last_value", "max_by", "min_by", "first\0", "last\0", "first_value\0", "last_value\0", "any_value\0", "stddev", "stddev_samp", "std", "stddev_pop", "variance", "var_samp", "var_pop", "skewness", "kurtosis", "median", "corr", "covar_pop", "covar_samp", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2", "bit_and", "bit_or", "bit_xor", "product", "try_avg", "try_sum", "array_agg", "listagg", "string_agg", "mode"] }
 
 /// The type of an aggregate over values of `kind`.
 priv fn type_of_aggregate(name: str, kind: Type) -> Type fails { SqlError } {
@@ -312,10 +378,12 @@ priv fn type_of_aggregate(name: str, kind: Type) -> Type fails { SqlError } {
         "corr" | "covar_pop" | "covar_samp" | "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_slope" | "regr_intercept" | "regr_r2" => .Double,
         "bit_and" | "bit_or" | "bit_xor" => { if !kind.is_whole() { fail unsupported("$name of ${sql_name(kind)}") }; kind.clone() },
         "product" => { if !kind.is_number() || kind is .Decimal { .. } { fail unsupported("$name of ${sql_name(kind)}") }; .Double },
+        "try_avg" | "try_sum" if kind is .Null => .Double,
         "try_avg" | "try_sum" => { if !kind.is_number() || kind is .Decimal { .. } { fail unsupported("$name of ${sql_name(kind)}") }; if name == "try_sum" && kind.is_whole() { .Long } else { .Double } },
         "array_agg" => list_of(kind, false),
         "listagg" | "string_agg" => { let .Record(f) = kind else { fail unsupported("$name of ${sql_name(kind)}") }; if f[0].kind is .Binary { .Binary } else { .Text } },
         "mode" => kind.clone(),
+        "schema_of_variant_agg" => { if !(kind is .Variant) { fail unsupported("$name of ${sql_name(kind)}") }; .Text },
         "bitmap_construct_agg" => { if !kind.is_whole() { fail unsupported("$name of ${sql_name(kind)}") }; .Binary },
         "bitmap_or_agg" => { if !(kind is .Binary) { fail unsupported("$name of ${sql_name(kind)}") }; .Binary },
         "count_if" => { if !(kind is .Bool || kind is .Null) { fail mismatch(name, kind) }; .Long },
@@ -338,6 +406,7 @@ priv fn type_of_call(name: str, kinds: Vec<Type>) -> Type fails { SqlError } {
     if all_bytes && kinds[0] is .Binary { match name { "length" => return .Int, "concat" => return .Binary, "contains" | "startswith" | "endswith" => return .Bool, _ => () } }
     let all_text = true
     for k in kinds { if !(k is .Text || k is .Null) { all_text = false } }
+    if (name == "substring" || name == "substr") && (n == 2 || n == 3) { if kinds[0] is .Binary && kinds[1].is_whole() && (n == 2 || kinds[2].is_whole()) { return .Binary } }
     match name {
         "upper" | "lower" => { if n != 1 || !all_text { fail unsupported("$name with these arguments") }; .Text },
         "length" => { if n != 1 || !all_text { fail unsupported("$name with these arguments") }; .Int },
@@ -382,7 +451,7 @@ pub fn title(e: Expr, s: Scope) -> str fails { SqlError } {
         .Call { name: "\0field", args, .. } => if args[0] is .Name { .. } && !(kind_of(args[0], s) is .Map { .. }) { is_text(args[1]) ?? "" } else { shown(e, s)? },
         .Binary { op, left, .. } if (op == "+" || op == "-") && kind_of(left.view(), s) is .Date => shown(e, s)?,
         // The name of a column stays through a cast, but only when nothing is around it.
-        .Cast { of, to: _, lenient: false } => if of.view() is .Name { .. } || of.view() is .Attr { .. } { title(of.view(), s)? } else { shown(e, s)? },
+        .Cast { of, to: _, lenient: false } => if (if of.view() is .Name { of: table, name } { table == "" || is_there(s, table, name) } else { false }) || of.view() is .Attr { .. } { title(of.view(), s)? } else { shown(e, s)? },
         _ => shown(e, s)?,
     }
 }
@@ -460,11 +529,14 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
         .Cast { of, to, .. } if to is .List { .. } || to is .Record(_) || to is .Map { .. } => shown(of.view(), s)?,
         .Cast { of, to, lenient } => "${if lenient { "TRY_CAST" } else { "CAST" }}(${shown(of.view(), s)?} AS ${sql_name(to)})",
         .Call { name, args, distinct } => {
-            if name == "count" && args.len() == 1 && args[0] is .Star(_) { return "count(1)" }
+            if name == "count" && args.len() == 1 && !distinct && args[0] == Expr.Star("") { return "count(1)" }
             if name == PYTHON { let own: Vec<str> = []; for i in 4..args.len() { own.push(shown(args[i], s)?) }; return "${is_text(args[2]) ?? ""}(${std.text.join(own, ", ")})" }
             let parts: Vec<str> = []
             for a in args { if a is .Star(_) { for x in without_stars([a.clone()], s)? { if x is .Name { name: own, .. } { parts.push(own.clone()) } } } else { parts.push(shown(a, s)?) } }
+            // It is written in the zone of the session, which nobody knows here.
+            if name == "\0at" { fail unsupported("this item without an alias") }
             if name == "\0here" { return shown(args[0], s)?.replace("TIMESTAMP_NTZ '", "TIMESTAMP '") }
+            if name.ends_with("likeany") || name.ends_with("likeall") { return "$name(${parts[0]})" }
             if name == "\0exists" { return "exists()" }
             if name.ends_with("\0") { return "${name[0..name.len() - 1]}(${parts[0]})" }
             if (name == "first" || name == "last" || name == "any_value" || name == "first_value" || name == "last_value") && parts.len() == 1 { return "$name(${parts[0]})" }
@@ -481,13 +553,15 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
             // So Spark calls a map that is read from a JSON.
             if name == "from_json" && args.len() > 1 { if shape_in(args[1])? is .Map { .. } { return "entries" } }
             if name == "to_json" && parts.len() == 2 { parts.truncate(1) }
-            if name == "mode" && parts.len() == 2 { return if args[1] == (Expr.Literal { value: .Bool(true), kind: .Bool }) { "mode() WITHIN GROUP (ORDER BY ${parts[0]} DESC)" } else { "mode(${parts[0]})" } }
+            if name == "mode" && parts.len() == 2 { if args[1] == (Expr.Literal { value: .Text("\0most"), kind: .Text }) { return "mode() WITHIN GROUP (ORDER BY ${parts[0]})" }; return if args[1] == (Expr.Literal { value: .Bool(true), kind: .Bool }) { "mode() WITHIN GROUP (ORDER BY ${parts[0]} DESC)" } else { "mode(${parts[0]})" } }
             if (name == "ceil" || name == "floor") && parts.len() == 2 { return "$name(${parts[0]}, ${parts[1]})" }
+            if (name == "to_char" || name == "to_varchar") && parts.len() == 2 { if try { is_time(bind(args[0], s)?.kind) } catch { SqlError { .. } => false } { return "date_format(${parts[0]}, ${parts[1]})" } }
             if shown_extra(name, parts) is .Some(t) { return if distinct { t.replace("(", "(DISTINCT ") } else { t.clone() } }
             if name == NAMED { return "${parts[0]} AS ${parts[1]}" }
             if name == "split" && parts.len() == 2 { parts.push("-1") }
             if name == "sort_array" && parts.len() == 1 { parts.push("true") }
-            if (name == "lpad" || name == "rpad") && parts.len() == 2 { parts.push(" ") }
+            if (name == "lpad" || name == "rpad") && parts.len() == 2 { parts.push(if (try { bind(args[0], s)?.kind is .Binary } catch { SqlError { .. } => false }) { "X'00'" } else { " " }) }
+            if within(name, args, parts) is .Some(t) { return t.clone() }
             if name == "like" && parts.len() == 3 { return "${parts[0]} LIKE ${parts[1]} ESCAPE '${parts[2]}'" }
             if name == "like" && parts.len() == 2 { return "${parts[0]} LIKE ${parts[1]}" }
             if name == "rlike" && parts.len() == 2 { return "RLIKE(${parts[0]}, ${parts[1]})" }
@@ -499,9 +573,9 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
         },
         .Window { name, args, partition, order, frame } => {
             let parts: Vec<str> = []
-            for a in args { if !(a is .Star(_)) { parts.push(shown(a, s)?) } }
+            for a in without_stars(args, s)? { parts.push(shown(a, s)?) }
             if (name == "lag" || name == "lead") { if parts.len() == 1 { parts.push("1") }; if parts.len() < 3 { parts.push("NULL") } }
-            if name == "count" && args.len() == 1 && args[0] is .Star(_) { parts = ["1"] }
+            if name == "count" && args.len() == 1 && args[0] == Expr.Star("") { parts = ["1"] }
             let by: Vec<str> = []
             for p in partition { by.push(shown(p, s)?) }
             let sorts: Vec<str> = []
@@ -514,7 +588,9 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
                 else if name == "lag" || name == "lead" { let n = parts[1].clone(); if n.starts_with("-") { fail unsupported("this step of $name without an alias") }; "ROWS BETWEEN ${if name == "lag" { "-$n" } else { n.clone() }} FOLLOWING AND ${if name == "lag" { "-$n" } else { n }} FOLLOWING" }
                 else if frame is .Some(f) { "${if f.rows { "ROWS" } else { "RANGE" }} BETWEEN ${side_of(f.from, "PRECEDING", f.unit)} AND ${side_of(f.to, "FOLLOWING", f.unit)}" }
                 else if sorts.len() > 0 { "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" } else { "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" })
-            let called = if name == "percent_rank" { "PERCENT_RANK" } else if name == "array_agg" { "collect_list" } else { name.replace("\0", "") }
+            // These write no arguments, and Spark takes some.
+            if name == "rank" || name == "dense_rank" || name == "percent_rank" { parts = [] }
+            let called = if name == "rank" || name == "dense_rank" || name == "percent_rank" { name.upper() } else if name == "array_agg" { "collect_list" } else { name.replace("\0", "") }
             if (name == "listagg" || name == "string_agg") && parts.len() == 1 { parts.push("NULL") }
             "$called(${std.text.join(parts, ", ")}) OVER (${std.text.join(out, " ")})"
         },

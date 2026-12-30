@@ -366,7 +366,7 @@ priv fn Session.set(mut s: Session, name: str, value: Option<str>) {
 }
 
 priv fn Session.config(mut s: Session, request: [u8], question: [u8]) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error } {
-    let req = spark.connect.ConfigRequest.decode(request, proto.Options {})?
+    let req = spark.connect.ConfigRequest.decode(request, DEEP)?
     let op: Option<spark.connect.ConfigRequest_Operation_OpType> = if req.operation is .Some(o) { o.op_type.clone() } else { .None }
     let wanted: Vec<(str, Option<str>)> = []
     let must_exist = false
@@ -489,7 +489,7 @@ priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest) 
 }
 
 priv fn Session.execute(mut s: Session, request: [u8], question: [u8]) -> Answer needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error } {
-    let req = spark.connect.ExecutePlanRequest.decode(request, proto.Options {})?
+    let req = spark.connect.ExecutePlanRequest.decode(request, DEEP)?
     if sql_in(req) is .Some(sql) {
         let done: Option<Table> = try { s.set_by_sql(sql)? } catch { e => return Answer.bad(refused(e)) }
         if done is .Some(t) { s.log.push(("ExecutePlan", request.to_vec())); return Answer.good([answer_with(t) catch { e => return Answer.bad(refused(e)) }]) }
@@ -525,7 +525,7 @@ pub fn Session.answer(mut s: Session, path: str, request: [u8]) -> Answer needs 
             "AnalyzePlan" => {
                 let own: Option<Vec<u8>> = .None
                 let why = s.not_used()
-                let req = spark.connect.AnalyzePlanRequest.decode(request, proto.Options {})?
+                let req = spark.connect.AnalyzePlanRequest.decode(request, DEEP)?
                 let question = same_in_every_run(request, ANALYZE)?
                 if s.may_use_engine(question.view_of()) || req.analyze is .Some(.SparkVersion(_)) { try { own = .Some(s.analyzed(req)?) } catch { e => { why = e } } }
                 if own is .Some(p) { Answer.good([p]) } else {

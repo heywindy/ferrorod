@@ -1,7 +1,7 @@
 /// Aggregates that look at many numbers at once: percentiles, counts that are nearly right, and histograms.
 namespace ferrorod
 
-fn is_sketch(name: str) -> bool { name == "percentile" || name == "percentile_approx" || name == "approx_percentile" || name == "approx_count_distinct" || name == "histogram_numeric" || name == "count_min_sketch" }
+fn is_sketch(name: str) -> bool { name == "percentile_cont" || name == "percentile_disc" || name == "percentile" || name == "percentile_approx" || name == "approx_percentile" || name == "approx_count_distinct" || name == "histogram_numeric" || name == "count_min_sketch" }
 
 priv fn real(x: f64) -> Expr { .Literal { value: .Double(x), kind: .Double } }
 
@@ -15,6 +15,17 @@ fn sketch_argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { Sq
     let kind = of.kind.clone()
     let m = Memory.new()
     let list: Vec<Expr> = [args[0].clone(), .Literal { value: .Text(sql_name(kind)), kind: .Text }]
+    if name.starts_with("percentile_c") || name.starts_with("percentile_d") {
+        // A percentile with what sorts it: the values, the shares, how often each counts, and the way.
+        let b = sketch_argument("percentile", [args[0].clone(), args[1].clone()], scope)?
+        let .Call { args: own, .. } = b.what else { fail unsupported("$name of this") }
+        let .Record(f) = b.kind else { fail unsupported("$name of this") }
+        let fields = f.clone()
+        fields.push(Field { name: "down", kind: .Bool, nullable: false })
+        let list = own.clone()
+        list.push(args[2].clone())
+        return Bound { what: call_of("struct", list), kind: .Record(fields), nullable: false }
+    }
     if name == "percentile" {
         if !(kind.is_number() || kind is .Null || kind is .Text) { fail unsupported("percentile of ${sql_name(kind)}") }
         list[0] = .Cast { of: Box.new(args[0].clone()), to: .Double, lenient: false }
@@ -49,7 +60,7 @@ fn type_of_sketch(name: str, kind: Type) -> Type fails { SqlError } {
         "approx_count_distinct" => .Long,
         "count_min_sketch" => .Binary,
         "histogram_numeric" => list_of(.Record([Field { name: "x", kind: f[0].kind.clone(), nullable: true }, Field { name: "y", kind: .Double, nullable: true }]), true),
-        _ => { let one: Type = if name == "percentile" { .Double } else { f[0].kind.clone() }; if f[2].kind is .List { .. } { list_of(one, false) } else { one } },
+        _ => { let one: Type = if name == "percentile" || name == "percentile_cont" || name == "percentile_disc" { .Double } else { f[0].kind.clone() }; if f[2].kind is .List { .. } { list_of(one, false) } else { one } },
     }
 }
 
@@ -100,7 +111,7 @@ fn sketch_result(name: str, rows: Vec<Value>, last: Value, together: bool) -> Va
             for b in bins { out.push(.Record([like_value(b.0, values[0]), .Double(b.1)])) }
             .List(out)
         },
-        "percentile" => {
+        "percentile" | "percentile_cont" | "percentile_disc" => {
             let pairs: Vec<(f64, i64)> = []
             for r in rows { if r is .Record(x) {
                 if x[3] is .Null { continue }
@@ -110,11 +121,13 @@ fn sketch_result(name: str, rows: Vec<Value>, last: Value, together: bool) -> Va
             } }
             if pairs.len() == 0 { return .Null }
             pairs.sort_by(|a, b| { let c = compare_doubles(a.0, b.0); if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal } })
+            if given.len() > 4 { if given[4] == Value.Bool(true) { pairs.reverse() } }
             let sums: Vec<i64> = []
             let total: i64 = 0
             for p in pairs { total += p.1; sums.push(total) }
             let out: Vec<Value> = []
             for p in shares {
+                if name == "percentile_disc" { out.push(.Double(pairs[reaches(sums, (total.to_f64() * as_double(p)).ceil().to_i64())].0)); continue }
                 let at = (total - 1).to_f64() * as_double(p)
                 let low = pairs[reaches(sums, at.floor().to_i64() + 1)].0
                 let high = pairs[reaches(sums, at.ceil().to_i64() + 1)].0

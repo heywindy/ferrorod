@@ -114,6 +114,16 @@ pub fn parse_moment(text: str) -> Option<i64> fails { SqlError } {
     .Some(t - (own ?? 0))
 }
 
+/// `2024-01-01 09:00:00 Asia/Tokyo` in two: the clock, and the name of a region. No name when there is none.
+fn apart(text: str) -> (str, str) {
+    let s = text.trim()
+    let i = s.len()
+    while i > 0 && s.byte(i - 1) != ' ' { i -= 1 }
+    let last = s[i..s.len()].clone()
+    // A region has a slash, which nothing else here has.
+    if i == 0 || !last.contains("/") { (s.clone(), "") } else { (s[0..i].trim().clone(), last) }
+}
+
 /// What the clock shows, and how far it is from UTC if the text says so.
 fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
     let s = text.trim()
@@ -195,7 +205,7 @@ pub fn formatted(micros: i64, pattern: str) -> str fails { SqlError } {
             continue
         }
         out.push(match run {
-            "yyyy" => padded(d.year, 4), "yy" => padded(d.year % 100, 2), "MM" => padded(d.month, 2), "M" => "${d.month}", "dd" => padded(d.day, 2), "d" => "${d.day}",
+            "yyyy" => padded(d.year, 4), "y" => "${d.year}", "yy" => padded(d.year % 100, 2), "MM" => padded(d.month, 2), "M" => "${d.month}", "dd" => padded(d.day, 2), "d" => "${d.day}",
             "HH" => padded(seconds / 3600, 2), "H" => "${seconds / 3600}", "mm" => padded(seconds / 60 % 60, 2), "ss" => padded(seconds % 60, 2), "SSS" => padded(floor_mod(micros, 1000000) / 1000, 3),
             "SSSSSS" => padded(floor_mod(micros, 1000000), 6),
             _ => if is_letter(c) { fail unsupported("the date pattern $pattern") } else { run.clone() },
