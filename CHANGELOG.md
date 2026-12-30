@@ -1,6 +1,8 @@
 # Changes
 
-## 0.0.5
+## 0.0.6
+
+The versions 0.0.3 to 0.0.5 have a tag and no files: what they changed is in this one.
 
 - Views in a database: `CREATE VIEW`, `CREATE GLOBAL TEMPORARY VIEW`, `ALTER VIEW`, `SHOW VIEWS`. `DESCRIBE QUERY`.
 - `localCheckpoint()`, `sql("… {df}", df=df)` and subqueries of DataFrames with more than 48 steps, which PySpark could not send.
