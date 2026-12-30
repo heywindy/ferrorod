@@ -1,5 +1,14 @@
 # Changes
 
+## Next
+
+- Functions of SQL that stay: `CREATE FUNCTION`, `DROP FUNCTION`, with a schema in the name, defaults and arguments by name.
+- Variables of a session: `DECLARE`, `SET VARIABLE`, `DROP TEMPORARY VARIABLE`.
+- `EXECUTE IMMEDIATE`, with `INTO` and `USING`.
+- `IDENTIFIER(…)` for the name of a table that is made, filled or dropped.
+- A function of SQL in the condition of a join. In ORDER BY, in a generator and in a lambda it is an error, as in Spark.
+- A view whose function calls another function finds that one too, and sees when it changes.
+
 ## 0.0.7
 
 - What Spark notes about a column (`metadata`) goes with it through queries, tables, views, Delta and `createDataFrame`: comments, time windows, and the mark of a name that was made up. Before, SQL lost it, so that `df.schema == expected` could differ from Spark.

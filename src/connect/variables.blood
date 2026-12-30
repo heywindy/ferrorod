@@ -1,0 +1,268 @@
+/// Variables of a session: DECLARE, SET VARIABLE, DROP TEMPORARY VARIABLE, and EXECUTE IMMEDIATE.
+/// To a query they are a row around it, so a name means a variable only when nothing nearer has it.
+namespace ferrorod
+
+/// `usual`: what DEFAULT means.
+pub struct Variable { name: str, kind: Type, value: Value, usual: Option<Expr> }
+
+/// The name alone of `v`, `session.v` or `system.session.v`.
+priv fn variable_name(whole: str) -> str fails { SqlError } {
+    let parts = whole.lower().split("\0")
+    let n = parts.len()
+    if n == 1 || (n == 2 && parts[0] == "session") || (n == 3 && parts[0] == "system" && parts[1] == "session") { return parts[n - 1].clone() }
+    fail no_variable(whole)
+}
+
+priv fn no_variable(whole: str) -> SqlError { SqlError { class: "UNRESOLVED_VARIABLE", message: "Cannot resolve variable `${whole.replace("\0", "`.`")}` on search path `SYSTEM`.`SESSION`." } }
+
+/// DECLARE [OR REPLACE] [VARIABLE] name [type] [DEFAULT value]
+fn Parser.declare(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    let replace = p.word("OR")
+    if replace { p.need_word("REPLACE")? }
+    if !p.word("VARIABLE") { let _ = p.word("VAR") }
+    let name = p.whole_name()?
+    let plain = p.peek() is .End || p.is_sign("=") || p.is_sign(";") || (p.peek() is .Word(w) && is_word(w, "DEFAULT"))
+    let kind: Option<Type> = if plain { .None } else { .Some(p.kind()?) }
+    if p.peek() is .Word(w) && is_word(w, "NOT") { fail p.wrong() }
+    let usual: Option<Expr> = if p.word("DEFAULT") || p.sign("=") { .Some(p.expr()?) } else { .None }
+    if kind is .None && usual is .None { fail SqlError { class: "INVALID_SQL_SYNTAX.VARIABLE_TYPE_OR_DEFAULT_REQUIRED", message: "Invalid SQL syntax: The definition of a SQL variable requires either a datatype or a DEFAULT clause." } }
+    .Declare { name, replace, kind, usual }
+}
+
+/// What follows SET VARIABLE: `a = 1, b = DEFAULT` or `(a, b) = (query)`.
+fn Parser.set_variables(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    let names: Vec<str> = []
+    if p.sign("(") {
+        loop { names.push(p.whole_name()?); if !p.sign(",") { break } }
+        p.need_sign(")")?
+        p.need_sign("=")?
+        p.need_sign("(")?
+        let of = p.select()?
+        p.need_sign(")")?
+        return .SetVariables { names, of, usual: [] }
+    }
+    let of = nothing_chosen()
+    let usual: Vec<u64> = []
+    loop {
+        let name = p.whole_name()?
+        p.need_sign("=")?
+        let parts = name.split("\0")
+        let what: Expr = .Literal { value: .Null, kind: .Null }
+        if p.word("DEFAULT") { usual.push(names.len()) } else { what = p.expr()? }
+        of.items.push(Item { what, name: .Some(parts[parts.len() - 1].lower()) })
+        names.push(name)
+        if !p.sign(",") { break }
+    }
+    .SetVariables { names, of, usual }
+}
+
+priv fn nothing_chosen() -> Select { Select { with: [], distinct: false, items: [], source: .Nothing, filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None } }
+
+/// EXECUTE IMMEDIATE text [INTO a, b] [USING x [AS name], …]
+fn Parser.execute_text(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    p.need_word("IMMEDIATE")?
+    let text: Expr = if p.peek() is .Text(_) { p.expr()? } else { .Name { of: "", name: p.whole_name()? } }
+    let into: Vec<str> = []
+    if p.word("INTO") { loop { into.push(p.whole_name()?); if !p.sign(",") { break } } }
+    let using: Vec<Item> = []
+    if p.word("USING") {
+        let open = p.sign("(")
+        loop {
+            let what = p.expr()?
+            using.push(Item { what, name: if p.word("AS") { .Some(p.name()?) } else { .None } })
+            if !p.sign(",") { break }
+        }
+        if open { p.need_sign(")")? }
+    }
+    .Execute { text, into, using }
+}
+
+priv fn Service.variable(s: Service, whole: str) -> u64 fails { SqlError } {
+    let name = variable_name(whole)?
+    for i in 0..s.variables.len() { if s.variables[i].name == name { return i } }
+    fail no_variable(whole)
+}
+
+pub fn Service.has_variable(s: Service, name: str) -> bool { for v in s.variables { if same_name(v.name, name) { return true } }; false }
+
+/// Whether a name that was not found is a variable in a place where the engine does not look for one.
+pub fn Service.means_variable(s: Service, e: SqlError) -> bool {
+    if !e.class.starts_with("UNRESOLVED_COLUMN") && e.class != "INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE" { return false }
+    let text = e.message.lower()
+    for v in s.variables { if text.contains("name `${v.name}`") || text.contains("name `session`.`${v.name}`") || text.contains("name `${v.name}`.") { return true } }
+    false
+}
+
+/// Whether a routine that was not found is a function in a place where the engine does not look for one.
+pub fn Service.means_function(s: Service, e: SqlError) -> bool {
+    if e.class != "UNRESOLVED_ROUTINE" { return false }
+    let text = e.message.lower()
+    for v in s.views { if v.home == FUNCTION {
+        let whole = v.name[FUNCTION.len()..v.name.len()].clone()
+        let parts = whole.split("\0")
+        let last = parts[parts.len() - 1].clone()
+        if (parts.len() == 1 || v.here) && text.contains("routine `$last` ") { return true }
+        if parts.len() == 2 && text.contains("`${parts[0]}`.`$last` ") { return true }
+    } }
+    false
+}
+
+/// Puts the variables where the queries of this question see them.
+pub fn Service.lay_variables(mut s: Service) {
+    s.views.retain { v => v.name != OUTER }
+    if s.variables.len() == 0 { return }
+    let columns: Vec<Column> = []
+    let row: Vec<Value> = []
+    for v in s.variables {
+        columns.push(Column { of: VARIABLES, name: v.name.clone(), kind: v.kind.clone(), nullable: v.value is .Null })
+        row.push(v.value.clone())
+    }
+    s.views.push(View { name: OUTER, table: Table.of(columns, [row], false), home: NEEDS_FILE })
+}
+
+/// After a change: what was worked out with the old values does not hold any more.
+priv fn Service.variables_changed(mut s: Service) {
+    s.last = .None
+    s.read_all_again()
+    s.lay_variables()
+}
+
+priv fn Service.fit_variable(s: Service, v: Value, from: Type, to: Type) -> Value fails { SqlError } {
+    if from == to || v is .Null { return v.clone() }
+    let m = Memory.of(s.views)
+    let b = bind(.Cast { of: Box.new(.Known { value: v.clone(), kind: from.clone(), nullable: true }), to: to.clone(), lenient: false }, Scope.of([]))?
+    eval(b.what, [], mut m)?
+}
+
+/// What DEFAULT says, with its type.
+priv fn Service.usual_value(s: Service, usual: Option<Expr>) -> (Value, Type) needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(e) = usual else { return (.Null, .Null) }
+    let q = nothing_chosen()
+    q.items.push(Item { what: e.clone(), name: .Some("usual") })
+    let t = run(q, s.views)?
+    (t.cols[0].at(0), t.columns[0].kind.clone())
+}
+
+fn Service.declare(mut s: Service, whole: str, replace: bool, kind: Option<Type>, usual: Option<Expr>) needs { std.tasks.Tasks } fails { SqlError } {
+    let name = variable_name(whole)?
+    if usual is .Some(e) {
+        let asks: Vec<Expr> = []
+        queries_in(e, mut asks)
+        if asks.len() > 0 { fail SqlError { class: "INVALID_DEFAULT_VALUE.SUBQUERY_EXPRESSION", message: "Failed to execute DECLARE VARIABLE command because the destination column or variable `system`.`session`.`$name` has a DEFAULT value, which contains subquery expressions." } }
+    }
+    let (value, own) = s.usual_value(usual)?
+    let to: Type = if kind is .Some(k) { k.clone() } else { own.clone() }
+    let v = Variable { name: name.clone(), value: s.fit_variable(value, own, to)?, kind: to.clone(), usual: usual.clone() }
+    if s.has_variable(name) {
+        if !replace { fail SqlError { class: "VARIABLE_ALREADY_EXISTS", message: "Cannot create the variable `system`.`session`.`$name` because it already exists. Choose a different name, or drop or replace the existing variable." } }
+        s.variables.retain { x => x.name != name }
+    }
+    s.variables.push(v)
+    s.variables_changed()
+}
+
+fn Service.drop_variable(mut s: Service, whole: str, if_there: bool) fails { SqlError } {
+    let name = variable_name(whole)?
+    if !s.has_variable(name) {
+        if if_there { return }
+        fail SqlError { class: "VARIABLE_NOT_FOUND", message: "The variable `system`.`session`.`$name` cannot be found. Verify the spelling and correctness of the schema and catalog." }
+    }
+    s.variables.retain { x => x.name != name }
+    s.variables_changed()
+}
+
+/// The places of the variables that get a value. None may come twice.
+priv fn Service.targets(s: Service, names: Vec<str>) -> Vec<u64> fails { SqlError } {
+    let out: Vec<u64> = []
+    for n in names {
+        let i = s.variable(n)?
+        if out.contains(i) { fail SqlError { class: "DUPLICATE_ASSIGNMENTS", message: "The columns or variables `${s.variables[i].name}` appear more than once as assignment targets." } }
+        out.push(i)
+    }
+    out
+}
+
+/// Gives the only row of a table to variables. Without a row they are NULL.
+priv fn Service.assign(mut s: Service, to: Vec<u64>, t: Table) fails { SqlError } {
+    if t.columns.len() != to.len() { fail SqlError { class: "ASSIGNMENT_ARITY_MISMATCH", message: "The number of columns or variables assigned or aliased: ${to.len()} does not match the number of source expressions: ${t.columns.len()}." } }
+    if t.count > 1 { fail SqlError { class: "ROW_SUBQUERY_TOO_MANY_ROWS", message: "More than one row returned by a subquery used as a row." } }
+    let values: Vec<Value> = []
+    for i in 0..to.len() { values.push(if t.count == 0 { .Null } else { s.fit_variable(t.cols[i].at(0), t.columns[i].kind, s.variables[to[i]].kind)? }) }
+    for i in 0..to.len() { s.variables[to[i]].value = values[i].clone() }
+    s.variables_changed()
+}
+
+fn Service.set_variables(mut s: Service, names: Vec<str>, of: Select, usual: Vec<u64>) needs { std.tasks.Tasks } fails { SqlError } {
+    let to = s.targets(names)?
+    if usual.len() == 0 {
+        let t = run(of, s.views) catch { e => fail if e.class.starts_with("UNRESOLVED_COLUMN") && e.message.upper().contains("`DEFAULT`") { unsupported("DEFAULT in a query") } else { e } }
+        return s.assign(to, t)?
+    }
+    let q = own_select(of)
+    for i in usual { if s.variables[to[i]].usual is .Some(e) { q.items[i].what = e.clone() } }
+    s.assign(to, run(q, s.views)?)?
+}
+
+/// What stands for a parameter: a constant, or the value of a variable.
+priv fn Service.argument(s: Service, e: Expr, at: u64) -> Expr fails { SqlError } {
+    match e {
+        .Literal { .. } | .Known { .. } => e.clone(),
+        .Unary { op: "-", of } if of.view() is .Literal { .. } => e.clone(),
+        .Name { of, name } => { let v = s.variables[s.variable(if of == "" { name.clone() } else { "$of\0$name" })?]; .Literal { value: v.value.clone(), kind: v.kind.clone() } },
+        .Binary { .. } | .Query { .. } | .Case { .. } => fail SqlError { class: "INVALID_SQL_ARG", message: "The argument _$at of `sql()` is invalid. Consider to replace it either by a SQL literal or by collection constructor functions such as `map()`, `array()`, `struct()`." },
+        _ => fail unsupported("this argument of EXECUTE IMMEDIATE"),
+    }
+}
+
+fn Service.execute_text(mut s: Service, text: Expr, into: Vec<str>, using: Vec<Item>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let sql = ""
+    match text {
+        .Literal { value: .Text(t), .. } => sql = t.clone(),
+        .Name { name, .. } => {
+            let v = s.variables[s.variable(name)?]
+            if !(v.kind is .Text) { fail SqlError { class: "INVALID_VARIABLE_TYPE_FOR_QUERY_EXECUTE_IMMEDIATE", message: "Variable type must be string type but got \"${sql_name(v.kind)}\"." } }
+            let .Text(t) = v.value else { fail SqlError { class: "NULL_QUERY_STRING_EXECUTE_IMMEDIATE", message: "Execute immediate requires a non-null variable as the query string, but the provided variable `${v.name}` is null." } }
+            sql = t.clone()
+        },
+        _ => fail unsupported("this text of EXECUTE IMMEDIATE"),
+    }
+    let tokens = lex(sql)?
+    if tokens.len() > 1 && tokens[0] is .Word(a) && tokens[1] is .Word(b) && is_word(a, "EXECUTE") && is_word(b, "IMMEDIATE") { fail SqlError { class: "NESTED_EXECUTE_IMMEDIATE", message: "Nested EXECUTE IMMEDIATE commands are not allowed." } }
+    let by_name = false
+    let by_place = false
+    for i in 0..tokens.len() - 1 {
+        if tokens[i] == Token.Sign("?") { by_place = true }
+        // Not `a:b` and `a::b`, which reach into a VARIANT and cast.
+        if tokens[i] == Token.Sign(":") && (tokens[i + 1] is .Word(_) || tokens[i + 1] is .Name(_)) && (i == 0 || tokens[i - 1] is .Sign(_) || tokens[i - 1] is .Word(_)) { by_name = true }
+    }
+    if using.len() > 0 && by_name && by_place { fail SqlError { class: "INVALID_QUERY_MIXED_QUERY_PARAMETERS", message: "Parameterized query must either use positional, or named parameters, but not both." } }
+    let given: Vec<(str, Expr)> = []
+    for i in 0..using.len() {
+        let value = s.argument(using[i].what, i)?
+        if !by_name { given.push(("$i", value)); continue }
+        // A variable brings its own name.
+        let label: Option<str> = if using[i].name is .None { if using[i].what is .Name { name, .. } { .Some(name.clone()) } else { .None } } else { using[i].name.clone() }
+        let .Some(n) = label else { fail SqlError { class: "ALL_PARAMETERS_MUST_BE_NAMED", message: "Using name parameterized queries requires all parameters to be named." } }
+        for g in given { if same_name(g.0, n) { fail SqlError { class: "EXEC_IMMEDIATE_DUPLICATE_ARGUMENT_ALIASES", message: "The USING clause of this EXECUTE IMMEDIATE command contained multiple arguments with same alias (`$n`), which is invalid." } } }
+        given.push((n.clone(), value))
+    }
+    let to = s.targets(into)?
+    let there = s.zone != "UTC"
+    if statement_of(sql, there, given, Memory.of(s.views).delta, outer_of([], s.views))? is .Some(what) {
+        if into.len() > 0 { fail SqlError { class: "INVALID_STATEMENT_FOR_EXECUTE_INTO", message: "The INTO clause of EXECUTE IMMEDIATE is only valid for queries but the given statement is not a query." } }
+        if given.len() > 0 && (what is .MakeView { .. } || what is .KeepView { .. } || what is .ChangeView { .. }) { fail unsupported("a view with parameters") }
+        return s.obey(what)?
+    }
+    let q = parse(sql, there, given, outer_of([], s.views))?
+    // An argument brings its name along.
+    if by_name { for i in mut q.items { if i.name is .None {
+        let found: Vec<str> = []
+        for g in given { if g.1 == i.what { found.push(g.0.clone()) } }
+        if found.len() > 1 { fail unsupported("this item without an alias") }
+        if found.len() == 1 { i.name = .Some(found[0].clone()) }
+    } } }
+    let t = run(q, s.views)?
+    if into.len() == 0 { return t }
+    s.assign(to, t)?
+    Table.of([], [], false)
+}

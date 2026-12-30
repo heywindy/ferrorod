@@ -60,30 +60,89 @@ fn called_routine(name: str, text: str, how: str, args: Vec<Expr>, views: Vec<Vi
     let r = routine_in(name, text, how)?
     let names: Vec<str> = []
     let values: Vec<Expr> = []
+    let shown = name.replace("\0", ".")
+    let plain: Vec<Expr> = []
+    let labels: Vec<str> = []
+    let named: Vec<Expr> = []
+    for a in args {
+        if a is .Call { name: "\0labelled", args: own, .. } {
+            let label = is_text(own[0]) ?? ""
+            let known = false
+            for x in r.parameters { if same_name(x.name, label) { known = true } }
+            if !known { fail SqlError { class: "UNRECOGNIZED_PARAMETER_NAME", message: "Cannot invoke routine `$shown` because the routine call included a named argument reference for the argument named `$label`, but this routine does not include any signature containing an argument with this name." } }
+            for l in labels { if same_name(l, label) { fail SqlError { class: "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE", message: "Call to routine `$shown` is invalid because it includes multiple argument assignments to the same parameter name `$label`." } } }
+            labels.push(label)
+            named.push(own[1].clone())
+            continue
+        }
+        if labels.len() > 0 { fail SqlError { class: "UNEXPECTED_POSITIONAL_ARGUMENT", message: "Cannot invoke routine `$shown` because it contains positional argument(s) following the named argument assigned to `${labels[labels.len() - 1]}`; please rearrange them so the positional arguments come first and then retry the query again." } }
+        plain.push(a.clone())
+    }
     for i in 0..r.parameters.len() {
         let x = Parameter { name: r.parameters[i].name.clone(), kind: r.parameters[i].kind.clone(), usual: r.parameters[i].usual.clone() }
-        let value: Option<Expr> = if i < args.len() { .Some(args[i].clone()) } else { x.usual }
-        let .Some(v) = value else { break }
+        let value: Option<Expr> = if i < plain.len() { .Some(plain[i].clone()) } else { x.usual }
+        for k in 0..labels.len() { if same_name(labels[k], x.name) {
+            if i < plain.len() { fail SqlError { class: "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.BOTH_POSITIONAL_AND_NAMED", message: "Call to routine `$shown` is invalid because it includes multiple argument assignments to the same parameter name `${x.name}`." } }
+            value = .Some(named[k].clone())
+        } }
+        let .Some(v) = value else {
+            if labels.len() > 0 { fail SqlError { class: "REQUIRED_PARAMETER_NOT_FOUND", message: "Cannot invoke routine `$shown` because the parameter named `${x.name}` is required, but the routine call did not supply a value." } }
+            break
+        }
         names.push(x.name)
         values.push(.Cast { of: Box.new(v), to: x.kind, lenient: false })
     }
     if args.len() > r.parameters.len() || values.len() < r.parameters.len() {
-        fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires ${r.parameters.len()} parameters but the actual number is ${args.len()}." }
+        fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$shown` requires ${r.parameters.len()} parameters but the actual number is ${args.len()}." }
     }
     // Without itself, so that nothing goes round in a circle.
     let others: Vec<View> = []
     for v in views { if v.name != "$FUNCTION${name.lower()}" { others.push(v.again()) } }
-    let body = changed(changed(r.body, .Functions(others))?, .Parameters { of: name.clone(), names, values })?
-    if r.returns is .Some(t) { .Cast { of: Box.new(body), to: t.clone(), lenient: false } } else { body }
+    let inside = changed(r.body, .Functions(others))?
+    // Variables of the session. Only a function of the session may use them.
+    if !name.contains("\0") {
+        let own: Vec<Column> = []
+        for n in names { own.push(Column { of: name.clone(), name: n.clone(), kind: .Null, nullable: true }) }
+        if variables_of(own, views) is .Some(c) { inside = changed(inside, c)? }
+    }
+    let body = changed(inside, .Parameters { of: last_name(name), names, values })?
+    if r.returns is .Some(t) { return .Cast { of: Box.new(body), to: t.clone(), lenient: false } }
+    // Without RETURNS the type is that of the text, where a field has the name of its parameter.
+    let own: Vec<Column> = []
+    for x in r.parameters { own.push(Column { of: last_name(name), name: x.name.clone(), kind: x.kind.clone(), nullable: true }) }
+    let to = bind(inside, Scope.of(own))?.kind
+    if to is .Record(_) || to is .List { .. } || to is .Map { .. } { .Cast { of: Box.new(body), to, lenient: false } } else { body }
+}
+
+priv fn last_name(name: str) -> str { let parts = name.split("\0"); parts[parts.len() - 1].clone() }
+
+priv fn unknown_calls(e: Expr, mut out: Vec<str>) {
+    match e {
+        .Call { name, args, .. } => { if name.starts_with(NO_ROUTINE) { out.push(name[NO_ROUTINE.len()..name.len()].clone()) }; for a in args { unknown_calls(a, mut out) } },
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => unknown_calls(of.view(), mut out),
+        .Binary { left, right, .. } => { unknown_calls(left.view(), mut out); unknown_calls(right.view(), mut out) },
+        .Case { whens, other, .. } => { for w in whens { unknown_calls(w.on, mut out); unknown_calls(w.then, mut out) }; unknown_calls(other.view(), mut out) },
+        .In { of, list } => { unknown_calls(of.view(), mut out); for x in list { unknown_calls(x, mut out) } },
+        _ => (),
+    }
 }
 
 /// Fails when the function cannot be made.
 fn check_routine(name: str, r: Routine, text: str, how: str, views: Vec<View>) needs { std.tasks.Tasks } fails { SqlError } {
+    for x in r.parameters { if x.usual is .Some(e) {
+        let asks: Vec<Expr> = []
+        queries_in(e, mut asks)
+        if asks.len() > 0 { fail SqlError { class: "USER_DEFINED_FUNCTIONS.NOT_A_VALID_DEFAULT_EXPRESSION", message: "User defined function is invalid: The DEFAULT expression of `${last_name(name)}`.`${x.name}` is not supported because it contains a subquery." } }
+        let _ = bind(.Cast { of: Box.new(e.clone()), to: x.kind.clone(), lenient: false }, Scope.of([]))?
+    } }
     let columns: Vec<Column> = []
     for x in r.parameters { columns.push(Column { of: "", name: x.name.clone(), kind: x.kind.clone(), nullable: true }) }
     let args: Vec<Expr> = []
     for x in r.parameters { args.push(.Name { of: "", name: x.name.clone() }) }
     let what = called_routine(name, text, how, args, views)?
+    let missing: Vec<str> = []
+    unknown_calls(what, mut missing)
+    if missing.len() > 0 { fail SqlError { class: "ROUTINE_NOT_FOUND", message: "The routine `${if missing[0].contains("\0") { missing[0].replace("\0", "`.`") } else { "default`.`${missing[0]}" }}` cannot be found. Verify the spelling and correctness of the schema and catalog." } }
     let windows: Vec<Win> = []
     let _ = take_windows(what, mut windows)?
     if aggregates_in(what) || windows.len() > 0 { fail SqlError { class: "USER_DEFINED_FUNCTIONS.CANNOT_CONTAIN_COMPLEX_FUNCTIONS", message: "User defined function is invalid: SQL scalar function cannot contain aggregate/window/generate functions" } }
@@ -91,3 +150,23 @@ fn check_routine(name: str, r: Routine, text: str, how: str, views: Vec<View>) n
 }
 
 fn already_there(name: str) -> SqlError { SqlError { class: "ROUTINE_ALREADY_EXISTS", message: "Cannot create the routine `$name` because a routine of that name already exists. Choose a different name, drop or replace the existing routine." } }
+
+/// A call with its arguments in the order of the parameters, or None when it is in order.
+fn arranged(e: Expr, views: Vec<View>) -> Option<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+    let .Call { name: called, args, distinct } = e else { return .None }
+    let any = false
+    for a in args { if a is .Call { name: "\0labelled", .. } { any = true } }
+    if !any { return .None }
+    let .Some((name, text, how)) = named_sql(e, views) else { return .None }
+    let out: Vec<Expr> = []
+    let r = routine_in(name, text, how)?
+    for i in 0..r.parameters.len() {
+        let value: Option<Expr> = .None
+        if i < args.len() { if !(args[i] is .Call { name: "\0labelled", .. }) { value = .Some(args[i].clone()) } }
+        for a in args { if a is .Call { name: "\0labelled", args: own, .. } { if same_name(is_text(own[0]) ?? "", r.parameters[i].name) { value = .Some(own[1].clone()) } } }
+        if value is .Some(v) { out.push(v.clone()) }
+    }
+    // One in the middle was left out, and Spark writes its default.
+    if out.len() != args.len() { return .None }
+    .Some(.Call { name: called.clone(), args: changed_all(out, .Arranged(copies(views)))?, distinct })
+}

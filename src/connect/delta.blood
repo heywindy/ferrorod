@@ -20,13 +20,13 @@ enum Act {
 }
 
 /// What may stand behind the columns. Properties that begin with `delta.` can change what a table does.
-fn Parser.about_delta(mut p: Parser) fails { SqlError } {
+fn Parser.about_delta(mut p: Parser) needs { std.tasks.Tasks } fails { SqlError } {
     loop {
         if p.word("COMMENT") { let _ = p.text()? } else if p.word("TBLPROPERTIES") { p.properties()? } else { return }
     }
 }
 
-fn Parser.properties(mut p: Parser) fails { SqlError } {
+fn Parser.properties(mut p: Parser) needs { std.tasks.Tasks } fails { SqlError } {
     p.need_sign("(")?
     loop {
         let key = if p.peek() is .Text(_) { p.text()? } else { p.whole_name()?.replace("\0", ".") }

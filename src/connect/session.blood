@@ -65,6 +65,9 @@ priv fn refused(e: SqlError) -> grpc.Status {
         "\0plan" => "org.apache.spark.sql.connect.common.InvalidPlanInput",
         "INVALID_FORMAT" if e.class.ends_with("MISMATCH_INPUT") => "java.lang.IllegalArgumentException",
         "INVALID_INTERVAL_FORMAT" if !e.class.ends_with("NOTICE") => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "ROW_SUBQUERY_TOO_MANY_ROWS" => "org.apache.spark.SparkException",
+        "EXEC_IMMEDIATE_DUPLICATE_ARGUMENT_ALIASES" => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "INVALID_SQL_SYNTAX" if e.class.ends_with("DEFAULT_REQUIRED") || e.class.ends_with("AND_REPLACE") => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_SQL_SYNTAX" if e.class.ends_with("IF_NOT_EXISTS") => "org.apache.spark.sql.catalyst.parser.ParseException",
         "_LEGACY_ERROR_TEMP_0029" | "_LEGACY_ERROR_TEMP_0035" | "MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_INTERVAL_FORMAT" | "INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION" => "java.lang.IllegalArgumentException",
@@ -135,7 +138,7 @@ priv fn Session.learn(mut s: Session, effect: Effect, key: str, question: [u8], 
             let text = lower_text(question)
             for n in s.named { if n.name != name && mentions(text, n.name) { uses.push(n.name.clone()) } }
             s.named.retain { n => n.name != name || n.kind != kind }
-            s.named.push(Named { name: name.clone(), kind: kind.clone(), digest: key.clone(), uses })
+            s.named.push(Named { name: name.clone(), kind: kind.clone(), digest: key.clone(), uses, own })
             s.named.sort_by(|a, b| { if a.name < b.name || (a.name == b.name && a.kind is .Temporary) { .Less } else if a.name == b.name && a.kind == b.kind { .Equal } else { .Greater } })
         },
         .Changes(name) => {
@@ -169,7 +172,7 @@ priv fn Session.may_use_engine(s: Session, question: [u8]) -> bool {
     // Once such a setting is taken back, the engine answers again.
     for (k, v) in s.confs { if !is_harmless(k, v) { return false } }
     let text = lower_text(question)
-    for n in s.named { if n.kind is .Function && mentions(text, n.name) && !s.engine.has_function(n.name) { return false } }
+    for n in s.named { if n.kind is .Function && mentions(text, n.name) && !s.engine.has_function(n.name) && !(n.own && !s.engine.strange) { return false } }
     true
 }
 
@@ -342,6 +345,7 @@ priv fn Session.set_by_sql(mut s: Session, sql: str) -> Option<Table> needs { st
     let at = rest.find("=") catch { std.NotFound { .. } => rest.len() }
     let name = rest[0..at].trim()
     if name.contains(" ") || name == "" { return .None }
+    if s.engine.has_variable(if name.lower().starts_with("session.") { name[8..name.len()].clone() } else { name.clone() }) { fail SqlError { class: "UNSUPPORTED_FEATURE.SET_VARIABLE_USING_SET", message: "The feature is not supported: `$name` is a VARIABLE and cannot be updated using the SET statement. Use SET VARIABLE `$name` = ... instead." } }
     let value: Option<str> = .None
     if at < rest.len() {
         value = .Some(rest[at + 1..rest.len()].trim())
@@ -470,6 +474,8 @@ priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, 
     } else if e.class == NEEDS_ZONE { let z = zone_on_disk(e.message)?; rows.push(world_row("zone", e.message, if z.again { 1 } else { 0 }, z.steps)) }
     else if e.class == NEEDS_CORES { rows.push(world_row("cores", "", (if s.place.cores > 0 { s.place.cores } else { cores_here() }).to_i64(), [])) }
     else if e.class == NEEDS_NOW { rows.push(world_row("now", "", std.sys.Clock.wall().ns.div_floor(1000), [])) }
+    else if s.engine.means_function(e) { fail unsupported("a function of SQL here") }
+    else if s.engine.means_variable(e) { fail unsupported("a variable here") }
     else { fail SqlError { class: e.class.clone(), message: e.message.clone() } }
     s.engine.learn_world(rows)
 }
@@ -484,6 +490,7 @@ priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest
     let only_types = !(sql_in(req) is .None) && effect_of(req) is .None
     let rows = s.world_now()?
     if rows.len() > 0 { s.engine.learn_world(rows) }
+    s.engine.lay_variables()
     loop {
         let a = s.engine.execute(req) catch { e => {
             s.provide(e, mut rows, only_types)?
@@ -501,6 +508,7 @@ priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest) 
     s.engine.let_go(req.client_type ?? "")
     let rows = s.world_now()?
     if rows.len() > 0 { s.engine.learn_world(rows) }
+    s.engine.lay_variables()
     loop {
         return s.engine.analyze(req) catch { e => {
             s.provide(e, mut rows, true)?
