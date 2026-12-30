@@ -13,7 +13,8 @@ s = SparkSession.builder.master("local[1]").getOrCreate()
 
 def server():
     # The one that this process started: its CPU in ms and its memory in MB.
-    for line in subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss=,time=,command="], text=True).splitlines():
+    # A whole path and `close_fds=False` start a program without a fork, which gRPC does not always survive on a Mac.
+    for line in subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,rss=,time=,command="], text=True, close_fds=False).splitlines():
         pid, parent, size, time, command = line.split(None, 4)
         if parent == str(os.getpid()) and command.endswith(" beside"):
             total = 0.0

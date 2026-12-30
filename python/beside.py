@@ -41,7 +41,8 @@ class Server:
             env.setdefault('PYSPARK_PYTHON', sys.executable)
             cores = cores_of(options)
             if cores: env['FERROROD_CORES'] = cores
-            cls.process = subprocess.Popen([PROGRAM, 'beside'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+            # Without `close_fds`, Python starts it without a fork. A program that has gRPC does not always survive one on a Mac.
+            cls.process = subprocess.Popen([PROGRAM, 'beside'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, close_fds=False)
             cls.owner = os.getpid()
             cls.port = cls.process.stdout.readline().decode().strip()
             if not cls.port.isdigit(): raise RuntimeError('ferrorod did not start')
