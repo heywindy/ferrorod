@@ -929,7 +929,19 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
                 for c in a.columns { for d in b.columns { if same_name(c.name, d.name) && !both.contains(c.name) { both.push(c.name.clone()) } } }
                 return join_with_python(a, b, kind, on, both, r, views, mut m)?
             } }
-            join_with_python(load(left.view(), views, inside)?, load(right.view(), views, inside)?, kind, on, using, r, views, mut m)?
+            let a = load(left.view(), views, inside)?
+            let b = load(right.view(), views, inside)?
+            let asks: Vec<Expr> = []
+            if on is .Some(e) { queries_in(e, mut asks) }
+            if asks.len() == 0 { return join_with_python(a, b, kind, on, using, r, views, mut m)? }
+            let what: Option<Expr> = if on is .Some(e) { .Some(changed(answered_on(e, mut a, mut b, views)?, .Queries(copies(views)))?) } else { .None }
+            let t = join_with_python(a, b, kind, what, using, r, views, mut m)?
+            let columns: Vec<Column> = []
+            let cols: Vec<Col> = []
+            for i in 0..t.columns.len() { if t.columns[i].of != ASKED { columns.push(t.columns[i].clone()); cols.push(t.cols[i].clone()) } }
+            t.columns = columns
+            t.cols = cols
+            t
         },
     }
 }
@@ -1508,7 +1520,12 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     let was = input.columns.clone()
     let sorting = by_all(sorting, items.len())
     let sorts: Vec<Expr> = []
-    for o in sorting { sorts.push(at_number(o.by, items, "ORDER_BY_POS_OUT_OF_RANGE")?) }
+    for o in sorting {
+        let asks: Vec<Expr> = []
+        queries_in(o.by, mut asks)
+        for q in asks { if !(q is .Query { .. }) { fail SqlError { class: "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_IN_EXISTS_SUBQUERY", message: "Unsupported subquery expression: IN/EXISTS predicate subqueries can only be used in filters, joins, aggregations, window functions, projections, and UPDATE/MERGE/DELETE commands." } } }
+    }
+    for o in sorting { sorts.push(changed(at_number(o.by, items, "ORDER_BY_POS_OUT_OF_RANGE")?, queries)?) }
     let having: Option<Expr> = match q.having { .Some(h) => .Some(changed(h, queries)?), .None => .None }
     let late: Option<Expr> = q.qualify.clone()
     let grouped = q.group.len() > 0 || !(having is .None)
@@ -1521,7 +1538,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         if group.len() == 1 && group[0] == Expr.Star("\0all") { group = []; for e in items { if !aggregates_in(e) { group.push(e.clone()) } } }
         let places: Vec<u64> = []
         for e in group {
-            let by = at_number(e, items, "GROUP_BY_POS_OUT_OF_RANGE")?
+            let by = changed(at_number(e, items, "GROUP_BY_POS_OUT_OF_RANGE")?, queries)?
             // The name of an item counts when no column has it.
             if by is .Name { of, name } {
                 if of == "" && (try { let _ = bind(by, g.scope)?; false } catch { SqlError { .. } => true }) { for i in 0..names.len() { if same_name(names[i], name) { by = items[i].clone(); break } } }

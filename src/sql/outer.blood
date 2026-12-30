@@ -130,7 +130,7 @@ priv fn tells_parts(e: Expr) -> bool {
 }
 
 /// The expression with a column in place of every query that uses the row around it. The new columns are added to the table.
-fn answered(e: Expr, mut t: Table, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr needs { std.tasks.Tasks } fails { SqlError } {
     let found: Vec<Expr> = []
     queries_in(e, mut found)
     let out = e.clone()
@@ -188,11 +188,36 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>) -> Expr needs { std.tasks.T
             }
         }
         let at = t.columns.len()
-        t.columns.push(Column { of: "\0asked", name: "$at", kind, nullable })
+        t.columns.push(Column { of: ASKED, name: "$mark$at", kind, nullable })
         t.cols.push(Col.of(values))
-        out = changed(out, .Put { what: q.clone(), by: .Name { of: "\0asked", name: "$at" } })?
+        out = changed(out, .Put { what: q.clone(), by: .Name { of: ASKED, name: "$mark$at" } })?
     }
     out
+}
+
+/// The columns that hold the answers of queries.
+const ASKED: str = "\0asked"
+
+/// The queries in the condition of a join. Each may use the columns of one side.
+fn answered_on(e: Expr, mut a: Table, mut b: Table, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    if e is .Binary { op: "AND", left, right } {
+        let l = answered_on(left.view(), mut a, mut b, views)?
+        return .Binary { op: "AND", left: Box.new(l), right: Box.new(answered_on(right.view(), mut a, mut b, views)?) }
+    }
+    let found: Vec<Expr> = []
+    queries_in(e, mut found)
+    if found.len() == 0 { return e.clone() }
+    // With the columns of both sides, to find what is wrong or could mean either.
+    let columns = a.columns.clone()
+    for c in b.columns { columns.push(c.clone()) }
+    let both = Table.of(columns, [], false)
+    let before = both.columns.len()
+    let _ = answered(e, mut both, views)?
+    if both.columns.len() == before { return e.clone() }
+    for q in found { if q is .Query { .. } { fail SqlError { class: "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY", message: "Unsupported subquery expression: Correlated scalar subqueries can only be used in filters, aggregations, projections, and UPDATE/MERGE/DELETE commands." } } }
+    let second: Option<Expr> = try { .Some(answered(e, mut b, views, "right")?) } catch { x => if is_missing(x) { .None } else { fail x } }
+    if second is .Some(x) { return x.clone() }
+    try { answered(e, mut a, views, "left")? } catch { x => fail if is_missing(x) { unsupported("a query in ON that uses both sides of the join") } else { x } }
 }
 
 /// Every row of the left with what the right makes of it.
