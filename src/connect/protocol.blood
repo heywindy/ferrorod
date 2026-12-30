@@ -1,0 +1,111 @@
+/// Protocol Buffers as bytes: what does not mean anything is left out, so the same question has the same bytes in every run.
+namespace ferrorod
+
+@derive(Show)
+pub struct Broken { pub what: str }
+
+priv fn varint(data: [u8], mut at: u64) -> u64 fails { Broken } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while at < data.len && shift < 64 {
+        let b = data[at]
+        at += 1
+        n = n | ((b & 127).to_u64() << shift)
+        if b < 128 { return n }
+        shift += 7
+    }
+    fail Broken { what: "a number has no end" }
+}
+
+pub fn put_varint(mut out: std.bytes.Bytes, n: u64) {
+    let left = n
+    while left >= 128 {
+        out.push_byte(((left & 127) | 128).to_u8())
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+/// Where the value of a field with this tag ends.
+priv fn end_of(data: [u8], tag: u64, at: u64) -> u64 fails { Broken } {
+    let end = at
+    match tag & 7 {
+        0 => { let _ = varint(data, mut end)? },
+        1 => { end += 8 },
+        2 => { let n = varint(data, mut end)?; if n > data.len - end { fail Broken { what: "a field is cut off" } }; end += n },
+        5 => { end += 4 },
+        _ => fail Broken { what: "a field of an unknown type" },
+    }
+    if end > data.len { fail Broken { what: "a field is cut off" } }
+    end
+}
+
+/// The inside of the last field `number` that holds bytes, or nothing.
+pub fn inside(data: [u8], number: u64) -> [u8] fails { Broken } {
+    let at: u64 = 0
+    let from: u64 = 0
+    let to: u64 = 0
+    while at < data.len {
+        let tag = varint(data, mut at)?
+        let end = end_of(data, tag, at)?
+        if tag == number * 8 + 2 { let _ = varint(data, mut at)?; from = at; to = end }
+        at = end
+    }
+    data[from..to]
+}
+
+/// `data` without these fields.
+pub fn without(data: [u8], numbers: Vec<u64>) -> std.bytes.Bytes fails { Broken } {
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    let at: u64 = 0
+    while at < data.len {
+        let from = at
+        let tag = varint(data, mut at)?
+        at = end_of(data, tag, at)?
+        if !numbers.contains(tag >> 3) { out.push_bytes(data[from..at]) }
+    }
+    out
+}
+
+pub fn put_bytes(mut out: std.bytes.Bytes, number: u64, value: [u8]) {
+    put_varint(mut out, number * 8 + 2)
+    put_varint(mut out, value.len)
+    out.push_bytes(value)
+}
+
+/// A request with its plan ids counted from 1, and without sessions, stack traces and names of clients.
+pub fn same_in_every_run(data: [u8], kind: u64) -> std.bytes.Bytes fails { Broken } {
+    let ids: Map<u64, u64> = Map.new()
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    settle(data, kind, mut ids, mut out)?
+    out
+}
+
+priv fn settle(data: [u8], kind: u64, mut ids: Map<u64, u64>, mut out: std.bytes.Bytes) fails { Broken } {
+    let at: u64 = 0
+    while at < data.len {
+        let from = at
+        let tag = varint(data, mut at)?
+        let end = end_of(data, tag, at)?
+        match part_of(kind, tag >> 3) {
+            .Drop => (),
+            .PlanId => {
+                if tag & 7 != 0 { fail Broken { what: "a plan id is no number" } }
+                let old = varint(data, mut at)?
+                let known: Option<u64> = match ids.get_view(old) { .Some(n) => .Some(n + 0), .None => .None }
+                let id = if known is .Some(n) { n } else { ids.insert(old, ids.len() + 1); ids.len() }
+                put_varint(mut out, tag)
+                put_varint(mut out, id)
+            },
+            .Inside(child) => {
+                if tag & 7 != 2 { fail Broken { what: "a message is no message" } }
+                let _ = varint(data, mut at)?
+                let part = std.bytes.Bytes.new()
+                settle(data[at..end], child, mut ids, mut part)?
+                put_bytes(mut out, tag >> 3, part.view_of())
+            },
+            .Plain => out.push_bytes(data[from..end]),
+        }
+        at = end
+    }
+}

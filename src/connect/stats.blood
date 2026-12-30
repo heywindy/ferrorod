@@ -1,0 +1,308 @@
+/// What a DataFrame can do beyond queries: statistics, replacing values, turning a table around, and new schemas.
+namespace ferrorod
+
+fn plain_column(name: str, kind: Type, nullable: bool) -> Column { Column { of: "", name: name.clone(), kind: kind.clone(), nullable } }
+
+/// How ranks are found in many numbers with an error that is allowed, as Greenwald and Khanna do and as Spark does within one partition.
+struct Ranks { eps: f64, fresh: Vec<f64>, kept: Vec<(f64, i64, i64)>, count: i64 }
+
+fn Ranks.new(eps: f64) -> Ranks { Ranks { eps, fresh: [], kept: [], count: 0 } }
+
+fn Ranks.add(mut r: Ranks, x: f64) {
+    r.fresh.push(x)
+    if r.fresh.len() >= 50000 { r.merge(); if r.kept.len() >= 10000 { r.shrink() } }
+}
+
+priv fn Ranks.merge(mut r: Ranks) {
+    if r.fresh.len() == 0 { return }
+    let new = r.fresh.clone()
+    new.sort_by(|a, b| { let c = compare_doubles(a, b); if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal } })
+    let out: Vec<(f64, i64, i64)> = []
+    let i: u64 = 0
+    for k in 0..new.len() {
+        while i < r.kept.len() && r.kept[i].0 <= new[k] { out.push(r.kept[i]); i += 1 }
+        r.count += 1
+        let edge = out.len() == 0 || (i == r.kept.len() && k == new.len() - 1)
+        out.push((new[k], 1, if edge { 0 } else { (2.0 * r.eps * r.count.to_f64()).floor().to_i64() }))
+    }
+    while i < r.kept.len() { out.push(r.kept[i]); i += 1 }
+    r.kept = out
+    r.fresh = []
+}
+
+priv fn Ranks.shrink(mut r: Ranks) {
+    let n = r.kept.len()
+    if n == 0 { return }
+    let limit = 2.0 * r.eps * r.count.to_f64()
+    let back: Vec<(f64, i64, i64)> = []
+    let head = r.kept[n - 1]
+    let i = n.to_i64() - 2
+    while i >= 1 {
+        let one = r.kept[i.to_u64()]
+        if (one.1 + head.1 + head.2).to_f64() < limit { head = (head.0, head.1 + one.1, head.2) } else { back.push(head); head = one }
+        i -= 1
+    }
+    back.push(head)
+    if n > 1 && r.kept[0].0 <= head.0 { back.push(r.kept[0]) }
+    let out: Vec<(f64, i64, i64)> = []
+    for k in 0..back.len() { out.push(back[back.len() - 1 - k]) }
+    r.kept = out
+}
+
+/// The numbers at these places, from 0.0 to 1.0. Empty when there are no numbers.
+fn Ranks.at(mut r: Ranks, places: Vec<f64>) -> Vec<f64> {
+    r.merge()
+    r.shrink()
+    if r.kept.len() == 0 { return [] }
+    let most: i64 = 0
+    for k in r.kept { if k.1 + k.2 > most { most = k.1 + k.2 } }
+    let error = most / 2
+    let order: Vec<u64> = []
+    for i in 0..places.len() { order.push(i) }
+    order.sort_by(|a, b| { if places[a] < places[b] { .Less } else if places[a] > places[b] { .Greater } else { .Equal } })
+    let out: Vec<f64> = Vec.filled(places.len(), 0.0)
+    let i: u64 = 0
+    let low = r.kept[0].1
+    for k in order {
+        let p = places[k]
+        if p <= r.eps { out[k] = r.kept[0].0; continue }
+        if p >= 1.0 - r.eps { out[k] = r.kept[r.kept.len() - 1].0; continue }
+        let rank = (p * r.count.to_f64()).ceil().to_i64()
+        while i < r.kept.len() - 1 && !(low + r.kept[i].2 - error <= rank && rank <= low + error) { i += 1; low += r.kept[i].1 }
+        out[k] = r.kept[i].0
+    }
+    out
+}
+
+/// describe() and summary(): one row for each statistic, all of it as text.
+fn summary_of(t: Table, wanted: Vec<str>, cols: Vec<str>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let places: Vec<u64> = []
+    if cols.len() == 0 { for i in 0..t.columns.len() { if t.columns[i].kind.is_number() || t.columns[i].kind is .Text { places.push(i) } } }
+    for c in cols { places.push(place_of(t, c)? ?? (fail unknown_column(c))) }
+    let columns: Vec<Column> = [plain_column("summary", .Text, true)]
+    for i in places { columns.push(plain_column(t.columns[i].name, .Text, true)) }
+    let rows: Vec<Vec<Value>> = []
+    for w in wanted {
+        let row: Vec<Value> = [.Text(w.clone())]
+        for i in places {
+            let own: Expr = .At(i)
+            let kind = t.columns[i].kind.clone()
+            let number: Expr = if kind is .Text { .Cast { of: Box.new(own.clone()), to: .Double, lenient: true } } else { own.clone() }
+            let what: Expr = match w {
+                "count" => call_of("count", [own]),
+                "count_distinct" => .Call { name: "count", args: [own], distinct: true },
+                "approx_count_distinct" => call_of("approx_count_distinct", [own]),
+                "mean" => call_of("avg", [number]),
+                "stddev" => call_of("stddev", [number]),
+                "min" | "max" => call_of(w, [own]),
+                _ => {
+                    if !w.ends_with("%") { fail SqlError { class: "UNRECOGNIZED_STATISTIC", message: "$w is not a recognised statistic" } }
+                    let p = std.num.parse_f64(w[0..w.len() - 1]) catch { _ => fail SqlError { class: "_LEGACY_ERROR_TEMP_2113", message: "Unable to parse $w as a percentile" } }
+                    if !(p >= 0.0 && p <= 100.0) { fail SqlError { class: "_LEGACY_ERROR_TEMP_2112", message: "requirement failed: Percentiles must be in the range [0, 1]" } }
+                    call_of("percentile_approx", [number, .Literal { value: .Double(p / 100.0), kind: .Double }])
+                },
+            }
+            let cell: Expr = .Cast { of: Box.new(what), to: .Text, lenient: false }
+            row.push(run_one(query([Item { what: cell, name: .Some("x") }], t.clone()), views, [], .None)?.cols[0].at(0))
+        }
+        rows.push(row)
+    }
+    Table.of(columns, rows, false)
+}
+
+/// How often each pair of values is there.
+fn crosstab_of(t: Table, a: str, b: str) -> Table fails { SqlError } {
+    let left = t.cols[place_of(t, a)? ?? (fail unknown_column(a))].clone()
+    let right = t.cols[place_of(t, b)? ?? (fail unknown_column(b))].clone()
+    let rows: Vec<str> = []
+    let heads: Vec<str> = []
+    let counts: Map<str, i64> = Map.new()
+    for i in 0..t.count {
+        let x = written(left.at(i), "null")
+        let y = written(right.at(i), "null")
+        if !rows.contains(x) { rows.push(x.clone()) }
+        if !heads.contains(y) { heads.push(y.clone()) }
+        let key = "$x\0$y"
+        let n = match counts.get_view(key) { .Some(n) => n + 0, .None => 0 }
+        counts.insert(key, n + 1)
+    }
+    heads.sort()
+    let columns: Vec<Column> = [plain_column("${a}_$b", .Text, true)]
+    for h in heads { columns.push(plain_column(h, .Long, false)) }
+    let out: Vec<Vec<Value>> = []
+    for r in rows {
+        let row: Vec<Value> = [.Text(r.clone())]
+        for h in heads { row.push(.Whole(match counts.get_view("$r\0$h") { .Some(n) => n + 0, .None => 0 })) }
+        out.push(row)
+    }
+    Table.of(columns, out, true)
+}
+
+/// corr() and cov() of a DataFrame: one number.
+fn pair_statistic(t: Table, name: str, a: str, b: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let args: Vec<Expr> = []
+    for c in [a.clone(), b.clone()] {
+        let i = place_of(t, c)? ?? (fail unknown_column(c))
+        if !t.columns[i].kind.is_number() { fail unsupported("$name of a column that is no number") }
+        // Spark counts what is missing as 0 here.
+        args.push(call_of("coalesce", [.Cast { of: Box.new(.At(i)), to: .Double, lenient: false }, .Literal { value: .Double(0.0), kind: .Double }]))
+    }
+    let what = call_of(if name == "corr" { "corr" } else { "covar_samp" }, args)
+    let out = run_one(query([Item { what, name: .Some(name.clone()) }], t.clone()), views, [], .None)?
+    if out.cols[0].at(0) is .Null { fail unsupported("$name of so few rows") }
+    out
+}
+
+fn quantiles_of(t: Table, cols: Vec<str>, places: Vec<f64>, eps: f64) -> Table fails { SqlError } {
+    let all: Vec<Value> = []
+    for c in cols {
+        let i = place_of(t, c)? ?? (fail unknown_column(c))
+        if !t.columns[i].kind.is_number() { fail unsupported("approxQuantile of a column that is no number") }
+        let r = Ranks.new(eps)
+        for v in t.cols[i].values() { if !(v is .Null) { let x = as_double(cast(v, .Double)?); if x == x { r.add(x) } } }
+        let found: Vec<Value> = []
+        for x in r.at(places) { found.push(.Double(x)) }
+        all.push(.List(found))
+    }
+    Table.of([plain_column("approx_quantile", list_of(list_of(.Double, false), false), false)], [[.List(all)]], false)
+}
+
+/// Replaces values, each with the one that belongs to it.
+fn replaced(t: Table, cols: Vec<str>, pairs: Vec<(Expr, Expr)>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if pairs.len() == 0 { return t.clone() }
+    let family: u64 = 0
+    for (old, new) in pairs { for e in [old.clone(), new.clone()] { if e is .Literal { value, kind } { if !(value is .Null) { family = if kind.is_number() { 1 } else if kind is .Text { 2 } else if kind is .Bool { 3 } else { fail unsupported("replacing such values") } } } } }
+    for c in cols { if place_of(t, c)? is .None { fail unknown_column(c) } }
+    let items: Vec<Item> = []
+    for i in 0..t.columns.len() {
+        let c = t.columns[i]
+        let named = cols.len() == 0
+        for n in cols { if n.lower() == c.name.lower() { named = true } }
+        let fits = if c.kind.is_number() { family == 1 } else if c.kind is .Text { family == 2 } else if c.kind is .Bool { family == 3 } else { false }
+        if !named || !fits { items.push(Item { what: .At(i), name: .None }); continue }
+        let whens: Vec<When> = []
+        for (old, new) in pairs {
+            let was = old.clone()
+            whens.push(When { on: .Binary { op: "=", left: Box.new(.At(i)), right: Box.new(was) }, then: .Cast { of: Box.new(new.clone()), to: c.kind.clone(), lenient: false } })
+        }
+        items.push(Item { what: .Case { whens, other: Box.new(.At(i)), style: .Else }, name: .Some(c.name.clone()) })
+    }
+    run_one(query(items, t.clone()), views, [], .None)?
+}
+
+/// Columns become rows. The values of the column `by` are the names of the new ones.
+fn turned_around(t: Table, by: u64) -> Table fails { SqlError } {
+    let kind: Type = .Null
+    for i in 0..t.columns.len() { if i != by {
+        let c = t.columns[i].kind.clone()
+        kind = wider(kind, c) catch { SqlError { .. } => fail SqlError { class: "TRANSPOSE_NO_LEAST_COMMON_TYPE", message: "Transpose requires non-index columns to share a least common type" } }
+        if (kind is .Text) != (c is .Text) { fail unsupported("transpose of texts and numbers") }
+    } }
+    let places: Vec<u64> = []
+    for i in 0..t.count { if !t.cols[by].is_hole(i) { places.push(i) } }
+    if places.len() > 500 { fail SqlError { class: "TRANSPOSE_EXCEED_ROW_LIMIT", message: "Number of rows exceeds the allowed limit of 500 for TRANSPOSE." } }
+    places.sort_by(|a, b| { let c = compare(t.cols[by].at(a), t.cols[by].at(b)); if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal } })
+    let columns: Vec<Column> = [plain_column("key", .Text, false)]
+    for p in places { columns.push(plain_column(written(t.cols[by].at(p), "null"), kind, true)) }
+    let rows: Vec<Vec<Value>> = []
+    for i in 0..t.columns.len() {
+        if i == by { continue }
+        let row: Vec<Value> = [.Text(t.columns[i].name.clone())]
+        for p in places { let v = t.cols[i].at(p); row.push(if same_shape(t.columns[i].kind, kind) { v } else { cast(v, kind)? }) }
+        rows.push(row)
+    }
+    Table.of(columns, rows, false)
+}
+
+/// The same rows with the columns of another schema, by their names.
+fn fitted_to(t: Table, wanted: Vec<Column>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let items: Vec<Item> = []
+    for c in wanted {
+        let at = place_of(t, c.name)?
+        let .Some(i) = at else {
+            if !c.nullable { fail SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column with name `${c.name}` cannot be resolved" } }
+            items.push(Item { what: .Cast { of: Box.new(.Literal { value: .Null, kind: .Null }), to: c.kind.clone(), lenient: false }, name: .Some(c.name.clone()) })
+            continue
+        }
+        let own = t.columns[i]
+        if own.nullable && !c.nullable { fail SqlError { class: "NULLABLE_COLUMN_OR_FIELD", message: "The column or field `${c.name}` is nullable while it's required to be non-nullable." } }
+        if same_shape(own.kind, c.kind) { items.push(Item { what: .At(i), name: .Some(c.name.clone()) }); continue }
+        let deep = own.kind is .List { .. } || own.kind is .Record(_) || own.kind is .Map { .. }
+        let moves = own.kind.is_number() && c.kind.is_number() || (c.kind is .Text && !deep) || (own.kind is .Date && c.kind is .Moment)
+        if deep || !moves { fail if deep { unsupported("another schema for a column that holds others") } else { SqlError { class: "INVALID_COLUMN_OR_FIELD_DATA_TYPE", message: "Column or field `${c.name}` is of type \"${sql_name(own.kind)}\" while it's required to be \"${sql_name(c.kind)}\"." } } }
+        items.push(Item { what: .Cast { of: Box.new(.At(i)), to: c.kind.clone(), lenient: false }, name: .Some(c.name.clone()) })
+    }
+    let out = run_one(query(items, t.clone()), views, [], .None)?
+    for i in 0..wanted.len() { out.columns[i].nullable = wanted[i].nullable || out.columns[i].nullable }
+    out
+}
+
+/// Every row as a list of names and values, one below the other.
+fn drawn_down(t: Table, most: i64, truncate: i64) -> str fails { SqlError } {
+    let n = if most < 0 { 0 } else { most.to_u64() }
+    let more = t.count > n
+    if more && t.loose { fail unsupported("show() where the order of the rows is open") }
+    let names: Vec<str> = []
+    let long: u64 = 3
+    for c in t.columns { names.push(c.name.clone()); if width_of(c.name) > long { long = width_of(c.name) } }
+    let cells: Vec<Vec<str>> = []
+    let wide: u64 = 3
+    for i in 0..t.count {
+        if i >= n { break }
+        let line: Vec<str> = []
+        for v in t.row(i) {
+            let x = shortened(written(v, "NULL").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r"), truncate)
+            if width_of(x) > wide { wide = width_of(x) }
+            line.push(x)
+        }
+        cells.push(line)
+    }
+    if cells.len() == 0 { return "(0 rows)" }
+    let out = ""
+    for i in 0..cells.len() {
+        let head = "-RECORD $i"
+        let total = long + wide + 5
+        out.push(head)
+        if total > head.len() { out.push(std.text.join(Vec.filled(total - head.len(), "-"), "")) }
+        out.push("\n")
+        for k in 0..names.len() {
+            out.push(" ${names[k]}${std.text.join(Vec.filled(long - width_of(names[k]), " "), "")} | ${cells[i][k]}${std.text.join(Vec.filled(wide - width_of(cells[i][k]), " "), "")} \n")
+        }
+    }
+    if more { out.push("only showing top $n ${if n == 1 { "row" } else { "rows" }}") }
+    out
+}
+
+priv fn shortened(x: str, truncate: i64) -> str {
+    if truncate <= 0 { return x.clone() }
+    let l = letters(x)
+    if l.len().to_i64() <= truncate { return x.clone() }
+    if truncate < 4 { std.text.join(l[0..truncate.to_u64()].to_vec(), "") } else { "${std.text.join(l[0..truncate.to_u64() - 3].to_vec(), "")}..." }
+}
+
+/// A function that makes a table, such as `explode(array(1, 2))`.
+fn table_function(name: str, args: Vec<Expr>, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let m = Memory.of(views)
+    let outer: Option<Change> = outer_of([], views)
+    let own: Vec<Expr> = []
+    for a in args { own.push(if outer is .Some(c) { changed(a, c)? } else { a.clone() }) }
+    if name == "range" {
+        let n: Vec<i64> = []
+        for a in own {
+            let b = bind(a, Scope.of([]))?
+            if !b.kind.is_whole() { fail unsupported("range() with these arguments") }
+            n.push(whole_of(eval(b.what, [], mut m)?))
+        }
+        if n.len() == 0 || n.len() > 4 { fail unsupported("range() with these arguments") }
+        return range_of(if n.len() == 1 { 0 } else { n[0] }, if n.len() == 1 { n[0] } else { n[1] }, if n.len() > 2 { n[2] } else { 1 }, alias)?
+    }
+    if !is_generator(name) { fail if is_function(name) { SqlError { class: "UNRESOLVABLE_TABLE_VALUED_FUNCTION", message: "Could not resolve `$name` to a table-valued function." } } else { SqlError { class: "UNRESOLVABLE_TABLE_VALUED_FUNCTION", message: "Could not resolve `$name` to a table-valued function." } } }
+    let one = Table { columns: [], cols: [], count: 1 }
+    expanded(one, .Call { name: name.clone(), args: own, distinct: false }, false, alias, [], mut m)?
+}
+
+test "ranks of a few numbers" {
+    let r = Ranks.new(0.05)
+    for x in [5.0f64, 1.0, 3.0, 2.0, 4.0] { r.add(x) }
+    assert r.at([0.0, 0.5, 1.0]) == [1.0, 3.0, 5.0]
+}

@@ -1,0 +1,178 @@
+/// Time zones: what a clock on the wall shows at a moment, and at which moment it shows that.
+namespace ferrorod
+
+/// `steps`: the first offset, and then for each change its moment and the offset after it, all in microseconds. Without steps it is UTC.
+pub struct Zone { pub name: str = "UTC", pub steps: Vec<i64> = [], pub again: bool = false }
+
+/// After the last change, a zone with a rule does the same every 400 years, which are whole weeks.
+priv const AGE: i64 = 12622780800000000
+
+priv fn Zone.offset(z: Zone, at: i64, local: bool) -> i64 {
+    let n = (z.steps.len() - 1) / 2
+    if n == 0 { return z.steps[0] }
+    let t = at
+    if z.again { let last = z.steps[n * 2 - 1]; if t > last { t -= (t - last + AGE - 1) / AGE * AGE } }
+    // The number of changes that have been by then.
+    let low: u64 = 0
+    let high = n
+    while low < high {
+        let mid = (low + high) / 2
+        let when = z.steps[mid * 2 + 1]
+        // An hour that is left out or comes twice is read with the offset before the change, as Java does.
+        if local { let before = z.steps[mid * 2]; let after = z.steps[mid * 2 + 2]; when += if before > after { before } else { after } }
+        if t >= when { low = mid + 1 } else { high = mid }
+    }
+    z.steps[low * 2]
+}
+
+pub fn Zone.to_local(z: Zone, at: i64) -> i64 { if z.steps.len() == 0 { at } else { at + z.offset(at, false) } }
+pub fn Zone.to_utc(z: Zone, at: i64) -> i64 { if z.steps.len() == 0 { at } else { at - z.offset(at, true) } }
+
+/// `+8`, `-03:30` or `+05:30:15` in microseconds.
+fn offset_of(text: str) -> Option<i64> {
+    if text.len() < 2 || (text.byte(0) != '+' && text.byte(0) != '-') { return .None }
+    let parts = text[1..text.len()].clone().split(":")
+    if parts.len() == 1 && parts[0].len() > 2 {
+        let t = parts[0].clone()
+        if t.len() != 4 && t.len() != 6 { return .None }
+        parts = if t.len() == 4 { [t[0..2].clone(), t[2..4].clone()].to_vec() } else { [t[0..2].clone(), t[2..4].clone(), t[4..6].clone()].to_vec() }
+    }
+    if parts.len() > 3 { return .None }
+    let total: i64 = 0
+    for i in 0u64..3 {
+        let n: i64 = 0
+        if i < parts.len() {
+            if parts[i].len() == 0 || parts[i].len() > 2 { return .None }
+            for k in 0..parts[i].len() { let c = parts[i].byte(k); if !is_digit(c) { return .None }; n = n * 10 + (c - '0').to_i64() }
+        }
+        if i > 0 && n > 59 { return .None }
+        total = total * 60 + n
+    }
+    if total > 18 * 3600 { return .None }
+    .Some((if text.byte(0) == '-' { -total } else { total }) * 1000000)
+}
+
+/// A zone whose name says all.
+pub fn fixed_zone(name: str) -> Option<Zone> {
+    let t = name.trim()
+    if ["UTC", "GMT", "Z", "UT", "Etc/UTC", "Etc/GMT", "GMT0", "Etc/UCT", "UCT", "Zulu", "Universal"].to_vec().contains(t) { return .Some(Zone { name: t.clone() }) }
+    for start in ["UTC", "GMT", "UT"] { if t.starts_with(start) { if offset_of(t[start.len()..t.len()]) is .Some(o) { return .Some(Zone { name: t.clone(), steps: [o] }) } } }
+    if offset_of(t) is .Some(o) { return .Some(Zone { name: t.clone(), steps: [o] }) }
+    .None
+}
+
+priv fn big(b: [u8], at: u64, size: u64) -> i64 {
+    let n: u64 = 0
+    for i in 0..size { n = (n << 8) | b[at + i].to_u64() }
+    if size == 4 && n >= 2147483648 { n.to_i64() - 4294967296 } else { n.to_i64() }
+}
+
+/// A file as every Unix keeps for a zone: the second part of it, with 64 bits, and the rule at its end.
+pub fn zone_from(name: str, b: [u8]) -> Option<Zone> {
+    if b.len() < 44 || b[0] != 'T' || b[1] != 'Z' || b[4] < '2' { return .None }
+    let at: u64 = 0
+    let counts: Vec<u64> = []
+    for part in 0u64..2 {
+        counts = []
+        if at + 44 > b.len() { return .None }
+        for i in 0u64..6 { counts.push(big(b, at + 20 + i * 4, 4).to_u64()) }
+        if part == 0 { at += 44 + counts[3] * 5 + counts[4] * 6 + counts[5] + counts[2] * 8 + counts[1] + counts[0] }
+    }
+    let n = counts[3]
+    let types = at + 44 + n * 9
+    if types + counts[4] * 6 > b.len() || counts[4] == 0 { return .None }
+    let steps: Vec<i64> = [big(b, types, 4) * 1000000]
+    for i in 0..n {
+        let when = big(b, at + 44 + i * 8, 8)
+        let offset = big(b, types + b[at + 44 + n * 8 + i].to_u64() * 6, 4) * 1000000
+        // Some files start with a change before time began.
+        if when < -9000000000000 { steps[0] = offset; continue }
+        steps.push(when * 1000000)
+        steps.push(offset)
+    }
+    let end = types + counts[4] * 6 + counts[5] + counts[2] * 12 + counts[1] + counts[0]
+    let rule = ""
+    if end + 1 < b.len() { rule = (std.bytes.to_str(b[end + 1..b.len()]) ?? "").trim().clone() }
+    let z = Zone { name: name.clone(), steps }
+    if rule.contains(",") { if !z.repeat(rule) { return .None } }
+    .Some(z)
+}
+
+/// Reads letters or `<...>`, which name a time and mean nothing here.
+priv fn skip_name(s: str, mut at: u64) { if at < s.len() && s.byte(at) == '<' { while at < s.len() && s.byte(at) != '>' { at += 1 }; at += 1 } else { while at < s.len() && is_letter(s.byte(at)) { at += 1 } } }
+
+/// `7`, `-3:30` or `2:00:00` in seconds.
+priv fn read_clock(s: str, mut at: u64) -> i64 {
+    let minus = at < s.len() && s.byte(at) == '-'
+    if at < s.len() && (s.byte(at) == '-' || s.byte(at) == '+') { at += 1 }
+    let total: i64 = 0
+    let unit: i64 = 3600
+    loop {
+        let n: i64 = 0
+        while at < s.len() && is_digit(s.byte(at)) { n = n * 10 + (s.byte(at) - '0').to_i64(); at += 1 }
+        total += n * unit
+        if unit == 1 || at >= s.len() || s.byte(at) != ':' { break }
+        unit = unit / 60
+        at += 1
+    }
+    if minus { -total } else { total }
+}
+
+/// The day and the second of the day of `M3.2.0/2` in a year.
+priv fn day_by_rule(rule: str, year: i64) -> Option<i64> {
+    let parts = rule.split("/")
+    let time: i64 = 7200
+    if parts.len() > 1 { let at: u64 = 0; time = read_clock(parts[1], mut at) }
+    if !parts[0].starts_with("M") { return .None }
+    let p = parts[0][1..parts[0].len()].clone().split(".")
+    if p.len() != 3 { return .None }
+    let month = std.num.parse_i64(p[0]) catch { std.Malformed { .. } | std.Overflow => return .None }
+    let week = std.num.parse_i64(p[1]) catch { std.Malformed { .. } | std.Overflow => return .None }
+    let day = std.num.parse_i64(p[2]) catch { std.Malformed { .. } | std.Overflow => return .None }
+    let first = days_of(year, month, 1)
+    // `weekday` starts at Monday, the rule at Sunday.
+    let d = first + ((day + 6) % 7 - weekday(first) + 7) % 7 + (week - 1) * 7
+    while d >= first + month_length(year, month) { d -= 7 }
+    .Some(d * 86400 + time)
+}
+
+/// Writes out what `PST8PDT,M3.2.0,M11.1.0` says for 400 years.
+priv fn Zone.repeat(mut z: Zone, rule: str) -> bool {
+    let parts = rule.split(",")
+    if parts.len() != 3 { return false }
+    let at: u64 = 0
+    skip_name(parts[0], mut at)
+    let usual = -read_clock(parts[0], mut at)
+    skip_name(parts[0], mut at)
+    let summer = if at < parts[0].len() { -read_clock(parts[0], mut at) } else { usual + 3600 }
+    let last = if z.steps.len() > 1 { z.steps[z.steps.len() - 2] } else { 0 }
+    let year = day_of(last.div_floor(DAY)).year
+    for y in year..year + 401 {
+        let .Some(on) = day_by_rule(parts[1], y) else { return false }
+        let .Some(off) = day_by_rule(parts[2], y) else { return false }
+        let a = ((on - usual) * 1000000, summer * 1000000)
+        let b = ((off - summer) * 1000000, usual * 1000000)
+        let two = if a.0 < b.0 { [a, b] } else { [b, a] }
+        for (when, offset) in two { if when > last { z.steps.push(when); z.steps.push(offset) } }
+    }
+    z.again = true
+    true
+}
+
+test "zones" {
+    let z = Zone { name: "x", steps: [-28800000000, 1000000000000, -25200000000, 2000000000000, -28800000000] }
+    assert z.to_local(999999999999) == 999999999999 - 28800000000
+    assert z.to_local(1000000000000) == 1000000000000 - 25200000000
+    // Half past two on the day that has no such hour, and on the one that has it twice.
+    assert z.to_utc(1000000000000 - 28800000000 + 1800000000) == 1000000000000 + 1800000000
+    assert z.to_utc(2000000000000 - 28800000000 + 1800000000) == 2000000000000 - 1800000000
+    let w = Zone { name: "w", steps: [-28800000000] }
+    assert w.repeat("PST8PDT,M3.2.0,M11.1.0")
+    let summer = days_of(2024, 7, 1) * DAY
+    assert w.to_local(summer) == summer - 25200000000
+    let late = days_of(9999, 12, 31) * DAY
+    assert w.to_utc(late) == late + 28800000000
+    assert w.to_local(days_of(2024, 3, 10) * DAY + 36000000000) == days_of(2024, 3, 10) * DAY + 10800000000
+    assert offset_of("+05:30") == .Some(19800000000)
+    assert offset_of("05:30") is .None
+}

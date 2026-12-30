@@ -1,0 +1,973 @@
+/// Tables are kept by column, and what is asked most is worked out for a whole column at once.
+///
+/// There is one rule: a fast way that meets anything unusual (an overflow, a division by zero, a type it does not know) gives up,
+/// and the expression is worked out row by row with `eval`. So errors, and their order, come from one place only.
+namespace ferrorod
+
+/// What the whole numbers of a column stand for.
+@derive(Eq, Copy)
+pub enum Tag { Whole, Date, Moment, Units(i64) }
+
+@derive(Eq)
+pub enum Cells {
+    Whole { of: Vec<i64>, tag: Tag },
+    Double(Vec<f64>),
+    Flag(Vec<bool>),
+    /// All texts in one piece, and where each of them ends.
+    Text { bytes: Vec<u8>, ends: Vec<u64> },
+    /// Everything else.
+    Any(Vec<Value>),
+    /// So many cells of a column that the query never names.
+    Unread(u64),
+}
+
+/// One column. `holes` says which rows are NULL, and is empty when none is; the cells of such rows mean nothing.
+@derive(Eq)
+pub struct Col { pub cells: Cells, pub holes: Vec<bool> }
+
+fn text_at(bytes: [u8], ends: [u64], i: u64) -> [u8] from { bytes } { bytes[(if i == 0 { 0 } else { ends[i - 1] })..ends[i]] }
+
+pub fn Col.len(c: Col) -> u64 { match c.cells { .Whole { of, .. } => of.len(), .Double(v) => v.len(), .Flag(v) => v.len(), .Text { ends, .. } => ends.len(), .Any(v) => v.len(), .Unread(n) => n + 0 } }
+
+pub fn Col.is_hole(c: Col, i: u64) -> bool { if c.holes.len() > 0 { c.holes[i] } else if c.cells is .Any(v) { v[i] is .Null } else { false } }
+
+fn Col.can_be_hole(c: Col) -> bool { c.holes.len() > 0 || c.cells is .Any(_) }
+
+pub fn Col.at(c: Col, i: u64) -> Value {
+    if c.holes.len() > 0 && c.holes[i] { return .Null }
+    match c.cells {
+        .Whole { of, tag } => match tag { .Whole => .Whole(of[i]), .Date => .Date(of[i]), .Moment => .Moment(of[i]), .Units(scale) => .Decimal { units: of[i], scale } },
+        .Double(v) => .Double(v[i]),
+        .Flag(v) => .Bool(v[i]),
+        // Bytes that are no text never get here: files and casts refuse them.
+        .Text { bytes, ends } => .Text(std.bytes.to_str(text_at(bytes, ends, i)) catch { std.Malformed => "" }),
+        .Any(v) => v[i].clone(),
+        .Unread(_) => .Null,
+    }
+}
+
+pub fn Col.values(c: Col) -> Vec<Value> { let out: Vec<Value> = Vec.with_capacity(c.len()); for i in 0..c.len() { out.push(c.at(i)) }; out }
+
+priv fn tag_of(v: Value) -> Option<Tag> { match v { .Whole(_) => .Some(.Whole), .Date(_) => .Some(.Date), .Moment(_) => .Some(.Moment), .Decimal { scale, .. } => .Some(.Units(scale)), _ => .None } }
+priv fn number_in(v: Value) -> i64 { match v { .Whole(n) | .Date(n) | .Moment(n) => n, .Decimal { units, .. } => units, _ => 0 } }
+
+/// The values as a column, in the tightest form that holds all of them.
+pub fn Col.of(move values: Vec<Value>) -> Col {
+    let n = values.len()
+    let some: Option<u64> = .None
+    let any_hole = false
+    for i in 0..n { if values[i] is .Null { any_hole = true } else if some is .None { some = .Some(i) } }
+    let .Some(first) = some else { return Col { cells: .Any(values), holes: [] } }
+    let holes: Vec<bool> = []
+    if any_hole { for v in values { holes.push(v is .Null) } }
+    if tag_of(values[first]) is .Some(tag) {
+        let of: Vec<i64> = Vec.with_capacity(n)
+        for v in values { if v is .Null { of.push(0) } else if tag_of(v) == .Some(tag) { of.push(number_in(v)) } else { break } }
+        if of.len() == n { return Col { cells: .Whole { of, tag }, holes } }
+        return Col { cells: .Any(values), holes: [] }
+    }
+    if values[first] is .Double(_) {
+        let of: Vec<f64> = Vec.with_capacity(n)
+        for v in values { match v { .Null => of.push(0.0), .Double(d) => of.push(d), _ => break } }
+        if of.len() == n { return Col { cells: .Double(of), holes } }
+    } else if values[first] is .Bool(_) {
+        let of: Vec<bool> = Vec.with_capacity(n)
+        for v in values { match v { .Null => of.push(false), .Bool(d) => of.push(d), _ => break } }
+        if of.len() == n { return Col { cells: .Flag(of), holes } }
+    } else if values[first] is .Text(_) {
+        let bytes = std.bytes.Bytes.new()
+        let ends: Vec<u64> = Vec.with_capacity(n)
+        for v in values { match v { .Null => (), .Text(t) => bytes.push_str(t), _ => break }; ends.push(bytes.len()) }
+        if ends.len() == n { return Col { cells: .Text { bytes: bytes.into_vec(), ends }, holes } }
+    }
+    Col { cells: .Any(values), holes: [] }
+}
+
+/// The rows at `places`, in that order.
+pub fn Col.pick(c: Col, places: [u64]) -> Col needs { std.tasks.Tasks } {
+    let holes: Vec<bool> = []
+    if c.holes.len() > 0 { holes.reserve(places.len()); for p in places { holes.push(c.holes[p]) } }
+    let cells: Cells = match c.cells {
+        .Whole { of, tag } => {
+            let out: Vec<i64> = Vec.filled(places.len(), 0)
+            if places.len() < MANY { for i in 0..places.len() { out[i] = of[places[i]] } } else { std.tasks.par_for_chunks_mut(mut out, PIECE, |p, mut part| { let from = places[p * PIECE..p * PIECE + part.len()]; for i in 0..part.len() { part[i] = of[from[i]] } }) }
+            .Whole { of: out, tag }
+        },
+        .Double(v) => { let out: Vec<f64> = Vec.filled(places.len(), 0.0); for i in 0..places.len() { out[i] = v[places[i]] }; .Double(out) },
+        .Flag(v) => { let out: Vec<bool> = Vec.with_capacity(places.len()); for p in places { out.push(v[p]) }; .Flag(out) },
+        .Text { bytes, ends } => {
+            let out = std.bytes.Bytes.new()
+            let to: Vec<u64> = Vec.with_capacity(places.len())
+            for p in places { out.push_bytes(text_at(bytes, ends, p)); to.push(out.len()) }
+            .Text { bytes: out.into_vec(), ends: to }
+        },
+        .Any(v) => { let out: Vec<Value> = Vec.with_capacity(places.len()); for p in places { out.push(v[p].clone()) }; .Any(out) },
+        .Unread(_) => .Unread(places.len()),
+    }
+    Col { cells, holes }
+}
+
+/// The same, with NULL where `there` is false.
+fn Col.pick_or_null(c: Col, places: [u64], there: [bool]) -> Col needs { std.tasks.Tasks } {
+    if c.cells is .Unread(_) { return Col { cells: .Unread(places.len()), holes: [] } }
+    if c.len() == 0 { return Col { cells: .Any(Vec.filled(places.len(), .Null)), holes: [] } }
+    let out = c.pick(places)
+    if out.cells is .Any(v) { let own = v.clone(); for i in 0..own.len() { if !there[i] { own[i] = .Null } }; return Col { cells: .Any(own), holes: [] } }
+    let holes: Vec<bool> = Vec.with_capacity(places.len())
+    for i in 0..places.len() { holes.push(!there[i] || (out.holes.len() > 0 && out.holes[i])) }
+    out.holes = holes
+    out
+}
+
+pub fn Table.of(columns: Vec<Column>, rows: Vec<Vec<Value>>, loose: bool) -> Table {
+    let cols: Vec<Col> = []
+    for i in 0..columns.len() {
+        let values: Vec<Value> = Vec.with_capacity(rows.len())
+        for r in rows { values.push(r[i].clone()) }
+        cols.push(Col.of(values))
+    }
+    Table { columns: columns.clone(), cols, count: rows.len(), loose }
+}
+
+pub fn Table.row(t: Table, i: u64) -> Vec<Value> { let r: Vec<Value> = Vec.with_capacity(t.cols.len()); for c in t.cols { r.push(c.at(i)) }; r }
+pub fn Table.rows(t: Table) -> Vec<Vec<Value>> { let out: Vec<Vec<Value>> = Vec.with_capacity(t.count); for i in 0..t.count { out.push(t.row(i)) }; out }
+pub fn Table.pick(t: Table, places: [u64], loose: bool) -> Table needs { std.tasks.Tasks } { Table { columns: t.columns.clone(), cols: picked(t.cols, places), count: places.len(), loose } }
+fn picked(cols: Vec<Col>, places: [u64]) -> Vec<Col> needs { std.tasks.Tasks } { let out: Vec<Col> = []; pick_into(cols, places, mut out); out }
+fn pick_into(cols: Vec<Col>, places: [u64], mut out: Vec<Col>) needs { std.tasks.Tasks } { for c in cols { out.push(c.pick(places)) } }
+
+/// What a query names, before anybody knows what the names mean. What is not named need not be copied.
+struct Reads { all: bool = false, queries: bool = false, names: Vec<str> = [] }
+
+fn Reads.has(r: Reads, name: str) -> bool { if r.all || r.queries { return true }; let n = name.lower(); for x in r.names { if x == n { return true } }; false }
+fn Reads.everything() -> Reads { Reads { all: true } }
+
+fn Reads.add(mut r: Reads, e: Expr) {
+    match e {
+        // `a.b` may be a column of a table, and also a field of a column.
+        .Name { of, name } => { r.names.push(name.lower()); if of != "" { r.names.push(of.lower()) } },
+        .Star(_) | .Attr { .. } | .At(_) => { r.all = true },
+        .Literal { .. } | .Known { .. } => (),
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => r.add(of.view()),
+        .Binary { left, right, .. } => { r.add(left.view()); r.add(right.view()) },
+        .Call { name, args, .. } => { if name == "count" && args.len() == 1 && args[0] is .Star("") { return }; for a in args { r.add(a) } },
+        .Case { whens, other, .. } => { for w in whens { r.add(w.on); r.add(w.then) }; r.add(other.view()) },
+        .In { of, list } => { r.add(of.view()); for a in list { r.add(a) } },
+        .Lambda { body, .. } => r.add(body.view()),
+        .Window { args, partition, order, .. } => { for a in args { r.add(a) }; for a in partition { r.add(a) }; for o in order { r.add(o.by) } },
+        .Query { .. } => { r.queries = true },
+    }
+}
+
+/// `filter`: also what WHERE names.
+fn Reads.of(q: Select, sorting: Vec<Order>, filter: bool) -> Reads {
+    let r = Reads {}
+    for i in q.items { r.add(i.what) }
+    if filter { if q.filter is .Some(e) { r.add(e) } }
+    for e in q.group { r.add(e) }
+    if q.having is .Some(e) { r.add(e) }
+    if q.qualify is .Some(e) { r.add(e) }
+    for o in sorting { r.add(o.by) }
+    r
+}
+
+/// The columns that an expression reads. A lambda reads its own values behind the last of them.
+fn columns_in(e: Expr, mut out: Vec<u64>) {
+    match e {
+        .At(i) => if !out.contains(i) { out.push(i) },
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => columns_in(of.view(), mut out),
+        .Binary { left, right, .. } => { columns_in(left.view(), mut out); columns_in(right.view(), mut out) },
+        .Call { args, .. } => for a in args { columns_in(a, mut out) },
+        .Case { whens, other, .. } => { for w in whens { columns_in(w.on, mut out); columns_in(w.then, mut out) }; columns_in(other.view(), mut out) },
+        .In { of, list } => { columns_in(of.view(), mut out); for a in list { columns_in(a, mut out) } },
+        .Lambda { body, .. } => columns_in(body.view(), mut out),
+        _ => (),
+    }
+}
+
+/// What the columns go through first in an expression: `id % 100` in `upper(concat('k', id % 100))`, and otherwise the columns themselves.
+priv fn bases(e: Expr, mut out: Vec<Expr>) {
+    if e is .At(_) { if !out.contains(e) { out.push(e.clone()) }; return }
+    if e is .Binary { op: "%", left, right } { if left.view() is .At(_) { if right.view() is .Literal { .. } { if !out.contains(e) { out.push(e.clone()) }; return } } }
+    match e {
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => bases(of.view(), mut out),
+        .Binary { left, right, .. } => { bases(left.view(), mut out); bases(right.view(), mut out) },
+        .Call { args, .. } => for a in args { bases(a, mut out) },
+        .Case { whens, other, .. } => { for w in whens { bases(w.on, mut out); bases(w.then, mut out) }; bases(other.view(), mut out) },
+        .In { of, list } => { bases(of.view(), mut out); for a in list { bases(a, mut out) } },
+        .Lambda { body, .. } => bases(body.view(), mut out),
+        _ => (),
+    }
+}
+
+/// True when working it out costs clearly more than to look a value up.
+priv fn is_costly(e: Expr) -> bool {
+    match e {
+        .Call { .. } | .Case { .. } | .Cast { .. } | .In { .. } => true,
+        .Unary { of, .. } | .IsNull { of, .. } => is_costly(of.view()),
+        .Binary { left, right, .. } => is_costly(left.view()) || is_costly(right.view()),
+        _ => false,
+    }
+}
+
+/// An expression that depends on one thing with few values is worked out once for each of them: the groups of equal values, and the result for each group.
+/// The first row of every group comes first, so that an error is the one that the first bad row gives.
+fn few(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<(Groups, Col)> needs { std.tasks.Tasks } {
+    if n < 2048 || !is_costly(e) { return .None }
+    let found: Vec<Expr> = []
+    bases(e, mut found)
+    if found.len() != 1 { return .None }
+    let at: u64 = match found[0] { .At(i) => i + 0, .Binary { left, .. } => if left.view() is .At(i) { i + 0 } else { return .None }, _ => return .None }
+    // A lambda reads its own values behind the columns.
+    if at >= cols.len() { return .None }
+    let sample: Vec<u64> = []
+    for i in 0u64..1024 { sample.push(i * (n / 1024)) }
+    let base: Col = if found[0] is .At(_) {
+        if groups_of([cols[at].pick(sample)], 1024).first.len() > 256 { return .None }
+        cols[at].clone()
+    } else {
+        let .Some(c) = fast(found[0], cols, n, mut m) else { return .None }
+        if groups_of([c.pick(sample)], 1024).first.len() > 256 { return .None }
+        c
+    }
+    // -0.0 and 0.0 are one group, but not one value.
+    if !(base.cells is .Whole { .. } || base.cells is .Text { .. }) { return .None }
+    let g = groups_of([base], n)
+    if g.first.len() * 4 > n { return .None }
+    let some: Vec<Col> = []
+    for i in 0..cols.len() { some.push(if i == at { cols[i].pick(g.first) } else { Col { cells: .Unread(g.first.len()), holes: [] } }) }
+    let .Some(c) = operand(e, some, g.first.len(), mut m) else { return .None }
+    .Some((g, c))
+}
+
+/// The groups that one key makes, and the key of each.
+fn groups_by(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> (Groups, Col) needs { std.tasks.Tasks } fails { SqlError } {
+    match few(e, cols, n, mut m) {
+        .Some((g, c)) => {
+            let again = groups_of([c.clone()], g.first.len())
+            let of: Vec<u64> = Vec.with_capacity(n)
+            for x in g.of { of.push(again.of[x]) }
+            let first: Vec<u64> = []
+            for x in again.first { first.push(g.first[x]) }
+            (Groups { of, first }, c.pick(again.first))
+        },
+        .None => {
+            let c = column(e, cols, n, mut m)?
+            let g = groups_of([c.clone()], n)
+            let k = c.pick(g.first)
+            (g, k)
+        },
+    }
+}
+
+/// The values of an expression for all `n` rows.
+fn column(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    match few(e, cols, n, mut m) { .Some((g, c)) => return c.pick(g.of), .None => () }
+    match fast(e, cols, n, mut m) { .Some(c) => return c, .None => () }
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    let row: Vec<Value> = Vec.filled(cols.len(), .Null)
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n {
+        for u in used { if u < cols.len() { row[u] = cols[u].at(i) } }
+        out.push(eval(e, row, mut m)?)
+    }
+    Col.of(out)
+}
+
+/// The rows of `c`, and then those of `d`.
+fn Col.followed_by(c: Col, d: Col) -> Col {
+    let holes: Vec<bool> = []
+    if c.holes.len() + d.holes.len() > 0 {
+        if c.holes.len() > 0 { for h in c.holes { holes.push(h) } } else { for _ in 0..c.len() { holes.push(false) } }
+        if d.holes.len() > 0 { for h in d.holes { holes.push(h) } } else { for _ in 0..d.len() { holes.push(false) } }
+    }
+    if c.cells is .Whole { of, tag } { if d.cells is .Whole { of: more, tag: other } { if tag == other {
+        let out: Vec<i64> = Vec.with_capacity(of.len() + more.len())
+        for x in of { out.push(x) }
+        for x in more { out.push(x) }
+        return Col { cells: .Whole { of: out, tag }, holes }
+    } } }
+    if c.cells is .Text { bytes, ends } { if d.cells is .Text { bytes: more, ends: to } {
+        let both = std.bytes.Bytes.with_capacity(bytes.len() + more.len())
+        both.push_bytes(bytes)
+        both.push_bytes(more)
+        let last = ends.clone()
+        for x in to { last.push(x + bytes.len()) }
+        return Col { cells: .Text { bytes: both.into_vec(), ends: last }, holes }
+    } }
+    let all = c.values()
+    for v in d.values() { all.push(v.clone()) }
+    Col.of(all)
+}
+
+/// The rows of a join, but only the columns that `e` reads.
+fn pairs_for(e: Expr, a: Vec<Col>, lefts: [u64], b: Vec<Col>, rights: [u64]) -> Vec<Col> needs { std.tasks.Tasks } {
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    let out: Vec<Col> = []
+    for i in 0..a.len() { out.push(if used.contains(i) { a[i].pick(lefts) } else { Col { cells: .Unread(lefts.len()), holes: [] } }) }
+    for i in 0..b.len() { out.push(if used.contains(a.len() + i) { b[i].pick(rights) } else { Col { cells: .Unread(rights.len()), holes: [] } }) }
+    out
+}
+
+/// The rows at `places` of the columns that are read. Where `there` is false, NULL; an empty `there` means that all are.
+fn Table.gather(t: Table, places: [u64], there: [bool], r: Reads, mut out: Vec<Col>) needs { std.tasks.Tasks } {
+    for i in 0..t.cols.len() {
+        out.push(if !r.has(t.columns[i].name) { Col { cells: .Unread(places.len()), holes: [] } } else if there.len() > 0 { t.cols[i].pick_or_null(places, there) } else { t.cols[i].pick(places) })
+    }
+}
+
+/// A table, with the cells of what is read only.
+fn Table.only(t: Table, columns: Vec<Column>, r: Reads) -> Table {
+    let cols: Vec<Col> = []
+    for i in 0..columns.len() { cols.push(if r.has(columns[i].name) { t.cols[i].clone() } else { Col { cells: .Unread(t.count), holes: [] } }) }
+    Table { columns: columns.clone(), cols, count: t.count, loose: t.loose, parts: t.parts.clone() }
+}
+
+/// The rows for which a condition is true.
+fn kept_by(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } fails { SqlError } {
+    let c = column(e, cols, n, mut m)?
+    let out: Vec<u64> = Vec.with_capacity(n)
+    match c.cells {
+        .Flag(v) => {
+            // Behind NULL the flag may say anything.
+            let flags = if c.holes.len() == 0 { v.clone() } else { let f: Vec<bool> = Vec.filled(n, false); for i in 0..n { f[i] = v[i] && !c.holes[i] }; f }
+            let many: u64 = 0
+            for f in flags { many += if f { 1 } else { 0 } }
+            // The place is always written, and counts only when the flag is set: no branch to guess.
+            let places: Vec<u64> = Vec.filled(many + 1, 0)
+            let at: u64 = 0
+            for i in 0..n { places[at] = i; at += if flags[i] { 1 } else { 0 } }
+            places.truncate(many)
+            return places
+        },
+        .Any(v) => for i in 0..n { if v[i] == Value.Bool(true) { out.push(i) } },
+        _ => (),
+    }
+    out
+}
+
+priv fn either_hole(a: Col, b: Col) -> Vec<bool> {
+    if a.holes.len() == 0 { return b.holes.clone() }
+    if b.holes.len() == 0 { return a.holes.clone() }
+    let out: Vec<bool> = Vec.with_capacity(a.holes.len())
+    for i in 0..a.holes.len() { out.push(a.holes[i] || b.holes[i]) }
+    out
+}
+
+/// One value for all rows.
+priv fn constant(v: Value, n: u64) -> Option<Col> {
+    if tag_of(v) is .Some(tag) { return .Some(Col { cells: .Whole { of: Vec.filled(n, number_in(v)), tag }, holes: [] }) }
+    match v {
+        .Double(d) => .Some(Col { cells: .Double(Vec.filled(n, d)), holes: [] }),
+        .Bool(b) => .Some(Col { cells: .Flag(Vec.filled(n, b)), holes: [] }),
+        .Text(t) => {
+            let bytes = std.bytes.Bytes.with_capacity(t.len() * n)
+            let ends: Vec<u64> = Vec.with_capacity(n)
+            for _ in 0..n { bytes.push_str(t); ends.push(bytes.len()) }
+            .Some(Col { cells: .Text { bytes: bytes.into_vec(), ends }, holes: [] })
+        },
+        _ => .None,
+    }
+}
+
+/// A part of an expression. An error in it is found again row by row, where it may turn out that nobody asks for it.
+priv fn operand(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } { try { .Some(column(e, cols, n, mut m)?) } catch { SqlError { .. } => .None } }
+
+priv fn left_known(op: str, a: Col, right: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    // `% 7` and its like need no column for the 7.
+    if right is .Literal { value: .Whole(k), .. } { if a.cells is .Whole { of, tag: .Whole } { match with_number(op, of, k) { .Some(cells) => return .Some(Col { cells, holes: a.holes.clone() }), .None => () } } }
+    if right is .At(i) { return both_known(op, a, cols[i]) }
+    let .Some(b) = operand(right, cols, n, mut m) else { return .None }
+    both_known(op, a, b)
+}
+
+priv fn both_known(op: str, a: Col, b: Col) -> Option<Col> {
+    if op == "AND" || op == "OR" { return logic(op == "OR", a, b) }
+    if op == "<=>" { return .None }
+    let holes = either_hole(a, b)
+    let .Some(cells) = operated(op, a, b, holes) else { return .None }
+    .Some(Col { cells, holes })
+}
+
+priv fn fast(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    match e {
+        .At(i) => .Some(cols[i].clone()),
+        .Literal { value, .. } => constant(value, n),
+        .Binary { op, left, right } => {
+            // A column that is there already is only looked at.
+            if left.view() is .At(i) { return left_known(op, cols[i], right.view(), cols, n, mut m) }
+            let .Some(a) = operand(left.view(), cols, n, mut m) else { return .None }
+            left_known(op, a, right.view(), cols, n, mut m)
+        },
+        .Unary { op, of } => {
+            let .Some(a) = operand(of.view(), cols, n, mut m) else { return .None }
+            match a.cells {
+                .Flag(v) => { let out: Vec<bool> = Vec.with_capacity(n); for x in v { out.push(!x) }; .Some(Col { cells: .Flag(out), holes: a.holes.clone() }) },
+                .Whole { of: v, tag: .Whole } if op == "INT" => {
+                    let off = false
+                    for i in 0..n { off = off || v[i] > 2147483647 || v[i] < -2147483648 }
+                    if off { return .None }
+                    .Some(a)
+                },
+                .Double(v) if op == "FLOAT" => { let out: Vec<f64> = Vec.with_capacity(n); for x in v { out.push(x.to_f32().to_f64()) }; .Some(Col { cells: .Double(out), holes: a.holes.clone() }) },
+                _ => .None,
+            }
+        },
+        .IsNull { of, negated } => {
+            let .Some(a) = operand(of.view(), cols, n, mut m) else { return .None }
+            let out: Vec<bool> = Vec.with_capacity(n)
+            for i in 0..n { out.push(a.is_hole(i) != negated) }
+            .Some(Col { cells: .Flag(out), holes: [] })
+        },
+        .Cast { of, to, .. } => {
+            let .Some(a) = operand(of.view(), cols, n, mut m) else { return .None }
+            let .Whole { of: v, tag: .Whole } = a.cells else { return .None }
+            match to {
+                .Long => .Some(a),
+                .Double => { let out: Vec<f64> = Vec.with_capacity(n); for x in v { out.push(x.to_f64()) }; .Some(Col { cells: .Double(out), holes: a.holes.clone() }) },
+                .Text => { let holes = a.holes.clone(); let .Some(cells) = texts([.Of(a)], n) else { return .None }; .Some(Col { cells, holes }) },
+                _ => .None,
+            }
+        },
+        .In { of, list } => {
+            let .Some(a) = operand(of.view(), cols, n, mut m) else { return .None }
+            let .Whole { of: v, tag: .Whole } = a.cells else { return .None }
+            let want: Vec<i64> = []
+            for x in list { if x is .Literal { value: .Whole(k), .. } { want.push(k + 0) } else { return .None } }
+            if want.len() > 16 { return .None }
+            let out: Vec<bool> = Vec.with_capacity(n)
+            for x in v { let hit = false; for k in want { hit = hit || k == x }; out.push(hit) }
+            .Some(Col { cells: .Flag(out), holes: a.holes.clone() })
+        },
+        .Call { name, args, .. } => {
+            if name == "concat" {
+                let parts: Vec<Piece> = []
+                let holes: Vec<bool> = []
+                for a in args {
+                    if a is .Literal { value: .Text(t), .. } { parts.push(.Fixed(t.clone())); continue }
+                    let .Some(c) = operand(a, cols, n, mut m) else { return .None }
+                    if !(c.cells is .Text { .. }) { return .None }
+                    holes = either_hole(Col { cells: .Any([]), holes }, c)
+                    parts.push(.Of(c))
+                }
+                let .Some(cells) = texts(parts, n) else { return .None }
+                return .Some(Col { cells, holes })
+            }
+            if (name == "upper" || name == "lower") && args.len() == 1 {
+                let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
+                let .Text { bytes, ends } = c.cells else { return .None }
+                let out = bytes.clone()
+                let low: u8 = if name == "upper" { 'a' } else { 'A' }
+                let beyond = false
+                for i in 0..out.len() {
+                    let b = out[i]
+                    if b >= 128 { beyond = true; break }
+                    // 32 is all that small and capital letters differ by.
+                    if b >= low && b < low + 26 { out[i] = b ^ 32 }
+                }
+                if beyond { return .None }
+                return .Some(Col { cells: .Text { bytes: out, ends: ends.clone() }, holes: c.holes.clone() })
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv enum Piece { Fixed(str), Of(Col) }
+
+/// Texts and whole numbers behind each other, row by row.
+priv fn texts(parts: Vec<Piece>, n: u64) -> Option<Cells> {
+    let out = std.bytes.Bytes.with_capacity(n * 8)
+    let ends: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        for p in parts { match p { .Fixed(t) => out.push_str(t), .Of(c) => match c.cells { .Text { bytes, ends: to } => out.push_bytes(text_at(bytes, to, i)), .Whole { of, .. } => out.push_i64(of[i]), _ => return .None } } }
+        ends.push(out.len())
+    }
+    .Some(.Text { bytes: out.into_vec(), ends })
+}
+
+priv fn logic(ends_with: bool, a: Col, b: Col) -> Option<Col> {
+    let .Flag(x) = a.cells else { return .None }
+    let .Flag(y) = b.cells else { return .None }
+    let n = x.len()
+    let out: Vec<bool> = Vec.with_capacity(n)
+    if a.holes.len() == 0 && b.holes.len() == 0 {
+        if ends_with { for i in 0..n { out.push(x[i] || y[i]) } } else { for i in 0..n { out.push(x[i] && y[i]) } }
+        return .Some(Col { cells: .Flag(out), holes: [] })
+    }
+    let holes: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = a.holes.len() > 0 && a.holes[i]
+        let q = b.holes.len() > 0 && b.holes[i]
+        let settled = (!p && x[i] == ends_with) || (!q && y[i] == ends_with)
+        out.push(if settled { ends_with } else { !ends_with })
+        holes.push(!settled && (p || q))
+    }
+    .Some(Col { cells: .Flag(out), holes })
+}
+
+/// Which of smaller, equal and larger an operator wants.
+priv fn wanted(op: str) -> Option<(bool, bool, bool)> {
+    match op { "=" => .Some((false, true, false)), "<>" => .Some((true, false, true)), "<" => .Some((true, false, false)), "<=" => .Some((true, true, false)), ">" => .Some((false, false, true)), ">=" => .Some((false, true, true)), _ => .None }
+}
+
+priv fn with_number(op: str, a: [i64], k: i64) -> Option<Cells> needs { std.tasks.Tasks } {
+    let n = a.len()
+    if op == "%" {
+        if k <= 0 { return .None }
+        let out: Vec<i64> = Vec.filled(n, 0)
+        if n < MANY { for i in 0..n { out[i] = a[i] % k } } else { std.tasks.par_for_chunks_mut(mut out, PIECE, |p, mut part| { let from = a[p * PIECE..p * PIECE + part.len()]; for i in 0..part.len() { part[i] = from[i] % k } }) }
+        return .Some(.Whole { of: out, tag: .Whole })
+    }
+    // One plain loop for each operator: these the compiler turns into vector code.
+    let out: Vec<bool> = Vec.filled(n, false)
+    match op {
+        "=" => for i in 0..n { out[i] = a[i] == k },
+        "<>" => for i in 0..n { out[i] = a[i] != k },
+        "<" => for i in 0..n { out[i] = a[i] < k },
+        "<=" => for i in 0..n { out[i] = a[i] <= k },
+        ">" => for i in 0..n { out[i] = a[i] > k },
+        ">=" => for i in 0..n { out[i] = a[i] >= k },
+        _ => return .None,
+    }
+    .Some(.Flag(out))
+}
+
+priv fn both_numbers(op: str, a: [i64], b: [i64]) -> Option<Cells> {
+    let n = a.len()
+    let c = b[0..n]
+    let out: Vec<bool> = Vec.filled(n, false)
+    match op {
+        "=" => for i in 0..n { out[i] = a[i] == c[i] },
+        "<>" => for i in 0..n { out[i] = a[i] != c[i] },
+        "<" => for i in 0..n { out[i] = a[i] < c[i] },
+        "<=" => for i in 0..n { out[i] = a[i] <= c[i] },
+        ">" => for i in 0..n { out[i] = a[i] > c[i] },
+        ">=" => for i in 0..n { out[i] = a[i] >= c[i] },
+        _ => return .None,
+    }
+    .Some(.Flag(out))
+}
+
+priv fn doubles(c: Col) -> Option<Vec<f64>> {
+    match c.cells { .Double(v) => .Some(v.clone()), .Whole { of, tag: .Whole } => { let out: Vec<f64> = Vec.with_capacity(of.len()); for x in of { out.push(x.to_f64()) }; .Some(out) }, _ => .None }
+}
+
+priv fn order_of_bytes(a: [u8], b: [u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+priv fn operated(op: str, a: Col, b: Col, holes: Vec<bool>) -> Option<Cells> {
+    let n = a.len()
+    if a.cells is .Whole { of: x, tag } { if b.cells is .Whole { of: y, tag: other } {
+        if tag != other { return .None }
+        if wanted(op) is .Some(_) { return both_numbers(op, x, y) }
+        if !(tag is .Whole) { return .None }
+        let bad = false
+        let out: Vec<i64> = Vec.with_capacity(n)
+        match op {
+            "+" => for i in 0..n { let r = x[i].wrapping_add(y[i]); bad = bad || ((x[i] ^ r) & (y[i] ^ r)) < 0; out.push(r) },
+            "-" => for i in 0..n { let r = x[i].wrapping_sub(y[i]); bad = bad || ((x[i] ^ y[i]) & (x[i] ^ r)) < 0; out.push(r) },
+            // Two numbers of 31 bits always fit.
+            "*" => for i in 0..n { bad = bad || x[i] > 2147483647 || x[i] < -2147483647 || y[i] > 2147483647 || y[i] < -2147483647; out.push(x[i].wrapping_mul(y[i])) },
+            "%" => for i in 0..n { if y[i] == 0 { if !(holes.len() > 0 && holes[i]) { return .None }; out.push(0) } else if y[i] == -1 { out.push(0) } else { out.push(x[i] % y[i]) } },
+            "/" => (),
+            _ => return .None,
+        }
+        // Behind NULL there may be anything, and a false alarm costs only time.
+        if bad { return .None }
+        if op != "/" { return .Some(.Whole { of: out, tag: .Whole }) }
+    } }
+    if a.cells is .Text { bytes: p, ends: s } { if b.cells is .Text { bytes: q, ends: t } {
+        let .Some((less, same, more)) = wanted(op) else { return .None }
+        let out: Vec<bool> = Vec.with_capacity(n)
+        for i in 0..n { let c = order_of_bytes(text_at(p, s, i), text_at(q, t, i)); out.push(if c < 0 { less } else if c == 0 { same } else { more }) }
+        return .Some(.Flag(out))
+    } }
+    let .Some(x) = doubles(a) else { return .None }
+    let .Some(y) = doubles(b) else { return .None }
+    if wanted(op) is .Some((less, same, more)) {
+        let out: Vec<bool> = Vec.with_capacity(n)
+        for i in 0..n { let c = compare_doubles(x[i], y[i]); out.push(if c < 0 { less } else if c == 0 { same } else { more }) }
+        return .Some(.Flag(out))
+    }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    match op {
+        "+" => for i in 0..n { out.push(x[i] + y[i]) },
+        "-" => for i in 0..n { out.push(x[i] - y[i]) },
+        "*" => for i in 0..n { out.push(x[i] * y[i]) },
+        "/" => for i in 0..n { if y[i] == 0.0 && !(holes.len() > 0 && holes[i]) { return .None }; out.push(x[i] / y[i]) },
+        _ => return .None,
+    }
+    .Some(.Double(out))
+}
+
+// ---- groups: rows with equal keys. NULL is NULL here, NaN is NaN, and -0.0 is 0.0. ----
+
+priv const EMPTY: u64 = 18446744073709551615
+
+priv fn mixed(h: u64, x: u64) -> u64 { let y = (h ^ x).wrapping_mul(0x9E3779B97F4A7C15); y ^ (y >> 32) }
+
+priv fn hash_bytes(b: [u8]) -> u64 {
+    let h = b.len().wrapping_mul(0x9E3779B97F4A7C15)
+    let i: u64 = 0
+    while i + 8 <= b.len() { h = mixed(h, std.bytes.load_u64_le(b, i)); i += 8 }
+    let rest: u64 = 0
+    while i < b.len() { rest = (rest << 8) | b[i].to_u64(); i += 1 }
+    mixed(h, rest)
+}
+
+priv fn double_bits(d: f64) -> u64 { if d == 0.0 { 0 } else if d != d { 0x7ff8000000000000 } else { d.to_bits() } }
+
+priv fn same_cell(c: Col, i: u64, j: u64) -> bool {
+    if c.holes.len() > 0 { if c.holes[i] || c.holes[j] { return c.holes[i] && c.holes[j] } }
+    match c.cells {
+        .Whole { of, .. } => of[i] == of[j],
+        .Double(v) => double_bits(v[i]) == double_bits(v[j]),
+        .Flag(v) => v[i] == v[j],
+        .Text { bytes, ends } => order_of_bytes(text_at(bytes, ends, i), text_at(bytes, ends, j)) == 0,
+        _ => false,
+    }
+}
+
+/// For each row the number of its group, and for each group its first row. Groups are numbered as they appear.
+pub struct Groups { pub of: Vec<u64>, pub first: Vec<u64> }
+
+/// The smallest and largest number, when no more than `most` numbers lie between them.
+fn narrow(v: [i64], most: u64) -> Option<(i64, u64)> needs { std.tasks.Tasks } {
+    if v.len() == 0 { return .None }
+    let (low, high) = ends_of(v[0..if v.len() < MANY { v.len() } else { PIECE }])
+    // One piece can be enough to see that they are too far apart.
+    if high.wrapping_sub(low).to_u64() > most { return .None }
+    if v.len() >= MANY {
+        let jobs: Vec<u64> = []
+        for k in 1..(v.len() - 1) / PIECE + 1 { jobs.push(k * PIECE) }
+        let all: Vec<(i64, i64)> = std.tasks.par_map(jobs, |from| ends_of(v[from..if from + PIECE < v.len() { from + PIECE } else { v.len() }]))
+        for (a, b) in all { if a < low { low = a }; if b > high { high = b } }
+    }
+    let size = high.wrapping_sub(low).to_u64()
+    if size > most { .None } else { .Some((low, size)) }
+}
+
+/// The smallest and the largest of them. There must be one.
+priv fn ends_of(v: [i64]) -> (i64, i64) {
+    let low = v[0]
+    let high = v[0]
+    for x in v { low = if x < low { x } else { low }; high = if x > high { x } else { high } }
+    (low, high)
+}
+
+fn groups_of(keys: Vec<Col>, n: u64) -> Groups needs { std.tasks.Tasks } {
+    let of: Vec<u64> = Vec.with_capacity(n)
+    let first: Vec<u64> = []
+    if keys.len() == 0 { return Groups { of: Vec.filled(n, 0), first: if n > 0 { [0] } else { [] } } }
+    if keys.len() == 1 && keys[0].holes.len() == 0 { if keys[0].cells is .Whole { of: v, .. } { if narrow(v, 4 * n + 1024) is .Some((low, size)) {
+        let place: Vec<u64> = Vec.filled(size + 1, EMPTY)
+        let all: Vec<u64> = Vec.filled(n, 0)
+        for i in 0..n {
+            let k = v[i].wrapping_sub(low).to_u64()
+            let g = place[k]
+            if g == EMPTY { g = first.len(); place[k] = g; first.push(i) }
+            all[i] = g
+        }
+        return Groups { of: all, first }
+    } } }
+    for k in keys { if k.cells is .Any(_) || k.cells is .Unread(_) { return marked_groups(keys, n) } }
+    let hashes: Vec<u64> = Vec.filled(n, 0)
+    for k in keys {
+        match k.cells {
+            .Whole { of: v, .. } => for i in 0..n { hashes[i] = mixed(hashes[i], v[i].to_u64()) },
+            .Double(v) => for i in 0..n { hashes[i] = mixed(hashes[i], double_bits(v[i])) },
+            .Flag(v) => for i in 0..n { hashes[i] = mixed(hashes[i], if v[i] { 1 } else { 0 }) },
+            .Text { bytes, ends } => for i in 0..n { hashes[i] = mixed(hashes[i], hash_bytes(text_at(bytes, ends, i))) },
+            _ => (),
+        }
+        // What stands behind NULL must not count.
+        if k.holes.len() > 0 { for i in 0..n { if k.holes[i] { hashes[i] = 0xdeadbeefcafef00d } } }
+    }
+    let size: u64 = 64
+    while size < n * 2 { size = size * 2 }
+    let table: Vec<u64> = Vec.filled(size, EMPTY)
+    for i in 0..n {
+        let at = hashes[i] & (size - 1)
+        loop {
+            let g = table[at]
+            if g == EMPTY { table[at] = first.len(); of.push(first.len()); first.push(i); break }
+            let j = first[g]
+            if hashes[j] == hashes[i] {
+                let same = true
+                for k in keys { if !same_cell(k, i, j) { same = false; break } }
+                if same { of.push(g); break }
+            }
+            at = (at + 1) & (size - 1)
+        }
+    }
+    Groups { of, first }
+}
+
+priv fn marked_groups(keys: Vec<Col>, n: u64) -> Groups {
+    let of: Vec<u64> = Vec.with_capacity(n)
+    let first: Vec<u64> = []
+    let place: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let row: Vec<Value> = []
+        for k in keys { row.push(k.at(i)) }
+        let mark = mark_of(row)
+        let known = match place.get_view(mark) { .Some(g) => g + 0, .None => EMPTY }
+        if known == EMPTY { known = first.len(); place.insert(mark, known); first.push(i) }
+        of.push(known)
+    }
+    Groups { of, first }
+}
+
+/// Spark writes the zero of a key as 0.0, also when it was -0.0.
+fn Col.plain(c: Col) -> Col {
+    match c.cells {
+        .Double(v) => { let out: Vec<f64> = Vec.with_capacity(v.len()); for x in v { out.push(if x == 0.0 { 0.0 } else { x }) }; Col { cells: .Double(out), holes: c.holes.clone() } },
+        .Any(v) => { let out: Vec<Value> = []; for x in v { out.push(plain_zero(x)) }; Col { cells: .Any(out), holes: [] } },
+        _ => c.clone(),
+    }
+}
+
+// ---- order: every key becomes a number, small ones where that can be, and all of them together one number of 64 bits if they fit. ----
+
+/// The numbers that put the rows of a column in order, and the largest of them.
+priv fn codes(c: Col, key: Key) -> Option<(Vec<u64>, u64)> needs { std.tasks.Tasks } {
+    let n = c.len()
+    let raw: Vec<u64> = Vec.with_capacity(n)
+    let top: u64 = 0
+    let turned = false
+    match c.cells {
+        .Whole { of, .. } => {
+            let .Some((low, size)) = narrow(of, 9223372036854775807) else { return if n == 0 { .Some(([], 0)) } else { .None } }
+            top = size
+            if n >= MANY {
+                raw = Vec.filled(n, 0)
+                let down = key.down
+                std.tasks.par_for_chunks_mut(mut raw, PIECE, |p, mut part| {
+                    let from = of[p * PIECE..p * PIECE + part.len()]
+                    if down { for i in 0..part.len() { part[i] = size - from[i].wrapping_sub(low).to_u64() } } else { for i in 0..part.len() { part[i] = from[i].wrapping_sub(low).to_u64() } }
+                })
+                turned = down
+            } else { for x in of { raw.push(x.wrapping_sub(low).to_u64()) } }
+        },
+        .Flag(v) => { top = 1; for x in v { raw.push(if x { 1 } else { 0 }) } },
+        .Text { bytes, ends } => {
+            let g = groups_of([Col { cells: c.cells.clone(), holes: [] }], n)
+            let names = g.first.clone()
+            names.sort_by(|i, j| { let d = order_of_bytes(text_at(bytes, ends, i), text_at(bytes, ends, j)); if d < 0 { .Less } else if d > 0 { .Greater } else { .Equal } })
+            let rank: Vec<u64> = Vec.filled(n, 0)
+            for k in 0..names.len() { rank[g.of[names[k]]] = k }
+            for i in 0..n { raw.push(rank[g.of[i]]) }
+            top = names.len()
+        },
+        _ => return .None,
+    }
+    if key.down && !turned { for i in 0..n { raw[i] = top - raw[i] } }
+    if c.holes.len() > 0 {
+        for i in 0..n { raw[i] = if c.holes[i] { if key.nulls_first { 0 } else { top + 1 } } else if key.nulls_first { raw[i] + 1 } else { raw[i] } }
+        top += 1
+    }
+    .Some((raw, top))
+}
+
+priv fn bits_of(top: u64) -> u64 { let b: u64 = 0; while b < 64 && (top >> b) > 0 { b += 1 }; b }
+
+/// The keys of each row in one number of `bits` bits, the first key in front. The keys behind the first `ahead` take the lowest `rest` bits.
+/// Two rows have the same number exactly when their keys are the same.
+struct Packed { code: Vec<u64>, bits: u64, rest: u64 }
+
+/// `None` when they need more than 63 bits, or a type has no numbers.
+fn packed(by: Vec<Col>, keys: Vec<Key>, n: u64, ahead: u64) -> Option<Packed> needs { std.tasks.Tasks } {
+    let out: Vec<u64> = []
+    let used: u64 = 0
+    let rest: u64 = 0
+    for k in 0..by.len() {
+        let .Some((raw, top)) = codes(by[k], keys[k]) else { return .None }
+        let bits = bits_of(top)
+        used += bits
+        if k >= ahead { rest += bits }
+        if used > 63 { return .None }
+        if k == 0 { out = raw } else if n < MANY { for i in 0..n { out[i] = (out[i] << bits) | raw[i] } } else {
+            std.tasks.par_for_chunks_mut(mut out, PIECE, |p, mut part| { let from = raw[p * PIECE..p * PIECE + part.len()]; for i in 0..part.len() { part[i] = (part[i] << bits) | from[i] } })
+        }
+    }
+    if by.len() == 0 { out = Vec.filled(n, 0) }
+    .Some(Packed { code: out, bits: used, rest })
+}
+
+/// The places of the rows in order. Rows with equal keys keep theirs. With `most`, only the first of them.
+fn places_by(by: Vec<Col>, keys: Vec<Key>, n: u64, most: Option<u64>) -> Vec<u64> needs { std.tasks.Tasks } {
+    if packed(by, keys, n, 0) is .Some(p) {
+        if most is .Some(k) { if k < 1024 && k * 16 < n { return if n < MANY { first_places(p.code, k) } else { first_of_all(p.code, k) } } }
+        return in_line(p.code, p.bits).places
+    }
+    let values: Vec<Vec<Value>> = Vec.with_capacity(n)
+    for i in 0..n { let v: Vec<Value> = []; for c in by { v.push(c.at(i)) }; values.push(v) }
+    sorted(values, keys)
+}
+
+/// The places in the order of their numbers, and the numbers in that order. Both travel together, in one number where they fit.
+struct Line { places: Vec<u64>, code: Vec<u64> }
+
+fn in_line(code: Vec<u64>, bits: u64) -> Line needs { std.tasks.Tasks } {
+    let n = code.len()
+    let low = bits_of(n)
+    if bits + low <= 64 {
+        let now: Vec<u64> = Vec.filled(n, 0)
+        if n < MANY { for i in 0..n { now[i] = (code[i] << low) | i } } else {
+            std.tasks.par_for_chunks_mut(mut now, PIECE, |p, mut part| { let from = code[p * PIECE..p * PIECE + part.len()]; for i in 0..part.len() { part[i] = (from[i] << low) | (p * PIECE + i) } })
+        }
+        if n >= MANY && bits > 0 { return in_line_at_once(now, low, bits) }
+        let then: Vec<u64> = Vec.filled(n, 0)
+        let shift = low
+        while shift < low + bits {
+            let at = starts(now, shift)
+            for c in now { let d = (c >> shift) & 2047; let to = at[d]; then[to] = c; at[d] = to + 1 }
+            std.mem.swap(mut now, mut then)
+            shift += 11
+        }
+        let mask = (1u64 << low) - 1
+        for i in 0..n { then[i] = now[i] & mask; now[i] = now[i] >> low }
+        return Line { places: then, code: now }
+    }
+    let from: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { from.push(i) }
+    let to: Vec<u64> = Vec.filled(n, 0)
+    let now = code.clone()
+    let then: Vec<u64> = Vec.filled(n, 0)
+    let shift: u64 = 0
+    while shift < bits {
+        let at = starts(now, shift)
+        for i in 0..n { let c = now[i]; let d = (c >> shift) & 2047; let k = at[d]; to[k] = from[i]; then[k] = c; at[d] = k + 1 }
+        std.mem.swap(mut from, mut to)
+        std.mem.swap(mut now, mut then)
+        shift += 11
+    }
+    Line { places: from, code: now }
+}
+
+/// Where the numbers with each of the 2048 values of these 11 bits begin.
+priv fn starts(code: [u64], shift: u64) -> Vec<u64> {
+    let count: Vec<u64> = Vec.filled(2049, 0)
+    for c in code { count[((c >> shift) & 2047) + 1] += 1 }
+    for d in 0u64..2048 { count[d + 1] += count[d] }
+    count
+}
+
+priv fn after(code: [u64], a: u64, b: u64) -> bool { code[a] > code[b] || (code[a] == code[b] && a > b) }
+
+/// The `k` smallest of many: those of every piece first.
+priv fn first_of_all(code: Vec<u64>, k: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = []
+    for p in 0..(code.len() - 1) / PIECE + 1 { jobs.push(p * PIECE) }
+    let found: Vec<Vec<u64>> = std.tasks.par_map(jobs, |from| {
+        let own = first_places(code[from..if from + PIECE < code.len() { from + PIECE } else { code.len() }].to_vec(), k)
+        for i in 0..own.len() { own[i] += from }
+        own
+    })
+    let all: Vec<u64> = []
+    let less: Vec<u64> = []
+    for f in found { for i in f { all.push(i); less.push(code[i]) } }
+    let out = first_places(less, k)
+    for i in 0..out.len() { out[i] = all[out[i]] }
+    out
+}
+
+/// Sorts what `in_line` has put together: `now` by the bits from `low` up to `low + bits`, on all cores.
+priv fn in_line_at_once(now: Vec<u64>, low: u64, bits: u64) -> Line needs { std.tasks.Tasks } {
+    let n = now.len()
+    let width = std.tasks.Tasks.width()
+    // Every core puts its share into heaps by the first bits; then every heap is sorted by the rest of them.
+    let first = if bits < 8 { bits } else { 8 }
+    let shift = low + bits - first
+    let heaps = 1u64 << first
+    let size = (n - 1) / width + 1
+    let jobs: Vec<u64> = []
+    for k in 0..width { if k * size < n { jobs.push(k * size) } }
+    let shares: Vec<(Vec<u64>, Vec<u64>)> = std.tasks.par_map(jobs, |from| {
+        let part = now[from..if from + size < n { from + size } else { n }]
+        let at: Vec<u64> = Vec.filled(heaps + 1, 0)
+        for c in part { at[((c >> shift) & (heaps - 1)) + 1] += 1 }
+        for d in 0..heaps { at[d + 1] += at[d] }
+        let begins = at.clone()
+        let to: Vec<u64> = Vec.filled(part.len(), 0)
+        for c in part { let d = (c >> shift) & (heaps - 1); let k = at[d]; to[k] = c; at[d] = k + 1 }
+        (to, begins)
+    })
+    let each: Vec<u64> = []
+    for d in 0..heaps { each.push(d) }
+    let mask = (1u64 << low) - 1
+    let done: Vec<(Vec<u64>, Vec<u64>)> = std.tasks.par_map(each, |d| {
+        let many: u64 = 0
+        for s in shares { many += s.1[d + 1] - s.1[d] }
+        let a: Vec<u64> = Vec.filled(many, 0)
+        let end: u64 = 0
+        for s in shares { let own = s.0[s.1[d]..s.1[d + 1]]; for i in 0..own.len() { a[end + i] = own[i] }; end += own.len() }
+        let b: Vec<u64> = Vec.filled(a.len(), 0)
+        let by = low
+        while by < shift {
+            let at = starts(a, by)
+            for c in a { let e = (c >> by) & 2047; let to = at[e]; b[to] = c; at[e] = to + 1 }
+            std.mem.swap(mut a, mut b)
+            by += 11
+        }
+        for i in 0..a.len() { b[i] = a[i] & mask; a[i] = a[i] >> low }
+        (b, a)
+    })
+    let places: Vec<u64> = Vec.with_capacity(n)
+    let code: Vec<u64> = Vec.with_capacity(n)
+    for (p, c) in done { places.append_copy(p); code.append_copy(c) }
+    Line { places, code }
+}
+
+/// The `k` smallest, by a heap with the largest of them on top.
+priv fn first_places(code: Vec<u64>, k: u64) -> Vec<u64> {
+    let heap: Vec<u64> = []
+    if k == 0 { return heap }
+    for i in 0..code.len() {
+        if heap.len() < k {
+            let at = heap.len()
+            heap.push(i)
+            while at > 0 && after(code, heap[at], heap[(at - 1) / 2]) { let up = (at - 1) / 2; let x = heap[at]; heap[at] = heap[up]; heap[up] = x; at = up }
+            continue
+        }
+        // A later row with the same key comes after.
+        if code[i] >= code[heap[0]] { continue }
+        heap[0] = i
+        let at: u64 = 0
+        loop {
+            let big = at
+            let l = 2 * at + 1
+            if l < k && after(code, heap[l], heap[big]) { big = l }
+            if l + 1 < k && after(code, heap[l + 1], heap[big]) { big = l + 1 }
+            if big == at { break }
+            let x = heap[at]; heap[at] = heap[big]; heap[big] = x
+            at = big
+        }
+    }
+    heap.sort_by(|a, b| if after(code, a, b) { .Greater } else if a == b { .Equal } else { .Less })
+    heap
+}
+
+test "columns keep their values" { provide { std.tasks.PoolTasks } {
+    let v: Vec<Value> = [.Text("b"), .Null, .Text(""), .Text("a")]
+    let c = Col.of(v.clone())
+    assert c.values() == v
+    assert c.pick([3, 1, 0]).values() == [Value.Text("a"), .Null, .Text("b")].to_vec()
+    assert places_by([c.clone()], [Key { down: false, nulls_first: true }], 4, .None) == [1u64, 2, 3, 0].to_vec()
+    assert places_by([c.clone()], [Key { down: true, nulls_first: false }], 4, .None) == [0u64, 3, 2, 1].to_vec()
+    assert groups_of([Col.of([.Double(0.0), .Double(-0.0), .Null, .Null])], 4).of == [0u64, 0, 1, 1].to_vec()
+} }
+
+test "the first rows are those of the whole order" { provide { std.tasks.PoolTasks } {
+    let v: Vec<Value> = []
+    for i in 0u64..5000 { v.push(.Whole((i * 7919 % 977).to_i64())) }
+    let c = Col.of(v)
+    let all = places_by([c.clone()], [Key { down: true, nulls_first: true }], 5000, .None)
+    assert places_by([c.clone()], [Key { down: true, nulls_first: true }], 5000, .Some(20)) == all[0..20].to_vec()
+} }

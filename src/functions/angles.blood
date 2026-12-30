@@ -1,0 +1,247 @@
+/// Sine and its kin, down to the last bit as StrictMath has them. See `strict`.
+///
+/// Spark takes sine and cosine from Math, which uses what the processor offers: their last digit is not the same on every machine.
+namespace ferrorod
+
+priv const HALF_PI: f64 = 1.57079632679489655800e+00
+priv const HALF_PI_LO: f64 = 6.12323399573676603587e-17
+priv const QUARTER_PI: f64 = 7.85398163397448278999e-01
+priv const PI: f64 = 3.1415926535897931160e+00
+priv const PI_LO: f64 = 1.2246467991473531772e-16
+
+/// `x` less the nearest multiple `n` of a quarter turn: what is left, what that lost, and `n`.
+priv fn quarter(x: f64) -> (f64, f64, i64) fails { SqlError } {
+    let ix = high(x) & 0x7fffffff
+    if ix <= 0x3fe921fb { return (x, 0.0, 0) }
+    let sign: f64 = if x < 0.0 { -1.0 } else { 1.0 }
+    let a = x.abs()
+    if ix < 0x4002d97c {
+        let z = a - 1.57079632673412561417e+00
+        let tail: f64 = 6.07710050650619224932e-11
+        if ix == 0x3ff921fb { z = z - 6.07710050630396597660e-11; tail = 2.02226624879595063154e-21 }
+        let y = z - tail
+        return (sign * y, sign * ((z - y) - tail), if x < 0.0 { -1 } else { 1 })
+    }
+    if ix > 0x413921fb { fail unsupported("angles as large as $x") }
+    let n = (a * 6.36619772367581382433e-01 + 0.5).trunc().to_i64()
+    let f = n.to_f64()
+    let r = a - f * 1.57079632673412561417e+00
+    let w = f * 6.07710050650619224932e-11
+    let y = r - w
+    if n >= 32 || ix == high(f * HALF_PI) {
+        let j = ix >> 20
+        if j - ((high(y) >> 20) & 0x7ff) > 16 {
+            let t = r
+            w = f * 6.07710050630396597660e-11
+            r = t - w
+            w = f * 2.02226624879595063154e-21 - ((t - r) - w)
+            y = r - w
+            if j - ((high(y) >> 20) & 0x7ff) > 49 {
+                t = r
+                w = f * 2.02226624871116645580e-21
+                r = t - w
+                w = f * 8.47842766036889956997e-32 - ((t - r) - w)
+                y = r - w
+            }
+        }
+    }
+    (sign * y, sign * ((r - y) - w), if x < 0.0 { -n } else { n })
+}
+
+priv fn near_sin(x: f64, y: f64, exact: bool) -> f64 {
+    if (high(x) & 0x7fffffff) < 0x3e400000 { return x }
+    let z = x * x
+    let v = z * x
+    let r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))
+    if exact { x + v * (-1.66666666666666324348e-01 + z * r) } else { x - ((z * (0.5 * y - v * r) - y) - v * -1.66666666666666324348e-01) }
+}
+
+priv fn near_cos(x: f64, y: f64) -> f64 {
+    let ix = high(x) & 0x7fffffff
+    if ix < 0x3e400000 { return 1.0 }
+    let z = x * x
+    let r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))))
+    if ix < 0x3FD33333 { return 1.0 - (0.5 * z - (z * r - x * y)) }
+    let q: f64 = if ix > 0x3fe90000 { 0.28125 } else { from_parts(ix - 0x00200000, 0) }
+    (1.0 - q) - ((0.5 * z - q) - (z * r - x * y))
+}
+
+priv fn near_tan(x0: f64, y0: f64, turned: bool) -> f64 {
+    let x = x0
+    let y = y0
+    let ix = high(x) & 0x7fffffff
+    if ix < 0x3e300000 && !turned { return x }
+    let big = ix >= 0x3FE59428
+    if big {
+        if x < 0.0 { x = -x; y = -y }
+        x = (QUARTER_PI - x) + (3.06161699786838301793e-17 - y)
+        y = 0.0
+    }
+    let z = x * x
+    let w = z * z
+    let r = 1.33333333333201242699e-01 + w * (2.18694882948595424599e-02 + w * (3.59207910759131235356e-03 + w * (5.88041240820264096874e-04 + w * (7.81794442939557092300e-05 + w * -1.85586374855275456654e-05))))
+    let v = z * (5.39682539762260521377e-02 + w * (8.86323982359930005737e-03 + w * (1.45620945432529025516e-03 + w * (2.46463134818469906812e-04 + w * (7.14072491382608190305e-05 + w * 2.590730518636337e-05)))))
+    let s = z * x
+    r = y + z * (s * (r + v) + y)
+    r = r + 3.33333333333334091986e-01 * s
+    w = x + r
+    if big {
+        let one: f64 = if turned { -1.0 } else { 1.0 }
+        return (if x0 < 0.0 { -1.0 } else { 1.0 }) * (one - 2.0 * (x - (w * w / (w + one) - r)))
+    }
+    if !turned { return w }
+    z = upper_half(w)
+    v = r - (z - x)
+    let a = -1.0 / w
+    let t = upper_half(a)
+    t + a * ((1.0 + t * z) + t * v)
+}
+
+pub fn strict_sin(x: f64) -> f64 fails { SqlError } {
+    if special(x) { return x.sin() }
+    let (y, lost, n) = quarter(x)?
+    match n & 3 { 0 => near_sin(y, lost, n == 0 && lost == 0.0), 1 => near_cos(y, lost), 2 => -near_sin(y, lost, false), _ => -near_cos(y, lost) }
+}
+
+pub fn strict_cos(x: f64) -> f64 fails { SqlError } {
+    if special(x) { return x.cos() }
+    let (y, lost, n) = quarter(x)?
+    match n & 3 { 0 => near_cos(y, lost), 1 => -near_sin(y, lost, false), 2 => -near_cos(y, lost), _ => near_sin(y, lost, false) }
+}
+
+pub fn strict_tan(x: f64) -> f64 fails { SqlError } {
+    if special(x) { return x.tan() }
+    let (y, lost, n) = quarter(x)?
+    near_tan(y, lost, (n & 1) == 1)
+}
+
+pub fn strict_atan(given: f64) -> f64 {
+    let x = given
+    let ix = high(x) & 0x7fffffff
+    if special(x) { return x.atan() }
+    let sign: f64 = if x < 0.0 { -1.0 } else { 1.0 }
+    if ix >= 0x44100000 { return sign * (HALF_PI + HALF_PI_LO) }
+    let hi: f64 = 0.0
+    let lo: f64 = 0.0
+    let near = ix < 0x3fdc0000
+    if near { if ix < 0x3e200000 { return x } } else {
+        x = x.abs()
+        if ix < 0x3fe60000 { hi = 4.63647609000806093515e-01; lo = 2.26987774529616870924e-17; x = (2.0 * x - 1.0) / (2.0 + x) }
+        else if ix < 0x3ff30000 { hi = QUARTER_PI; lo = 3.06161699786838301793e-17; x = (x - 1.0) / (x + 1.0) }
+        else if ix < 0x40038000 { hi = 9.82793723247329054082e-01; lo = 1.39033110312309984516e-17; x = (x - 1.5) / (1.0 + 1.5 * x) }
+        else { hi = HALF_PI; lo = HALF_PI_LO; x = -1.0 / x }
+    }
+    let z = x * x
+    let w = z * z
+    let s1 = z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (9.09088713343650656196e-02 + w * (6.66107313738753120669e-02 + w * (4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))))
+    let s2 = w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (-7.69187620504482999495e-02 + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))))
+    if near { return x - x * (s1 + s2) }
+    sign * (hi - ((x * (s1 + s2) - lo) - x))
+}
+
+pub fn strict_atan2(y: f64, x: f64) -> f64 {
+    if special(x) || special(y) || x == 0.0 || y == 0.0 { return y.atan2(x) }
+    if x == 1.0 { return strict_atan(y) }
+    let k = ((high(y) & 0x7fffffff) - (high(x) & 0x7fffffff)) >> 20
+    let z = if k > 60 { HALF_PI + 0.5 * PI_LO } else if x < 0.0 && k < -60 { 0.0 } else { strict_atan((y / x).abs()) }
+    if x > 0.0 { if y > 0.0 { z } else { -z } } else if y > 0.0 { PI - (z - PI_LO) } else { (z - PI_LO) - PI }
+}
+
+/// The part that arc sine and arc cosine share.
+priv fn arc(t: f64) -> f64 {
+    let p = t * (1.66666666666666657415e-01 + t * (-3.25565818622400915405e-01 + t * (2.01212532134862925881e-01 + t * (-4.00555345006794114027e-02 + t * (7.91534994289814532176e-04 + t * 3.47933107596021167570e-05)))))
+    p / (1.0 + t * (-2.40339491173441421878e+00 + t * (2.02094576023350569471e+00 + t * (-6.88283971605453293030e-01 + t * 7.70381505559019352791e-02))))
+}
+
+pub fn strict_asin(x: f64) -> f64 {
+    let ix = high(x) & 0x7fffffff
+    if special(x) || x.abs() > 1.0 { return x.asin() }
+    if x.abs() == 1.0 { return x * HALF_PI + x * HALF_PI_LO }
+    if ix < 0x3fe00000 { return if ix < 0x3e400000 { x } else { x + x * arc(x * x) } }
+    let t = (1.0 - x.abs()) * 0.5
+    let r = arc(t)
+    let s = t.sqrt()
+    let out: f64 = 0.0
+    if ix >= 0x3FEF3333 { out = HALF_PI - (2.0 * (s + s * r) - HALF_PI_LO) } else {
+        let w = upper_half(s)
+        let c = (t - w * w) / (s + w)
+        out = QUARTER_PI - ((2.0 * s * r - (HALF_PI_LO - 2.0 * c)) - (QUARTER_PI - 2.0 * w))
+    }
+    if x > 0.0 { out } else { -out }
+}
+
+pub fn strict_acos(x: f64) -> f64 {
+    let ix = high(x) & 0x7fffffff
+    if special(x) || x.abs() > 1.0 { return x.acos() }
+    if x == 1.0 { return 0.0 }
+    if x == -1.0 { return PI + 2.0 * HALF_PI_LO }
+    if ix < 0x3fe00000 { return if ix <= 0x3c600000 { HALF_PI + HALF_PI_LO } else { HALF_PI - (x - (HALF_PI_LO - x * arc(x * x))) } }
+    if x < 0.0 {
+        let z = (1.0 + x) * 0.5
+        let s = z.sqrt()
+        return PI - 2.0 * (s + (arc(z) * s - HALF_PI_LO))
+    }
+    let z = (1.0 - x) * 0.5
+    let s = z.sqrt()
+    let d = upper_half(s)
+    2.0 * (d + (arc(z) * s + (z - d * d) / (s + d)))
+}
+
+pub fn strict_sinh(x: f64) -> f64 {
+    let ix = high(x) & 0x7fffffff
+    if special(x) || ix < 0x3e300000 { return x }
+    let h: f64 = if x < 0.0 { -0.5 } else { 0.5 }
+    if ix < 0x40360000 {
+        let t = strict_expm1(x.abs())
+        return if ix < 0x3ff00000 { h * (2.0 * t - t * t / (t + 1.0)) } else { h * (t + t / (t + 1.0)) }
+    }
+    if ix < 0x40862E42 { return h * strict_exp(x.abs()) }
+    let w = strict_exp(0.5 * x.abs())
+    (h * w) * w
+}
+
+pub fn strict_cosh(x: f64) -> f64 {
+    let ix = high(x) & 0x7fffffff
+    if special(x) { return x.cosh() }
+    if ix < 0x3fd62e43 {
+        let t = strict_expm1(x.abs())
+        let w = 1.0 + t
+        return if ix < 0x3c800000 { w } else { 1.0 + (t * t) / (w + w) }
+    }
+    if ix < 0x40360000 { let t = strict_exp(x.abs()); return 0.5 * t + 0.5 / t }
+    if ix < 0x40862E42 { return 0.5 * strict_exp(x.abs()) }
+    let w = strict_exp(0.5 * x.abs())
+    (0.5 * w) * w
+}
+
+pub fn strict_tanh(x: f64) -> f64 {
+    let ix = high(x) & 0x7fffffff
+    if special(x) { return x.tanh() }
+    let z: f64 = 1.0
+    if ix < 0x3c800000 { return x * (1.0 + x) }
+    if ix < 0x40360000 {
+        if ix >= 0x3ff00000 { z = 1.0 - 2.0 / (strict_expm1(2.0 * x.abs()) + 2.0) } else { let t = strict_expm1(-2.0 * x.abs()); z = -t / (t + 2.0) }
+    }
+    if x < 0.0 { -z } else { z }
+}
+
+pub fn strict_cbrt(given: f64) -> f64 {
+    if special(given) || given == 0.0 { return given }
+    let x = given.abs()
+    let hx = high(x)
+    let t = if hx < 0x00100000 { let u = x * 1.80143985094819840000e+16; from_parts(high(u) / 3 + 696219795, low(u)) } else { from_parts(hx / 3 + 715094163, 0) }
+    let s = 5.42857142857142815906e-01 + (t * t / x) * t
+    t = t * (3.57142857142857150787e-01 + 1.60714285714285720630e+00 / (s + 1.41428571428571436819e+00 + -7.05306122448979611050e-01 / s))
+    t = from_parts(high(t) + 1, 0)
+    let r = x / (t * t)
+    r = (r - t) / ((t + t) + r)
+    t = t + t * r
+    if given < 0.0 { -t } else { t }
+}
+
+test "angles as Java has them" {
+    assert strict_cosh(1.0) == 1.543080634815244
+    assert strict_cbrt(27.0) == 3.0
+    assert strict_tan(1.0)? == 1.5574077246549023
+    assert strict_sin(0.0)? == 0.0
+}

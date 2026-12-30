@@ -1,0 +1,183 @@
+/// What a request does to a session, and on what its answer depends.
+namespace ferrorod
+
+pub enum Effect {
+    None,
+    /// A view, table or function now has this name. `fresh`: whatever had the name before does not matter.
+    Makes { name: str, kind: Kind, fresh: bool },
+    Changes(str),
+    Drops { name: str, kind: Kind },
+    /// Anything may be different now.
+    World,
+}
+
+@derive(Eq)
+pub enum Kind { Temporary, Kept, Function }
+
+/// A view, table or function of the session. A temporary view may hide a table of the same name, so both are kept.
+pub struct Named {
+    name: str,
+    kind: Kind,
+    /// What it was made from.
+    digest: str,
+    /// Other names that its definition contains.
+    uses: Vec<str>,
+}
+
+/// Reads the words of a command from the left.
+priv struct Words { tokens: Vec<Token>, at: u64 }
+
+priv fn Words.here(w: Words) -> str { match w.tokens[w.at] { .Word(x) => x.upper(), .Sign(x) => x.clone(), _ => "" } }
+priv fn Words.skip(mut w: Words, any: Vec<str>) { while any.contains(w.here()) { w.at += 1 } }
+priv fn Words.eat(mut w: Words, word: str) -> bool { if w.here() == word { w.at += 1; true } else { false } }
+
+/// The last part of a name such as `catalog.schema.table`.
+priv fn Words.name(mut w: Words) -> str {
+    let last = ""
+    while w.tokens[w.at] is .Word(_) || w.tokens[w.at] is .Name(_) {
+        last = match w.tokens[w.at] { .Word(x) => x.lower(), .Name(x) => x.lower(), _ => "" }
+        w.at += 1
+        if !w.eat(".") { break }
+    }
+    last
+}
+
+priv fn last_part(name: str) -> str {
+    let w = Words { tokens: lex(name) catch { SqlError { .. } => [.End] }, at: 0 }
+    let last = w.name()
+    if last == "" { name.lower() } else { last }
+}
+
+fn effect_of_sql(sql: str) -> Effect {
+    let w = Words { tokens: lex(sql) catch { SqlError { .. } => return .None }, at: 0 }
+    w.skip(["("])
+    let first = w.here()
+    w.at += if w.tokens[w.at] is .End { 0 } else { 1 }
+    let effect: Effect = match first {
+        "SELECT" | "VALUES" | "TABLE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" => return .None,
+        "WITH" | "FROM" => {
+            for t in w.tokens { if t is .Word(x) { if x.upper() == "INSERT" { return .World } } }
+            return .None
+        },
+        "CREATE" => {
+            let fresh = w.eat("OR") && w.eat("REPLACE")
+            if w.eat("GLOBAL") { return .World }
+            let temporary = w.eat("TEMPORARY") || w.eat("TEMP")
+            let _ = w.eat("EXTERNAL")
+            let kind: Kind = match w.here() { "VIEW" => if temporary { .Temporary } else { .Kept }, "TABLE" => .Kept, "FUNCTION" => .Function, _ => return .World }
+            w.at += 1
+            if w.eat("IF") { w.skip(["NOT", "EXISTS"]) }
+            .Makes { name: w.name(), kind, fresh }
+        },
+        "DROP" => {
+            let _ = w.eat("TEMPORARY")
+            // Without a temporary view of this name, DROP VIEW drops a kept one.
+            let kind: Kind = match w.here() { "VIEW" => .Temporary, "TABLE" => .Kept, "FUNCTION" => .Function, _ => return .World }
+            w.at += 1
+            if w.eat("IF") { let _ = w.eat("EXISTS") }
+            .Drops { name: w.name(), kind }
+        },
+        "INSERT" => {
+            if !w.eat("INTO") && !w.eat("OVERWRITE") { return .World }
+            if w.here() == "DIRECTORY" || w.here() == "LOCAL" { return .World }
+            let _ = w.eat("TABLE")
+            .Changes(w.name())
+        },
+        "DELETE" => if w.eat("FROM") { .Changes(w.name()) } else { .World },
+        "MERGE" => if w.eat("INTO") { .Changes(w.name()) } else { .World },
+        "UPDATE" => .Changes(w.name()),
+        "TRUNCATE" => if w.eat("TABLE") { .Changes(w.name()) } else { .World },
+        "ALTER" => {
+            for t in w.tokens { if t is .Word(x) { if x.upper() == "RENAME" { return .World } } }
+            if w.eat("TABLE") || w.eat("VIEW") { .Changes(w.name()) } else { .World }
+        },
+        _ => .World,
+    }
+    let known = match effect { .Makes { name, .. } => name != "", .Changes(name) => name != "", .Drops { name, .. } => name != "", _ => true }
+    if known { effect } else { .World }
+}
+
+priv fn sql_of(q: spark.connect.SqlCommand) -> str {
+    if q.input is .Some(r) { if r.rel_type is .Some(.Sql(s)) { return s.query.clone() } }
+    q.sql.clone()
+}
+
+/// The text of a query that comes as one.
+fn sql_in(req: spark.connect.ExecutePlanRequest) -> Option<str> {
+    let .Some(plan) = req.plan else { return .None }
+    if plan.op_type is .Some(.Command(c)) { if c.command_type is .Some(.SqlCommand(q)) { return .Some(sql_of(q)) } }
+    .None
+}
+
+fn effect_of(req: spark.connect.ExecutePlanRequest) -> Effect {
+    let .Some(plan) = req.plan else { return .None }
+    let .Some(kind) = plan.op_type else { return .None }
+    match kind {
+        .Root(r) => if r.rel_type is .Some(.Catalog(c)) { match c.cat_type {
+            .Some(.DropTempView(d)) => .Drops { name: d.view_name.lower(), kind: .Temporary },
+            .Some(.SetCurrentDatabase(_)) | .Some(.SetCurrentCatalog(_)) | .Some(.CreateTable(_)) | .Some(.CreateExternalTable(_)) | .Some(.RecoverPartitions(_)) | .Some(.DropGlobalTempView(_))
+                | .Some(.CacheTable(_)) | .Some(.UncacheTable(_)) | .Some(.ClearCache(_)) | .Some(.RefreshTable(_)) | .Some(.RefreshByPath(_)) => .World,
+            _ => .None,
+        } } else { .None },
+        .Command(c) => match c.command_type {
+            .Some(.SqlCommand(q)) => effect_of_sql(sql_of(q)),
+            .Some(.CreateDataframeView(v)) => if v.is_global { .World } else { .Makes { name: v.name.lower(), kind: .Temporary, fresh: v.replace } },
+            .Some(.RegisterFunction(f)) => .Makes { name: f.function_name.lower(), kind: .Function, fresh: true },
+            .Some(.RegisterTableFunction(f)) => .Makes { name: f.function_name.lower(), kind: .Function, fresh: true },
+            .Some(.WriteOperation(o)) => match o.save_type {
+                .Some(.Table(t)) => if o.mode is .Overwrite && t.save_method is .SaveAsTable { .Makes { name: last_part(t.table_name), kind: .Kept, fresh: true } } else { .Changes(last_part(t.table_name)) },
+                _ => .World,
+            },
+            .Some(.WriteOperationV2(o)) => .Changes(last_part(o.table_name)),
+            _ => .World,
+        },
+    }
+}
+
+/// True for questions about all tables and views, which name none.
+fn asks_for_all(req: spark.connect.ExecutePlanRequest) -> bool {
+    let .Some(plan) = req.plan else { return false }
+    if plan.op_type is .Some(.Root(r)) { if r.rel_type is .Some(.Catalog(c)) { return !(c.cat_type is .Some(.DropTempView(_))) } }
+    false
+}
+
+fn lower_text(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len)
+    // Bytes that are no letters become spaces, so this is always text.
+    for c in data { b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else if c < 32 || c >= 127 { ' ' } else { c }) }
+    b.to_str() ?? ""
+}
+
+/// True when `text`, which `lower_text` made, may contain this name. When in doubt, it does.
+fn mentions(text: str, name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) >= 127 { return true } }
+    text.contains(name)
+}
+
+priv fn told(sql: str) -> str {
+    match effect_of_sql(sql) {
+        .None => "none",
+        .World => "world",
+        .Makes { name, kind, fresh } => "makes $name ${if kind is .Temporary { "temporary" } else if kind is .Function { "function" } else { "kept" }} $fresh",
+        .Changes(name) => "changes $name",
+        .Drops { name, .. } => "drops $name",
+    }
+}
+
+test "commands name what they change" {
+    assert told("SELECT 1") == "none"
+    assert told("(SELECT 1)") == "none"
+    assert told("-- why\nWITH x AS (SELECT 1) SELECT * FROM x") == "none"
+    assert told("FROM a INSERT INTO b SELECT 1") == "world"
+    assert told("create or replace temp view `V` as select 1") == "makes v temporary true"
+    assert told("CREATE TABLE IF NOT EXISTS main.x.Kept (a INT)") == "makes kept kept false"
+    assert told("CREATE GLOBAL TEMP VIEW g AS SELECT 1") == "world"
+    assert told("CREATE SCHEMA s") == "world"
+    assert told("INSERT OVERWRITE TABLE a.b SELECT 1") == "changes b"
+    assert told("INSERT OVERWRITE DIRECTORY '/x' SELECT 1") == "world"
+    assert told("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE") == "changes t"
+    assert told("ALTER TABLE a RENAME TO b") == "world"
+    assert told("DROP TABLE IF EXISTS a.b") == "drops b"
+    assert told("SET x = 1") == "world"
+    assert told("") == "world"
+}

@@ -1,0 +1,234 @@
+{
+"program": "\nimport json, sys, datetime, decimal\nfrom pyspark.sql import SparkSession, DataFrame, Column, Row, Window, functions as F, types as T\nfrom pyspark.sql.functions import col, udf, pandas_udf\nfrom pyspark.errors import AnalysisException, PySparkException\n\nout = []\ndef ask(name, f):\n    try:\n        v = f()\n        if isinstance(v, DataFrame): v = [v.schema.simpleString(), sorted(map(repr, v.collect()))]\n        out.append([name, \"is\", repr(v)])\n    except Exception as e:\n        kind = e.getErrorClass() if hasattr(e, \"getErrorClass\") else \"\"\n        out.append([name, \"fails\", type(e).__name__, (kind or \"\").split(\".\")[0], str(e)[:150] if \"UNSUPPORTED_FEATURE\" in str(e) else \"\"])\n\n@udf(T.IntegerType())\ndef twice(x): return x * 2\nbuilder = SparkSession.builder.master(\"local[1]\").appName(\"unit\").config(\"spark.sql.shuffle.partitions\", \"1\").config(\"spark.ui.enabled\", \"false\").config(\"spark.sql.session.timeZone\", \"UTC\").config(\"spark.driver.memory\", \"1g\").config(\"spark.sql.warehouse.dir\", \"/tmp/no-such-warehouse\").config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\ns = builder.getOrCreate()\ns.sparkContext.setLogLevel(\"ERROR\")\ndf = s.createDataFrame([(1, \"a\", 1.5), (2, \"b\", None), (3, None, 2.5)], [\"id\", \"name\", \"v\"])\nask(\"early\", lambda: df.select((F.col(\"id\") + 1).alias(\"x\")))\nask(\"isinstance\", lambda: (isinstance(df, DataFrame), isinstance(F.col(\"a\"), Column), isinstance(s, SparkSession)))\nask(\"same session\", lambda: builder.getOrCreate() is s or SparkSession.getActiveSession() is not None)\nask(\"udf\", lambda: df.select(twice(\"id\")))\nask(\"conf\", lambda: (s.conf.get(\"spark.sql.shuffle.partitions\"), s.conf.get(\"spark.sql.session.timeZone\")))\nask(\"app\", lambda: (s.sparkContext.appName, s.sparkContext.master))\nask(\"version\", lambda: s.version.split(\".\")[0])\nask(\"fixed settings\", lambda: (s.conf.get(\"spark.sql.extensions\"), s.conf.get(\"spark.sql.warehouse.dir\").replace(\"file:\", \"\")))\nask(\"fixed later\", lambda: s.conf.set(\"spark.sql.extensions\", \"x\"))\nask(\"driver memory\", lambda: s.conf.get(\"spark.driver.memory\"))\ndef lazy():\n    try: df.select(\"nope\")\n    except AnalysisException as e: return \"at once \" + e.getErrorClass()\n    return \"late\"\nask(\"mistake\", lazy)\ndef lazy2():\n    try: df.where(\"id + \")\n    except Exception as e: return \"at once \" + type(e).__name__\n    return \"late\"\nask(\"mistake in text\", lazy2)\ndef lazy3():\n    d = df.withColumn(\"q\", F.col(\"name\") / 0)\n    try: d.collect()\n    except Exception as e: return \"when asked \" + type(e).__name__ + \" \" + str(e.getErrorClass())\nask(\"mistake in rows\", lazy3)\nask(\"no table\", lambda: s.table(\"no_such\"))\nask(\"sql\", lambda: s.sql(\"SELECT nope FROM range(1)\"))\nask(\"union\", lambda: df.union(df.select(\"id\")))\ndf.createOrReplaceTempView(\"v\")\nask(\"view\", lambda: s.sql(\"SELECT count(*) c FROM v\"))\nheld = s.table(\"v\")\ndf.where(\"id = 1\").createOrReplaceTempView(\"v\")\nask(\"view held\", lambda: held.count())\nchanged = s.sql(\"SELECT id, id * 10 AS big FROM v\")\nchanged.createOrReplaceTempView(\"v\")\nask(\"view of itself\", lambda: changed)\nask(\"view of itself now\", lambda: s.table(\"v\"))\nfor i in range(3):\n    more = s.sql(\"SELECT id + 1 AS id, big FROM v\")\n    more.createOrReplaceTempView(\"v\")\nask(\"view in a loop\", lambda: more)\nask(\"view in a loop, on\", lambda: more.where(\"id > 0\").union(s.table(\"v\")).union(held.selectExpr(\"id\", \"0\")))\ns.catalog.dropTempView(\"v\")\nask(\"view dropped\", lambda: more)\nask(\"no view\", lambda: s.table(\"v\"))\ndf.createOrReplaceTempView(\"v\")\nask(\"view again\", lambda: s.table(\"v\"))\ns.udf.register(\"thrice\", lambda x: x * 3, \"int\")\nask(\"registered\", lambda: s.sql(\"SELECT thrice(id) t FROM v\"))\nask(\"window\", lambda: df.withColumn(\"r\", F.row_number().over(Window.orderBy(F.desc(\"id\")))))\nask(\"group\", lambda: df.groupBy(\"name\").agg(F.sum(\"v\").alias(\"t\")))\nask(\"pandas\", lambda: df.toPandas().to_dict(\"list\")[\"id\"])\nask(\"from pandas\", lambda: s.createDataFrame(df.toPandas()[[\"id\"]]))\nask(\"cache\", lambda: df.cache().count())\nask(\"broadcast\", lambda: df.join(F.broadcast(df.select(\"id\")), \"id\"))\nask(\"columns\", lambda: (df.columns, df.dtypes))\nask(\"first\", lambda: df.orderBy(\"id\").first())\nask(\"new session\", lambda: s.newSession().sql(\"SELECT 1 a\"))\nask(\"new session views\", lambda: s.newSession().catalog.tableExists(\"v\"))\nask(\"partitions\", lambda: s.range(3).coalesce(1).count())\nask(\"types\", lambda: s.createDataFrame([(decimal.Decimal(\"1.10\"), datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3))], T.StructType([T.StructField(\"d\", T.DecimalType(38, 6)), T.StructField(\"e\", T.DateType(), False), T.StructField(\"f\", T.TimestampType())])))\nask(\"equal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertDataFrameEqual(df, df))\nask(\"unequal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertDataFrameEqual(df, df.limit(1)))\nask(\"schema equal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertSchemaEqual(df.schema, df.schema))\ns.stop()\ns = builder.getOrCreate()\nask(\"after stop\", lambda: s.range(2))\nask(\"view after stop\", lambda: s.catalog.tableExists(\"v\"))\ns.stop()\njson.dump(out, open(sys.argv[1], \"w\"))\n",
+"answers": [
+[
+"early",
+"is",
+"['struct<x:bigint>', ['Row(x=2)', 'Row(x=3)', 'Row(x=4)']]"
+],
+[
+"isinstance",
+"is",
+"(True, True, True)"
+],
+[
+"same session",
+"is",
+"True"
+],
+[
+"udf",
+"is",
+"['struct<twice(id):int>', ['Row(twice(id)=2)', 'Row(twice(id)=4)', 'Row(twice(id)=6)']]"
+],
+[
+"conf",
+"is",
+"('1', 'UTC')"
+],
+[
+"app",
+"is",
+"('unit', 'local[1]')"
+],
+[
+"version",
+"is",
+"'4'"
+],
+[
+"fixed settings",
+"is",
+"('io.delta.sql.DeltaSparkSessionExtension', '/tmp/no-such-warehouse')"
+],
+[
+"fixed later",
+"fails",
+"AnalysisException",
+"CANNOT_MODIFY_CONFIG",
+""
+],
+[
+"driver memory",
+"is",
+"'1g'"
+],
+[
+"mistake",
+"is",
+"'at once UNRESOLVED_COLUMN.WITH_SUGGESTION'"
+],
+[
+"mistake in text",
+"is",
+"'at once ParseException'"
+],
+[
+"mistake in rows",
+"is",
+"'when asked NumberFormatException CAST_INVALID_INPUT'"
+],
+[
+"no table",
+"fails",
+"AnalysisException",
+"TABLE_OR_VIEW_NOT_FOUND",
+""
+],
+[
+"sql",
+"fails",
+"AnalysisException",
+"UNRESOLVED_COLUMN",
+""
+],
+[
+"union",
+"fails",
+"AnalysisException",
+"NUM_COLUMNS_MISMATCH",
+""
+],
+[
+"view",
+"is",
+"['struct<c:bigint>', ['Row(c=3)']]"
+],
+[
+"view held",
+"is",
+"3"
+],
+[
+"view of itself",
+"is",
+"['struct<id:bigint,big:bigint>', ['Row(id=1, big=10)']]"
+],
+[
+"view of itself now",
+"is",
+"['struct<id:bigint,big:bigint>', ['Row(id=1, big=10)']]"
+],
+[
+"view in a loop",
+"is",
+"['struct<id:bigint,big:bigint>', ['Row(id=4, big=10)']]"
+],
+[
+"view in a loop, on",
+"is",
+"['struct<id:bigint,big:bigint>', ['Row(id=1, big=0)', 'Row(id=2, big=0)', 'Row(id=3, big=0)', 'Row(id=4, big=10)', 'Row(id=4, big=10)']]"
+],
+[
+"view dropped",
+"is",
+"['struct<id:bigint,big:bigint>', ['Row(id=4, big=10)']]"
+],
+[
+"no view",
+"fails",
+"AnalysisException",
+"TABLE_OR_VIEW_NOT_FOUND",
+""
+],
+[
+"view again",
+"is",
+"['struct<id:bigint,name:string,v:double>', [\"Row(id=1, name='a', v=1.5)\", \"Row(id=2, name='b', v=None)\", 'Row(id=3, name=None, v=2.5)']]"
+],
+[
+"registered",
+"is",
+"['struct<t:int>', ['Row(t=3)', 'Row(t=6)', 'Row(t=9)']]"
+],
+[
+"window",
+"is",
+"['struct<id:bigint,name:string,v:double,r:int>', [\"Row(id=1, name='a', v=1.5, r=3)\", \"Row(id=2, name='b', v=None, r=2)\", 'Row(id=3, name=None, v=2.5, r=1)']]"
+],
+[
+"group",
+"is",
+"['struct<name:string,t:double>', [\"Row(name='a', t=1.5)\", \"Row(name='b', t=None)\", 'Row(name=None, t=2.5)']]"
+],
+[
+"pandas",
+"is",
+"[1, 2, 3]"
+],
+[
+"from pandas",
+"is",
+"['struct<id:bigint>', ['Row(id=1)', 'Row(id=2)', 'Row(id=3)']]"
+],
+[
+"cache",
+"is",
+"3"
+],
+[
+"broadcast",
+"is",
+"['struct<id:bigint,name:string,v:double>', [\"Row(id=1, name='a', v=1.5)\", \"Row(id=2, name='b', v=None)\", 'Row(id=3, name=None, v=2.5)']]"
+],
+[
+"columns",
+"is",
+"(['id', 'name', 'v'], [('id', 'bigint'), ('name', 'string'), ('v', 'double')])"
+],
+[
+"first",
+"is",
+"Row(id=1, name='a', v=1.5)"
+],
+[
+"new session",
+"is",
+"['struct<a:int>', ['Row(a=1)']]"
+],
+[
+"new session views",
+"is",
+"False"
+],
+[
+"partitions",
+"is",
+"3"
+],
+[
+"types",
+"is",
+"['struct<d:decimal(38,6),e:date,f:timestamp>', [\"Row(d=Decimal('1.100000'), e=datetime.date(2024, 1, 2), f=datetime.datetime(2024, 1, 2, 3, 0))\"]]"
+],
+[
+"equal",
+"fails",
+"ImportError",
+"",
+""
+],
+[
+"unequal",
+"fails",
+"ImportError",
+"",
+""
+],
+[
+"schema equal",
+"is",
+"None"
+],
+[
+"after stop",
+"is",
+"['struct<id:bigint>', ['Row(id=0)', 'Row(id=1)']]"
+],
+[
+"view after stop",
+"is",
+"False"
+]
+]
+}

@@ -1,0 +1,89 @@
+/// The Python that runs the functions of the user: one process for a session, started when the first function is asked for.
+namespace ferrorod
+
+/// How long one answer may take. A function may be slow, but a process that is gone must be noticed.
+priv const TOKEN: u64 = 32
+
+priv fn lost(why: str) -> SqlError { unsupported("Python functions without a Python that has pyspark, pandas and pyarrow ($why); FERROROD_PYTHON names one") }
+
+/// Starts the process and gives the connection to it.
+priv fn python_started(program: str) -> i32 needs { std.sys.Net, std.sys.Process } fails { SqlError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) catch { std.sys.IoError { .. } => fail lost("no port is free") }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail lost("no port is free") }
+    let start = std.sys.command(program)
+    start.args = ["-c", WORKER, "$port"]
+    start.timeout_ns = 60000000000
+    let out = std.sys.Process.run(start) catch {
+        std.sys.IoError { kind, .. } => fail lost("$program: ${kind.message()}"),
+        std.sys.Nonzero { output } => fail lost("$program: ${output.stderr.trim()}"),
+    }
+    let said = out.stdout.trim().clone()
+    if !said.starts_with("ready ") { fail lost(said) }
+    let word = said[6..said.len()].clone()
+    // Only the process that was started knows the word.
+    for _ in 0..16 {
+        let peer = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => fail lost("it did not call back") }
+        let raw = std.os.into_raw(move peer)
+        let first = received(raw, TOKEN) catch { SqlError { .. } => [] }
+        if std.bytes.eq(first.view_of(), std.bytes.of_str(word).view_of()) { return raw }
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+    fail lost("it did not call back")
+}
+
+priv fn received(raw: i32, n: u64) -> Vec<u8> needs { std.sys.Net } fails { SqlError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let got = std.sys.Net.recv_upto(fd, mut out, n - out.len()) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { fail unsupported("a Python function that ended its process") }
+    }
+    out.into_vec()
+}
+
+priv fn sent(raw: i32, data: [u8]) needs { std.sys.Net } fails { SqlError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let head: Vec<u8> = []
+    for i in 0..8 { head.push(((data.len >> (i * 8)) & 255).to_u8()) }
+    std.sys.Net.send(fd, head.view_of()) catch { std.sys.IoError { .. } => fail unsupported("a Python function that ended its process") }
+    std.sys.Net.send(fd, data) catch { std.sys.IoError { .. } => fail unsupported("a Python function that ended its process") }
+}
+
+/// What a request of the engine holds: how to run, the function and its arguments.
+priv fn python_parts(message: str) -> Vec<Vec<u8>> fails { SqlError } {
+    let out: Vec<Vec<u8>> = []
+    let lines = message.split("\n")
+    for i in 0..lines.len() { out.push(if i == 0 { std.bytes.of_str(lines[0]) } else { std.enc.base64_decode_vec(std.bytes.of_str(lines[i]).view_of(), .Standard) catch { std.Malformed { .. } => fail unsupported("this Python function") } }) }
+    out
+}
+
+/// The results of a Python function for all rows of a request.
+fn Session.python_rows(mut s: Session, message: str) -> Table needs { std.sys.Net, std.sys.Process } fails { SqlError } {
+    let parts = python_parts(message)?
+    let raw = match s.python { .Some(r) => r + 0, .None => python_started(s.place.python)? }
+    // Until the answer is whole nobody may use the connection again.
+    s.python = .None
+    let gone = true
+    defer { if gone { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+    // The engine knows no names of time zones.
+    parts[0] = std.bytes.of_str("{\"zone\": \"${s.engine.zone}\", ${message[1..parts[0].len()]}")
+    for p in parts { sent(raw, p.view_of())? }
+    let size: u64 = 0
+    let head = received(raw, 8)?
+    for i in 0..8 { size = size | (head[i].to_u64() << (i * 8)) }
+    let answer = received(raw, size)?
+    gone = false
+    s.python = .Some(raw)
+    let rest = answer.view_of()[1..answer.len()]
+    if answer[0] == 'r' { return from_arrow(rest)? }
+    let text = std.bytes.to_str(rest) ?? "an error that is no text"
+    if answer[0] == 'f' { fail SqlError { class: "\0python", message: text.clone() } }
+    if answer[0] == 'e' { let lines = text.split("\n"); fail SqlError { class: lines[0].clone(), message: "[${lines[0]}] ${lines[1]}" } }
+    fail unsupported(text)
+}
+
+/// Stands in for the results when only their types are asked for.
+fn python_guess() -> Table { Table.of([Column { of: "", name: GUESS, kind: .Null, nullable: true }], [], false) }

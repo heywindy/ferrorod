@@ -1,0 +1,578 @@
+/// One client's session: the engine answers what it can, a recording what it cannot, and a real Spark what nobody recorded yet.
+namespace ferrorod
+
+/// Where recordings are, and where a real Spark listens, if there is one.
+pub struct Place { pub book: str, pub host: str, pub port: u16, pub engine: bool, pub python: str = "python3", pub classic: bool = false }
+
+pub struct Session {
+    pub id: str,
+    priv place: Place,
+    pub engine: Service,
+    priv named: Vec<Named>,
+    /// The digest of all other commands so far, such as CREATE TABLE.
+    priv world: str,
+    priv confs: Vec<(str, str)>,
+    /// Off once a setting changes what queries mean.
+    priv trusted: bool,
+    /// What a real Spark must be told before it can answer: everything that changed something.
+    priv log: Vec<(str, Vec<u8>)>,
+    priv told: u64,
+    priv spark: Option<grpc.Channel>,
+    priv errors: Map<str, Vec<u8>>,
+    priv replies: u64,
+    /// The connection to the process that runs the Python functions.
+    priv python: Option<i32>,
+}
+
+pub fn Session.new(place: Place, id: str) -> Session {
+    Session {
+        id: id.clone(),
+        place: Place { book: place.book.clone(), host: place.host.clone(), port: place.port, engine: place.engine, python: place.python.clone(), classic: place.classic },
+        engine: Service.new(place.classic), named: [], world: "", confs: [], trusted: place.engine, log: [], told: 0, spark: .None, errors: Map.new(), replies: 0, python: .None,
+    }
+}
+
+/// Must stay the same as long as a session lives.
+priv const SERVER: str = "00000000-0000-4000-8000-000000000001"
+priv const SERVICE: str = "/spark.connect.SparkConnectService/"
+
+priv fn refused(e: SqlError) -> grpc.Status {
+    let class = match e.class.split(".")[0] {
+        "PARSE_SYNTAX_ERROR" | "MERGE_WITHOUT_WHEN" | "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION" => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "DIVIDE_BY_ZERO" | "ARITHMETIC_OVERFLOW" | "CAST_OVERFLOW" | "CAST_OVERFLOW_IN_TABLE_INSERT" | "NUMERIC_VALUE_OUT_OF_RANGE" | "REMAINDER_BY_ZERO" | "BINARY_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
+        "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => "java.lang.ArrayIndexOutOfBoundsException",
+        "STRUCT_ARRAY_LENGTH_MISMATCH" => "java.lang.IllegalArgumentException",
+        "INVALID_TIMEZONE" | "DATETIME_FIELD_OUT_OF_BOUNDS" | "CANNOT_PARSE_TIMESTAMP" => "java.time.DateTimeException",
+        "CAST_INVALID_INPUT" if e.message.contains("to \"DATE\"") || e.message.contains("to \"TIMESTAMP\"") => "java.time.DateTimeException",
+        "CAST_INVALID_INPUT" => "java.lang.NumberFormatException",
+        "ILLEGAL_DAY_OF_WEEK" | "CONVERSION_INVALID_INPUT" | "CANNOT_DECODE_URL" | "INVALID_URL" => "java.lang.IllegalArgumentException",
+        "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION" if e.message.starts_with("[") => "java.lang.ArithmeticException",
+        // One that is asked for every row fails while the rows are made; one that stands alone fails before.
+        "SCALAR_SUBQUERY_TOO_MANY_ROWS" if e.message.starts_with("[") => "org.apache.spark.SparkRuntimeException",
+        "SCALAR_SUBQUERY_TOO_MANY_ROWS" => "org.apache.spark.SparkException",
+        "INVALID_VARIANT_CAST" | "INVALID_VARIANT_GET_PATH" | "USER_RAISED_EXCEPTION" | "INVALID_INDEX_OF_ZERO" | "DUPLICATED_MAP_KEY" | "NULL_MAP_KEY" | "_LEGACY_ERROR_TEMP_2128" => "org.apache.spark.SparkRuntimeException",
+        "CATALOG_NOT_FOUND" | "FAILED_READ_FILE" | "MALFORMED_RECORD_IN_PARSING" => "org.apache.spark.SparkException",
+        "UNSUPPORTED_FEATURE" if e.class.len() > 19 => "org.apache.spark.sql.AnalysisException",
+        "UNSUPPORTED_FEATURE" => "java.lang.UnsupportedOperationException",
+        "\0python" => "org.apache.spark.api.python.PythonException",
+        "_LEGACY_ERROR_TEMP_2096" | "DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE" => "java.lang.UnsupportedOperationException",
+        "DELTA_CAST_OVERFLOW_IN_TABLE_WRITE" => "java.lang.ArithmeticException",
+        "DELTA_NOT_NULL_CONSTRAINT_VIOLATED" => "org.apache.spark.sql.delta.schema.DeltaInvariantViolationException",
+        "_LEGACY_ERROR_TEMP_2242" => "java.lang.UnsupportedOperationException",
+        "\0number" => "java.lang.NumberFormatException",
+        "\0sequence" => "java.lang.IllegalArgumentException",
+        "\0xml" => "java.lang.RuntimeException",
+        "\0plan" => "org.apache.spark.sql.connect.common.InvalidPlanInput",
+        "INVALID_FORMAT" if e.class.ends_with("MISMATCH_INPUT") => "java.lang.IllegalArgumentException",
+        "INVALID_INTERVAL_FORMAT" if !e.class.ends_with("NOTICE") => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "_LEGACY_ERROR_TEMP_0029" => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "INVALID_INTERVAL_FORMAT" | "INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION" => "java.lang.IllegalArgumentException",
+        "INTERVAL_DIVIDED_BY_ZERO" | "INTERVAL_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
+        "SQL_CONF_NOT_FOUND" => "org.apache.spark.SparkNoSuchElementException",
+        "UNRECOGNIZED_STATISTIC" | "_LEGACY_ERROR_TEMP_3231" | "INVALID_CONF_VALUE" => "java.lang.IllegalArgumentException",
+        "INVALID_PARAMETER_VALUE" if e.class.ends_with("BIT_POSITION_RANGE") || e.class.ends_with("CHARSET") => "java.lang.IllegalArgumentException",
+        "INVALID_PARAMETER_VALUE" if e.class.ends_with("PATTERN") || e.class.ends_with("REGEX_GROUP_INDEX") || e.class.contains(".AES_") => "org.apache.spark.SparkRuntimeException",
+        "INVALID_PARAMETER_VALUE" => "java.lang.RuntimeException",
+        _ => "org.apache.spark.sql.AnalysisException",
+    }
+    // Old errors with a number do not show it.
+    let old = e.class.starts_with("_LEGACY_ERROR_TEMP_") && !e.class.contains("DELTA")
+    let text = if old || e.message.starts_with("[") || e.class.starts_with("\0") { e.message.clone() } else { "[${e.class}] ${e.message}" }
+    let info = std.bytes.Bytes.new()
+    put_bytes(mut info, 1, std.bytes.of_str(class))
+    put_bytes(mut info, 2, "org.apache.spark")
+    for (k, v) in [("classes", "[\"$class\"]"), ("errorClass", e.class.clone()), ("messageParameters", "{}")] {
+        // An error of Java itself has no class of Spark's.
+        if k == "errorClass" && v.starts_with("\0") { continue }
+        let entry = std.bytes.Bytes.new()
+        put_bytes(mut entry, 1, std.bytes.of_str(k))
+        put_bytes(mut entry, 2, std.bytes.of_str(v))
+        put_bytes(mut info, 3, entry.view_of())
+    }
+    let any = std.bytes.Bytes.new()
+    put_bytes(mut any, 1, "type.googleapis.com/google.rpc.ErrorInfo")
+    put_bytes(mut any, 2, info.view_of())
+    let status = std.bytes.Bytes.new()
+    put_varint(mut status, 8)
+    put_varint(mut status, 13)
+    put_bytes(mut status, 2, std.bytes.of_str(text))
+    put_bytes(mut status, 3, any.view_of())
+    grpc.Status { code: .Internal, message: text, details_bin: .Some(status.into_vec()) }
+}
+
+/// The names that matter for a question: those it contains, and those that their definitions contain.
+priv fn Session.matters(s: Session, text: str, all: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in s.named { if all || mentions(text, n.name) { out.push(n.name.clone()) } }
+    let at: u64 = 0
+    while at < out.len() {
+        let more: Vec<str> = []
+        for n in s.named { if n.name == out[at] { for u in n.uses { if !out.contains(u) { more.push(u.clone()) } } } }
+        for m in more { if !out.contains(m) { out.push(m.clone()) } }
+        at += 1
+    }
+    out
+}
+
+/// Everything that decides the answer: the question, the settings, what it names, and commands that may have changed anything.
+priv fn Session.key(s: Session, path: str, question: [u8], all: bool, but: str) -> str {
+    let parts: Vec<Vec<u8>> = [std.bytes.of_str("2$path"), std.bytes.of_str(s.world)]
+    for (k, v) in s.confs { parts.push(std.bytes.of_str("$k=$v")) }
+    let text = lower_text(question)
+    let names = s.matters(text, all || text.contains("show ") || text.contains("information_schema") || text.contains("system."))
+    for n in s.named { if n.name != but && names.contains(n.name) { parts.push(std.bytes.of_str("${n.name} ${if n.kind is .Temporary { "temporary" } else { "" }}=${n.digest}")) } }
+    parts.push(question.to_vec())
+    digest(parts)
+}
+
+/// Remembers what a request did, once it succeeded.
+priv fn Session.learn(mut s: Session, effect: Effect, key: str, question: [u8], own: bool) {
+    match effect {
+        .None => (),
+        .Makes { name, kind, .. } => {
+            let uses: Vec<str> = []
+            let text = lower_text(question)
+            for n in s.named { if n.name != name && mentions(text, n.name) { uses.push(n.name.clone()) } }
+            s.named.retain { n => n.name != name || n.kind != kind }
+            s.named.push(Named { name: name.clone(), kind: kind.clone(), digest: key.clone(), uses })
+            s.named.sort_by(|a, b| { if a.name < b.name || (a.name == b.name && a.kind is .Temporary) { .Less } else if a.name == b.name && a.kind == b.kind { .Equal } else { .Greater } })
+        },
+        .Changes(name) => {
+            // The key contains what the name meant before, so this is a chain of all changes.
+            let found = false
+            for n in mut s.named { if n.name == name { n.digest = key.clone(); found = true } }
+            if !found { s.learn(.Makes { name: name.clone(), kind: .Kept, fresh: false }, key, question, own) }
+        },
+        .Drops { name, kind } => {
+            let gone: Kind = kind.clone()
+            if kind is .Temporary {
+                gone = .Kept
+                for n in s.named { if n.name == name && n.kind is .Temporary { gone = .Temporary } }
+            }
+            s.named.retain { n => n.name != name || n.kind != gone }
+        },
+        .World => {
+            s.world = digest([std.bytes.of_str(s.world), std.bytes.of_str(key)])
+            if own { return }
+            // The command may have changed any view or setting, and only the real Spark knows how.
+            s.engine = Service.blank(s.place.classic)
+            let text = lower_text(question)
+            if text.contains("set ") || text.contains("function") || text.contains("reset") { s.trusted = false }
+        },
+    }
+}
+
+/// The engine does not know the functions of the user, and they may have the name of one that it knows.
+priv fn Session.may_use_engine(s: Session, question: [u8]) -> bool {
+    if !s.trusted { return false }
+    // Once such a setting is taken back, the engine answers again.
+    for (k, v) in s.confs { if !is_harmless(k, v) { return false } }
+    let text = lower_text(question)
+    for n in s.named { if n.kind is .Function && mentions(text, n.name) && !s.engine.has_function(n.name) { return false } }
+    true
+}
+
+priv fn cut(data: [u8], numbers: Vec<u64>) -> Vec<u8> { try { without(data, numbers)?.into_vec() } catch { Broken { .. } => data.to_vec() } }
+
+/// Which fields of a request name sessions of the client's server, or ask to keep an answer for later.
+priv fn private_fields(path: str) -> Vec<u64> { match path { "ExecutePlan" => [5, 6, 8], "AnalyzePlan" => [17], "Config" => [8], "FetchErrorDetails" => [5], _ => [] } }
+
+priv fn error_id(status: grpc.Status) -> Option<str> {
+    let .Some(d) = status.details_bin else { return .None }
+    let word = std.bytes.of_str("errorId")
+    let i: u64 = 0
+    while i + 9 + 36 <= d.len() {
+        if std.bytes.eq(d.view_of()[i..i + 7], word) { return .Some(std.bytes.to_str(d.view_of()[i + 9..i + 45]) ?? "") }
+        i += 1
+    }
+    .None
+}
+
+priv fn ask(mut channel: grpc.Channel, path: str, request: [u8]) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let payloads: Vec<Vec<u8>> = []
+    let bytes = cut(request, private_fields(path))
+    let call = channel.server_stream("$SERVICE$path", bytes.view_of(), grpc.CallOptions.default().with_timeout_ms(600000))?
+    let failed: Option<grpc.Status> = .None
+    try { while channel.recv(call)? is .Some(p) { payloads.push(p) } } catch { e => { failed = .Some(e) } }
+    channel.release(call)
+    if failed is .Some(e) {
+        if e.code is .Unavailable || e.code is .DeadlineExceeded || e.code is .Cancelled { fail e.clone() }
+        return Answer.bad(e)
+    }
+    Answer.good(payloads)
+}
+
+priv fn Session.call_spark(mut s: Session, path: str, request: [u8]) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let none: Option<grpc.Channel> = .None
+    let taken = std.mem.replace(mut s.spark, move none)
+    match move taken {
+        .None => fail grpc.Status.unavailable("no Spark"),
+        .Some(channel) => {
+            let result: std.Result<Answer, grpc.Status> = try { .Ok(ask(mut channel, path, request)?) } catch { e => .Err(e) }
+            let back: Option<grpc.Channel> = .Some(move channel)
+            let empty = std.mem.replace(mut s.spark, move back)
+            if move empty is .Some(c) { c.close() }
+            match move result { .Ok(a) => a, .Err(e) => fail e }
+        },
+    }
+}
+
+/// Connects to the real Spark, if there is one, and tells it what it has missed.
+priv fn Session.reach_spark(mut s: Session, request: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    if s.place.port == 0 { return false }
+    if s.spark is .None {
+        let config = grpc.ChannelConfig.cleartext(s.place.host, s.place.port)?.with_private_ips()
+        let fresh: Option<grpc.Channel> = .Some(grpc.Channel.open(move config)?)
+        let old = std.mem.replace(mut s.spark, move fresh)
+        if move old is .Some(c) { c.close() }
+        // Every Spark gets the same rules, however it was started.
+        let pairs: Vec<spark.connect.KeyValue> = [spark.connect.KeyValue { key: "spark.sql.ansi.enabled", value: .Some("true") }, spark.connect.KeyValue { key: "spark.sql.session.timeZone", value: .Some("UTC") }]
+        let rules = std.bytes.Bytes.new()
+        rules.push_bytes(spark.connect.ConfigRequest { operation: .Some(spark.connect.ConfigRequest_Operation { op_type: .Some(.Set(spark.connect.ConfigRequest_Set { pairs })) }) }.encode().view_of())
+        put_bytes(mut rules, 1, inside(request, 1) catch { Broken { .. } => request[0..0] })
+        put_bytes(mut rules, 2, inside(request, 2) catch { Broken { .. } => request[0..0] })
+        let a = s.call_spark("Config", rules.view_of())?
+        if !a.is_good() { fail a.status.clone() }
+    }
+    while s.told < s.log.len() {
+        let path = s.log[s.told].0.clone()
+        let request = s.log[s.told].1.clone()
+        let a = s.call_spark(path, request.view_of())?
+        if !a.is_good() { fail a.status.clone() }
+        s.told += 1
+    }
+    true
+}
+
+/// A recording, or else a real Spark, whose answer becomes a recording. `None` when there is neither.
+priv fn Session.look_up(mut s: Session, path: str, request: [u8], key: str, changes: bool) -> Option<Answer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let file = "${s.place.book}/$key"
+    let old: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(file)?) } catch { std.sys.IoError { .. } => .None }
+    if old is .Some(data) {
+        let a = unpack(data.view_of()) catch { Broken { what } => fail grpc.Status.internal("the recording $file is damaged: $what") }
+        if changes && a.is_good() { s.log.push((path.clone(), request.to_vec())) }
+        return .Some(a)
+    }
+    if !s.reach_spark(request)? { return .None }
+    let a = s.call_spark(path, request)?
+    if a.is_good() {
+        // Names of sessions and measured times differ from run to run.
+        let changing: Vec<u64> = match path { "ExecutePlan" => [1, 4, 12, 13, 15], "Config" => [1, 4], _ => [1, 15] }
+        for i in 0..a.payloads.len() { a.payloads[i] = cut(a.payloads[i].view_of(), changing) }
+        // What is left empty only said that the answer is complete or how far it is.
+        if path == "ExecutePlan" { a.payloads.retain { p => p.len() > 2 } }
+        if changes { s.log.push((path.clone(), request.to_vec())); s.told = s.log.len() }
+    } else if error_id(a.status) is .Some(id) {
+        let ask = std.bytes.Bytes.new()
+        put_bytes(mut ask, 1, inside(request, 1) catch { Broken { .. } => request[0..0] })
+        put_bytes(mut ask, 2, inside(request, 2) catch { Broken { .. } => request[0..0] })
+        put_bytes(mut ask, 3, std.bytes.of_str(id))
+        let more = s.call_spark("FetchErrorDetails", ask.view_of())?
+        if more.is_good() && more.payloads.len() == 1 { a.details = cut(more.payloads[0].view_of(), [3, 4]) }
+    }
+    std.sys.Fs.write_atomic(file, a.pack().view_of()) catch { std.sys.IoError { kind, path } => fail grpc.Status.internal("cannot write the recording $path: ${kind.message()}") }
+    std.sys.Stdio.eprintln("ferrorod: recorded $file")
+    .Some(a)
+}
+
+priv fn missing(e: SqlError) -> grpc.Status {
+    if e.class != "UNSUPPORTED_FEATURE" { return refused(e) }
+    refused(SqlError { class: e.class.clone(), message: "${e.message}, and there is no recording of it. Run once with a real Spark: FERROROD_SPARK=host:port" })
+}
+
+/// Why the engine is not asked.
+priv fn Session.not_used(s: Session) -> SqlError {
+    for (k, v) in s.confs { if !is_harmless(k, v) { return unsupported("queries with the setting $k = $v") } }
+    unsupported("this after a command that only the real Spark knows")
+}
+
+/// Settings that do not change what the engine answers.
+priv fn is_harmless(name: str, value: str) -> bool {
+    if name == "spark.sql.ansi.enabled" { return value.lower() == "true" }
+    if name == "spark.sql.session.timeZone" || name == "spark.sql.mapKeyDedupPolicy" { return true }
+    if !name.starts_with("spark.") || name == "spark.sql.repl.eagerEval.enabled" { return true }
+    // Delta is a part of the engine, and needs no such help.
+    if name == "spark.sql.extensions" { return value == "io.delta.sql.DeltaSparkSessionExtension" }
+    if name == "spark.sql.catalog.spark_catalog" { return value == "org.apache.spark.sql.delta.catalog.DeltaCatalog" }
+    if name == "spark.databricks.delta.retentionDurationCheck.enabled" || name.starts_with("spark.databricks.delta.optimizeWrite.") || name.starts_with("spark.databricks.delta.autoCompact.") || name.starts_with("spark.databricks.delta.snapshotPartitions") { return true }
+    // Only these can change what a query means. The rest tells a JVM where its parts are and how it works.
+    let about_queries = false
+    for start in ["spark.sql.", "spark.databricks.", "spark.hadoop.", "spark.plugins", "spark.connect.", "spark.pyspark.", "spark.files.", "spark.api."] { if name.starts_with(start) { about_queries = true } }
+    if !about_queries || name.starts_with("spark.sql.warehouse.dir") || name == "spark.sql.catalogImplementation" { return true }
+    for start in ["spark.sql.repl.", "spark.sql.optimizer.", "spark.sql.cbo.", "spark.sql.codegen.", "spark.sql.broadcastTimeout", "spark.sql.join.", "spark.sql.ui.", "spark.sql.debug.", "spark.sql.shuffle.", "spark.sql.adaptive.", "spark.sql.execution.arrow.", "spark.sql.session.localRelation", "spark.ui.", "spark.app.", "spark.executor.", "spark.driver.", "spark.sql.pyspark.", "spark.sql.execution.pandas.", "spark.sql.warehouse.", "spark.default.parallelism", "spark.sql.autoBroadcast"] { if name.starts_with(start) { return true } }
+    false
+}
+
+priv fn cannot_change(name: str) -> SqlError { SqlError { class: "CANNOT_MODIFY_CONFIG", message: "Cannot modify the value of the Spark config: \"$name\". See also 'https://spark.apache.org/docs/latest/sql-migration-guide.html#ddl-statements'." } }
+
+/// Why a setting cannot have this value, as far as that is known.
+priv fn Session.refusal(s: Session, name: str, value: str) -> Option<SqlError> needs { std.sys.Fs } {
+    if name == "spark.sql.session.timeZone" { let _: Option<Zone> = try { .Some(zone_on_disk(value)?) } catch { e => return .Some(SqlError { class: "INVALID_CONF_VALUE.TIME_ZONE", message: "The value '$value' in the config \"$name\" is invalid. Cannot resolve the given timezone." }) } }
+    if known_setting(name) is .Some(k) {
+        if k.fixed { return .Some(cannot_change(name)) }
+        if k.value is .Some(usual) {
+            if (usual == "true" || usual == "false") && value.lower() != "true" && value.lower() != "false" { return .Some(SqlError { class: "INVALID_CONF_VALUE.TYPE_MISMATCH", message: "The value '$value' in the config \"$name\" is invalid. It should be a 'boolean' value." }) }
+        }
+    }
+    .None
+}
+
+priv fn Session.setting_now(s: Session, name: str) -> Option<str> {
+    for (k, v) in s.confs { if k == name { return .Some(v.clone()) } }
+    if setting(name) is .Some(v) { return .Some(v.clone()) }
+    if known_setting(name) is .Some(k) { return k.value.clone() }
+    .None
+}
+
+/// `SET a = b`, `SET a` and `RESET`, which are settings in the form of a query.
+priv fn Session.set_by_sql(mut s: Session, sql: str) -> Option<Table> needs { std.sys.Fs } fails { SqlError } {
+    let t = sql.trim()
+    if t.ends_with(";") { t = t[0..t.len() - 1].trim() }
+    let up = t.upper()
+    let none = Table.of([], [], false)
+    if up == "RESET" { s.confs = []; return .Some(none) }
+    if up.starts_with("RESET ") { s.set(t[6..t.len()].trim(), .None); return .Some(none) }
+    if !up.starts_with("SET ") { return .None }
+    let rest = t[4..t.len()].trim()
+    if up.starts_with("SET TIME ZONE '") && rest.ends_with("'") && rest.len() > 11 { rest = "spark.sql.session.timeZone=${rest[11..rest.len() - 1]}" }
+    let first = rest.upper()
+    for w in ["-V", "TIME ", "VAR ", "VARIABLE ", "CATALOG ", "ROLE ", "\"", "`"] { if first.starts_with(w) { return .None } }
+    let at = rest.find("=") catch { std.NotFound { .. } => rest.len() }
+    let name = rest[0..at].trim()
+    if name.contains(" ") || name == "" { return .None }
+    let value: Option<str> = .None
+    if at < rest.len() {
+        value = .Some(rest[at + 1..rest.len()].trim())
+        if s.refusal(name, value ?? "") is .Some(e) { fail e }
+        s.set(name, value.clone())
+    } else {
+        value = s.setting_now(name)
+        if value is .None { if name.starts_with("spark.") { return .None }; value = .Some("<undefined>") }
+    }
+    let columns: Vec<Column> = [Column { of: "", name: "key", kind: .Text, nullable: false }, Column { of: "", name: "value", kind: .Text, nullable: false }]
+    .Some(Table.of(columns, [[.Text(name), .Text(value ?? "")]], false))
+}
+
+priv fn Session.set(mut s: Session, name: str, value: Option<str>) {
+    let kept: Vec<(str, str)> = []
+    for (k, v) in s.confs { if k != name { kept.push((k.clone(), v.clone())) } }
+    if value is .Some(v) {
+        // Naming what holds anyway asks no other question.
+        let same = if setting(name) is .Some(usual) { usual == v } else if known_setting(name) is .Some(k) { k.value is .Some(usual) && usual.lower() == v.lower() } else { false }
+        if !same { kept.push((name.clone(), v.clone())) }
+    }
+    kept.sort_by(|a, b| { if a.0 < b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater } })
+    s.confs = kept
+}
+
+priv fn Session.config(mut s: Session, request: [u8], question: [u8]) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error } {
+    let req = spark.connect.ConfigRequest.decode(request, proto.Options {})?
+    let op: Option<spark.connect.ConfigRequest_Operation_OpType> = if req.operation is .Some(o) { o.op_type.clone() } else { .None }
+    let wanted: Vec<(str, Option<str>)> = []
+    let must_exist = false
+    match op {
+        .Some(.Set(x)) => {
+            // What a builder was told comes with `silent`: what cannot be set is only worth a warning.
+            let silent = x.silent ?? false
+            let warnings: Vec<str> = []
+            let good: Vec<(str, Option<str>)> = []
+            for p in x.pairs {
+                let value = p.value ?? ""
+                if s.refusal(p.key, value) is .Some(e) {
+                    if !silent { return Answer.bad(refused(e)) }
+                    // With a session of its own a program starts with these settings.
+                    if !(s.place.classic && e.class == "CANNOT_MODIFY_CONFIG") {
+                        if s.place.classic { return Answer.bad(refused(e)) }
+                        warnings.push("Failed to set ${p.key} to Some($value) due to [${e.class}] ${e.message}")
+                        continue
+                    }
+                }
+                good.push((p.key.clone(), p.value.clone()))
+            }
+            for (k, v) in good { s.set(k, v) }
+            s.log.push(("Config", request.to_vec()))
+            return Answer.good([spark.connect.ConfigResponse { warnings }.encode()])
+        },
+        .Some(.Unset(x)) => {
+            for k in x.keys { if known_setting(k) is .Some(n) { if n.fixed { return Answer.bad(refused(cannot_change(k))) } } }
+            for k in x.keys { s.set(k, .None) }
+            s.log.push(("Config", request.to_vec()))
+            return Answer.good([spark.connect.ConfigResponse {}.encode()])
+        },
+        .Some(.Get(x)) => { must_exist = true; for k in x.keys { wanted.push((k.clone(), .None)) } },
+        .Some(.GetOption(x)) => for k in x.keys { wanted.push((k.clone(), .None)) },
+        .Some(.GetWithDefault(x)) => for p in x.pairs { wanted.push((p.key.clone(), p.value.clone())) },
+        .Some(.IsModifiable(x)) => {
+            let pairs: Vec<spark.connect.KeyValue> = []
+            for k in x.keys { pairs.push(spark.connect.KeyValue { key: k.clone(), value: .Some(if known_setting(k) is .Some(n) && !n.fixed && k != "spark.app.name" { "true" } else { "false" }) }) }
+            return Answer.good([spark.connect.ConfigResponse { pairs }.encode()])
+        },
+        _ => { must_exist = true },
+    }
+    let pairs: Vec<spark.connect.KeyValue> = []
+    let unknown: Option<str> = if wanted.len() == 0 { .Some("all settings") } else { .None }
+    for (k, other) in wanted {
+        let value = s.setting_now(k)
+        if value is .None { if known_setting(k) is .None { unknown = .Some(k.clone()) }; value = other.clone() }
+        pairs.push(spark.connect.KeyValue { key: k.clone(), value })
+    }
+    let .Some(name) = unknown else { return Answer.good([spark.connect.ConfigResponse { pairs }.encode()]) }
+    let key = s.key("Config", question, false, "")
+    if s.look_up("Config", request, key, false)? is .Some(a) { return a }
+    // Spark has more settings than it tells of.
+    if name.starts_with("spark.") || name == "all settings" { if must_exist { return Answer.bad(missing(unsupported("the setting $name"))) } }
+    if must_exist { return Answer.bad(refused(SqlError { class: "SQL_CONF_NOT_FOUND", message: "The SQL config \"$name\" cannot be found" })) }
+    Answer.good([spark.connect.ConfigResponse { pairs }.encode()])
+}
+
+/// The engine says which file it needs, and gets it, until it needs no more.
+/// The settings that the engine needs to know, and the time zone with its changes.
+priv fn Session.world_now(mut s: Session) -> Vec<Vec<Value>> needs { std.sys.Fs } fails { SqlError } {
+    let rows: Vec<Vec<Value>> = []
+    s.engine.zone = "UTC"
+    for (k, v) in s.confs {
+        if k == "spark.sql.mapKeyDedupPolicy" && v.upper() == "LAST_WIN" { rows.push(world_row("last", "", 0, [])) }
+        if k != "spark.sql.session.timeZone" { continue }
+        let z = zone_on_disk(v)?
+        rows.push(world_row("session", v, if z.again { 1 } else { 0 }, z.steps))
+        s.engine.zone = v.clone()
+    }
+    rows
+}
+
+/// Finds what the engine misses. A question that needs nothing more fails for good.
+priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, only_types: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    if e.class == NEEDS_PYTHON { s.engine.lay(python_result(e.message), if only_types { python_guess() } else { s.python_rows(e.message)? }); return }
+    if e.class == NEEDS_FILE {
+        let w = wanted_of(e.message)?
+        let t = table_on_disk(w)?
+        if s.engine.zone != "UTC" && w.format != "parquet" { for c in t.columns { if has_time(c.kind) && !(c.kind is .Date || c.kind is .Local) { fail unsupported("a TIMESTAMP in a file of text in another time zone than UTC") } } }
+        s.engine.lay(e.message, t)
+        return
+    }
+    if e.class == NEEDS_ZONE { let z = zone_on_disk(e.message)?; rows.push(world_row("zone", e.message, if z.again { 1 } else { 0 }, z.steps)) }
+    else if e.class == NEEDS_CORES { rows.push(world_row("cores", "", cores_here().to_i64(), [])) }
+    else if e.class == NEEDS_NOW { rows.push(world_row("now", "", std.sys.Clock.wall().ns.div_floor(1000), [])) }
+    else { fail SqlError { class: e.class.clone(), message: e.message.clone() } }
+    s.engine.learn_world(rows)
+}
+
+priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    defer { s.engine.lift() }
+    s.engine.writing = .None
+    // Spark runs no function before somebody wants the rows.
+    let only_types = !(sql_in(req) is .None) && effect_of(req) is .None
+    let rows = s.world_now()?
+    if rows.len() > 0 { s.engine.learn_world(rows) }
+    loop {
+        let a = s.engine.execute(req) catch { e => {
+            s.provide(e, mut rows, only_types)?
+            continue
+        } }
+        let place = ""
+        if s.engine.writing is .Some(x) { put_on_disk(x)?; place = x.to.lower() }
+        if place != "" { s.engine.writing = .None; s.engine.changed(place) }
+        return a
+    }
+}
+
+priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    defer { s.engine.lift() }
+    let rows = s.world_now()?
+    if rows.len() > 0 { s.engine.learn_world(rows) }
+    loop {
+        return s.engine.analyze(req) catch { e => {
+            s.provide(e, mut rows, true)?
+            continue
+        } }
+    }
+}
+
+priv fn Session.execute(mut s: Session, request: [u8], question: [u8]) -> Answer needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error } {
+    let req = spark.connect.ExecutePlanRequest.decode(request, proto.Options {})?
+    if sql_in(req) is .Some(sql) {
+        let done: Option<Table> = try { s.set_by_sql(sql)? } catch { e => return Answer.bad(refused(e)) }
+        if done is .Some(t) { s.log.push(("ExecutePlan", request.to_vec())); return Answer.good([answer_with(t) catch { e => return Answer.bad(refused(e)) }]) }
+    }
+    let effect = effect_of(req)
+    // What a name meant before matters to `CREATE OR REPLACE` only when the new definition contains it too.
+    let but = match effect { .Makes { name, fresh, .. } => if fresh && lower_text(question).split(name).len() == 2 { name.clone() } else { "" }, _ => "" }
+    let key = s.key("ExecutePlan", question, asks_for_all(req), but)
+    let own: Option<Vec<Vec<u8>>> = .None
+    let why = s.not_used()
+    if s.may_use_engine(question) { try { own = .Some(s.with_files(req)?) } catch { e => { why = e } } }
+    let changes = !(effect is .None)
+    let a = if own is .Some(p) {
+        if changes { s.log.push(("ExecutePlan", request.to_vec())) }
+        Answer.good(p)
+    } else {
+        match s.look_up("ExecutePlan", request, key, changes)? { .Some(found) => found, .None => Answer.bad(missing(why)) }
+    }
+    if !a.is_good() { return a }
+    // The engine's own views stay. Whatever else gets a name hides them.
+    if own is .None && !(effect is .None) { s.engine.strange = true }
+    if own is .None { match effect { .Makes { name, .. } => s.engine.forget(name), .Changes(name) => s.engine.forget(name), .Drops { name, .. } => s.engine.forget(name), _ => () } }
+    s.learn(effect, key, question, !(own is .None))
+    a
+}
+
+/// The answer to one call, ready to send.
+pub fn Session.answer(mut s: Session, path: str, request: [u8]) -> Answer needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+    let a = try {
+        match path {
+            "ExecutePlan" => s.execute(request, same_in_every_run(request, EXECUTE)?.view_of())?,
+            "Config" => s.config(request, same_in_every_run(request, CONFIG)?.view_of())?,
+            "AnalyzePlan" => {
+                let own: Option<Vec<u8>> = .None
+                let why = s.not_used()
+                let req = spark.connect.AnalyzePlanRequest.decode(request, proto.Options {})?
+                let question = same_in_every_run(request, ANALYZE)?
+                if s.may_use_engine(question.view_of()) || req.analyze is .Some(.SparkVersion(_)) { try { own = .Some(s.analyzed(req)?) } catch { e => { why = e } } }
+                if own is .Some(p) { Answer.good([p]) } else {
+                    let key = s.key("AnalyzePlan", question.view_of(), false, "")
+                    match s.look_up("AnalyzePlan", request, key, false)? { .Some(found) => found, .None => Answer.bad(missing(why)) }
+                }
+            },
+            // Answers are not kept, so there is nothing to release.
+            "ReleaseExecute" => Answer.good([spark.connect.ReleaseExecuteResponse { session_id: std.bytes.to_str(inside(request, 1)?) ?? "", server_side_session_id: SERVER, operation_id: .Some(std.bytes.to_str(inside(request, 3)?) ?? "") }.encode()]),
+            "ReleaseSession" => Answer.good([spark.connect.ReleaseSessionResponse { session_id: std.bytes.to_str(inside(request, 1)?) ?? "", server_side_session_id: SERVER }.encode()]),
+            "FetchErrorDetails" => {
+                let id = std.bytes.to_str(inside(request, 3)?) ?? ""
+                match s.errors.get_view(id) { .Some(d) => Answer.good([d.to_owned()]), .None => Answer.bad(grpc.Status.not_found("no details of this error")) }
+            },
+            _ => Answer.bad(refused(unsupported("the call $path"))),
+        }
+    } catch {
+        Broken { what } => Answer.bad(grpc.Status.internal("ferrorod cannot read this request: $what")),
+        proto.Error { .. } => Answer.bad(grpc.Status.internal("ferrorod cannot read this request")),
+        e => Answer.bad(e),
+    }
+    if !a.is_good() {
+        if a.details.len() > 0 { if error_id(a.status) is .Some(id) { s.errors.insert(id, a.details.clone()) } }
+        return a
+    }
+    if path == "ExecutePlan" { a.payloads.push(spark.connect.ExecutePlanResponse { response_type: .Some(.ResultComplete(spark.connect.ExecutePlanResponse_ResultComplete {})) }.encode()) }
+    if path == "ExecutePlan" || path == "AnalyzePlan" || path == "Config" {
+        let session = inside(request, 1) catch { Broken { .. } => request[0..0] }
+        let operation = if path == "ExecutePlan" { inside(request, 6) catch { Broken { .. } => request[0..0] } } else { request[0..0] }
+        for i in 0..a.payloads.len() {
+            let b = std.bytes.Bytes.with_capacity(a.payloads[i].len() + 160)
+            b.push_bytes(a.payloads[i].view_of())
+            put_bytes(mut b, 1, session)
+            put_bytes(mut b, if path == "Config" { 4 } else { 15 }, std.bytes.of_str(SERVER))
+            if path == "ExecutePlan" {
+                s.replies += 1
+                put_bytes(mut b, 12, operation)
+                put_bytes(mut b, 13, std.bytes.of_str("r${s.replies}"))
+            }
+            a.payloads[i] = b.into_vec()
+        }
+    }
+    a
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
+    let Session { spark, python, .. } = move s
+    if python is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    if move spark is .Some(channel) { channel.close() }
+}

@@ -1,0 +1,142 @@
+/// Numbers as text in a form that the user gives, such as `$99,999.00`.
+namespace ferrorod
+
+/// The parts of such a form.
+priv struct NumberForm { before: str, after: str, point: bool, dollar: bool, sign: str, first: bool }
+
+priv fn no_form(form: str, why: str) -> SqlError { SqlError { class: "INVALID_FORMAT.$why", message: "The format is invalid: '$form'." } }
+
+priv fn form_of(given: str) -> NumberForm fails { SqlError } {
+    let f = given.upper()
+    let out = NumberForm { before: "", after: "", point: false, dollar: false, sign: "", first: true }
+    if f == "" { fail no_form(given, "EMPTY") }
+    let i: u64 = 0
+    if f.starts_with("MI") { out.sign = "MI"; i = 2 } else if f.starts_with("S") { out.sign = "S"; i = 1 }
+    if i < f.len() && f[i..i + 1] == "$" { out.dollar = true; i += 1 }
+    while i < f.len() {
+        let c = f[i..i + 1]
+        if c == "0" || c == "9" { if out.point { out.after.push(c) } else { out.before.push(c) }; i += 1; continue }
+        if c == "," || c == "G" { if out.point { fail no_form(given, "THOUSANDS_SEPS_MUST_BEFORE_DEC") }; out.before.push(","); i += 1; continue }
+        if c == "." || c == "D" { if out.point { fail no_form(given, "UNEXPECTED_TOKEN") }; out.point = true; i += 1; continue }
+        break
+    }
+    let rest = f[i..f.len()].clone()
+    if rest != "" && out.sign == "" { if rest == "MI" || rest == "S" || rest == "PR" { out.sign = rest; out.first = false; rest = "" } }
+    if rest != "" { fail no_form(given, "UNEXPECTED_TOKEN") }
+    if out.before.replace(",", "") == "" && out.after == "" { fail no_form(given, "WRONG_NUM_DIGIT") }
+    let parts = out.before.split(",")
+    if parts.len() > 1 { for p in parts { if p == "" { fail no_form(given, "CONT_THOUSANDS_SEPS") } } }
+    out
+}
+
+/// The type of what to_number reads with this form.
+fn number_kind(form: str) -> Type fails { SqlError } {
+    let f = form_of(form)?
+    let whole = f.before.replace(",", "").len()
+    .Decimal { precision: (whole + f.after.len()).to_i64(), scale: f.after.len().to_i64() }
+}
+
+fn number_to_text(digits: str, form: str) -> str fails { SqlError } {
+    let f = form_of(form)?
+    let minus = digits.starts_with("-")
+    let plain = if minus { digits[1..digits.len()].clone() } else { digits.clone() }
+    let parts = plain.split(".")
+    let whole = parts[0].clone()
+    while whole.starts_with("0") { whole = whole[1..whole.len()].clone() }
+    let rest = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let places = f.before.replace(",", "").len()
+    let spilled = whole.len() > places
+    while rest.len() > f.after.len() { if !rest.ends_with("0") { spilled = true; break }; rest = rest[0..rest.len() - 1].clone() }
+    // A blank never comes between a sign and its number.
+    let out: Vec<str> = []
+    match f.sign { "S" => if f.first { out.push(if minus { "-" } else { "+" }) }, "MI" => if f.first { out.push(if minus { "-" } else { " " }) }, "PR" => if minus { out.push("<") }, _ => () }
+    if f.dollar { out.push("$") }
+    let left = places
+    let started = false
+    for i in 0..f.before.len() {
+        let c = f.before[i..i + 1]
+        let d = " "
+        if c == "," { if started { d = "," } } else {
+            if spilled { d = "#" } else if left <= whole.len() { d = whole[whole.len() - left..whole.len() - left + 1].clone(); started = true } else if started || c == "0" { d = "0"; started = true }
+            left -= 1
+        }
+        let last = if out.len() > 0 { out[out.len() - 1].clone() } else { "" }
+        if d == " " && (last == "-" || last == "+" || last == "<") { out[out.len() - 1] = " "; out.push(last) } else { out.push(d) }
+    }
+    if f.point {
+        if out.len() > 0 { if out[out.len() - 1] == " " { out[out.len() - 1] = "0" } }
+        out.push(".")
+        if spilled { for _ in 0..f.after.len() { out.push("#") } } else { out.push(rest.clone()); for _ in rest.len()..f.after.len() { out.push("0") } }
+    }
+    match f.sign { "S" => if !f.first { out.push(if minus { "-" } else { "+" }) }, "MI" => if !f.first { out.push(if minus { "-" } else { " " }) }, "PR" => out.push(if minus { ">" } else { "  " }), _ => () }
+    std.text.join(out, "")
+}
+
+/// `None` when the text does not have the form.
+fn text_to_number(given: str, form: str) -> Option<Value> fails { SqlError } {
+    let f = form_of(form)?
+    let t = given.trim()
+    let minus = false
+    if t == "" && f.point { return .Some(.Decimal { units: 0, scale: f.after.len().to_i64() }) }
+    if f.sign == "PR" { if t.starts_with("<") { if !t.ends_with(">") { return .None }; minus = true; t = t[1..t.len() - 1].clone() } }
+    else if f.sign != "" {
+        let mark = if t == "" { "" } else if f.first { t[0..1].clone() } else { t[t.len() - 1..t.len()].clone() }
+        if mark == "-" || (mark == "+" && f.sign == "S") { minus = mark == "-"; t = if f.first { t[1..t.len()].clone() } else { t[0..t.len() - 1].clone() } }
+    }
+    if f.dollar { if !t.starts_with("$") { return .None }; t = t[1..t.len()].clone() }
+    let halves = t.split(".")
+    if halves.len() > 2 || (halves.len() == 2 && !f.point) { return .None }
+    let rest = if halves.len() == 2 { halves[1].clone() } else { "" }
+    if rest.len() > f.after.len() { return .None }
+    // Group by group, from the right.
+    let want = f.before.split(",")
+    let have = halves[0].split(",")
+    if have.len() > want.len() { return .None }
+    let whole = ""
+    for i in 0..have.len() {
+        let w = want[want.len() - have.len() + i]
+        let h = have[i]
+        if h.len() > w.len() || (h.len() < w.len() && w.starts_with("0")) { return .None }
+        whole.push(h)
+    }
+    if have.len() < want.len() && want[0].starts_with("0") { return .None }
+    let units: i64 = 0
+    let all = "$whole$rest"
+    for _ in rest.len()..f.after.len() { all.push("0") }
+    if whole == "" && rest == "" { if f.point { return .Some(.Decimal { units: 0, scale: f.after.len().to_i64() }) }; fail SqlError { class: "\0number", message: "" } }
+    if all.len() > 18 { fail unsupported("a DECIMAL with more than 18 digits") }
+    for i in 0..all.len() { let c = all.byte(i); if !is_digit(c) { return .None }; units = units * 10 + (c - '0').to_i64() }
+    .Some(.Decimal { units: if minus { -units } else { units }, scale: f.after.len().to_i64() })
+}
+
+test "numbers in a form" {
+    assert number_to_text("78.12", "$$99.99")? == "$$78.12"
+    assert number_to_text("-12454.8", "99G999D9S")? == "12,454.8-"
+    assert number_to_text("5", "000")? == "005"
+    assert text_to_number("$$78.12", "$$99.99")? == (Option<Value>.Some(.Decimal { units: 7812, scale: 2 }))
+}
+
+/// Texts as lists of words, the way that a language of Europe has them.
+fn sentences_of(t: str) -> Value fails { SqlError } {
+    let out: Vec<Value> = []
+    let words: Vec<Value> = []
+    let word = ""
+    let ended = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c > 127 || is_digit(c) || c == '\'' || c == '-' || c == '_' || c == '"' || c == '(' || c == ')' || c == ':' { fail unsupported("sentences of a text with this in it: ${if c > 127 { "a letter that is not ASCII" } else { t[i..i + 1] }}") }
+        if is_letter(c) {
+            // After the end of a sentence a small letter goes on with it.
+            if ended && words.len() > 0 && !(c >= 'a' && c <= 'z') { out.push(.List(words)); words = [] }
+            ended = false
+            word.push(t[i..i + 1])
+            continue
+        }
+        if word != "" { words.push(.Text(word)); word = "" }
+        if (c == '.' && i + 1 < t.len() && is_letter(t.byte(i + 1))) { fail unsupported("sentences with a point inside of a word") }
+        if c == '.' || c == '!' || c == '?' { ended = true }
+    }
+    if word != "" { words.push(.Text(word)) }
+    if words.len() > 0 { out.push(.List(words)) }
+    .List(out)
+}

@@ -1,0 +1,28 @@
+/// `blood run ferrorod.timing.main --release`: how long the engine alone takes for larger tables, without a client.
+namespace ferrorod.timing
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let args = std.os.args()
+    let n: i64 = if args.len() > 1 { std.num.parse_i64(args[1]) ?? 200000 } else { 200000 }
+    for (name, sql) in [
+        ("filter", "SELECT count(*) AS n FROM range($n) WHERE id % 7 = 3 AND id > 100"),
+        ("group", "SELECT id % 1000 AS k, count(*) AS n, sum(id) AS s, max(id) AS m FROM range($n) GROUP BY id % 1000 ORDER BY k LIMIT 20"),
+        ("groups", "SELECT count(*) AS n FROM (SELECT id % 50000 AS k, sum(id) AS s FROM range($n) GROUP BY id % 50000) x"),
+        ("join", "SELECT count(*) AS n, sum(a.id) AS s FROM range($n) a JOIN range(${n / 2}) b ON a.id = b.id"),
+        ("sort", "SELECT id FROM range($n) ORDER BY id % 1013 DESC, id LIMIT 20"),
+        ("text", "SELECT upper(concat('k', id % 100)) AS k, count(*) AS n FROM range($n) GROUP BY upper(concat('k', id % 100)) ORDER BY k LIMIT 20"),
+        ("window", "SELECT sum(r) AS s FROM (SELECT row_number() OVER (PARTITION BY id % 100 ORDER BY id DESC) AS r FROM range($n)) x"),
+    ] {
+        if args.len() > 0 && args[0] != "all" && args[0] != name { continue }
+        let best: u64 = 18446744073709551615
+        for _ in 0..60 {
+            let from = std.perf.now_ns()
+            let rows = try { let t = ferrorod.run(ferrorod.parse(sql)?, [])?; ferrorod.to_arrow(t)?.len() } catch { ferrorod.SqlError { message, .. } => { std.sys.Stdio.eprintln("$name: $message"); 0 } }
+            let took = std.perf.now_ns() - from
+            if rows > 0 && took < best { best = took }
+        }
+        std.sys.Stdio.eprintln("$name ${best / 1000} us")
+    }
+}
+}

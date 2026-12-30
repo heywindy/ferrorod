@@ -1,0 +1,130 @@
+code = r'''
+# Python reads this file when it starts. `ferrorod run` puts it there, so that a session of PySpark with a master is one of ferrorod.
+import importlib.util, os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROGRAM = os.environ.get('FERROROD_PROGRAM')
+
+def others():
+    # Somebody else may have a file with this name too.
+    kept = sys.path[:]
+    mine = sys.modules.pop('sitecustomize', None)
+    sys.path[:] = [p for p in sys.path if os.path.abspath(p or '.') != HERE]
+    try: importlib.import_module('sitecustomize')
+    except ImportError as e:
+        if e.name != 'sitecustomize': raise
+        if mine: sys.modules['sitecustomize'] = mine
+    finally: sys.path[:] = kept
+
+class Server:
+    # One for this process, and it ends with it: it waits for the end of its input.
+    process = owner = None
+
+    @classmethod
+    def url(cls):
+        import subprocess
+        if cls.process is None or cls.owner != os.getpid() or cls.process.poll() is not None:
+            env = {k: v for k, v in os.environ.items() if k not in ('SPARK_REMOTE', 'SPARK_CONNECT_MODE_ENABLED')}
+            env['PYTHONPATH'] = os.pathsep.join(p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p and p != HERE)
+            env.setdefault('PYSPARK_PYTHON', sys.executable)
+            cls.process = subprocess.Popen([PROGRAM, 'beside'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+            cls.owner = os.getpid()
+            cls.port = cls.process.stdout.readline().decode().strip()
+            if not cls.port.isdigit(): raise RuntimeError('ferrorod did not start')
+        return 'sc://localhost:' + cls.port
+
+    @classmethod
+    def close(cls):
+        if cls.process is None or cls.owner != os.getpid(): return
+        cls.process.stdin.close(); cls.process.stdout.close(); cls.process.wait(); cls.process = None
+
+class Context:
+    # What tests ask of a SparkContext although they have no use for one.
+    def __init__(self, session, options): self._session, self._options = session, options
+    version = property(lambda self: self._session.version)
+    appName = property(lambda self: self._options.get('spark.app.name', 'pyspark-shell'))
+    master = property(lambda self: self._options.get('spark.master', 'local[*]'))
+    def setLogLevel(self, level): pass
+    def setJobGroup(self, *a, **k): pass
+    def setJobDescription(self, *a): pass
+    def setLocalProperty(self, *a): pass
+    def stop(self): self._session.stop()
+    def __getattr__(self, name):
+        from pyspark.errors import PySparkAttributeError
+        raise PySparkAttributeError('[UNSUPPORTED_FEATURE] ferrorod cannot do this yet: sparkContext.' + name + ', because there is no JVM')
+
+def session_module(m):
+    builder = m.SparkSession.Builder
+    before = builder.getOrCreate
+    builder._validate_startup_urls = lambda self: None
+    def getOrCreate(self):
+        if 'spark.remote' in self._options: return before(self)
+        os.environ['SPARK_REMOTE'] = Server.url()
+        options = dict(self._options)
+        session = before(self)
+        known = session.__dict__.setdefault('_ferrorod', {})
+        known.update(options)
+        return session
+    builder.getOrCreate = getOrCreate
+
+def connect_session_module(m):
+    from pyspark.sql.session import SparkSession as Classic
+    # Programs ask whether a session is a SparkSession.
+    m.SparkSession = type('SparkSession', (m.SparkSession, Classic), {'__module__': m.__name__})
+    m.SparkSession.sparkContext = property(lambda self: Context(self, self.__dict__.get('_ferrorod', {})))
+    before = m.SparkSession.stop
+    def stop(self):
+        before(self)
+        Server.close()
+    m.SparkSession.stop = stop
+    def newSession(self):
+        other = m.SparkSession(connection=self.client._builder if hasattr(self.client, '_builder') else os.environ['SPARK_REMOTE'])
+        other.__dict__['_ferrorod'] = dict(self.__dict__.get('_ferrorod', {}))
+        return other
+    m.SparkSession.newSession = newSession
+
+def dataframe_module(m):
+    # With a JVM a mistake is found where it is made, and not when somebody wants the rows.
+    before = m.DataFrame.__init__
+    def init(self, plan, session):
+        before(self, plan, session)
+        if type(plan).__name__ in ('LocalRelation', 'CachedLocalRelation', 'Range'): return
+        try: self.schema
+        except Exception as e:
+            # A mistake in the rows is found when somebody wants them.
+            from pyspark.errors import AnalysisException
+            if isinstance(e, AnalysisException) and 'UNSUPPORTED_FEATURE' not in str(e): raise
+    m.DataFrame.__init__ = init
+
+CHANGES = {'pyspark.sql.session': session_module, 'pyspark.sql.connect.session': connect_session_module, 'pyspark.sql.connect.dataframe': dataframe_module}
+
+class Finder:
+    # Changes a module right after it is loaded.
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        change = CHANGES.pop(name, None)
+        if change is None: return None
+        spec = importlib.util.find_spec(name)
+        if spec is None or spec.loader is None: return spec
+        load = spec.loader.exec_module
+        def exec_module(module):
+            load(module)
+            change(module)
+        spec.loader.exec_module = exec_module
+        return spec
+
+others()
+# A program that names a server of its own gets that one.
+if PROGRAM and 'SPARK_REMOTE' not in os.environ:
+    os.environ['SPARK_CONNECT_MODE_ENABLED'] = '1'
+    sys.meta_path.insert(0, Finder)
+'''
+assert '"' not in code and '\\' not in code and '$' not in code
+open('src/connect/beside.blood','w').write('''/// What `ferrorod run` lays beside a Python program, which has sessions with a master and knows nothing of a server.
+///
+/// It is Python, because it changes PySpark while that is loaded: python/beside.py writes this file.
+namespace ferrorod
+
+const BESIDE: str = "'''+code.strip('\n')+'''
+"
+''')

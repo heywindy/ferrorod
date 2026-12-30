@@ -1,0 +1,280 @@
+/// Where files are: finding, reading and writing them. The only part of the engine that touches the disk.
+namespace ferrorod
+
+fn no_path(p: str) -> SqlError { SqlError { class: "PATH_NOT_FOUND", message: "Path does not exist: file:$p." } }
+fn trouble(e: std.sys.IoError, p: str) -> SqlError { SqlError { class: "FAILED_READ_FILE.NO_HINT", message: "Encountered error while reading file file:$p: ${e.kind.message()}" } }
+
+/// A path without `file:` and without a slash at its end.
+fn bare_path(p: str) -> str fails { SqlError } {
+    let s = p.clone()
+    if s.starts_with("file:") { s = s[5..s.len()].clone(); while s.starts_with("//") { s = s[1..s.len()].clone() } }
+    let colon = s.find(":/") catch { std.NotFound { .. } => 0 }
+    if colon > 0 { fail unsupported("files at ${s[0..colon]}:") }
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+priv struct Found { path: str, folders: Vec<(str, str)>, size: u64 }
+
+/// Files that start with a dot or an underscore do not count.
+priv fn hidden(name: str) -> bool { name.starts_with(".") || (name.starts_with("_") && !name.contains("=")) }
+
+priv fn walk(path: str, folders: Vec<(str, str)>, mut out: Vec<Found>) needs { std.sys.Fs } fails { SqlError } {
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => fail no_path(path) }
+    entries.sort_by(|a, b| { if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater } })
+    for e in entries {
+        if hidden(e.name) { continue }
+        let whole = "$path/${e.name}"
+        let stat = std.sys.Fs.stat(whole) catch { std.sys.IoError { .. } => continue }
+        if stat.kind is .Dir {
+            let parts = e.name.split("=")
+            // Folders without `=` count only when nothing above says how the data is divided.
+            if parts.len() != 2 { fail unsupported("folders inside of a folder with data") }
+            let more = folders.clone()
+            more.push((parts[0].clone(), parts[1].clone()))
+            walk(whole, more, mut out)?
+        } else { out.push(Found { path: whole, folders: folders.clone(), size: stat.len }) }
+    }
+}
+
+/// `*` and `?` in the names of a path.
+priv fn matches(pattern: str, name: str) -> bool {
+    if pattern == "" { return name == "" }
+    if pattern.starts_with("*") {
+        for i in 0..name.len() + 1 { if name.is_char_boundary(i) && matches(pattern[1..pattern.len()].clone(), name[i..name.len()].clone()) { return true } }
+        return false
+    }
+    if name == "" { return false }
+    if pattern.byte(0) != '?' && pattern.byte(0) != name.byte(0) { return false }
+    let p: u64 = 1
+    let n: u64 = 1
+    while !pattern.is_char_boundary(p) { p += 1 }
+    while !name.is_char_boundary(n) { n += 1 }
+    if pattern.byte(0) != '?' && pattern[0..p] != name[0..n] { return false }
+    matches(pattern[p..pattern.len()].clone(), name[n..name.len()].clone())
+}
+
+priv fn expand(path: str) -> Vec<str> needs { std.sys.Fs } fails { SqlError } {
+    if path.contains("{") || path.contains("[") { fail unsupported("such a pattern in a path") }
+    if !path.contains("*") && !path.contains("?") { return [path.clone()] }
+    let have: Vec<str> = [if path.starts_with("/") { "" } else { "." }]
+    for part in path.split("/") {
+        if part == "" { continue }
+        let next: Vec<str> = []
+        for h in have {
+            if !part.contains("*") && !part.contains("?") { next.push("$h/$part"); continue }
+            let entries = std.sys.Fs.list(if h == "" { "/" } else { h.clone() }) catch { std.sys.IoError { .. } => continue }
+            entries.sort_by(|a, b| { if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater } })
+            for e in entries { if !hidden(e.name) && matches(part, e.name) { next.push("$h/${e.name}") } }
+        }
+        have = next
+    }
+    let out: Vec<str> = []
+    for h in have { if (std.sys.Fs.exists(h) ?? false) { out.push(h.clone()) } }
+    if out.len() == 0 { fail no_path(path) }
+    out
+}
+
+/// The rows of all files that a reader wants.
+fn table_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
+    if w.format == "delta" { return delta_on_disk(w)? }
+    w.check()?
+    let files: Vec<Found> = []
+    if w.paths.len() == 0 { fail unsupported("reading without a path") }
+    for p in w.paths {
+        for each in expand(bare_path(p)?)? {
+            let path = each.clone()
+            let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail no_path(path) }
+            if stat.kind is .Dir { walk(path, [], mut files)? } else { files.push(Found { path, folders: [], size: stat.len }) }
+        }
+    }
+    if files.len() == 0 {
+        let .Some(c) = w.columns else { fail SqlError { class: "UNABLE_TO_INFER_SCHEMA", message: "Unable to infer schema for ${w.format.upper()}. It must be specified manually." } }
+        return Table.of(c, [], false)
+    }
+    // Spark begins with the largest file.
+    files.sort_by(|a, b| { if a.size > b.size { .Less } else if a.size == b.size { .Equal } else { .Greater } })
+    // The columns that the folders make.
+    let names: Vec<str> = []
+    for (n, _) in files[0].folders { names.push(n.clone()) }
+    let kinds: Vec<Type> = Vec.filled(names.len(), .Null)
+    let values: Vec<Vec<Value>> = []
+    for f in files {
+        if f.folders.len() != names.len() { fail unsupported("folders that divide the data in several ways") }
+        let row: Vec<Value> = []
+        for i in 0..names.len() {
+            if f.folders[i].0 != names[i] { fail unsupported("folders that divide the data in several ways") }
+            let (k, v) = folder_value(f.folders[i].1)?
+            kinds[i] = folder_type(kinds[i], k)?
+            row.push(v)
+        }
+        values.push(row)
+    }
+    // Their types from the schema of the user, who may name them there.
+    let own = w.columns.clone()
+    let inner = Wanted { format: w.format.clone(), columns: .None, options: w.options.clone(), paths: [] }
+    if own is .Some(c) {
+        let rest: Vec<Column> = []
+        for x in c {
+            let at: Option<u64> = .None
+            for i in 0..names.len() { if names[i].lower() == x.name.lower() { at = .Some(i) } }
+            if at is .Some(i) { if kinds[i] != x.kind && !(kinds[i] is .Null) { fail unsupported("another type for a column that folders make") }; kinds[i] = x.kind.clone() } else { rest.push(x.clone()) }
+        }
+        if rest.len() == 0 { fail unsupported("a schema with nothing but folders") }
+        inner.columns = .Some(rest)
+    }
+    let all: Table = Table.of([], [], false)
+    let counts: Vec<u64> = []
+    if w.format == "parquet" {
+        let first = true
+        for f in files {
+            let data = std.sys.Fs.read(f.path) catch { std.sys.IoError { kind, path } => fail trouble(std.sys.IoError { kind, path }, f.path) }
+            let t = from_parquet(data, inner.columns)?
+            counts.push(t.count)
+            if first { all = t; first = false; continue }
+            if all.columns != t.columns { fail unsupported("files of Parquet with several schemas") }
+            for i in 0..all.cols.len() { all.cols[i] = all.cols[i].followed_by(t.cols[i]) }
+            all.count += t.count
+        }
+    } else {
+        let texts: Vec<str> = []
+        for f in files {
+            for end in [".gz", ".bz2", ".zst", ".snappy", ".lz4", ".deflate"] { if f.path.ends_with(end) { fail unsupported("compressed files ($end)") } }
+            let data = std.sys.Fs.read(f.path) catch { std.sys.IoError { kind, path } => fail trouble(std.sys.IoError { kind, path }, f.path) }
+            let from: u64 = if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { 3 } else { 0 }
+            texts.push(std.bytes.to_str(data[from..data.len()]) ?? (fail unsupported("a file that is not UTF-8")))
+        }
+        all = rows_from(inner, texts)?
+        if names.len() > 0 {
+            // Each file alone says how many rows get the values of its folder; the types stay those of all files.
+            inner.columns = .Some(all.columns.clone())
+            all = Table.of(all.columns.clone(), [], false)
+            for t in texts {
+                let one = rows_from(inner, [t.clone()])?
+                counts.push(one.count)
+                for i in 0..all.cols.len() { all.cols[i] = all.cols[i].followed_by(one.cols[i]) }
+                all.count += one.count
+            }
+        }
+    }
+    for i in 0..names.len() {
+        let kind: Type = if kinds[i] is .Null { .Text } else { kinds[i].clone() }
+        for c in all.columns { if c.name.lower() == names[i].lower() { fail unsupported("a column in the files with the name of a folder") } }
+        let cells: Vec<Value> = []
+        for f in 0..files.len() {
+            // A number among texts is a text again, as it was written.
+            let v: Value = if kind is .Text && !(values[f][i] is .Null) { .Text(files[f].folders[i].1.clone()) } else if kind is .Double && values[f][i] is .Whole(n) { .Double(n.to_f64()) } else { values[f][i].clone() }
+            for _ in 0..counts[f] { cells.push(v.clone()) }
+        }
+        all.columns.push(Column { of: "", name: names[i].clone(), kind, nullable: true })
+        all.cols.push(Col.of(cells))
+    }
+    all.loose = files.len() > 1
+    if own is .Some(c) { if names.len() > 0 {
+        // The order of the schema, with folders where the user put them, is what Spark does not keep: they go to the end.
+        let _ = c
+    } }
+    all
+}
+
+/// What `df.write` leaves for the disk.
+pub struct Writing { pub to: str, pub what: Wanted, pub table: Table, pub parts: Vec<str>, pub how: u64 }
+pub const ADD: u64 = 1
+pub const REPLACE: u64 = 2
+pub const NEW: u64 = 3
+pub const SKIP: u64 = 4
+
+fn put_on_disk(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
+    if x.what.format == "delta" { return put_delta(x)? }
+    let path = bare_path(x.to)?
+    if !path.starts_with("/") { fail unsupported("writing to a relative path, because this server has another folder than the client") }
+    let there = std.sys.Fs.exists(path) ?? false
+    if there {
+        if x.how == NEW { fail SqlError { class: "PATH_ALREADY_EXISTS", message: "Path file:$path already exists. Set mode as \"overwrite\" to overwrite the existing path." } }
+        if x.how == SKIP { return }
+    }
+    // All texts first: a mistake must not leave half of it behind.
+    let files: Vec<(str, Vec<u8>)> = []
+    let mark = std.text.to_hex(std.sys.Random.bytes(8) catch { _ => fail unsupported("writing without random numbers") })
+    let end = if x.what.format == "parquet" { "parquet" } else if x.what.format == "text" { "txt" } else { x.what.format.clone() }
+    let name = "part-00000-$mark-c000.$end"
+    if x.parts.len() == 0 { files.push((name, content(x.what, x.table)?)) } else {
+        let by: Vec<u64> = []
+        let rest: Vec<u64> = []
+        for i in 0..x.table.columns.len() {
+            let part = false
+            for p in x.parts { if p.lower() == x.table.columns[i].name.lower() { part = true } }
+            if part { () } else { rest.push(i) }
+        }
+        for p in x.parts {
+            let at: Option<u64> = .None
+            for i in 0..x.table.columns.len() { if p.lower() == x.table.columns[i].name.lower() { at = .Some(i) } }
+            by.push(at ?? (fail SqlError { class: "COLUMN_NOT_FOUND", message: "The column `$p` cannot be found." }))
+        }
+        if rest.len() == 0 { fail SqlError { class: "ALL_PARTITION_COLUMNS_NOT_ALLOWED", message: "Cannot use all columns for partition columns." } }
+        let keys: Vec<Col> = []
+        for i in by { keys.push(x.table.cols[i].clone()) }
+        let g = groups_of(keys, x.table.count)
+        for k in 0..g.first.len() {
+            let places: Vec<u64> = []
+            for r in 0..x.table.count { if g.of[r] == k { places.push(r) } }
+            let folder = ""
+            for i in by { folder.push("${x.table.columns[i].name}=${folder_text(x.table.cols[i].at(g.first[k]))?}/") }
+            let columns: Vec<Column> = []
+            let cols: Vec<Col> = []
+            for i in rest { columns.push(x.table.columns[i].clone()); cols.push(x.table.cols[i].pick(places)) }
+            files.push(("$folder$name", content(x.what, Table { columns, cols, count: places.len() })?))
+        }
+    }
+    if there && x.how == REPLACE {
+        let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail no_path(path) }
+        // Spark removes whatever is there. A folder near the root is more likely a slip.
+        if path.split("/").len() < 4 { fail unsupported("overwriting $path, which is so near to the root") }
+        if stat.kind is .Dir { std.sys.Fs.remove_tree(path) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, path) } }
+        else { std.sys.Fs.remove(path) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, path) } }
+    }
+    files.push(("_SUCCESS", []))
+    for (f, data) in files {
+        let whole = "$path/$f"
+        let parts = whole.split("/")
+        let folder = std.text.join(parts[0..parts.len() - 1].to_vec(), "/")
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, folder) }
+        std.sys.Fs.write(whole, data) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, whole) }
+    }
+}
+
+priv fn content(w: Wanted, t: Table) -> Vec<u8> fails { SqlError } { if w.format == "parquet" { to_parquet(t)? } else { std.bytes.of_str(text_from(w, t)?) } }
+
+/// The zone of this name, from what every Unix keeps.
+fn zone_on_disk(name: str) -> Zone needs { std.sys.Fs } fails { SqlError } {
+    let no = SqlError { class: "INVALID_TIMEZONE", message: "The timezone: $name is invalid. The timezone must be either a region-based zone ID or a zone offset. Region IDs must have the form 'area/city', such as 'America/Los_Angeles'. Zone offsets must be in the format '(+|-)HH', '(+|-)HH:mm' or '(+|-)HH:mm:ss', e.g '-08' , '+01:00' or '-13:33:33', and must be in the range from -18:00 to +18:00. 'Z' and 'UTC' are accepted as synonyms for '+00:00'." }
+    if fixed_zone(name) is .Some(z) { return z }
+    if short_zone(name) is .Some(long) { let z = zone_on_disk(long)?; z.name = name.clone(); return z }
+    if name == "" || name.contains("..") || name.starts_with("/") { fail no }
+    for i in 0..name.len() { let c = name.byte(i); if !(is_letter(c) || is_digit(c) || c == '/' || c == '-' || c == '+') { fail no } }
+    let data = std.sys.Fs.read("/usr/share/zoneinfo/$name") catch { std.sys.IoError { .. } => fail no }
+    zone_from(name, data.view_of()) ?? (fail unsupported("the time zone $name"))
+}
+
+/// The names of three letters that Java still knows.
+priv fn short_zone(name: str) -> Option<str> {
+    match name {
+        "ACT" => .Some("Australia/Darwin"), "AET" => .Some("Australia/Sydney"), "AGT" => .Some("America/Argentina/Buenos_Aires"), "ART" => .Some("Africa/Cairo"), "AST" => .Some("America/Anchorage"),
+        "BET" => .Some("America/Sao_Paulo"), "BST" => .Some("Asia/Dhaka"), "CAT" => .Some("Africa/Harare"), "CNT" => .Some("America/St_Johns"), "CST" => .Some("America/Chicago"), "CTT" => .Some("Asia/Shanghai"),
+        "EAT" => .Some("Africa/Addis_Ababa"), "ECT" => .Some("Europe/Paris"), "IET" => .Some("America/Indiana/Indianapolis"), "IST" => .Some("Asia/Kolkata"), "JST" => .Some("Asia/Tokyo"), "MIT" => .Some("Pacific/Apia"),
+        "NET" => .Some("Asia/Yerevan"), "NST" => .Some("Pacific/Auckland"), "PLT" => .Some("Asia/Karachi"), "PNT" => .Some("America/Phoenix"), "PRT" => .Some("America/Puerto_Rico"), "PST" => .Some("America/Los_Angeles"),
+        "SST" => .Some("Pacific/Guadalcanal"), "VST" => .Some("Asia/Ho_Chi_Minh"), "EST" => .Some("-05:00"), "MST" => .Some("-07:00"), "HST" => .Some("-10:00"), _ => .None,
+    }
+}
+
+/// How many cores this machine has: Spark makes so many partitions of rows when nobody says how many.
+fn cores_here() -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let text = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
+    let n: u64 = 0
+    for l in text.split("\n") { if l.starts_with("processor") { n += 1 } }
+    if n > 0 { return n }
+    let ask = std.sys.command("/usr/sbin/sysctl")
+    ask.args = ["-n", "hw.logicalcpu"]
+    let out = std.sys.Process.run(ask) catch { _ => return 1 }
+    std.num.parse_u64(out.stdout.trim()) ?? 1
+}

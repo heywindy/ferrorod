@@ -1,0 +1,353 @@
+/// XML: a reader, and XPath over what it read.
+namespace ferrorod
+
+/// One thing in a document. `name` is empty for text. Attributes are nodes too, with `mark` set.
+struct Node { name: str, text: str, mark: bool, up: u64, inner: Vec<u64>, marks: Vec<u64> }
+
+priv struct Xml { s: str, at: u64, all: Vec<Node> }
+
+priv fn broken_xml(why: str) -> SqlError { SqlError { class: "\0xml", message: "Invalid XML document: $why" } }
+
+priv fn Xml.is_next(x: Xml, t: str) -> bool { x.at + t.len() <= x.s.len() && x.s[x.at..x.at + t.len()] == t }
+priv fn Xml.blank(mut x: Xml) { while x.at < x.s.len() && (x.s.byte(x.at) == ' ' || x.s.byte(x.at) == '\n' || x.s.byte(x.at) == '\t' || x.s.byte(x.at) == '\r') { x.at += 1 } }
+priv fn Xml.word(mut x: Xml) -> str fails { SqlError } {
+    let from = x.at
+    while x.at < x.s.len() { let c = x.s.byte(x.at); if is_letter(c) || is_digit(c) || c == '_' || c == '-' || c == '.' || c == ':' || c > 127 { x.at += 1 } else { break } }
+    if x.at == from { fail broken_xml("a name is missing") }
+    x.s[from..x.at].clone()
+}
+/// Goes behind the next `t`, and gives what was before it.
+priv fn Xml.until(mut x: Xml, t: str) -> str fails { SqlError } {
+    let from = x.at
+    while x.at < x.s.len() { if x.is_next(t) { let r = x.s[from..x.at].clone(); x.at += t.len(); return r }; x.at += 1 }
+    fail broken_xml("'$t' is missing")
+}
+
+fn xml_text(t: str) -> str fails { SqlError } {
+    if !t.contains("&") { return t.clone() }
+    let parts = t.split("&")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let two = parts[i].split(";")
+        if two.len() < 2 { fail broken_xml("an entity without an end") }
+        let name = two[0]
+        match name {
+            "amp" => out.push("&"), "lt" => out.push("<"), "gt" => out.push(">"), "quot" => out.push("\""), "apos" => out.push("'"),
+            _ => {
+                if !name.starts_with("#") { fail broken_xml("the entity $name") }
+                let n = if name.starts_with("#x") { let v: u64 = 0; for k in 2..name.len() { v = v * 16 + (std.num.parse_u64_radix(name[k..k + 1], 16) catch { _ => fail broken_xml("this entity") }) }; v } else { std.num.parse_u64(name[1..name.len()]) catch { _ => fail broken_xml("this entity") } }
+                out.push(char_text(n))
+            },
+        }
+        out.push(parts[i][name.len() + 1..parts[i].len()])
+    }
+    out
+}
+
+/// All nodes of a document. The first is the document itself.
+fn read_xml(s: str) -> Vec<Node> fails { SqlError } {
+    let x = Xml { s: s.clone(), at: 0, all: [Node { name: "\0", text: "", mark: false, up: 0, inner: [], marks: [] }] }
+    let here: u64 = 0
+    while x.at < x.s.len() {
+        if x.is_next("<!--") { x.at += 4; let _ = x.until("-->")?; continue }
+        if x.is_next("<?") { let _ = x.until("?>")?; continue }
+        if x.is_next("<!DOCTYPE") { fail unsupported("a DOCTYPE in XML") }
+        if x.is_next("<![CDATA[") {
+            x.at += 9
+            let t = x.until("]]>")?
+            if here == 0 { fail broken_xml("text outside of the root") }
+            x.add(here, "", t)
+            continue
+        }
+        if x.is_next("</") {
+            x.at += 2
+            let n = x.word()?
+            x.blank()
+            if !x.is_next(">") || here == 0 || x.all[here].name != n { fail broken_xml("the end of $n") }
+            x.at += 1
+            here = x.all[here].up
+            continue
+        }
+        if x.is_next("<") {
+            x.at += 1
+            let n = x.word()?
+            if here == 0 { for i in x.all[0].inner { if x.all[i].name != "" { fail broken_xml("two roots") } } }
+            let me = x.all.len()
+            x.add(here, n, "")
+            loop {
+                x.blank()
+                if x.is_next("/>") { x.at += 2; break }
+                if x.is_next(">") { x.at += 1; here = me; break }
+                let key = x.word()?
+                x.blank()
+                if !x.is_next("=") { fail broken_xml("an attribute without a value") }
+                x.at += 1
+                x.blank()
+                let mark = if x.is_next("'") { "'" } else if x.is_next("\"") { "\"" } else { fail broken_xml("an attribute without quotes") }
+                x.at += 1
+                let v = xml_text(x.until(mark)?)?
+                let place = x.all.len()
+                x.all.push(Node { name: key, text: v, mark: true, up: me, inner: [], marks: [] })
+                x.all[me].marks.push(place)
+            }
+            continue
+        }
+        let from = x.at
+        while x.at < x.s.len() && x.s.byte(x.at) != '<' { x.at += 1 }
+        let t = x.s[from..x.at].clone()
+        if here == 0 { if t.trim() != "" { fail broken_xml("text outside of the root") }; continue }
+        x.add(here, "", xml_text(t)?)
+    }
+    if here != 0 || x.all.len() < 2 { fail broken_xml("it ends too early") }
+    x.all
+}
+
+priv fn Xml.add(mut x: Xml, up: u64, name: str, text: str) {
+    let last = x.all[up].inner.len()
+    // Text beside text, such as after a CDATA, is one.
+    if name == "" && last > 0 { let p = x.all[up].inner[last - 1]; if x.all[p].name == "" { x.all[p].text.push(text); return } }
+    let me = x.all.len()
+    x.all.push(Node { name: name.clone(), text: text.clone(), mark: false, up, inner: [], marks: [] })
+    x.all[up].inner.push(me)
+}
+
+/// All text in a node.
+fn node_text(all: Vec<Node>, at: u64) -> str { let n = all[at]; if n.name == "" || n.mark { return n.text.clone() }; let out = ""; for i in n.inner { out.push(node_text(all, i)) }; out }
+
+/// What an XPath gives.
+priv enum Seen { Nodes(Vec<u64>), Number(f64), Text(str), Truth(bool) }
+
+priv struct Path { s: str, at: u64, all: Vec<Node> }
+
+priv fn broken_path(s: str) -> SqlError { SqlError { class: "\0xml", message: "Invalid XPath '$s'" } }
+priv fn Path.sign(mut p: Path, t: str) -> bool {
+    while p.at < p.s.len() && p.s[p.at..p.at + 1] == " " { p.at += 1 }
+    if p.at + t.len() <= p.s.len() && p.s[p.at..p.at + t.len()] == t { p.at += t.len(); return true }
+    false
+}
+priv fn Path.word(mut p: Path) -> str {
+    let _ = p.sign("")
+    let from = p.at
+    while p.at < p.s.len() { let c = p.s.byte(p.at); if is_letter(c) || is_digit(c) || c == '_' || c == '-' || c == '.' && p.at > from || c > 127 { p.at += 1 } else { break } }
+    p.s[from..p.at].clone()
+}
+/// A word that stands alone, such as `and`.
+priv fn Path.link(mut p: Path, t: str) -> bool { let was = p.at; if p.word() == t { return true }; p.at = was; false }
+
+priv fn Path.either(mut p: Path, here: u64, place: u64, size: u64) -> Seen fails { SqlError } {
+    let a = p.both(here, place, size)?
+    while p.link("or") { let b = p.both(here, place, size)?; let x = p.truth(a); let y = p.truth(b); a = .Truth(x || y) }
+    a
+}
+priv fn Path.both(mut p: Path, here: u64, place: u64, size: u64) -> Seen fails { SqlError } {
+    let a = p.compared(here, place, size)?
+    while p.link("and") { let b = p.compared(here, place, size)?; let x = p.truth(a); let y = p.truth(b); a = .Truth(x && y) }
+    a
+}
+
+priv fn Path.truth(p: Path, f: Seen) -> bool { match f { .Nodes(n) => n.len() > 0, .Number(x) => x == x && x != 0.0, .Text(t) => t != "", .Truth(b) => b } }
+priv fn path_number(t: str) -> f64 { std.num.parse_f64(t.trim()) ?? (0.0f64 / 0.0) }
+priv fn Path.number(p: Path, f: Seen) -> f64 { match f { .Number(x) => x + 0.0, .Truth(b) => if b { 1.0 } else { 0.0 }, _ => path_number(p.text(f)) } }
+priv fn Path.text(p: Path, f: Seen) -> str {
+    match f {
+        .Nodes(n) => if n.len() == 0 { "" } else { node_text(p.all, n[0]) },
+        .Text(t) => t.clone(),
+        .Truth(b) => "$b",
+        .Number(x) => if x != x { "NaN" } else if x == x.floor() && x.abs() < 1.0e15 { "${x.to_i64()}" } else { "$x" },
+    }
+}
+
+priv fn Path.compared(mut p: Path, here: u64, place: u64, size: u64) -> Seen fails { SqlError } {
+    let a = p.summed(here, place, size)?
+    for op in ["!=", "<=", ">=", "=", "<", ">"] {
+        if !p.sign(op) { continue }
+        let b = p.summed(here, place, size)?
+        // One of the nodes is enough.
+        let left: Vec<Seen> = if a is .Nodes(n) { let l: Vec<Seen> = []; for i in n { l.push(.Text(node_text(p.all, i))) }; l } else { [a] }
+        let right: Vec<Seen> = if b is .Nodes(n) { let l: Vec<Seen> = []; for i in n { l.push(.Text(node_text(p.all, i))) }; l } else { [b] }
+        for x in left { for y in right {
+            let numbers = x is .Number(_) || y is .Number(_) || !(op == "=" || op == "!=")
+            let hit = if numbers { let m = p.number(x); let n = p.number(y); match op { "=" => m == n, "!=" => m != n, "<" => m < n, ">" => m > n, "<=" => m <= n, _ => m >= n } }
+                else if x is .Truth(_) || y is .Truth(_) { (p.truth(x) == p.truth(y)) == (op == "=") }
+                else { (p.text(x) == p.text(y)) == (op == "=") }
+            if hit { return .Truth(true) }
+        } }
+        return .Truth(false)
+    }
+    a
+}
+
+priv fn Path.summed(mut p: Path, here: u64, place: u64, size: u64) -> Seen fails { SqlError } {
+    let a = p.multiplied(here, place, size)?
+    loop {
+        let plus = p.sign("+")
+        if !plus && !p.sign("- ") { return a }
+        let b = p.multiplied(here, place, size)?
+        a = .Number(if plus { p.number(a) + p.number(b) } else { p.number(a) - p.number(b) })
+    }
+}
+
+priv fn Path.multiplied(mut p: Path, here: u64, place: u64, size: u64) -> Seen fails { SqlError } {
+    let a = p.joined(here, place, size)?
+    loop {
+        if p.sign("*") { let b = p.joined(here, place, size)?; a = .Number(p.number(a) * p.number(b)); continue }
+        if p.link("div") { let b = p.joined(here, place, size)?; a = .Number(p.number(a) / p.number(b)); continue }
+        if p.link("mod") { let b = p.joined(here, place, size)?; a = .Number(p.number(a) % p.number(b)); continue }
+        return a
+    }
+}
+
+priv fn Path.joined(mut p: Path, here: u64, place: u64, size: u64) -> Seen fails { SqlError } {
+    let a = p.single(here, place, size)?
+    while p.sign("|") {
+        let b = p.single(here, place, size)?
+        let all: Vec<u64> = []
+        for f in [a, b] { if f is .Nodes(n) { for i in n { if !all.contains(i) { all.push(i + 0) } } } else { fail broken_path(p.s) } }
+        all.sort()
+        a = .Nodes(all)
+    }
+    a
+}
+
+priv fn Path.single(mut p: Path, here: u64, place: u64, size: u64) -> Seen fails { SqlError } {
+    let _ = p.sign("")
+    if p.at >= p.s.len() { fail broken_path(p.s) }
+    let c = p.s.byte(p.at)
+    if c == '\'' || c == '"' {
+        let mark = p.s[p.at..p.at + 1].clone()
+        let from = p.at + 1
+        p.at = from
+        while p.at < p.s.len() && p.s[p.at..p.at + 1] != mark { p.at += 1 }
+        if p.at >= p.s.len() { fail broken_path(p.s) }
+        p.at += 1
+        return .Text(p.s[from..p.at - 1].clone())
+    }
+    if is_digit(c) || c == '-' {
+        let from = p.at
+        p.at += 1
+        while p.at < p.s.len() && (is_digit(p.s.byte(p.at)) || p.s.byte(p.at) == '.') { p.at += 1 }
+        return .Number(std.num.parse_f64(p.s[from..p.at]) catch { _ => fail broken_path(p.s) })
+    }
+    if p.sign("(") { let f = p.either(here, place, size)?; if !p.sign(")") { fail broken_path(p.s) }; return f }
+    // A function, or the first step of a path.
+    let was = p.at
+    let name = p.word()
+    if name != "" && name != "text" && name != "node" && p.sign("(") {
+        let args: Vec<Seen> = []
+        if !p.sign(")") { loop { args.push(p.either(here, place, size)?); if !p.sign(",") { break } }; if !p.sign(")") { fail broken_path(p.s) } }
+        let first: Seen = if args.len() > 0 { args[0].clone() } else { .Nodes([here]) }
+        return match name {
+            "last" => .Number(size.to_f64()),
+            "position" => .Number(place.to_f64()),
+            "count" => if first is .Nodes(n) { .Number(n.len().to_f64()) } else { fail broken_path(p.s) },
+            "sum" => if first is .Nodes(n) { let t = 0.0f64; for i in n { t += path_number(node_text(p.all, i)) }; .Number(t) } else { fail broken_path(p.s) },
+            "string" => .Text(p.text(first)),
+            "number" => .Number(p.number(first)),
+            "boolean" => .Truth(p.truth(first)),
+            "not" => .Truth(!p.truth(first)),
+            "true" => .Truth(true),
+            "false" => .Truth(false),
+            "name" | "local-name" => .Text(if first is .Nodes(n) { if n.len() > 0 { p.all[n[0]].name.clone() } else { "" } } else { fail broken_path(p.s) }),
+            "string-length" => .Number(letters(p.text(first)).len().to_f64()),
+            "normalize-space" => { let w: Vec<str> = []; for x in p.text(first).split(" ") { if x.trim() != "" { w.push(x.trim()) } }; .Text(std.text.join(w, " ")) },
+            "contains" if args.len() == 2 => .Truth(p.text(args[0]).contains(p.text(args[1]))),
+            "starts-with" if args.len() == 2 => .Truth(p.text(args[0]).starts_with(p.text(args[1]))),
+            "concat" => { let t = ""; for a in args { t.push(p.text(a)) }; .Text(t) },
+            "floor" => .Number(p.number(first).floor()),
+            "ceiling" => .Number(p.number(first).ceil()),
+            _ => fail unsupported("the XPath function $name"),
+        }
+    }
+    p.at = was
+    .Nodes(p.steps(here)?)
+}
+
+priv fn below(all: Vec<Node>, at: u64, mut out: Vec<u64>) { out.push(at); for i in all[at].inner { below(all, i, mut out) } }
+
+priv fn Path.steps(mut p: Path, from: u64) -> Vec<u64> fails { SqlError } {
+    let now: Vec<u64> = [from]
+    let deep = false
+    if p.sign("//") { now = [0]; deep = true } else if p.sign("/") { now = [0]; let _ = p.sign(""); if p.at >= p.s.len() { return now } }
+    loop {
+        if deep { let all: Vec<u64> = []; for n in now { below(p.all, n, mut all) }; let once: Vec<u64> = []; for n in all { if !once.contains(n) { once.push(n + 0) } }; now = once }
+        let next: Vec<u64> = []
+        if p.sign("..") { for n in now { let u = p.all[n].up; if n != 0 && !next.contains(u) { next.push(u) } } }
+        else if p.sign(".") { next = now.clone() }
+        else {
+            let marks = p.sign("@") || p.sign("attribute::")
+            let _ = p.sign("child::")
+            let any = p.sign("*")
+            let name = if any { "*" } else { p.word() }
+            if name == "" { fail broken_path(p.s) }
+            let kind = ""
+            if name == "text" || name == "node" { if p.sign("(") { if !p.sign(")") { fail broken_path(p.s) }; kind = name.clone() } }
+            if p.sign("::") { fail unsupported("the XPath axis $name") }
+            let from = p.at
+            for n in now {
+                let near: Vec<u64> = []
+                for i in (if marks { p.all[n].marks.clone() } else { p.all[n].inner.clone() }) {
+                    let x = p.all[i]
+                    if kind == "node" || (kind == "text" && x.name == "") || (kind == "" && x.name != "" && (any || x.name == name)) { near.push(i + 0) }
+                }
+                p.at = from
+                while p.sign("[") {
+                    let inside = p.at
+                    let kept: Vec<u64> = []
+                    for k in 0..near.len() {
+                        p.at = inside
+                        let f = p.either(near[k], k + 1, near.len())?
+                        let yes = if f is .Number(x) { x == (k + 1).to_f64() } else { p.truth(f) }
+                        if yes { kept.push(near[k]) }
+                    }
+                    if near.len() == 0 { p.at = inside; let _ = p.either(0, 1, 1)? }
+                    if !p.sign("]") { fail broken_path(p.s) }
+                    near = kept
+                }
+                for i in near { if !next.contains(i) { next.push(i) } }
+            }
+            if now.len() == 0 { while p.sign("[") { let _ = p.either(0, 1, 1)?; if !p.sign("]") { fail broken_path(p.s) } } }
+        }
+        next.sort()
+        now = next
+        if p.sign("//") { deep = true } else if p.sign("/") { deep = false } else { return now }
+    }
+}
+
+fn xpath_kind(name: str) -> Type { match name { "xpath" => list_of(.Text, true), "xpath_boolean" => .Bool, "xpath_int" => .Int, "xpath_long" => .Long, "xpath_short" => .Small, "xpath_float" => .Float, "xpath_double" | "xpath_number" => .Double, _ => .Text } }
+
+fn xpath_of(name: str, doc: str, path: str) -> Value fails { SqlError } {
+    if doc == "" || path == "" { return .Null }
+    let p = Path { s: path.clone(), at: 0, all: read_xml(doc)? }
+    let f = p.either(0, 1, 1)?
+    let _ = p.sign("")
+    if p.at < p.s.len() { fail broken_path(path) }
+    match name {
+        "xpath" => {
+            let .Nodes(n) = f else { fail broken_path(path) }
+            let out: Vec<Value> = []
+            // An element has no value of its own: that is in the text below it.
+            for i in n { out.push(if p.all[i].name == "" || p.all[i].mark { .Text(p.all[i].text.clone()) } else { .Null }) }
+            .List(out)
+        },
+        "xpath_boolean" => .Bool(p.truth(f)),
+        "xpath_string" => .Text(p.text(f)),
+        "xpath_double" | "xpath_number" => .Double(p.number(f)),
+        "xpath_float" => .Double(p.number(f).to_f32().to_f64()),
+        _ => {
+            let x = p.number(f)
+            if x != x { return .Whole(0) }
+            let high: f64 = if name == "xpath_long" { 9.223372036854775807e18 } else { 2147483647.0 }
+            let low: f64 = if name == "xpath_long" { -9.223372036854775807e18 } else { -2147483648.0 }
+            let n: i64 = if x >= 9.223372036854775807e18 { 9223372036854775807 } else if x < low { low.to_i64() } else if x > high { high.to_i64() } else { x.to_i64() }
+            .Whole(if name == "xpath_short" { let k = n & 65535; if k >= 32768 { k - 65536 } else { k } } else { n })
+        },
+    }
+}
+
+test "paths through a document" {
+    let d = "<a><b k='1'>b1</b><b>b2</b><c>4</c><c>5.5</c></a>"
+    assert xpath_of("xpath", d, "a/b/text()")? == Value.List([.Text("b1"), .Text("b2")])
+    assert xpath_of("xpath_double", d, "sum(a/c)")? == Value.Double(9.5)
+    assert xpath_of("xpath_string", d, "//b[@k='1']")? == Value.Text("b1")
+    assert xpath_of("xpath_boolean", d, "a/d")? == Value.Bool(false)
+}

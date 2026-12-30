@@ -1,0 +1,228 @@
+/// JSON inside of values: paths as get_json_object takes them.
+namespace ferrorod
+
+fn blank(s: str, mut at: u64) { while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\n' || s.byte(at) == '\t' || s.byte(at) == '\r') { at += 1 } }
+
+/// Where the value that starts at `at` ends. `None` when it is no JSON.
+fn skip(s: str, mut at: u64) -> bool {
+    blank(s, mut at)
+    if at >= s.len() { return false }
+    let c = s.byte(at)
+    if c == '"' || c == '\'' {
+        at += 1
+        while at < s.len() && s.byte(at) != c { at += if s.byte(at) == '\\' { 2 } else { 1 } }
+        at += 1
+        return at <= s.len()
+    }
+    if c == '{' || c == '[' {
+        let end = if c == '{' { '}' } else { ']' }
+        at += 1
+        blank(s, mut at)
+        if at < s.len() && s.byte(at) == end { at += 1; return true }
+        loop {
+            if c == '{' {
+                blank(s, mut at)
+                if at >= s.len() || (s.byte(at) != '"' && s.byte(at) != '\'') || !skip(s, mut at) { return false }
+                blank(s, mut at)
+                if at >= s.len() || s.byte(at) != ':' { return false }
+                at += 1
+            }
+            if !skip(s, mut at) { return false }
+            blank(s, mut at)
+            if at >= s.len() { return false }
+            if s.byte(at) == end { at += 1; return true }
+            if s.byte(at) != ',' { return false }
+            at += 1
+        }
+    }
+    let from = at
+    while at < s.len() && (is_letter(s.byte(at)) || is_digit(s.byte(at)) || s.byte(at) == '-' || s.byte(at) == '+' || s.byte(at) == '.') { at += 1 }
+    let word = s[from..at].clone()
+    if word == "true" || word == "false" || word == "null" { return true }
+    if word == "" || word.starts_with("+") || word.starts_with(".") { return false }
+    (std.num.parse_f64(word) catch { std.Malformed { .. } => return false }) == 0.0 || true
+}
+
+priv fn hex4(s: str, at: u64) -> u64 fails { SqlError } {
+    if at + 4 > s.len() { fail unsupported("this escape in JSON") }
+    let n: u64 = 0
+    for i in at..at + 4 {
+        let c = s.byte(i)
+        n = n * 16 + (if is_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { fail unsupported("this escape in JSON") })
+    }
+    n
+}
+
+fn char_text(code: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    if code < 0x80 { b.push_byte(code.to_u8()) }
+    else if code < 0x800 { b.push_byte((0xC0 | (code >> 6)).to_u8()); b.push_byte((0x80 | (code & 63)).to_u8()) }
+    else if code < 0x10000 { b.push_byte((0xE0 | (code >> 12)).to_u8()); b.push_byte((0x80 | ((code >> 6) & 63)).to_u8()); b.push_byte((0x80 | (code & 63)).to_u8()) }
+    else { b.push_byte((0xF0 | (code >> 18)).to_u8()); b.push_byte((0x80 | ((code >> 12) & 63)).to_u8()); b.push_byte((0x80 | ((code >> 6) & 63)).to_u8()); b.push_byte((0x80 | (code & 63)).to_u8()) }
+    b.to_str() ?? "?"
+}
+
+/// JSON whose names may stand without quotes, with quotes around them.
+fn with_quotes(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let last: u8 = ' '
+    while i < s.len() {
+        let c = s.byte(i)
+        let from = i
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < s.len() && s.byte(i) != c { i += if s.byte(i) == '\\' { 2 } else { 1 } }
+            i = if i < s.len() { i + 1 } else { s.len() }
+            out.push(s[from..i])
+        } else if (last == '{' || last == ',') && (is_letter(c) || c == '_' || c == '$') {
+            while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) == '_' || s.byte(i) == '$') { i += 1 }
+            let word = s[from..i].clone()
+            let next = i
+            blank(s, mut next)
+            if next < s.len() && s.byte(next) == ':' { out.push("\"$word\"") } else { out.push(word) }
+        } else { i += 1; while i < s.len() && s.byte(i) > 127 && s.byte(i) < 192 { i += 1 }; out.push(s[from..i]) }
+        if !(c == ' ' || c == '\n' || c == '\t' || c == '\r') { last = c }
+    }
+    out
+}
+
+/// A string of JSON without its quotes and escapes.
+fn plain_text(s: str) -> str fails { SqlError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i + 1 < s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 1
+            if s.byte(i) == 'u' {
+                let code = hex4(s, i + 1)?
+                i += 4
+                // Two of them make one character beyond the first plane.
+                if code >= 0xD800 && code < 0xDC00 && i + 6 < s.len() && s.byte(i + 1) == '\\' && s.byte(i + 2) == 'u' {
+                    code = 0x10000 + ((code - 0xD800) << 10) + (hex4(s, i + 3)? - 0xDC00)
+                    i += 6
+                }
+                out.push_str(char_text(code))
+                i += 1
+                continue
+            }
+            out.push_byte(match s.byte(i) { 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => 8, 'f' => 12, other => other })
+        } else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The value again, without the spaces between its parts. Refuses what would need more than that.
+priv fn squeezed(s: str) -> str fails { SqlError } {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { at += 1; continue }
+        let from = at
+        if c == '\'' { fail unsupported("JSON with single quotes") }
+        if c == '"' {
+            let _ = skip(s, mut at)
+            if s[from..at].contains("\\/") || s[from..at].contains("\\u") { fail unsupported("these escapes in JSON") }
+        } else {
+            at += 1
+            while at < s.len() && (is_digit(s.byte(at)) || is_letter(s.byte(at)) || s.byte(at) == '.' || s.byte(at) == '-' || s.byte(at) == '+') { at += 1 }
+            let word = s[from..at].clone()
+            if is_digit(c) || c == '-' { if word.contains("e") || word.contains("E") || word.contains(".") && java_double(std.num.parse_f64(word) ?? 0.0) != word { fail unsupported("this number in JSON") } }
+        }
+        out.push(s[from..at])
+    }
+    out
+}
+
+pub fn json_at(text: str, path: str) -> Value fails { SqlError } {
+    if !path.starts_with("$") { return .Null }
+    let whole: u64 = 0
+    if !skip(text, mut whole) { return .Null }
+    let at: u64 = 0
+    blank(text, mut at)
+    let p: u64 = 1
+    while p < path.len() {
+        let key: Option<str> = .None
+        let index: i64 = 0
+        if path.byte(p) == '.' {
+            let from = p + 1
+            p = from
+            while p < path.len() && path.byte(p) != '.' && path.byte(p) != '[' { p += 1 }
+            if p == from { return .Null }
+            if path[from..p].contains("*") { fail unsupported("* in a JSON path") }
+            key = .Some(path[from..p].clone())
+        } else if path.byte(p) == '[' {
+            let from = p + 1
+            while p < path.len() && path.byte(p) != ']' { p += 1 }
+            if p == path.len() { return .Null }
+            let inner = path[from..p].clone()
+            p += 1
+            if inner.contains("*") { fail unsupported("* in a JSON path") }
+            if inner.starts_with("'") && inner.ends_with("'") && inner.len() > 2 { key = .Some(inner[1..inner.len() - 1].clone()) }
+            else { index = std.num.parse_i64(inner) catch { std.Malformed { .. } | std.Overflow => return .Null }; if index < 0 { return .Null } }
+        } else { return .Null }
+        let list = key is .None
+        if at >= text.len() || text.byte(at) != (if list { '[' } else { '{' }) { return .Null }
+        at += 1
+        let n: i64 = 0
+        let hit = false
+        loop {
+            blank(text, mut at)
+            if at >= text.len() || text.byte(at) == '}' || text.byte(at) == ']' { break }
+            if key is .Some(k) {
+                let from = at
+                let _ = skip(text, mut at)
+                let own = plain_text(text[from..at].clone())?
+                blank(text, mut at)
+                at += 1
+                hit = own == k
+            } else { hit = n == index }
+            blank(text, mut at)
+            if hit { break }
+            let _ = skip(text, mut at)
+            blank(text, mut at)
+            if at < text.len() && text.byte(at) == ',' { at += 1 }
+            n += 1
+        }
+        if !hit { return .Null }
+    }
+    let from = at
+    let _ = skip(text, mut at)
+    let v = text[from..at].clone()
+    if v == "null" { return .Null }
+    if v.starts_with("\"") || v.starts_with("'") { return .Text(plain_text(v)?) }
+    .Text(squeezed(v)?)
+}
+
+/// How many items a JSON list has.
+pub fn json_length(text: str) -> Value {
+    let at: u64 = 0
+    if !skip(text, mut at) { return .Null }
+    at = 0
+    blank(text, mut at)
+    if text.byte(at) != '[' { return .Null }
+    at += 1
+    let n: i64 = 0
+    loop {
+        blank(text, mut at)
+        if at >= text.len() || text.byte(at) == ']' { return .Whole(n) }
+        let _ = skip(text, mut at)
+        n += 1
+        blank(text, mut at)
+        if at < text.len() && text.byte(at) == ',' { at += 1 }
+    }
+}
+
+test "paths into JSON" {
+    let t = "{\"a\": 1, \"b\": {\"c\": [10, {\"d\": \"x\\ny\"}], \"e\": null}}"
+    assert json_at(t, "$.a")? == Value.Text("1")
+    assert json_at(t, "$.b.c[1].d")? == Value.Text("x\ny")
+    assert json_at(t, "$.b.c")? == Value.Text("[10,{\"d\":\"x\\ny\"}]")
+    assert json_at(t, "$.b.e")? == Value.Null
+    assert json_at(t, "$.b.c[2]")? == Value.Null
+    assert json_at("{\"a\": }", "$.a")? == Value.Null
+    assert json_length("['a', 'b']") == Value.Whole(2)
+}

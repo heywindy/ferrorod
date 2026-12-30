@@ -1,0 +1,240 @@
+/// The functions of Java's StrictMath, down to the last bit. They follow fdlibm, which Java promises to agree with; the library of the system differs in the last digit now and then.
+namespace ferrorod
+
+priv const LN2_HI: f64 = 6.93147180369123816490e-01
+priv const LN2_LO: f64 = 1.90821492927058770002e-10
+priv const INV_LN2: f64 = 1.44269504088896338700e+00
+
+/// The upper half of the bits.
+priv fn high(x: f64) -> i64 { (x.to_bits() >> 32).to_i64() }
+priv fn low(x: f64) -> i64 { (x.to_bits() & 4294967295).to_i64() }
+priv fn from_parts(hi: i64, lo: i64) -> f64 { std.f64.from_bits(((hi & 4294967295).to_u64() << 32) | (lo & 4294967295).to_u64()) }
+/// `x` without the lower half of its bits.
+priv fn upper_half(x: f64) -> f64 { from_parts(high(x), 0) }
+/// `x` times two to the power of `k`, by its exponent.
+priv fn raised(x: f64, k: i64) -> f64 { from_parts(high(x) + (k << 20), low(x)) }
+priv fn special(x: f64) -> bool { x - x != 0.0 }
+
+priv fn log_series(z: f64) -> f64 {
+    let w = z * z
+    let t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+    let t2 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)))
+    t2 + t1
+}
+
+pub fn strict_ln(given: f64) -> f64 {
+    let x = given
+    if special(x) || x <= 0.0 { return x.ln() }
+    let k: i64 = 0
+    if high(x) < 0x00100000 { k = -54; x = x * 1.80143985094819840000e+16 }
+    let hx = high(x)
+    k += (hx >> 20) - 1023
+    hx = hx & 0x000fffff
+    let up = (hx + 0x95f64) & 0x100000
+    x = from_parts(hx | (up ^ 0x3ff00000), low(x))
+    k += up >> 20
+    let f = x - 1.0
+    let dk = k.to_f64()
+    if (0x000fffff & (2 + hx)) < 3 {
+        if f == 0.0 { return if k == 0 { 0.0 } else { dk * LN2_HI + dk * LN2_LO } }
+        let r = f * f * (0.5 - 0.33333333333333333 * f)
+        return if k == 0 { f - r } else { dk * LN2_HI - ((r - dk * LN2_LO) - f) }
+    }
+    let s = f / (2.0 + f)
+    let r = log_series(s * s)
+    if ((hx - 0x6147a) | (0x6b851 - hx)) > 0 {
+        let hfsq = 0.5 * f * f
+        return if k == 0 { f - (hfsq - s * (hfsq + r)) } else { dk * LN2_HI - ((hfsq - (s * (hfsq + r) + dk * LN2_LO)) - f) }
+    }
+    if k == 0 { f - s * (f - r) } else { dk * LN2_HI - ((s * (f - r) - dk * LN2_LO) - f) }
+}
+
+pub fn strict_log10(given: f64) -> f64 {
+    let x = given
+    if special(x) || x <= 0.0 { return x.log10() }
+    let k: i64 = 0
+    if high(x) < 0x00100000 { k = -54; x = x * 1.80143985094819840000e+16 }
+    let hx = high(x)
+    k += (hx >> 20) - 1023
+    let i: i64 = if k < 0 { 1 } else { 0 }
+    let y = (k + i).to_f64()
+    x = from_parts((hx & 0x000fffff) | ((0x3ff - i) << 20), low(x))
+    let z = y * 3.69423907715893078616e-13 + 4.34294481903251816668e-01 * strict_ln(x)
+    z + y * 3.01029995663611771306e-01
+}
+
+pub fn strict_log1p(x: f64) -> f64 {
+    if special(x) || x <= -1.0 { return x.log1p() }
+    let ax = high(x) & 0x7fffffff
+    let below = x < 0.0
+    let k: i64 = 1
+    let f: f64 = 0.0
+    let hu: i64 = 1
+    let c: f64 = 0.0
+    if below || ax < 0x3FDA827A {
+        if ax < 0x3e200000 { return if ax < 0x3c900000 { x } else { x - x * x * 0.5 } }
+        if !below || ax <= 0x3fd2bec3 { k = 0; f = x }
+    }
+    if k != 0 {
+        let u: f64 = 0.0
+        if below || ax < 0x43400000 {
+            u = 1.0 + x
+            hu = high(u)
+            k = (hu >> 20) - 1023
+            c = (if k > 0 { 1.0 - (u - x) } else { x - (u - 1.0) }) / u
+        } else { u = x; hu = high(u); k = (hu >> 20) - 1023 }
+        hu = hu & 0x000fffff
+        if hu < 0x6a09e { u = from_parts(hu | 0x3ff00000, low(u)) } else {
+            k += 1
+            u = from_parts(hu | 0x3fe00000, low(u))
+            hu = (0x00100000 - hu) >> 2
+        }
+        f = u - 1.0
+    }
+    let dk = k.to_f64()
+    let hfsq = 0.5 * f * f
+    if hu == 0 {
+        if f == 0.0 { return if k == 0 { 0.0 } else { dk * LN2_HI + (c + dk * LN2_LO) } }
+        let r = hfsq * (1.0 - 0.66666666666666666 * f)
+        return if k == 0 { f - r } else { dk * LN2_HI - ((r - (dk * LN2_LO + c)) - f) }
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let r = z * (6.666666666666735130e-01 + z * (3.999999999940941908e-01 + z * (2.857142874366239149e-01 + z * (2.222219843214978396e-01 + z * (1.818357216161805012e-01 + z * (1.531383769920937332e-01 + z * 1.479819860511658591e-01))))))
+    if k == 0 { f - (hfsq - s * (hfsq + r)) } else { dk * LN2_HI - ((hfsq - (s * (hfsq + r) + (dk * LN2_LO + c))) - f) }
+}
+
+priv fn exp_series(t: f64) -> f64 { t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05 + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08)))) }
+
+pub fn strict_exp(given: f64) -> f64 {
+    let x = given
+    if special(x) || x > 7.09782712893383973096e+02 || x < -7.45133219101941108420e+02 { return x.exp() }
+    let hx = high(x) & 0x7fffffff
+    let below = x < 0.0
+    let k: i64 = 0
+    let hi: f64 = 0.0
+    let lo: f64 = 0.0
+    if hx > 0x3fd62e42 {
+        if hx < 0x3FF0A2B2 { k = if below { -1 } else { 1 } } else { k = (INV_LN2 * x + (if below { -0.5 } else { 0.5 })).trunc().to_i64() }
+        hi = x - k.to_f64() * LN2_HI
+        lo = k.to_f64() * LN2_LO
+        x = hi - lo
+    } else if hx < 0x3e300000 { return 1.0 + x }
+    let c = x - exp_series(x * x)
+    if k == 0 { return 1.0 - ((x * c) / (c - 2.0) - x) }
+    let y = 1.0 - ((lo - (x * c) / (2.0 - c)) - hi)
+    if k >= -1021 { raised(y, k) } else { raised(y, k + 1000) * 9.33263618503218878990e-302 }
+}
+
+pub fn strict_expm1(given: f64) -> f64 {
+    let x = given
+    let hx = high(x) & 0x7fffffff
+    if special(x) || hx >= 0x40862E42 { return x.expm1() }
+    let below = x < 0.0
+    if hx >= 0x4043687A && below { return -1.0 }
+    let k: i64 = 0
+    let c: f64 = 0.0
+    if hx > 0x3fd62e42 {
+        if hx < 0x3FF0A2B2 { k = if below { -1 } else { 1 } } else { k = (INV_LN2 * x + (if below { -0.5 } else { 0.5 })).trunc().to_i64() }
+        let hi = x - k.to_f64() * LN2_HI
+        let lo = k.to_f64() * LN2_LO
+        x = hi - lo
+        c = (hi - x) - lo
+    } else if hx < 0x3c900000 { return x }
+    let hfx = 0.5 * x
+    let hxs = x * hfx
+    let r1 = 1.0 + hxs * (-3.33333333333331316428e-02 + hxs * (1.58730158725481460165e-03 + hxs * (-7.93650757867487942473e-05 + hxs * (4.00821782732936239552e-06 + hxs * -2.01099218183624371326e-07))))
+    let t = 3.0 - r1 * hfx
+    let e = hxs * ((r1 - t) / (6.0 - x * t))
+    if k == 0 { return x - (x * e - hxs) }
+    e = x * (e - c) - c
+    e = e - hxs
+    if k == -1 { return 0.5 * (x - e) - 0.5 }
+    if k == 1 { return if x < -0.25 { -2.0 * (e - (x + 0.5)) } else { 1.0 + 2.0 * (x - e) } }
+    if k <= -2 || k > 56 { return raised(1.0 - (e - x), k) - 1.0 }
+    if k < 20 { return raised(from_parts(0x3ff00000 - (0x200000 >> k), 0) - (e - x), k) }
+    raised((x - (e + from_parts((0x3ff - k) << 20, 0))) + 1.0, k)
+}
+
+pub fn strict_pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return 1.0 }
+    if special(x) || special(y) || x == 0.0 || x == 1.0 || x == -1.0 { return x.pow(y) }
+    if y == 1.0 { return x }
+    if y == -1.0 { return 1.0 / x }
+    if y == 2.0 { return x * x }
+    if y == 0.5 && x > 0.0 { return x.sqrt() }
+    let sign: f64 = 1.0
+    if x < 0.0 {
+        if y.floor() != y { return 0.0 / 0.0 }
+        if (y / 2.0).floor() * 2.0 != y { sign = -1.0 }
+    }
+    // Powers this large are 0 or infinite, or nearly 1.
+    if (high(y) & 0x7fffffff) > 0x41e00000 { return x.pow(y) }
+    let ax = x.abs()
+    let n: i64 = 0
+    let ix = high(ax)
+    if ix < 0x00100000 { ax = ax * 9007199254740992.0; n = -53; ix = high(ax) }
+    n += (ix >> 20) - 0x3ff
+    let j = ix & 0x000fffff
+    ix = j | 0x3ff00000
+    let k: i64 = 0
+    if j > 0x3988E { if j < 0xBB67A { k = 1 } else { n += 1; ix -= 0x00100000 } }
+    ax = from_parts(ix, low(ax))
+    let bp: f64 = if k == 1 { 1.5 } else { 1.0 }
+    let dp_h: f64 = if k == 1 { 5.84962487220764160156e-01 } else { 0.0 }
+    let dp_l: f64 = if k == 1 { 1.35003920212974897128e-08 } else { 0.0 }
+    let u = ax - bp
+    let v = 1.0 / (ax + bp)
+    let ss = u * v
+    let s_h = upper_half(ss)
+    let t_h = from_parts(((ix >> 1) | 0x20000000) + 0x00080000 + (k << 18), 0)
+    let t_l = ax - (t_h - bp)
+    let s_l = v * ((u - s_h * t_h) - s_h * t_l)
+    let s2 = ss * ss
+    let r = s2 * s2 * (5.99999999999994648725e-01 + s2 * (4.28571428578550184252e-01 + s2 * (3.33333329818377432918e-01 + s2 * (2.72728123808534006489e-01 + s2 * (2.30660745775561754067e-01 + s2 * 2.06975017800338417784e-01)))))
+    r = r + s_l * (s_h + ss)
+    s2 = s_h * s_h
+    t_h = upper_half(3.0 + s2 + r)
+    t_l = r - ((t_h - 3.0) - s2)
+    u = s_h * t_h
+    v = s_l * t_h + t_l * ss
+    let p_h = upper_half(u + v)
+    let p_l = v - (p_h - u)
+    let z_h = 9.61796700954437255859e-01 * p_h
+    let z_l = -7.02846165095275826516e-09 * p_h + p_l * 9.61796693925975554329e-01 + dp_l
+    let t = n.to_f64()
+    let t1 = upper_half(((z_h + z_l) + dp_h) + t)
+    let t2 = z_l - (((t1 - t) - dp_h) - z_h)
+    let y1 = upper_half(y)
+    p_l = (y - y1) * t1 + y * t2
+    p_h = y1 * t1
+    let z = p_l + p_h
+    let whole = high(z)
+    let size = whole & 0x7fffffff
+    // Near the ends of what a DOUBLE holds.
+    if size >= 0x40900000 { return x.pow(y) }
+    n = 0
+    if size > 0x3fe00000 {
+        n = (z + (if z < 0.0 { -0.5 } else { 0.5 })).trunc().to_i64()
+        p_h = p_h - n.to_f64()
+    }
+    t = upper_half(p_l + p_h)
+    u = t * 6.93147182464599609375e-01
+    v = (p_l - (t - p_h)) * 6.93147180559945286227e-01 + t * -1.90465429995776804525e-09
+    z = u + v
+    let w = v - (z - u)
+    t = z * z
+    t1 = z - exp_series(t)
+    let last = (z * t1) / (t1 - 2.0) - (w + z * w)
+    z = 1.0 - (last - z)
+    if (high(z) >> 20) + n <= 0 { return x.pow(y) }
+    sign * raised(z, n)
+}
+
+test "the last digit is the one of Java" {
+    assert strict_exp(1.0) == 2.7182818284590455
+    assert strict_ln(3.0) == 1.0986122886681096
+    assert strict_expm1(1.0) == 1.718281828459045
+    assert strict_pow(2.0, 10.0) == 1024.0
+    assert strict_pow(-2.0, 3.0) == -8.0
+}

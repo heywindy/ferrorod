@@ -1,0 +1,85 @@
+namespace ferrorod
+
+const VERSION: str = "0.0.1"
+const USAGE: str = "usage: ferrorod [port]
+       ferrorod run program [argument ...]
+
+A Spark Connect server for tests, without a JVM. The port is 15002 unless you give one.
+With `run`, sessions of PySpark in that program that have a master are of ferrorod,
+one server for each process: ferrorod run pytest tests
+
+  FERROROD_BOOK=folder       where recordings are (.ferrorod)
+  FERROROD_SPARK=host:port   a real Spark Connect server, asked only for what is not recorded yet
+  FERROROD_PYTHON=program    the Python for functions of the user (PYSPARK_PYTHON, python3)
+  FERROROD_ENGINE=off        answer only from recordings and the real Spark"
+
+priv fn var(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? other.clone() }
+
+/// Runs a program of the user with a file beside it that changes PySpark. See python/beside.py.
+priv fn run_beside(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
+    let mark = std.text.to_hex(std.sys.Random.bytes(8) catch { _ => { std.sys.Stdio.eprintln("ferrorod: no random numbers"); return 1 } })
+    let folder = "${var("TMPDIR", "/tmp")}/ferrorod-$mark"
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ferrorod: where this program is cannot be found"); return 1 } }
+    try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write("$folder/sitecustomize.py", std.bytes.of_str(BESIDE))? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ferrorod: cannot write to $folder"); return 1 } }
+    defer { std.sys.Fs.remove_tree(folder) ?? () }
+    let paths = var("PYTHONPATH", "")
+    // `env` adds to what is there.
+    let start = std.sys.command("env")
+    start.args = ["FERROROD_PROGRAM=$own", "PYTHONPATH=$folder${if paths == "" { "" } else { ":$paths" }}"]
+    for a in args { start.args.push(a.clone()) }
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let end = try { std.sys.spawn_io(start, how)?.wait()? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: ${kind.message()}"); return 1 } }
+    match end { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
+}
+
+/// Ends this process with the one that started it, which holds the other end of the input.
+priv fn end_with_parent() needs { std.sys.Stdio, std.sys.Process } {
+    let some = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut some) catch { std.sys.IoError { .. } => 0 }) > 0 { some.clear() }
+    std.sys.Process.exit(0)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.eprintln(USAGE); return 0 }
+        if args.len() > 0 && args[0] == "--version" { std.sys.Stdio.eprintln("ferrorod $VERSION"); return 0 }
+        if args.len() > 1 && args[0] == "run" { return run_beside(args[1..args.len()].to_vec()) }
+        let beside = args.len() == 1 && args[0] == "beside"
+        let port = if beside { 0 } else if args.len() > 0 { std.num.parse_u64(args[0]) ?? 65536 } else { 15002 }
+        if port > 65535 || args.len() > 1 { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let place = Place { book: var("FERROROD_BOOK", ".ferrorod"), host: "", port: 0, engine: var("FERROROD_ENGINE", "on") != "off", python: var("FERROROD_PYTHON", var("PYSPARK_PYTHON", "python3")), classic: beside }
+        let spark = var("FERROROD_SPARK", "")
+        if spark != "" {
+            let parts = spark.split(":")
+            let to = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+            if to == 0 || to > 65535 { std.sys.Stdio.eprintln("ferrorod: FERROROD_SPARK must be host:port, not $spark"); return 2 }
+            place.host = parts[0].clone()
+            place.port = to.to_u16()
+            std.sys.Fs.create_dir(place.book) ?? ()
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 64 }) catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: cannot listen on port $port: ${kind.message()}"); return 1 },
+        }
+        let sessions = Registry.new(move place)
+        if beside {
+            let own = std.sys.Net.local_port(listener) ?? 0
+            std.sys.Stdio.write_out(std.bytes.of_str("$own\n").view_of()) ?? ()
+        } else { std.sys.Stdio.eprintln("ferrorod listens on sc://localhost:$port") }
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            if beside { let end: std.tasks.Task<(), std.tasks.NoError> = fork { end_with_parent() }; tasks.push_linear(move end) }
+            while true {
+                let peer = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(10)); continue } }
+                // A task may take a number with it, but not the connection itself.
+                let raw = std.os.into_raw(move peer)
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { serve(std.os.from_raw(raw), sessions) }
+                tasks.push_linear(move task)
+            }
+            Vec.drain_with(move tasks) { move t => { let _ = t.join() } }
+        }
+        sessions.close()
+        std.sys.Net.close_quiet(move listener)
+        0
+    }
+}

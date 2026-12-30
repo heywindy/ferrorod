@@ -1,0 +1,894 @@
+/// The operations of a DataFrame, worked out as queries over tables.
+namespace ferrorod
+
+/// What is known while a plan is worked out: the columns of every DataFrame in it by the number of its plan.
+priv struct Planner { known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [] }
+
+/// What observe() saw.
+struct Noted { name: str, columns: Vec<Column>, row: Vec<Value> }
+
+/// A plan that is worked out only when it is asked, as the name of a table.
+pub const LAZY: str = "\0plan\0"
+
+/// The table, and what was observed on the way.
+fn work_out(r: spark.connect.Relation, views: Vec<View>) -> (Table, Vec<Noted>) needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone }
+    let t = p.table(r, views)?
+    let noted: Vec<Noted> = []
+    for n in p.noted { noted.push(Noted { name: n.name.clone(), columns: n.columns.clone(), row: n.row.clone() }) }
+    (t, noted)
+}
+
+pub fn table_of(r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone }
+    p.table(r, views)?
+}
+
+/// The home of views that others have replaced since.
+const PAST: str = "\0past"
+
+/// Whether a relation finds tables by their names.
+fn names_tables(r: spark.connect.Relation) -> bool {
+    match r.rel_type { .Some(.Sql(_)) => true, .Some(.Read(x)) => x.read_type is .Some(.NamedTable(_)), _ => false }
+}
+
+/// The views as they were when this DataFrame was made, if some have changed.
+priv fn views_then(r: spark.connect.Relation, views: Vec<View>) -> Option<Vec<View>> {
+    let .Some(c) = r.common else { return .None }
+    let .Some(id) = c.plan_id else { return .None }
+    let old: Vec<View> = []
+    for v in views {
+        if v.home != PAST || !v.asked.contains(id) { continue }
+        let first = true
+        for o in old { if o.name.lower() == v.name.lower() { first = false } }
+        if first { let x = v.again(); x.home = ""; old.push(x) }
+    }
+    if old.len() == 0 { return .None }
+    let out: Vec<View> = []
+    for v in views {
+        let hidden = v.home == PAST
+        for o in old { if v.home == "" && o.name.lower() == v.name.lower() { hidden = true } }
+        if !hidden { out.push(v.again()) }
+    }
+    for o in old { out.push(o.again()) }
+    .Some(out)
+}
+
+priv fn Planner.table(mut p: Planner, r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let t = if names_tables(r) && views_then(r, views) is .Some(then) { p.made(r, then)? } else { p.made(r, views)? }
+    for c in mut t.columns { if c.id == 0 { c.id = p.next; p.next += 1 } }
+    if r.common is .Some(c) { if c.plan_id is .Some(id) {
+        if !(p.known.get_view(id) is .None) { p.twice.push(id) }
+        p.known.insert(id, t.columns.clone())
+    } }
+    t
+}
+
+priv fn Planner.input(mut p: Planner, r: Option<Box<spark.connect.Relation>>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(input) = r else { fail unsupported("an empty relation") }
+    p.table(input.view(), views)?
+}
+
+priv fn everything() -> Vec<Item> { [Item { what: .Star(""), name: .None }] }
+
+fn query(items: Vec<Item>, move of: Table) -> Select {
+    let own: Vec<Item> = []
+    for i in items { own.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone() }) }
+    Select { with: [], distinct: false, items: own, source: .Given(of), filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None }
+}
+
+/// Rows `skip` to `skip + take`.
+fn some_rows(t: Table, skip: u64, take: u64) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if t.loose && (skip > 0 || take < t.count) && take > 0 { fail unsupported("LIMIT where the order of the rows is open") }
+    let places: Vec<u64> = []
+    for i in skip..t.count { if i - skip < take { places.push(i) } }
+    let out = t.pick(places, t.loose)
+    out.parts = if t.parts is .Local { .Local } else { .Known([out.count]) }
+    out
+}
+
+priv fn place_of(t: Table, name: str) -> Option<u64> fails { SqlError } {
+    let found: Option<u64> = .None
+    for i in 0..t.columns.len() {
+        if t.columns[i].name.lower() != name.lower() { continue }
+        if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference `$name` is ambiguous" } }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn unknown_column(name: str) -> SqlError { SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name `$name` cannot be resolved" } }
+
+priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(kind) = r.rel_type else { fail unsupported("an empty relation") }
+    match kind {
+        .Sql(q) => {
+            let given: Vec<(str, Expr)> = []
+            for a in q.args { if a.value is .Some(v) { given.push((a.key.clone(), literal(v)?)) } }
+            for a in q.named_arguments { if a.value is .Some(v) { given.push((a.key.clone(), p.expr(v)?)) } }
+            for i in 0..q.pos_args.len() { given.push(("$i", literal(q.pos_args[i])?)) }
+            for i in 0..q.pos_arguments.len() { given.push(("$i", p.expr(q.pos_arguments[i])?)) }
+            run(parse(q.query, p.zone.steps.len() > 0, given)?, views)?
+        },
+        .LocalRelation(l) => { let t = local(l)?; t.parts = .Local; t },
+        .Read(x) => {
+            if x.read_type is .Some(.DataSource(f)) { if x.is_streaming || f.predicates.len() > 0 { fail unsupported("reading such a source") }; return load(file_source(f), views, Reads.everything())? }
+            let .Some(.NamedTable(n)) = x.read_type else { fail unsupported("reading such a source") }
+            let parts = name_parts(n.unparsed_identifier)?
+            if x.is_streaming { fail unsupported("a table as a stream") }
+            for o in n.options {
+                let time = o.key.lower() == "timestampasof"
+                if n.options.len() > 1 || (!time && o.key.lower() != "versionasof") { fail unsupported("a table with options") }
+                return load(old_table(std.text.join(parts, "\0"), parts[parts.len() - 1], .Literal { value: .Text(o.value.clone()), kind: .Text }, time), views, Reads.everything())?
+            }
+            load(.Named { name: std.text.join(parts, "\0"), alias: parts[parts.len() - 1].clone() }, views, Reads.everything())?
+        },
+        .Range(x) => {
+            let t = range_of(x.start ?? 0, x.end, x.step, "")?
+            if x.num_partitions is .Some(n) { t.parts = .Known(split_evenly(t.count, n.to_i64().to_u64())) }
+            t
+        },
+        .SubqueryAlias(x) => {
+            let t = p.input(x.view().input, views)?
+            for c in mut t.columns { c.of = x.view().alias.clone() }
+            t
+        },
+        .Hint(x) => p.input(x.view().input, views)?,
+        .Project(x) => {
+            let t = if x.view().input is .None { Table { columns: [], cols: [], count: 1, parts: .Known([1]) } } else { p.input(x.view().input, views)? }
+            let items: Vec<Item> = []
+            let notes: Vec<(u64, str)> = []
+            for e in x.view().expressions {
+                if e.expr_type is .Some(.Alias(a)) { if a.view().metadata is .Some(m) { notes.push((items.len(), m.clone())) } }
+                if e.expr_type is .Some(.UnresolvedRegex(r)) {
+                    let form = r.col_name.clone()
+                    if form.starts_with("`") && form.ends_with("`") && form.len() > 1 { form = form[1..form.len() - 1].clone() }
+                    for i in p.fitting(t, form)? { items.push(Item { what: .At(i), name: .None }) }
+                    continue
+                }
+                items.push(p.item(e)?)
+            }
+            let out = run_one(query(items, t), views, [], .None)?
+            for (i, text) in notes { if out.columns.len() != items.len() { fail unsupported("metadata next to *") }; out.columns[i].notes = text.clone() }
+            out
+        },
+        .Filter(x) => {
+            let t = p.input(x.view().input, views)?
+            let .Some(e) = x.view().condition else { fail unsupported("a filter without a condition") }
+            let q = query(everything(), t)
+            q.filter = .Some(p.expr(e)?)
+            run_one(q, views, [], .None)?
+        },
+        .Sort(x) => {
+            let t = p.input(x.view().input, views)?
+            let order: Vec<Order> = []
+            for o in x.view().order { order.push(p.order(o)?) }
+            if !(x.view().is_global ?? true) { return sorted_inside(t, order, views)? }
+            run_one(query(everything(), t), views, order, .None)?
+        },
+        .Limit(x) => {
+            let t = p.input(x.view().input, views)?
+            some_rows(t, 0, x.view().limit.to_i64().to_u64())?
+        },
+        .Unpivot(x) => {
+            let t = p.input(x.view().input, views)?
+            let ids: Vec<Item> = []
+            for e in x.view().ids { ids.push(p.item(e)?) }
+            let sets: Vec<Vec<Expr>> = []
+            if x.view().values is .Some(v) { for e in v.values { sets.push([p.expr(e)?]) } } else {
+                let used: Vec<u64> = []
+                for i in ids { if bound_only(i.what, Scope.of(t.columns))? is .At(n) { used.push(n + 0) } }
+                for i in 0..t.columns.len() { if !used.contains(i) { sets.push([.At(i)]) } }
+            }
+            let called: Vec<Option<str>> = []
+            for _ in sets { called.push(.None) }
+            unpivoted(t, ids, sets, called, x.view().variable_column_name, [x.view().value_column_name.clone()], true, "", views)?
+        },
+        .MapPartitions(x) => {
+            let .Some(f) = x.view().func else { fail unsupported("a map of nothing") }
+            if x.view().is_barrier is .Some(true) || x.view().profile_id is .Some(_) { fail unsupported("mapInPandas with a barrier or a profile") }
+            let (command, kind, how) = python_of(f, true)?
+            python_table(p.input(x.view().input, views)?, command, kind, how, .None, views)?
+        },
+        .GroupMap(x) => {
+            let g = x.view()
+            let .Some(f) = g.func else { fail unsupported("a map of nothing") }
+            if g.sorting_expressions.len() > 0 || g.is_map_groups_with_state is .Some(true) || !(g.initial_input is .None) || g.output_mode is .Some(_) { fail unsupported("this kind of map over groups") }
+            let (command, kind, how) = python_of(f, true)?
+            let t = p.input(g.input, views)?
+            let keys: Vec<Expr> = []
+            for e in g.grouping_expressions { let i = p.item(e)?; keys.push(i.what.clone()) }
+            python_table(t, command, kind, how, .Some(keys), views)?
+        },
+        .Offset(x) => {
+            let t = p.input(x.view().input, views)?
+            some_rows(t, x.view().offset.to_i64().to_u64(), t.count)?
+        },
+        .Tail(x) => {
+            let t = p.input(x.view().input, views)?
+            let n = x.view().limit.to_i64().to_u64()
+            some_rows(t, if n < t.count { t.count - n } else { 0 }, t.count)?
+        },
+        .Aggregate(x) => {
+            let t = p.input(x.view().input, views)?
+            let items: Vec<Item> = []
+            let group: Vec<Expr> = []
+            for e in x.view().grouping_expressions {
+                let i = p.item(e)?
+                group.push(i.what.clone())
+                items.push(i)
+            }
+            let how = x.view().group_type
+            if how is .Pivot {
+                let .Some(turn) = x.view().pivot else { fail unsupported("a pivot without a column") }
+                let .Some(col) = turn.col else { fail unsupported("a pivot without a column") }
+                let sums: Vec<Item> = []
+                for e in x.view().aggregate_expressions { sums.push(p.item(e)?) }
+                let values: Vec<Turned> = []
+                for v in turn.values {
+                    let what = literal(v)?
+                    let shown: Value = if what is .Literal { value, .. } { cast(value, .Text)? } else { fail unsupported("this value of a pivot") }
+                    values.push(Turned { name: if shown is .Text(s) { s.clone() } else { "null" }, what })
+                }
+                return pivoted(t, items, p.expr(col)?, if values.len() > 0 { .Some(values) } else { .None }, sums, views)?
+            }
+            let sets: Vec<Vec<u64>> = []
+            if !(how is .Groupby) {
+                let parts: Vec<Vec<u64>> = []
+                for i in 0..group.len() { parts.push([i]) }
+                if how is .Rollup { sets = rollup_of(parts) } else if how is .Cube { sets = cube_of(parts) } else if how is .GroupingSets {
+                    for s in x.view().grouping_sets {
+                        let set: Vec<u64> = []
+                        for e in s.grouping_set {
+                            let what = p.item(e)?.what
+                            let at: Option<u64> = .None
+                            for i in 0..group.len() { if group[i] == what { at = .Some(i) } }
+                            if at is .None { at = .Some(group.len()); group.push(what) }
+                            if at is .Some(i) { set.push(i + 0) }
+                        }
+                        sets.push(set)
+                    }
+                } else { fail unsupported("this way of grouping") }
+            }
+            for e in x.view().aggregate_expressions { items.push(p.item(e)?) }
+            let q = query(items, t)
+            q.group = group
+            q.sets = sets
+            if q.group.len() == 0 && q.items.len() == 0 { fail unsupported("an aggregation of nothing") }
+            // A group without aggregates is still a group.
+            run_one(q, views, [], .None)?
+        },
+        .Join(x) => {
+            let a = p.input(x.view().left, views)?
+            let b = p.input(x.view().right, views)?
+            let how: Joining = match x.view().join_type { .Inner | .Cross => .Inner, .FullOuter => .Full, .LeftOuter => .Left, .RightOuter => .Right, .LeftAnti => .Anti, .LeftSemi => .Semi, _ => fail unsupported("this kind of join") }
+            let on: Option<Expr> = match x.view().join_condition { .Some(e) => .Some(p.expr(e)?), .None => .None }
+            let m = Memory.of(views)
+            join_with_python(a, b, how, on, x.view().using_columns, Reads.everything(), views, mut m)?
+        },
+        .SetOp(x) => p.set_operation(x.view(), views)?,
+        .Deduplicate(x) => {
+            let t = p.input(x.view().input, views)?
+            if x.view().within_watermark ?? false { fail unsupported("watermarks") }
+            let by: Vec<u64> = []
+            for n in x.view().column_names { by.push(place_of(t, n)? ?? (fail unknown_column(n))) }
+            if x.view().all_columns_as_keys ?? false { for i in 0..t.columns.len() { by.push(i) } }
+            let keys: Vec<Col> = []
+            for i in by { keys.push(t.cols[i].clone()) }
+            let kept = groups_of(keys, t.count).first
+            // The first of them stays, and without an order that could be any.
+            if t.loose && kept.len() != groups_of(t.cols, t.count).first.len() { fail unsupported("dropDuplicates where the rows with equal keys differ") }
+            let out = t.pick(kept, true)
+            for k in by { out.cols[k] = out.cols[k].plain() }
+            out
+        },
+        .ToDf(x) => {
+            let t = p.input(x.view().input, views)?
+            let names = x.view().column_names.clone()
+            if t.columns.len() != names.len() { fail SqlError { class: "ASSIGNMENT_ARITY_MISMATCH", message: "toDF needs ${t.columns.len()} names" } }
+            for i in 0..names.len() { if t.columns[i].name != names[i] { t.columns[i].name = names[i].clone(); t.columns[i].id = 0; t.columns[i].of = "" } }
+            t
+        },
+        .WithColumnsRenamed(x) => {
+            let t = p.input(x.view().input, views)?
+            let pairs: Vec<(str, str)> = []
+            for e in x.view().rename_columns_map { pairs.push((e.key.clone(), e.value.clone())) }
+            for e in x.view().renames { pairs.push((e.col_name.clone(), e.new_col_name.clone())) }
+            for (old, new) in pairs { for c in mut t.columns { if c.name.lower() == old.lower() { c.name = new.clone(); c.id = 0; c.of = "" } } }
+            t
+        },
+        .Drop(x) => {
+            let t = p.input(x.view().input, views)?
+            let gone: Vec<u64> = []
+            for n in x.view().column_names { for i in 0..t.columns.len() { if t.columns[i].name.lower() == n.lower() { gone.push(i) } } }
+            for e in x.view().columns {
+                let what = p.expr(e)?
+                if what is .Call { name: "\0field", .. } { continue }
+                if !(what is .Attr { .. } || what is .Name { .. }) { fail unsupported("dropping what is no column") }
+                // Dropping a column that is not there is no mistake.
+                try { if bound_only(what, Scope.of(t.columns))? is .At(i) { gone.push(i + 0) } } catch { e => if e.class.starts_with("AMBIGUOUS") { fail e } }
+            }
+            let items: Vec<Item> = []
+            for i in 0..t.columns.len() { if !gone.contains(i) { items.push(Item { what: .At(i), name: .None }) } }
+            run_one(query(items, t), views, [], .None)?
+        },
+        .WithColumns(x) => {
+            let t = p.input(x.view().input, views)?
+            let new: Vec<Item> = []
+            let notes: Vec<(str, str)> = []
+            for a in x.view().aliases {
+                if a.name.len() != 1 { fail unsupported("this withColumn") }
+                if a.metadata is .Some(m) { notes.push((a.name[0].clone(), m.clone())) }
+                let .Some(e) = a.expr else { fail unsupported("an empty column") }
+                new.push(Item { what: p.expr(e.view())?, name: .Some(a.name[0].clone()) })
+            }
+            let items: Vec<Item> = []
+            for i in 0..t.columns.len() {
+                let by: Option<u64> = .None
+                for k in 0..new.len() { if (new[k].name ?? "").lower() == t.columns[i].name.lower() { by = .Some(k) } }
+                items.push(match by { .Some(k) => Item { what: new[k].what.clone(), name: new[k].name.clone() }, .None => Item { what: .At(i), name: .None } })
+            }
+            for n in new { if place_of_any(t, n.name ?? "") is .None { items.push(Item { what: n.what.clone(), name: n.name.clone() }) } }
+            let out = run_one(query(items, t), views, [], .None)?
+            for (name, text) in notes { for c in mut out.columns { if c.name == name { c.notes = text.clone() } } }
+            out
+        },
+        .DropNa(x) => {
+            let t = p.input(x.view().input, views)?
+            let by: Vec<u64> = []
+            for n in x.view().cols { by.push(place_of(t, n)? ?? (fail unknown_column(n))) }
+            if by.len() == 0 { for i in 0..t.columns.len() { by.push(i) } }
+            let least = match x.view().min_non_nulls { .Some(n) => n.to_i64(), .None => by.len().to_i64() }
+            let kept: Vec<u64> = []
+            for at in 0..t.count {
+                let r = t.row(at)
+                let n: i64 = 0
+                // NaN counts as missing.
+                for i in by { if !(r[i] is .Null) && !(r[i] is .Double(_) && as_double(r[i]) != as_double(r[i])) { n += 1 } }
+                if n >= least { kept.push(at) }
+            }
+            t.pick(kept, t.loose)
+        },
+        .FillNa(x) => {
+            let t = p.input(x.view().input, views)?
+            let values = x.view().values.clone()
+            let cols = x.view().cols.clone()
+            if values.len() != 1 && values.len() != cols.len() { fail unsupported("this fillna") }
+            let items: Vec<Item> = []
+            for i in 0..t.columns.len() {
+                let c = t.columns[i]
+                let at: Option<u64> = if cols.len() == 0 { .Some(0) } else { .None }
+                for k in 0..cols.len() { if cols[k].lower() == c.name.lower() { at = .Some(if values.len() == 1 { 0 } else { k }) } }
+                let what: Expr = .At(i)
+                let name: Option<str> = .None
+                if at is .Some(k) {
+                    let with = literal(values[k])?
+                    let fits = if with is .Literal { kind, .. } { (kind.is_number() && c.kind.is_number()) || kind == c.kind } else { false }
+                    if fits {
+                        // NaN is filled too.
+                        let old: Expr = if c.kind is .Double { .Case { whens: [When { on: .Binary { op: "=", left: Box.new(.At(i)), right: Box.new(.Literal { value: .Double(nan()), kind: .Double }) }, then: .Literal { value: .Null, kind: .Null } }], other: Box.new(.At(i)), style: .Else } } else { .At(i) }
+                        what = .Call { name: "coalesce", args: [old, .Cast { of: Box.new(with), to: c.kind.clone(), lenient: false }], distinct: false }
+                        name = .Some(c.name.clone())
+                    }
+                }
+                items.push(Item { what, name })
+            }
+            run_one(query(items, t), views, [], .None)?
+        },
+        .Repartition(x) => {
+            let t = p.input(x.view().input, views)?
+            let n = x.view().num_partitions.to_i64().to_u64()
+            if x.view().shuffle ?? true { dealt(t, n, views)? } else { joined_parts(t, n, views)? }
+        },
+        .RepartitionByExpression(x) => {
+            let t = p.input(x.view().input, views)?
+            let by: Vec<Expr> = []
+            let order: Vec<Order> = []
+            for e in x.view().partition_exprs { if e.expr_type is .Some(.SortOrder(o)) { order.push(p.order(o.view())?) } else { by.push(p.expr(e)?) } }
+            if by.len() > 0 && order.len() > 0 { fail unsupported("partitions by columns and by an order") }
+            dealt_by(t, match x.view().num_partitions { .Some(n) => .Some(n.to_i64().to_u64()), .None => .None }, by, order, views)?
+        },
+        .Sample(x) => {
+            let t = p.input(x.view().input, views)?
+            if x.view().with_replacement ?? false { fail unsupported("a sample with replacement") }
+            sampled(t, x.view().lower_bound, x.view().upper_bound, x.view().seed ?? Memory.of(views).time()?, x.view().deterministic_order, views)?
+        },
+        .SampleBy(x) => {
+            let t = p.input(x.view().input, views)?
+            let .Some(col) = x.view().col else { fail unsupported("a sample by nothing") }
+            let shares: Vec<(Expr, f64)> = []
+            for f in x.view().fractions { if f.stratum is .Some(s) { shares.push((literal(s)?, f.fraction)) } }
+            sampled_by(t, p.expr(col)?, shares, x.view().seed ?? Memory.of(views).time()?, views)?
+        },
+        .CollectMetrics(x) => {
+            let t = p.input(x.view().input, views)?
+            let items: Vec<Item> = []
+            for e in x.view().metrics { items.push(p.item(e)?) }
+            let q = query(items, t.clone())
+            let seen = run_one(q, views, [], .None)?
+            if seen.count != 1 { fail unsupported("observing what is no aggregate") }
+            p.noted.push(Noted { name: x.view().name.clone(), row: seen.row(0), columns: seen.columns.clone() })
+            t
+        },
+        .CachedRemoteRelation(x) => {
+            let name = "${KEPT}${x.relation_id}"
+            for v in views { if v.name == name { return v.table.clone() } }
+            fail SqlError { class: "\0plan", message: "[INTERNAL_ERROR] No DataFrame with id ${x.relation_id} is found in the session" }
+        },
+        .WithRelations(x) => {
+            // Some are views with a name, and some are queries inside of expressions.
+            let seen = copies(views)
+            for r in x.view().references {
+                if r.rel_type is .Some(.SubqueryAlias(a)) {
+                    if r.common is .Some(c) { if c.plan_id is .Some(id) { p.apart.push((id, r.clone())) } }
+                    let name = a.view().alias.clone()
+                    if !(x.view().root is .Some(root) && root.view().rel_type is .Some(.Sql(_))) { continue }
+                    let t = p.table(r, views)?
+                    seen.retain { v => !(v.home == "" && v.name.lower() == name.lower()) }
+                    seen.push(View { name, table: t })
+                } else if r.common is .Some(c) { if c.plan_id is .Some(id) { p.apart.push((id, r.clone())) } }
+            }
+            p.input(x.view().root, seen)?
+        },
+        .UnresolvedTableValuedFunction(f) => table_function(f.function_name.lower(), p.all(f.arguments)?, "", views)?,
+        .LateralJoin(x) => {
+            let left = p.input(x.view().left, views)?
+            let .Some(right) = x.view().right else { fail unsupported("a join of nothing") }
+            let how: Joining = match x.view().join_type { .Inner | .Cross => .Inner, .LeftOuter => .Left, _ => fail SqlError { class: "UNSUPPORTED_JOIN_TYPE", message: "Unsupported join type for LATERAL" } }
+            let on: Option<Expr> = match x.view().join_condition { .Some(e) => .Some(p.expr(e)?), .None => .None }
+            lateral_join(left, .Plan(right.view().to_owned()), how, on, views)?
+        },
+        .Replace(x) => {
+            let t = p.input(x.view().input, views)?
+            let pairs: Vec<(Expr, Expr)> = []
+            for r in x.view().replacements {
+                let .Some(old) = r.old_value else { fail unsupported("replacing nothing") }
+                let .Some(new) = r.new_value else { fail unsupported("replacing with nothing") }
+                pairs.push((literal(old)?, literal(new)?))
+            }
+            replaced(t, x.view().cols, pairs, views)?
+        },
+        .Summary(x) => {
+            let t = p.input(x.view().input, views)?
+            let usual: Vec<str> = ["count", "mean", "stddev", "min", "25%", "50%", "75%", "max"]
+            summary_of(t, if x.view().statistics.len() > 0 { x.view().statistics.clone() } else { usual }, [], views)?
+        },
+        .Describe(x) => {
+            let t = p.input(x.view().input, views)?
+            summary_of(t, ["count", "mean", "stddev", "min", "max"], x.view().cols, views)?
+        },
+        .Crosstab(x) => { let t = p.input(x.view().input, views)?; crosstab_of(t, x.view().col1, x.view().col2)? },
+        .Cov(x) => { let t = p.input(x.view().input, views)?; pair_statistic(t, "cov", x.view().col1, x.view().col2, views)? },
+        .Corr(x) => { let t = p.input(x.view().input, views)?; pair_statistic(t, "corr", x.view().col1, x.view().col2, views)? },
+        .ApproxQuantile(x) => { let t = p.input(x.view().input, views)?; quantiles_of(t, x.view().cols, x.view().probabilities, x.view().relative_error)? },
+        .Transpose(x) => {
+            let t = p.input(x.view().input, views)?
+            if t.columns.len() == 0 { return t }
+            let by: u64 = 0
+            if x.view().index_columns.len() > 1 { fail SqlError { class: "TRANSPOSE_INVALID_INDEX_COLUMN", message: "Invalid index column for TRANSPOSE because: Only one index column can be provided" } }
+            for e in x.view().index_columns { if bound_only(p.expr(e)?, Scope.of(t.columns))? is .At(i) { by = i + 0 } else { fail SqlError { class: "TRANSPOSE_INVALID_INDEX_COLUMN", message: "Invalid index column for TRANSPOSE because: Index column must be an atomic attribute" } } }
+            turned_around(t, by)?
+        },
+        .ToSchema(x) => {
+            let t = p.input(x.view().input, views)?
+            let .Some(s) = x.view().schema else { fail unsupported("no schema") }
+            let .Record(fields) = type_of(s)? else { fail unsupported("a schema that is no struct") }
+            let columns: Vec<Column> = []
+            for f in fields { columns.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable }) }
+            fitted_to(t, columns, views)?
+        },
+        .ShowString(x) => {
+            let t = p.input(x.view().input, views)?
+            let text = if x.view().vertical { drawn_down(on_wall(t, p.zone), x.view().num_rows.to_i64(), x.view().truncate.to_i64())? } else { drawn(on_wall(t, p.zone), x.view().num_rows.to_i64(), x.view().truncate.to_i64())? }
+            Table.of([Column { of: "", name: "show_string", kind: .Text, nullable: false }], [[.Text(text)]], false)
+        },
+        _ => fail unsupported("this DataFrame operation"),
+    }
+}
+
+/// The columns whose whole name fits a pattern.
+priv fn Planner.fitting(p: Planner, t: Table, form: str) -> Vec<u64> fails { SqlError } {
+    let m = Memory.new()
+    let out: Vec<u64> = []
+    let by: Expr = .Literal { value: .Text("^(?i:$form)$"), kind: .Text }
+    for i in 0..t.columns.len() {
+        let b = bind(call_of("rlike", [.Literal { value: .Text(t.columns[i].name.clone()), kind: .Text }, by.clone()]), Scope.of([]))?
+        if eval(b.what, [], mut m)? == Value.Bool(true) { out.push(i) }
+    }
+    out
+}
+
+priv fn nan() -> f64 { let zero = 0.0f64; zero / zero }
+
+priv fn place_of_any(t: Table, name: str) -> Option<u64> {
+    for i in 0..t.columns.len() { if t.columns[i].name.lower() == name.lower() { return .Some(i) } }
+    .None
+}
+
+priv fn Planner.set_operation(mut p: Planner, x: spark.connect.SetOperation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let a = p.input(x.left_input, views)?
+    let b = p.input(x.right_input, views)?
+    let all = x.is_all ?? false
+    if x.by_name ?? false {
+        let missing = x.allow_missing_columns ?? false
+        let items: Vec<Item> = []
+        let extra: Vec<Item> = []
+        for c in a.columns {
+            match place_of(b, c.name)? {
+                .Some(i) => items.push(Item { what: .At(i), name: .Some(c.name.clone()) }),
+                .None => {
+                    if !missing { fail unknown_column(c.name) }
+                    items.push(Item { what: .Literal { value: .Null, kind: .Null }, name: .Some(c.name.clone()) })
+                },
+            }
+        }
+        for i in 0..b.columns.len() {
+            if !(place_of(a, b.columns[i].name)? is .None) { continue }
+            if !missing { fail SqlError { class: "NUM_COLUMNS_MISMATCH", message: "UNION needs the same number of columns: ${a.columns.len()} and ${b.columns.len()}" } }
+            items.push(Item { what: .At(i), name: .None })
+            extra.push(Item { what: .Literal { value: .Null, kind: .Null }, name: .Some(b.columns[i].name.clone()) })
+        }
+        if extra.len() > 0 {
+            let wide = everything()
+            for e in extra { wide.push(Item { what: e.what.clone(), name: e.name.clone() }) }
+            a = run_one(query(wide, a), views, [], .None)?
+        }
+        b = run_one(query(items, b), views, [], .None)?
+    }
+    if x.set_op_type is .Union { return stacked(a, b, all)? }
+    if !(x.set_op_type is .Except || x.set_op_type is .Intersect) { fail unsupported("this set operation") }
+    sifted(a, b, x.set_op_type is .Except, all)?
+}
+
+/// The parts of `a.b`, where backticks protect dots.
+fn name_parts(text: str) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = []
+    let part = ""
+    let quoted = false
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '`' { part.push(text[from..i]); from = i + 1; quoted = !quoted }
+        else if c == '.' && !quoted { part.push(text[from..i]); out.push(part.clone()); part = ""; from = i + 1 }
+    }
+    if quoted { fail SqlError { class: "INVALID_ATTRIBUTE_NAME_SYNTAX", message: "Syntax error in the attribute name: $text" } }
+    part.push(text[from..text.len()])
+    out.push(part)
+    out
+}
+
+priv fn literal(l: spark.connect.Expression_Literal) -> Expr fails { SqlError } {
+    match l.literal_type {
+        .Some(.Null(_)) => .Literal { value: .Null, kind: .Null },
+        .Some(.Boolean(b)) => .Literal { value: .Bool(b), kind: .Bool },
+        .Some(.Byte(n)) => .Literal { value: .Whole(n.to_i64()), kind: .Tiny },
+        .Some(.Short(n)) => .Literal { value: .Whole(n.to_i64()), kind: .Small },
+        .Some(.Binary(b)) => .Literal { value: .Bytes(b.clone()), kind: .Binary },
+        .Some(.TimestampNtz(t)) => .Literal { value: .Moment(t), kind: .Local },
+        .Some(.Integer(n)) => .Literal { value: .Whole(n.to_i64()), kind: .Int },
+        .Some(.Long(n)) => .Literal { value: .Whole(n), kind: .Long },
+        .Some(.Double(d)) => .Literal { value: .Double(d), kind: .Double },
+        .Some(.Float(d)) => .Literal { value: .Double(d.to_f64()), kind: .Float },
+        .Some(.r#String(t)) => .Literal { value: .Text(t.clone()), kind: .Text },
+        .Some(.Date(d)) => .Literal { value: .Date(d.to_i64()), kind: .Date },
+        .Some(.DayTimeInterval(n)) => .Literal { value: .Span { n, from: 2, to: 5 }, kind: .Span { from: 2, to: 5 } },
+        .Some(.YearMonthInterval(n)) => .Literal { value: .Span { n: n.to_i64(), from: 0, to: 1 }, kind: .Span { from: 0, to: 1 } },
+        .Some(.CalendarInterval(c)) => .Literal { value: .Calendar { months: c.months.to_i64(), days: c.days.to_i64(), micros: c.microseconds }, kind: .Calendar },
+        .Some(.Timestamp(t)) => .Literal { value: .Moment(t), kind: .Moment },
+        .Some(.Decimal(d)) => {
+            let .Some(v) = read_decimal(d.value)? else { fail unsupported("a literal of this type") }
+            let (_, scale) = big_parts(v)
+            let digits = digits_in(v)
+            let precision = (d.precision ?? 0).to_i64()
+            let most = (d.scale ?? 0).to_i64()
+            let kind: Type = .Decimal { precision: if digits > precision { digits } else { precision }, scale: if scale > most { scale } else { most } }
+            .Literal { value: cast_more(v, kind)?, kind }
+        },
+        _ => fail unsupported("a literal of this type"),
+    }
+}
+
+/// An expression with the name it gets, if it has one.
+priv fn Planner.item(p: Planner, e: spark.connect.Expression) -> Item needs { std.tasks.Tasks } fails { SqlError } {
+    match e.expr_type {
+        .Some(.Alias(a)) => {
+            if a.view().name.len() == 0 { fail unsupported("an alias without a name") }
+            let .Some(of) = a.view().expr else { fail unsupported("an empty alias") }
+            Item { what: p.expr(of.view())?, name: .Some(a.view().name[0].clone()), more: a.view().name[1..a.view().name.len()].to_vec() }
+        },
+        .Some(.ExpressionString(s)) => parse_item(s.expression, p.zone.steps.len() > 0)?,
+        .Some(.Cast(c)) if c.view().eval_mode is .Try => {
+            let what = p.expr(e)?
+            // Its name is that of the column, as for every cast of a DataFrame.
+            let name: Option<str> = if what is .Cast { of, .. } { match of.view() { .Name { name, .. } => .Some(name.clone()), .Attr { name, .. } => .Some(name.clone()), _ => .None } } else { .None }
+            Item { what, name }
+        },
+        _ => Item { what: p.expr(e)?, name: .None },
+    }
+}
+
+priv fn Planner.order(p: Planner, o: spark.connect.Expression_SortOrder) -> Order needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(child) = o.child else { fail unsupported("an empty order") }
+    let down = o.direction is .Descending
+    Order { by: p.expr(child.view())?, down, nulls_first: match o.null_ordering { .SortNullsFirst => true, .SortNullsLast => false, _ => !down } }
+}
+
+priv fn Planner.all(p: Planner, list: Vec<spark.connect.Expression>) -> Vec<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+    let out: Vec<Expr> = []
+    for e in list { out.push(p.expr(e)?) }
+    out
+}
+
+priv fn Planner.expr(p: Planner, e: spark.connect.Expression) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(kind) = e.expr_type else { fail unsupported("an empty expression") }
+    match kind {
+        .Literal(l) => {
+            let e = literal(l)?
+            // Written out, a moment is what the clock on the wall shows.
+            if p.zone.steps.len() > 0 { if e is .Literal { value: .Moment(t), kind: .Moment } {
+                let shown = p.zone.to_local(t)
+                if p.zone.to_utc(shown) != t { fail unsupported("a moment in an hour that comes twice") }
+                return .Call { name: "\0here", args: [.Literal { value: .Moment(shown), kind: .Local }], distinct: false }
+            } }
+            e
+        },
+        .UnresolvedAttribute(a) => {
+            let parts = name_parts(a.unparsed_identifier)?
+            if parts.len() > 2 && a.plan_id is .None && !(a.is_metadata_column ?? false) {
+                // The field of a struct, or of one inside of it.
+                let e: Expr = .Name { of: parts[0].clone(), name: parts[1].clone() }
+                for i in 2..parts.len() { e = call_of("\0field", [e, .Literal { value: .Text(parts[i].clone()), kind: .Text }]) }
+                return e
+            }
+            if parts.len() > 2 || (a.is_metadata_column ?? false) { fail unsupported("the name ${a.unparsed_identifier}") }
+            let .Some(plan) = a.plan_id else { return if parts.len() == 1 { .Name { of: "", name: parts[0].clone() } } else { .Name { of: parts[0].clone(), name: parts[1].clone() } } }
+            if p.twice.contains(plan) { fail unsupported("a column of a DataFrame that is used twice") }
+            let name = parts[parts.len() - 1].clone()
+            let .Some(columns) = p.known.get_view(plan) else { fail SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column `$name`" } }
+            let found: Option<u64> = .None
+            for c in columns {
+                if c.name.lower() != name.lower() || (parts.len() == 2 && c.of.lower() != parts[0].lower()) { continue }
+                if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference `$name` is ambiguous" } }
+                found = .Some(c.id)
+            }
+            let .Some(id) = found else { fail unknown_column(a.unparsed_identifier) }
+            .Attr { id, name }
+        },
+        .UnresolvedStar(s) => {
+            if !(s.plan_id is .None) { fail unsupported("* of another DataFrame") }
+            match s.unparsed_target { .Some(t) => .Star(t[0..t.len() - 2].clone()), .None => .Star("") }
+        },
+        .ExpressionString(s) => {
+            let i = parse_item(s.expression, p.zone.steps.len() > 0)?
+            i.what.clone()
+        },
+        .UnresolvedFunction(f) => {
+            let name = f.function_name.lower()
+            let args = p.all(f.arguments)?
+            if (name == "first" || name == "last" || name == "first_value" || name == "last_value" || name == "any_value") && args.len() == 2 { if args[1] is .Literal { value: .Bool(skips), .. } { if skips { name = "$name\0" }; args.truncate(1) } }
+            if f.is_user_defined_function && !is_function(name) { return call_of("$NO_ROUTINE${f.function_name}", args) }
+            function(name, args, f.is_distinct)?
+        },
+        .CommonInlineUserDefinedFunction(f) => {
+            let (command, kind, how) = python_of(f)?
+            if f.is_distinct { fail unsupported("DISTINCT in a Python function") }
+            python_call(command, kind, f.function_name, how, p.all(f.arguments)?)
+        },
+        .Cast(c) => {
+            let .Some(of) = c.view().expr else { fail unsupported("an empty cast") }
+            let to = match c.view().cast_to_type { .Some(.Type(t)) => type_of(t)?, .Some(.TypeStr(t)) => parse_kind(t)?, .None => fail unsupported("a cast to nothing") }
+            if c.view().eval_mode is .Legacy { fail unsupported("a cast with the old rules") }
+            .Cast { of: Box.new(p.expr(of.view())?), to, lenient: c.view().eval_mode is .Try }
+        },
+        .Window(w) => {
+            let frame: Option<Frame> = match w.view().frame_spec { .Some(f) => .Some(Frame { rows: f.view().frame_type is .Row, from: edge(f.view().lower)?, to: edge(f.view().upper)? }), .None => .None }
+            let .Some(of) = w.view().window_function else { fail unsupported("an empty window") }
+            let .Call { name, args, distinct } = p.expr(of.view())? else { fail unsupported("this function with OVER") }
+            if distinct { fail unsupported("DISTINCT with OVER") }
+            let order: Vec<Order> = []
+            for o in w.view().order_spec { order.push(p.order(o)?) }
+            .Window { name: name.clone(), args: args.clone(), partition: p.all(w.view().partition_spec)?, order, frame }
+        },
+        .Alias(a) => {
+            let .Some(of) = a.view().expr else { fail unsupported("an empty alias") }
+            if a.view().name.len() != 1 { fail unsupported("several names here") }
+            call_of(NAMED, [p.expr(of.view())?, .Literal { value: .Text(a.view().name[0].clone()), kind: .Text }])
+        },
+        .LambdaFunction(l) => {
+            let .Some(body) = l.view().function else { fail unsupported("an empty lambda") }
+            let names: Vec<str> = []
+            for a in l.view().arguments { names.push(std.text.join(a.name_parts, ".")) }
+            .Lambda { names, body: Box.new(p.expr(body.view())?) }
+        },
+        .UnresolvedNamedLambdaVariable(v) => .Name { of: LAMBDA, name: std.text.join(v.name_parts, ".") },
+        .UnresolvedExtractValue(x) => {
+            let .Some(child) = x.view().child else { fail unsupported("an item of nothing") }
+            let .Some(key) = x.view().extraction else { fail unsupported("an item of nothing") }
+            let by = p.expr(key.view())?
+            call_of(ITEM, [p.expr(child.view())?, by])
+        },
+        .CallFunction(f) => { let name = f.function_name.lower(); if is_function(name) { function(name, p.all(f.arguments)?, false)? } else { call_of("$NO_ROUTINE${f.function_name}", p.all(f.arguments)?) } },
+        .UpdateFields(u) => {
+            let .Some(of) = u.view().struct_expression else { fail unsupported("fields of nothing") }
+            let path: Expr = .Literal { value: .Text(std.text.join(name_parts(u.view().field_name)?, "\0")), kind: .Text }
+            let list: Vec<Expr> = [p.expr(of.view())?, path]
+            if u.view().value_expression is .Some(v) { list.push(p.expr(v.view())?) }
+            call_of("\0fields", list)
+        },
+        .SubqueryExpression(q) => {
+            let of: Option<Expr> = .None
+            for (id, r) in p.apart {
+                if id != q.plan_id { continue }
+                let whole = select_of([Item { what: .Star(""), name: .None }], Table { columns: [], cols: [], count: 0 }, [])
+                whole.source = .Named { name: "$LAZY${std.text.to_hex(r.encode())}", alias: "" }
+                of = .Some(.Query { of: Box.new(whole), one: true })
+            }
+            let .Some(query) = of else { fail unsupported("a query that is not there") }
+            match q.subquery_type { .Scalar => query, .Exists => call_of("\0exists", [query]), _ => fail unsupported("a table as an argument") }
+        },
+        _ => fail unsupported("this expression of a DataFrame"),
+    }
+}
+
+/// One end of a frame. No number: there is no limit.
+priv fn edge(b: Option<Box<spark.connect.Expression_Window_WindowFrame_FrameBoundary>>) -> Option<i64> fails { SqlError } {
+    let .Some(x) = b else { fail unsupported("a frame without an end") }
+    match x.view().boundary {
+        .Some(.CurrentRow(_)) => .Some(0),
+        .Some(.Unbounded(_)) => .None,
+        .Some(.Value(v)) => { if literal_of(v.view())? is .Literal { value: .Whole(n), .. } { .Some(n + 0) } else { fail unsupported("this frame") } },
+        .None => fail unsupported("a frame without an end"),
+    }
+}
+
+priv fn literal_of(e: spark.connect.Expression) -> Expr fails { SqlError } { if e.expr_type is .Some(.Literal(l)) { literal(l)? } else { fail unsupported("this frame") } }
+
+/// A function of the DataFrame API, where operators are functions too.
+/// The pickled function, what it returns, and how to run it.
+fn python_of(f: spark.connect.CommonInlineUserDefinedFunction, whole: bool = false) -> (Vec<u8>, Type, str) fails { SqlError } {
+    let .Some(.PythonUdf(u)) = f.function else { fail unsupported("a function that is not in Python") }
+    let .Some(t) = u.output_type else { fail unsupported("a Python function without a type") }
+    // 100: rows, 101: rows by way of Arrow, 200: pandas, 202: one value of a group, 204: pandas in pieces. `whole`: tables; 201: of a group, 205 and 207: of a partition.
+    if u.eval_type != 100 && u.eval_type != 101 && u.eval_type != 200 && u.eval_type != 202 && u.eval_type != 204 && !(whole && (u.eval_type == 201 || u.eval_type == 205 || u.eval_type == 207)) { fail unsupported("this kind of Python function (${u.eval_type})") }
+    (u.command.clone(), type_of(t)?, "\"eval\": ${u.eval_type}, \"python\": \"${u.python_ver}\"")
+}
+
+priv fn function(name: str, args: Vec<Expr>, distinct: bool) -> Expr fails { SqlError } {
+    let two: Vec<str> = ["+", "-", "*", "/", "%", "=", "==", "<", ">", "<=", ">=", "<=>", "!=", "and", "or"]
+    if args.len() == 2 && two.contains(name) {
+        let op = match name { "==" => "=", "!=" => "<>", "and" => "AND", "or" => "OR", _ => name.clone() }
+        return .Binary { op, left: Box.new(args[0].clone()), right: Box.new(args[1].clone()) }
+    }
+    match name {
+        "not" | "!" => if args.len() == 1 { return .Unary { op: "NOT", of: Box.new(args[0].clone()) } },
+        "negative" => if args.len() == 1 { return .Unary { op: "negative", of: Box.new(args[0].clone()) } },
+        "isnull" | "isnotnull" => if args.len() == 1 { return .IsNull { of: Box.new(args[0].clone()), negated: name == "isnotnull" } },
+        "in" => {
+            let list: Vec<Expr> = []
+            for i in 1..args.len() { list.push(args[i].clone()) }
+            if list.len() > 0 { return .In { of: Box.new(args[0].clone()), list } }
+            fail unsupported("an empty list")
+        },
+        "when" => {
+            let whens: Vec<When> = []
+            let i: u64 = 0
+            while i + 1 < args.len() { whens.push(When { on: args[i].clone(), then: args[i + 1].clone() }); i += 2 }
+            return .Case { whens, other: Box.new(if i < args.len() { args[i].clone() } else { .Literal { value: .Null, kind: .Null } }), style: if i < args.len() { .Else } else { .Bare } }
+        },
+        _ => (),
+    }
+    called(name, args, distinct)
+}
+
+priv fn local(l: spark.connect.LocalRelation) -> Table fails { SqlError } {
+    let wanted: Option<Vec<Column>> = match l.schema { .Some(s) => .Some(if s.trim().starts_with("{") { columns_of_json(s)? } else { columns_of(s)? }), .None => .None }
+    let .Some(data) = l.data else {
+        let .Some(columns) = wanted else { fail unsupported("a local relation without data") }
+        return Table.of(columns, [], false)
+    }
+    let t = from_arrow(data.view_of())?
+    if wanted is .Some(columns) {
+        if columns.len() != t.columns.len() { fail unsupported("data that does not fit its schema") }
+        for i in 0..columns.len() {
+            if !same_shape(columns[i].kind, t.columns[i].kind) && !(t.columns[i].kind is .Null) { fail unsupported("data that does not fit its schema") }
+            t.columns[i] = columns[i].clone()
+        }
+    }
+    t
+}
+
+/// A table as `show()` draws it.
+/// The table with its moments as the clock on the wall shows them.
+priv fn on_wall(t: Table, z: Zone) -> Table {
+    let any = false
+    for c in t.columns { if has_time(c.kind) && !(c.kind is .Date || c.kind is .Local) { any = true } }
+    if !any || z.steps.len() == 0 { return t.clone() }
+    let rows: Vec<Vec<Value>> = []
+    for r in t.rows() {
+        let line: Vec<Value> = []
+        for i in 0..r.len() { line.push(if t.columns[i].kind is .Local { r[i].clone() } else { on_the_wall(r[i], z) }) }
+        rows.push(line)
+    }
+    Table.of(t.columns, rows, t.loose)
+}
+
+priv fn drawn(t: Table, most: i64, truncate: i64) -> str fails { SqlError } {
+    let n = if most < 0 { 0 } else { most.to_u64() }
+    let more = t.count > n
+    if more && t.loose { fail unsupported("show() where the order of the rows is open") }
+    let lines: Vec<Vec<str>> = []
+    let head: Vec<str> = []
+    for c in t.columns { head.push(c.name.clone()) }
+    lines.push(head)
+    for i in 0..t.count {
+        if i >= n { break }
+        let line: Vec<str> = []
+        for v in t.row(i) { line.push(written(v, "NULL").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")) }
+        lines.push(line)
+    }
+    let widths: Vec<u64> = Vec.filled(t.columns.len(), 3)
+    let heading = true
+    for line in mut lines {
+        for i in 0..line.len() {
+            let plain = true
+            for k in 0..line[i].len() { let c = line[i].byte(k); if c >= 240 || c == 127 || c < 32 { fail unsupported("show() of such letters") }; if c > 127 { plain = false } }
+            if !heading && truncate > 0 && line[i].len().to_i64() > truncate {
+                let l = if plain { [] } else { letters(line[i]) }
+                let most = if truncate < 4 { truncate.to_u64() } else { truncate.to_u64() - 3 }
+                let end = if truncate < 4 { "" } else { "..." }
+                if plain { line[i] = "${line[i][0..most]}$end" } else if l.len().to_i64() > truncate { line[i] = "${std.text.join(l[0..most].to_vec(), "")}$end" }
+            }
+            let long = width_of(line[i])
+            if long > widths[i] { widths[i] = long }
+        }
+        heading = false
+    }
+    let rule = if widths.len() == 0 { "++" } else { "+" }
+    for w in widths { rule.push("${std.text.join(Vec.filled(w, "-"), "")}+") }
+    let out = "$rule\n"
+    for i in 0..lines.len() {
+        out.push(if widths.len() == 0 { "||" } else { "|" })
+        for k in 0..widths.len() {
+            let space = std.text.join(Vec.filled(widths[k] - width_of(lines[i][k]), " "), "")
+            out.push(if truncate > 0 { "$space${lines[i][k]}|" } else { "${lines[i][k]}$space|" })
+        }
+        out.push("\n")
+        if i == 0 { out.push("$rule\n") }
+    }
+    out.push("$rule\n")
+    if more { out.push("only showing top $n ${if n == 1 { "row" } else { "rows" }}") }
+    out
+}
+
+/// How many places a text takes in a table: Chinese, Japanese and Korean letters take two.
+priv fn width_of(t: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i).to_u64()
+        if c < 128 { n += 1; i += 1; continue }
+        if c < 224 { n += 1; i += 2; continue }
+        let u = ((c & 15) << 12) | ((t.byte(i + 1).to_u64() & 63) << 6) | (t.byte(i + 2).to_u64() & 63)
+        let wide = (u >= 0x1100 && u <= 0x115F) || (u >= 0x2E80 && u <= 0xA4CF) || (u >= 0xAC00 && u <= 0xD7A3) || (u >= 0xF900 && u <= 0xFAFF) || (u >= 0xFE10 && u <= 0xFE19) || (u >= 0xFE30 && u <= 0xFE6F) || (u >= 0xFF00 && u <= 0xFF60) || (u >= 0xFFE0 && u <= 0xFFE6)
+        n += if wide { 2 } else { 1 }
+        i += 3
+    }
+    n
+}
+
+/// A file that is needed has the name of what reads it.
+fn file_source(f: spark.connect.Read_DataSource) -> Source { .Named { name: "$NEEDS_FILE\0${std.text.to_hex(f.encode())}", alias: "" } }
+
+/// What a reader asks for, from the name that `file_source` gave it.
+pub fn wanted_of(name: str) -> Wanted fails { SqlError } {
+    let bad = unsupported("reading such a source")
+    let data = std.text.from_hex(name) catch { std.Malformed { .. } => fail bad }
+    let f = spark.connect.Read_DataSource.decode(data.view_of(), proto.Options {}) catch { proto.Error { .. } => fail bad }
+    let options: Vec<(str, str)> = []
+    let paths = f.paths.clone()
+    for o in f.options { if o.key.lower() == "path" { paths.push(o.value.clone()) } else { options.push((o.key.clone(), o.value.clone())) } }
+    let columns: Option<Vec<Column>> = .None
+    if f.schema is .Some(s) { if s != "" { columns = .Some(if s.trim().starts_with("{") { columns_of_json(s)? } else { columns_of(s)? }) } }
+    if columns is .Some(c) { let open: Vec<Column> = []; for x in c { open.push(Column { of: "", name: x.name.clone(), kind: opened(x.kind), nullable: true }) }; columns = .Some(open) }
+    Wanted { format: (f.format ?? "parquet").lower(), columns, options, paths }
+}

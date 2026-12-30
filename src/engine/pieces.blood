@@ -1,0 +1,164 @@
+/// Large tables in pieces, on all cores at once.
+///
+/// Every core filters, works out and groups a piece of the rows that fits into its own memory, and what they found is put together at the end.
+/// It is a way to be fast and never another answer: whatever is unusual (an error, a type without a fast way) gives up here,
+/// and the rows are taken one after the other as always.
+namespace ferrorod
+
+/// Fewer rows than this are not worth to be shared out.
+priv const MANY: u64 = 131072
+priv const PIECE: u64 = 65536
+
+/// What is asked for every piece.
+priv struct Wish { filter: Option<Expr>, keys: Vec<Expr>, reads: Vec<Expr>, names: Vec<str>, used: Vec<u64> }
+
+/// The groups of one piece: their keys, and for every aggregate what is known so far. An average has two columns, the sum and the count.
+priv struct Share { good: bool, keys: Vec<Col>, count: u64, states: Vec<Col> }
+
+/// The rows from `a` up to `b`.
+fn Col.cut(c: Col, a: u64, b: u64) -> Col {
+    let holes: Vec<bool> = if c.holes.len() > 0 { c.holes[a..b].to_vec() } else { [] }
+    let cells: Cells = match c.cells {
+        .Whole { of, tag } => .Whole { of: of[a..b].to_vec(), tag },
+        .Double(v) => .Double(v[a..b].to_vec()),
+        .Flag(v) => .Flag(v[a..b].to_vec()),
+        .Text { bytes, ends } => {
+            let from = if a == 0 { 0 } else { ends[a - 1] }
+            let to: Vec<u64> = Vec.with_capacity(b - a)
+            for e in ends[a..b] { to.push(e - from) }
+            .Text { bytes: bytes[from..(if b == 0 { 0 } else { ends[b - 1] })].to_vec(), ends: to }
+        },
+        .Any(v) => .Any(v[a..b].to_vec()),
+        .Unread(_) => .Unread(b - a),
+    }
+    Col { cells, holes }
+}
+
+priv fn no_share() -> Share { Share { good: false, keys: [], count: 0, states: [] } }
+
+priv fn share_of(w: Wish, cols: Vec<Col>, a: u64, b: u64, move own: Memory) -> Share needs { std.tasks.Tasks } {
+    let m = own
+    let n = b - a
+    let mine: Vec<Col> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() { mine.push(if w.used.contains(i) { cols[i].cut(a, b) } else { Col { cells: .Unread(n), holes: [] } }) }
+    try {
+        if w.filter is .Some(f) {
+            let later: Vec<u64> = []
+            for e in w.keys { columns_in(e, mut later) }
+            for e in w.reads { columns_in(e, mut later) }
+            let kept = kept_by(f, mine, n, mut m)?
+            n = kept.len()
+            for i in 0..mine.len() { let c: Col = if later.contains(i) { mine[i].pick(kept) } else { Col { cells: .Unread(n), holes: [] } }; mine[i] = c }
+        }
+        let keys: Vec<Col> = []
+        let groups = Groups { of: [], first: [] }
+        if w.keys.len() == 1 { let (made, key) = groups_by(w.keys[0], mine, n, mut m)?; groups = made; keys.push(key) } else {
+            let all: Vec<Col> = []
+            for k in w.keys { all.push(column(k, mine, n, mut m)?) }
+            groups = groups_of(all, n)
+            for k in all { keys.push(k.pick(groups.first)) }
+        }
+        let count = if keys.len() == 0 { 1 } else { groups.first.len() }
+        let states: Vec<Col> = []
+        for i in 0..w.reads.len() {
+            let c = column(w.reads[i], mine, n, mut m)?
+            let mean = w.names[i] == "avg" || w.names[i] == "mean"
+            // Sums of DOUBLE depend on their order.
+            if c.cells is .Double(_) && w.names[i] != "count" { return no_share() }
+            let .Some(t) = totals(if mean { "sum" } else { w.names[i] }, c, groups.of, count) else { return no_share() }
+            states.push(t)
+            if mean { let .Some(many) = totals("count", c, groups.of, count) else { return no_share() }; states.push(many) }
+        }
+        Share { good: true, keys, count, states }
+    } catch { SqlError { .. } => no_share() }
+}
+
+/// The groups of a large table and their aggregates, in the order in which `group_rows` finds them. `None` when it has to do it.
+priv fn grouped_in_pieces(filter: Option<Expr>, g: Grouping, cols: Vec<Col>, n: u64, m: Memory) -> Option<(Vec<Col>, u64)> needs { std.tasks.Tasks } {
+    if n < MANY || g.sets.len() > 0 { return .None }
+    let w = Wish { filter: filter.clone(), keys: g.keys.clone(), reads: g.reads.clone(), names: [], used: [] }
+    for c in g.calls {
+        let .Call { name, distinct, .. } = c else { return .None }
+        if distinct || !(name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" || name == "mean") { return .None }
+        w.names.push(name.clone())
+    }
+    if filter is .Some(f) { columns_in(f, mut w.used) }
+    for e in w.keys { columns_in(e, mut w.used) }
+    for e in w.reads { columns_in(e, mut w.used) }
+    for u in w.used { if u >= cols.len() { return .None }; if cols[u].cells is .Any(_) { return .None } }
+    // The first piece shows how many groups there are, and whether it can be done like this at all.
+    let one = share_of(w, cols, 0, PIECE, m.twin())
+    if !one.good { return .None }
+    let size: u64 = PIECE
+    if one.count > PIECE / 8 {
+        size = (n - 1) / std.tasks.Tasks.width() + 1
+        if size < PIECE * 2 { return .None }
+    }
+    let jobs: Vec<(u64, Memory)> = []
+    for k in 0..(n - 1) / size + 1 { jobs.push((k, m.twin())) }
+    let shares: Vec<Share> = std.tasks.par_map(jobs, |job| {
+        let a = job.0 * size
+        share_of(w, cols, a, if a + size > n { n } else { a + size }, job.1.twin())
+    })
+    let total: u64 = 0
+    for s in shares { if !s.good { return .None }; total += s.count }
+    if total * 2 > n { return .None }
+    // All pieces behind each other are a small table, which is grouped once more.
+    let keys: Vec<Col> = []
+    for k in 0..w.keys.len() { let list: Vec<Col> = []; for s in shares { list.push(s.keys[k].clone()) }; let .Some(c) = in_a_row(list) else { return .None }; keys.push(c) }
+    let groups = groups_of(keys, total)
+    let count = if keys.len() == 0 { 1 } else { groups.first.len() }
+    let out: Vec<Col> = []
+    for k in keys { out.push(k.pick(groups.first).plain()) }
+    let at: u64 = 0
+    for name in w.names {
+        let list: Vec<Col> = []
+        for s in shares { list.push(s.states[at].clone()) }
+        at += 1
+        let .Some(c) = in_a_row(list) else { return .None }
+        let .Some(t) = totals(if name == "min" || name == "max" { name } else { "sum" }, c, groups.of, count) else { return .None }
+        if name == "avg" || name == "mean" {
+            let more: Vec<Col> = []
+            for s in shares { more.push(s.states[at].clone()) }
+            at += 1
+            let .Some(d) = in_a_row(more) else { return .None }
+            let .Some(many) = totals("sum", d, groups.of, count) else { return .None }
+            let .Whole { of: sums, .. } = t.cells else { return .None }
+            let .Whole { of: counts, .. } = many.cells else { return .None }
+            let v: Vec<f64> = Vec.filled(count, 0.0)
+            for i in 0..count {
+                // Beyond this a DOUBLE would have been rounded on the way.
+                if sums[i] > 9007199254740992 || sums[i] < -9007199254740992 { return .None }
+                if counts[i] > 0 { v[i] = sums[i].to_f64() / counts[i].to_f64() }
+            }
+            t = Col { cells: .Double(v), holes: t.holes.clone() }
+        }
+        if name == "count" { t.holes = [] }
+        out.push(t)
+    }
+    .Some((out, count))
+}
+
+/// The rows of all of them. `None` when they are not of one kind.
+priv fn in_a_row(list: Vec<Col>) -> Option<Col> {
+    let holes: Vec<bool> = []
+    let any = false
+    let n: u64 = 0
+    for c in list { n += c.len(); if c.holes.len() > 0 { any = true } }
+    if any { for c in list { if c.holes.len() > 0 { for h in c.holes { holes.push(h) } } else { for _ in 0..c.len() { holes.push(false) } } } }
+    let some: u64 = 0
+    while some + 1 < list.len() && list[some].len() == 0 { some += 1 }
+    let cells: Cells = match list[some].cells {
+        .Whole { tag, .. } => { let out: Vec<i64> = Vec.with_capacity(n); for c in list { if c.cells is .Whole { of, tag: other } { if other != tag { return .None }; for x in of { out.push(x) } } else if c.len() > 0 { return .None } }; .Whole { of: out, tag } },
+        .Double(_) => { let out: Vec<f64> = Vec.with_capacity(n); for c in list { if c.cells is .Double(v) { for x in v { out.push(x) } } else if c.len() > 0 { return .None } }; .Double(out) },
+        .Flag(_) => { let out: Vec<bool> = Vec.with_capacity(n); for c in list { if c.cells is .Flag(v) { for x in v { out.push(x) } } else if c.len() > 0 { return .None } }; .Flag(out) },
+        .Text { .. } => {
+            let out = std.bytes.Bytes.new()
+            let to: Vec<u64> = Vec.with_capacity(n)
+            for c in list { if c.cells is .Text { bytes, ends } { let from = out.len(); out.push_bytes(bytes); for e in ends { to.push(from + e) } } else if c.len() > 0 { return .None } }
+            .Text { bytes: out.into_vec(), ends: to }
+        },
+        _ => return .None,
+    }
+    .Some(Col { cells, holes })
+}

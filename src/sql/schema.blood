@@ -1,0 +1,113 @@
+/// Schemas as Spark writes them: messages, JSON and `name type` lists.
+namespace ferrorod
+
+fn connect_type(t: Type) -> spark.connect.DataType {
+    spark.connect.DataType { kind: .Some(match t {
+        .Null => .Null(spark.connect.DataType_NULL {}),
+        .Bool => .Boolean(spark.connect.DataType_Boolean {}),
+        .Tiny => .Byte(spark.connect.DataType_Byte {}),
+        .Small => .Short(spark.connect.DataType_Short {}),
+        .Binary => .Binary(spark.connect.DataType_Binary {}),
+        .Local => .TimestampNtz(spark.connect.DataType_TimestampNTZ {}),
+        .Int => .Integer(spark.connect.DataType_Integer {}),
+        .Long => .Long(spark.connect.DataType_Long {}),
+        .Double => .Double(spark.connect.DataType_Double {}),
+        .Float => .Float(spark.connect.DataType_Float {}),
+        .Map { key, value, nulls } => .Map(Box.new(spark.connect.DataType_Map { key_type: .Some(Box.new(connect_type(key.view()))), value_type: .Some(Box.new(connect_type(value.view()))), value_contains_null: nulls })),
+        .Text => .r#String(spark.connect.DataType_String { collation: "UTF8_BINARY" }),
+        .Date => .Date(spark.connect.DataType_Date {}),
+        .Moment => .Timestamp(spark.connect.DataType_Timestamp {}),
+        .Span { from, to } => if from < 2 { .YearMonthInterval(spark.connect.DataType_YearMonthInterval { start_field: .Some(from.to_i32()), end_field: .Some(to.to_i32()) }) } else { .DayTimeInterval(spark.connect.DataType_DayTimeInterval { start_field: .Some((from - 2).to_i32()), end_field: .Some((to - 2).to_i32()) }) },
+        .Variant => .Variant(spark.connect.DataType_Variant {}),
+        .Calendar => .CalendarInterval(spark.connect.DataType_CalendarInterval {}),
+        .Decimal { precision, scale } => .Decimal(spark.connect.DataType_Decimal { precision: .Some(precision.to_i32()), scale: .Some(scale.to_i32()) }),
+        .List { of, nulls } => .Array(Box.new(spark.connect.DataType_Array { element_type: .Some(Box.new(connect_type(of.view()))), contains_null: nulls })),
+        .Record(fields) => .Struct(spark.connect.DataType_Struct { fields: connect_fields(fields) }),
+    }) }
+}
+
+priv fn connect_fields(fields: Vec<Field>) -> Vec<spark.connect.DataType_StructField> {
+    let out: Vec<spark.connect.DataType_StructField> = []
+    for f in fields { out.push(spark.connect.DataType_StructField { name: f.name.clone(), data_type: .Some(connect_type(f.kind)), nullable: f.nullable }) }
+    out
+}
+
+fn type_of(t: spark.connect.DataType) -> Type fails { SqlError } {
+    match t.kind {
+        .Some(.Null(_)) => .Null,
+        .Some(.Boolean(_)) => .Bool,
+        .Some(.Integer(_)) => .Int,
+        .Some(.Byte(_)) => .Tiny,
+        .Some(.Short(_)) => .Small,
+        .Some(.Binary(_)) => .Binary,
+        .Some(.TimestampNtz(_)) => .Local,
+        .Some(.Long(_)) => .Long,
+        .Some(.Double(_)) => .Double,
+        .Some(.Float(_)) => .Float,
+        .Some(.Map(m)) => { let .Some(key) = m.view().key_type else { fail unsupported("a map of nothing") }; let .Some(value) = m.view().value_type else { fail unsupported("a map of nothing") }; .Map { key: Box.new(type_of(key.view())?), value: Box.new(type_of(value.view())?), nulls: m.view().value_contains_null } },
+        .Some(.r#String(s)) => if s.collation == "" || s.collation == "UTF8_BINARY" { .Text } else { fail unsupported("collations") },
+        .Some(.Date(_)) => .Date,
+        .Some(.Timestamp(_)) => .Moment,
+        .Some(.DayTimeInterval(i)) => .Span { from: (i.start_field ?? 0).to_i64() + 2, to: (i.end_field ?? 3).to_i64() + 2 },
+        .Some(.YearMonthInterval(i)) => .Span { from: (i.start_field ?? 0).to_i64(), to: (i.end_field ?? 1).to_i64() },
+        .Some(.CalendarInterval(_)) => .Calendar,
+        .Some(.Variant(_)) => .Variant,
+        .Some(.Decimal(d)) => .Decimal { precision: (d.precision ?? 10).to_i64(), scale: (d.scale ?? 0).to_i64() },
+        .Some(.Array(a)) => { let .Some(of) = a.view().element_type else { fail unsupported("an array of nothing") }; .List { of: Box.new(type_of(of.view())?), nulls: a.view().contains_null } },
+        .Some(.Struct(s)) => {
+            let out: Vec<Field> = []
+            for f in s.fields { let .Some(k) = f.data_type else { fail unsupported("a field without a type") }; out.push(Field { name: f.name.clone(), kind: type_of(k)?, nullable: f.nullable }) }
+            .Record(out)
+        },
+        .Some(.Unparsed(u)) => parse_kind(u.data_type_string)?,
+        _ => fail unsupported("this type"),
+    }
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { Option.None } }
+
+fn columns_of_json(text: str) -> Vec<Column> fails { SqlError } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail unsupported("a schema that is no JSON") }
+    let out: Vec<Column> = []
+    for f in fields_of_json(v)? { out.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable }) }
+    out
+}
+
+priv fn fields_of_json(v: std.json.Value) -> Vec<Field> fails { SqlError } {
+    let .Some(.List { items }) = v.get_view("fields") else { fail unsupported("a schema without fields") }
+    let out: Vec<Field> = []
+    for i in 0..items.len() {
+        let f = items[i]
+        let .Some(name) = text_in(f, "name") else { fail unsupported("a field without a name") }
+        let .Some(kind) = f.get_view("type") else { fail unsupported("a field without a type") }
+        if f.get_view("metadata") is .Some(m) { if m is .Object { keys, .. } { if keys.len() > 0 { fail unsupported("metadata of a column") } } }
+        let nullable = match f.get_view("nullable") { .Some(x) => x.as_bool() ?? true, .None => true }
+        out.push(Field { name, kind: type_of_json(kind)?, nullable })
+    }
+    out
+}
+
+priv fn type_of_json(v: std.json.Value) -> Type fails { SqlError } {
+    if v.as_str() is .Some(s) { return if s == "void" { .Null } else { parse_kind(s)? } }
+    match text_in(v, "type") ?? "" {
+        "array" => {
+            let .Some(of) = v.get_view("elementType") else { fail unsupported("an array of nothing") }
+            .List { of: Box.new(type_of_json(of)?), nulls: match v.get_view("containsNull") { .Some(x) => x.as_bool() ?? true, .None => true } }
+        },
+        "struct" => .Record(fields_of_json(v)?),
+        "map" => {
+            let .Some(key) = v.get_view("keyType") else { fail unsupported("a map of nothing") }
+            let .Some(value) = v.get_view("valueType") else { fail unsupported("a map of nothing") }
+            .Map { key: Box.new(type_of_json(key)?), value: Box.new(type_of_json(value)?), nulls: match v.get_view("valueContainsNull") { .Some(x) => x.as_bool() ?? true, .None => true } }
+        },
+        other => fail unsupported("the type $other"),
+    }
+}
+
+fn schema_of(t: Table) -> spark.connect.DataType {
+    let fields: Vec<spark.connect.DataType_StructField> = []
+    for c in t.columns { fields.push(spark.connect.DataType_StructField { name: c.name.clone(), data_type: .Some(connect_type(c.kind)), nullable: c.nullable, metadata: if c.notes == "" { .None } else { .Some(c.notes.clone()) } }) }
+    spark.connect.DataType { kind: .Some(.Struct(spark.connect.DataType_Struct { fields })) }
+}
+
+fn type_of_json_text(text: str) -> Type fails { SqlError } { type_of_json(std.json.Value.parse(text) catch { std.json.Bad { .. } => fail unsupported("a schema that is no JSON") })? }

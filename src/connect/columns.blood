@@ -1,0 +1,331 @@
+/// Tables from Arrow and to Arrow.
+namespace ferrorod
+
+priv fn arrow_failure(e: arrow.Error) -> SqlError { SqlError { class: "INTERNAL_ERROR", message: "Arrow: $e" } }
+
+priv fn arrow_type(t: Type, zone: str) -> arrow.DataType {
+    match t {
+        .Null => .Null, .Bool => .Boolean, .Tiny => .Int8, .Small => .Int16, .Binary => .Binary, .Variant => .Struct { fields: [arrow.Field.new("value", .Binary, false), names_of_variant()] }, .Local => .Timestamp { unit: .Microsecond, timezone: .None }, .Int => .Int32, .Long => .Int64, .Double => .Float64, .Float => .Float32, .Text => .Utf8, .Date => .Date32,
+        .Moment => .Timestamp { unit: .Microsecond, timezone: .Some(zone.clone()) },
+        .Span { .. } | .Calendar => .Duration { unit: .Microsecond },
+        .Decimal { precision, scale } => .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() },
+        .List { of, nulls } => .List { item: Box.new(arrow.Field.new("element", arrow_type(of.view(), zone), nulls || of.view() is .Null)) },
+        .Record(fields) => .Struct { fields: arrow_fields(fields, zone) },
+        // A map is a list of pairs with another number in front, which `maps` puts there.
+        .Map { .. } => arrow_type(pairs_of(t), zone),
+    }
+}
+
+/// PySpark knows a VARIANT by this mark.
+priv fn names_of_variant() -> arrow.Field {
+    let f = arrow.Field.new("metadata", .Binary, false)
+    f.metadata.push(arrow.MetadataEntry { key: "variant", value: "true" })
+    f
+}
+
+/// Whether there are intervals in it that Arrow has no form for here.
+priv fn holds_months(t: Type) -> bool {
+    match t {
+        .Calendar => true,
+        .Span { from, .. } => from < 2,
+        .List { of, .. } => holds_months(of.view()),
+        .Record(f) => { for x in f { if holds_months(x.kind) { return true } }; false },
+        .Map { key, value, .. } => holds_months(key.view()) || holds_months(value.view()),
+        _ => false,
+    }
+}
+
+/// A map as the list of pairs that it is made of.
+priv fn pairs_of(t: Type) -> Type {
+    let .Map { key, value, nulls } = t else { return .Null }
+    list_of(.Record([Field { name: "key", kind: key.view().to_owned(), nullable: false }, Field { name: "value", kind: value.view().to_owned(), nullable: nulls }]), false)
+}
+
+priv fn arrow_fields(fields: Vec<Field>, zone: str) -> Vec<arrow.Field> {
+    let out: Vec<arrow.Field> = []
+    for f in fields { out.push(arrow.Field.new(f.name, arrow_type(f.kind, zone), f.nullable || (f.kind is .Null && f.name != "key"))) } // the key of a map never is
+    out
+}
+
+priv fn holes_in(values: [Value]) -> arrow.NullBuffer {
+    let n = arrow.NullBuilder.new()
+    for v in values { if v is .Null { n.append_null() } else { n.append_valid() } }
+    n.finish()
+}
+
+/// The values of one column, or of what is inside of one.
+priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { arrow.Error } {
+    match kind {
+        .Null => arrow.Array.Null(arrow.NullArray.new(values.len())),
+        .Bool => {
+            let b = arrow.BooleanBuilder.new()
+            for r in values { if r is .Bool(v) { b.append(v) } else { b.append_null() } }
+            b.finish()
+        },
+        .Tiny => {
+            let b: arrow.PrimitiveBuilder<i8> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Whole(v) { b.append(v.to_i8()) } else { b.append_null() } }
+            b.finish()
+        },
+        .Small => {
+            let b: arrow.PrimitiveBuilder<i16> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Whole(v) { b.append(v.to_i16()) } else { b.append_null() } }
+            b.finish()
+        },
+        .Binary => {
+            let ends = std.bytes.Bytes.new()
+            let data = std.bytes.Bytes.new()
+            for _ in 0..4 { ends.push_byte(0) }
+            for r in values {
+                if r is .Bytes(v) { data.push_bytes(v.view_of()) }
+                let n = data.len()
+                for i in 0u64..4 { ends.push_byte(((n >> (i * 8)) & 255).to_u8()) }
+            }
+            arrow.Array.Binary(arrow.BinaryArray.from_parts(.Binary, arrow.Buffer.from_bytes(ends), arrow.Buffer.from_bytes(data), holes_in(values), 0, values.len())?)
+        },
+        .Int => {
+            let b: arrow.PrimitiveBuilder<i32> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Whole(v) { b.append(v.to_i32()) } else { b.append_null() } }
+            b.finish()
+        },
+        .Long => {
+            let b: arrow.PrimitiveBuilder<i64> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Whole(v) { b.append(v) } else { b.append_null() } }
+            b.finish()
+        },
+        .Double => {
+            let b: arrow.PrimitiveBuilder<f64> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Null { b.append_null() } else { b.append(as_double(r)) } }
+            b.finish()
+        },
+        .Float => {
+            let b: arrow.PrimitiveBuilder<f32> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Double(v) { b.append(v.to_f32()) } else { b.append_null() } }
+            b.finish()
+        },
+        .Map { .. } => {
+            let lists: Vec<Value> = []
+            for r in values { lists.push(if r is .Map(x) { .List(x.clone()) } else { .Null }) }
+            array_of(lists, pairs_of(kind), zone)?
+        },
+        .Text => {
+            let b = arrow.StringBuilder.new()
+            for r in values { if r is .Text(v) { b.append(v)? } else { b.append_null() } }
+            b.finish()
+        },
+        .Date => {
+            let b: arrow.PrimitiveBuilder<i32> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Date(v) { b.append(v.to_i32()) } else { b.append_null() } }
+            b.finish_as(.Date32)?
+        },
+        .Span { .. } | .Calendar => {
+            let b: arrow.PrimitiveBuilder<i64> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Span { n, .. } { b.append(n) } else { b.append_null() } }
+            b.finish_as(arrow_type(kind, zone))?
+        },
+        .Moment | .Local => {
+            let b: arrow.PrimitiveBuilder<i64> = arrow.PrimitiveBuilder.new()
+            for r in values { if r is .Moment(v) { b.append(v) } else { b.append_null() } }
+            b.finish_as(arrow_type(kind, zone))?
+        },
+        .Decimal { .. } => {
+            let bytes = std.bytes.Bytes.new()
+            for r in values {
+                let (n, high) = match r { .Decimal { units, .. } => (units, if units < 0 { -1i64 } else { 0i64 }), .Big { units, .. } => (units.to_i64_wrapping(), units.shr(64).to_i64_wrapping()), _ => (0i64, 0i64) }
+                for part in [n, high] { let x = part; for _ in 0..8 { bytes.push_byte((x & 255).to_u8()); x = x >> 8 } }
+            }
+            arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow_type(kind, zone), arrow.Buffer.from_bytes(bytes), holes_in(values), 0, values.len())?)
+        },
+        .List { of, nulls } => {
+            let inner: Vec<Value> = []
+            let bytes = std.bytes.Bytes.new()
+            for _ in 0..4 { bytes.push_byte(0) }
+            for r in values {
+                if r is .List(x) { for v in x { inner.push(v.clone()) } }
+                let n = inner.len()
+                for i in 0u64..4 { bytes.push_byte(((n >> (i * 8)) & 255).to_u8()) }
+            }
+            let item = arrow.Field.new("element", arrow_type(of.view(), zone), nulls || of.view() is .Null)
+            arrow.Array.List(arrow.ListArray.from_parts(item, false, arrow.Buffer.from_bytes(bytes), array_of(inner, of.view(), zone)?, holes_in(values), 0, values.len())?)
+        },
+        .Record(fields) => {
+            let columns: Vec<arrow.Array> = []
+            for i in 0..fields.len() {
+                let inner: Vec<Value> = []
+                for r in values { if r is .Record(x) { inner.push(x[i].clone()) } else { inner.push(.Null) } }
+                columns.push(array_of(inner, fields[i].kind, zone)?)
+            }
+            arrow.Array.Struct(arrow.StructArray.from_parts(arrow_fields(fields, zone), columns, holes_in(values), values.len())?)
+        },
+        .Variant => {
+            let parts: Vec<Value> = []
+            let names: Vec<Value> = []
+            for r in values {
+                if r is .Variant(t) {
+                    let (value, metadata) = variant_bytes(t)
+                    parts.push(.Bytes(value))
+                    names.push(.Bytes(metadata))
+                } else { parts.push(.Bytes([])); names.push(.Bytes([])) }
+            }
+            let .Struct { fields } = arrow_type(kind, zone) else { return arrow.Array.Null(arrow.NullArray.new(values.len())) }
+            arrow.Array.Struct(arrow.StructArray.from_parts(fields.clone(), [array_of(parts, .Binary, zone)?, array_of(names, .Binary, zone)?], holes_in(values), values.len())?)
+        },
+    }
+}
+
+/// The common types without a detour.
+priv fn array_of_col(c: Col, kind: Type, zone: str) -> arrow.Array fails { arrow.Error } {
+    let open = c.holes.len() > 0
+    match c.cells {
+        .Whole { of, .. } if kind is .Long || kind is .Moment => {
+            let b: arrow.PrimitiveBuilder<i64> = arrow.PrimitiveBuilder.new()
+            if kind is .Moment { return array_of(c.values(), kind, zone)? }
+            for i in 0..of.len() { if open && c.holes[i] { b.append_null() } else { b.append(of[i]) } }
+            b.finish()
+        },
+        .Double(v) if kind is .Double => {
+            let b: arrow.PrimitiveBuilder<f64> = arrow.PrimitiveBuilder.new()
+            for i in 0..v.len() { if open && c.holes[i] { b.append_null() } else { b.append(v[i]) } }
+            b.finish()
+        },
+        _ => array_of(c.values(), kind, zone)?,
+    }
+}
+
+/// One Arrow stream with the schema and one batch, which is what a client expects.
+pub fn to_arrow(t: Table, zone: str = "UTC") -> Vec<u8> fails { SqlError } {
+    // PySpark itself has no Python value for these.
+    for c in t.columns { if holds_months(c.kind) { fail unsupported("the values of a column of the type ${sql_name(c.kind)} outside of show()") } }
+    try {
+        let fields: Vec<arrow.Field> = []
+        let arrays: Vec<arrow.Array> = []
+        for i in 0..t.columns.len() {
+            let c = t.columns[i]
+            fields.push(arrow.Field.new(c.name, arrow_type(c.kind, zone), c.nullable || c.kind is .Null))
+            arrays.push(array_of_col(t.cols[i], c.kind, zone)?)
+        }
+        let schema = arrow.Schema.new(fields)
+        let batch = arrow.RecordBatch.with_row_count(schema.clone(), arrays, t.count)?
+        let bytes = arrow.write_stream(schema, [batch])?
+        let out = bytes.into_vec()
+        for i in 0..t.columns.len() { if has_map(t.columns[i].kind) { mark_maps(mut out, t.columns)?; break } }
+        out
+    } catch { e => fail arrow_failure(e) }
+}
+
+priv fn type_of_arrow(t: arrow.DataType) -> Type fails { SqlError } {
+    match t {
+        .Null => .Null, .Boolean => .Bool, .Int8 => .Tiny, .Int16 => .Small, .Binary | .LargeBinary => .Binary, .Timestamp { unit: .Microsecond, timezone: .None } => .Local, .Int32 => .Int, .Int64 => .Long, .Float64 => .Double, .Float32 => .Float, .Utf8 | .LargeUtf8 => .Text, .Date32 => .Date,
+        .Timestamp { unit: .Microsecond, timezone: .Some(_) } => .Moment,
+        .Duration { unit: .Microsecond } => .Span { from: 2, to: 5 },
+        .Decimal128 { precision, scale } => .Decimal { precision: precision.to_i64(), scale: scale.to_i64() },
+        // Only the pairs of a map have this name: see `mark_lists`.
+        .List { item } if item.view().name == "entries" => {
+            let .Struct { fields } = item.view().data_type else { fail unsupported("a map without pairs") }
+            .Map { key: Box.new(type_of_arrow(fields[0].data_type)?), value: Box.new(type_of_arrow(fields[1].data_type)?), nulls: fields[1].nullable }
+        },
+        .List { item } | .LargeList { item } => .List { of: Box.new(type_of_arrow(item.view().data_type)?), nulls: item.view().nullable },
+        .Struct { fields } => { let out: Vec<Field> = []; for f in fields { out.push(Field { name: f.name.clone(), kind: type_of_arrow(f.data_type)?, nullable: f.nullable }) }; .Record(out) },
+        other => fail unsupported("a column of the type $other"),
+    }
+}
+
+pub fn from_arrow(data: [u8]) -> Table fails { SqlError } {
+    let own = data.to_vec()
+    mark_lists(mut own) catch { e => fail arrow_failure(e) }
+    let (schema, batches) = arrow.read_stream(own.view_of()) catch { e => fail arrow_failure(e) }
+    let columns: Vec<Column> = []
+    for f in schema.fields {
+        let kind = type_of_arrow(f.data_type)?
+        columns.push(Column { of: "", name: f.name.clone(), kind, nullable: f.nullable })
+    }
+    let cols: Vec<Col> = []
+    let count: u64 = 0
+    for b in batches { count += b.num_rows() }
+    for c in 0..columns.len() {
+        let values: Vec<Value> = Vec.with_capacity(count)
+        for b in batches { for r in 0..b.num_rows() { values.push(cell(b.column(c), r, columns[c].kind)?) } }
+        cols.push(Col.of(values))
+    }
+    Table { columns, cols, count }
+}
+
+priv fn cell(a: arrow.Array, i: u64, kind: Type) -> Value fails { SqlError } {
+    if a.is_null(i) { return .Null }
+    match a {
+        .Boolean(b) => .Bool(b.value(i)),
+        .Primitive(p) => match kind { .Tiny => .Whole(p.i8_at(i).to_i64()), .Small => .Whole(p.i16_at(i).to_i64()), .Local => .Moment(p.i64_at(i)), .Span { from, to } => .Span { n: p.i64_at(i), from, to }, .Int => .Whole(p.i32_at(i).to_i64()), .Long => .Whole(p.i64_at(i)), .Double => .Double(p.f64_at(i)), .Float => .Double(p.f32_at(i).to_f64()), .Date => .Date(p.i32_at(i).to_i64()), .Moment => .Moment(p.i64_at(i)),
+            .Decimal { scale, .. } => { let (low, high) = p.decimal128_at(i); decimal_of(wide_units(high, low), scale) },
+            _ => .Null },
+        .List(l) => {
+            let shape = if kind is .Map { .. } { pairs_of(kind) } else { kind.clone() }
+            let .List { of, .. } = shape else { return .Null }
+            let (from, to) = l.value_range(i)
+            let out: Vec<Value> = []
+            for k in from..to { out.push(cell(l.values(), k, of.view())?) }
+            if kind is .Map { .. } { .Map(out) } else { .List(out) }
+        },
+        .Struct(x) => {
+            let .Record(fields) = kind else { return .Null }
+            let out: Vec<Value> = []
+            for k in 0..fields.len() { out.push(cell(x.column(k), i, fields[k].kind)?) }
+            .Record(out)
+        },
+        .Binary(b) if kind is .Binary => .Bytes(b.bytes_at(i).to_vec()),
+        .Binary(b) => .Text((b.get_str(i) catch { e => fail arrow_failure(e) }) ?? ""),
+        _ => .Null,
+    }
+}
+
+fn has_map(t: Type) -> bool {
+    match t { .Map { .. } => true, .List { of, .. } => has_map(of.view()), .Record(f) => { for x in f { if has_map(x.kind) { return true } }; false }, _ => false }
+}
+
+/// The numbers of the types in the schema of Arrow.
+priv const ARROW_LIST: u8 = 12
+priv const ARROW_MAP: u8 = 17
+
+/// Where the numbers of the types are that `want` picks. The package for Arrow knows no maps, but on the wire a map differs from a list of pairs only in this number.
+priv fn places_of(bytes: [u8], field: arrow.FbTable, kind: Option<Type>, mut out: Vec<u64>) fails { arrow.Error } {
+    let at = field.field_pos(8)?
+    let children = field.get_vec_header(14, 4)?
+    if kind is .Some(t) {
+        if t is .Map { .. } { if at is .Some(p) { out.push(p) } }
+    } else if field.get_u8(8, 0)? == ARROW_MAP { if at is .Some(p) { out.push(p) } }
+    let .Some((from, n)) = children else { return }
+    for i in 0..n {
+        let inner: Option<Type> = match kind {
+            .Some(t) => match (if t is .Map { .. } { pairs_of(t) } else { t.clone() }) { .List { of, .. } => .Some(of.view().to_owned()), .Record(f) => .Some(f[i].kind.clone()), _ => .Some(.Null) },
+            .None => .None,
+        }
+        places_of(bytes, field.vec_table_at(from, n, i)?, inner, mut out)?
+    }
+}
+
+/// Where the schema starts and ends in a stream: it is the first message.
+priv fn schema_in(bytes: [u8]) -> (u64, u64) {
+    if bytes.len() < 8 { return (0, 0) }
+    let long = std.bytes.load_u32_le(bytes, 0) == 4294967295
+    let from: u64 = if long { 8 } else { 4 }
+    let n = std.bytes.load_u32_le(bytes, from - 4).to_u64()
+    if from + n > bytes.len() { (0, 0) } else { (from, from + n) }
+}
+
+priv fn mark_maps(mut bytes: Vec<u8>, columns: Vec<Column>) fails { arrow.Error } { mark(mut bytes, .Some(columns.clone()), ARROW_MAP)? }
+priv fn mark_lists(mut bytes: Vec<u8>) fails { arrow.Error } { mark(mut bytes, .None, ARROW_LIST)? }
+
+priv fn mark(mut bytes: Vec<u8>, columns: Option<Vec<Column>>, new: u8) fails { arrow.Error } {
+    let (from, to) = schema_in(bytes.view_of())
+    if from == to { return }
+    let places: Vec<u64> = []
+    {
+        let part = bytes[from..to]
+        let .Some(schema) = arrow.FbTable.root(part)?.get_table(8)? else { return }
+        let .Some((start, n)) = schema.get_vec_header(6, 4)? else { return }
+        for i in 0..n {
+            let kind: Option<Type> = match columns { .Some(c) => .Some(c[i].kind.clone()), .None => .None }
+            places_of(part, schema.vec_table_at(start, n, i)?, kind, mut places)?
+        }
+    }
+    for p in places { bytes[from + p] = new }
+}

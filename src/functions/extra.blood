@@ -1,0 +1,587 @@
+/// More functions of Spark: numbers, bits, texts, digests, dates and lists. The same three steps as in functions.blood: what they take, what they give, how they work.
+namespace ferrorod
+
+priv fn whole_kind(t: Type) -> bool { t.is_whole() }
+
+/// Functions with fixed types.
+fn shape_extra(name: str) -> Option<Shape> {
+    match name {
+        "pi" | "e" => shape([], .Double),
+        "acosh" | "asinh" | "atanh" | "cot" | "csc" | "sec" | "degrees" | "radians" | "rint" => loosely([.Double], 1, .Double, true),
+        "factorial" => loosely([.Int], 1, .Long, true),
+        "bin" => shape([.Long], .Text),
+        "btrim" => loosely([.Text, .Text], 1, .Text, false),
+        "lcase" | "ucase" | "soundex" | "md5" | "sha" | "sha1" | "base64" => shape([.Text], .Text),
+        "crc32" => shape([.Text], .Long),
+        "sha2" => loosely([.Text, .Int], 2, .Text, true),
+        "char" | "chr" => shape([.Long], .Text),
+        "bit_length" | "octet_length" => shape([.Text], .Int),
+        "find_in_set" => shape([.Text, .Text], .Int),
+        "levenshtein" => loosely([.Text, .Text, .Int], 2, .Int, false),
+        "overlay" => loosely([.Text, .Text, .Int, .Int], 3, .Text, false),
+        "split_part" => shape([.Text, .Text, .Int], .Text),
+        "mask" => loosely([.Text, .Text, .Text, .Text, .Text], 1, .Text, true),
+        "regexp_count" => shape([.Text, .Text], .Int),
+        "regexp_instr" => loosely([.Text, .Text, .Int], 2, .Int, false),
+        "regexp_substr" => loosely([.Text, .Text], 2, .Text, true),
+        "regexp_extract_all" => loosely([.Text, .Text, .Int], 2, list_of(.Text, true), false),
+        "regexp_like" | "regexp" => shape([.Text, .Text], .Bool),
+        "dayname" | "monthname" => shape([.Date], .Text),
+        "next_day" => loosely([.Date, .Text], 2, .Date, false),
+        "months_between" => loosely([.Moment, .Moment, .Bool], 2, .Double, false),
+        "date_from_unix_date" => shape([.Int], .Date),
+        "unix_date" => shape([.Date], .Int),
+        "timestamp_millis" | "timestamp_micros" => shape([.Long], .Moment),
+        "unix_seconds" | "unix_millis" | "unix_micros" => shape([.Moment], .Long),
+        "from_unixtime" => loosely([.Long, .Text], 1, .Text, true),
+        "timestampadd" | "\0ago" => shape([.Text, .Long, .Moment], .Moment),
+        "timestampdiff" => shape([.Text, .Moment, .Moment], .Long),
+        _ => .None,
+    }
+}
+
+/// Functions whose types depend on their arguments.
+fn is_extra(name: str) -> bool {
+    let n: Vec<str> = ["to_char", "to_varchar", "to_number", "try_to_number", "sentences", "xpath", "xpath_boolean", "xpath_short", "xpath_int", "xpath_long", "xpath_float", "xpath_double", "xpath_number", "xpath_string", "raise_error", "&", "|", "^", "bit_count", "~", "shiftleft", "shiftright", "shiftrightunsigned", "hex", "positive", "elt", "equal_null", "nullifzero", "zeroifnull", "ilike", "timestamp_seconds",
+        "array_append", "array_prepend", "array_compact", "array_insert", "array_remove", "array_repeat", "arrays_overlap", "arrays_zip", "current_catalog", "current_database", "current_schema", "current_timezone",
+        "assert_true", "try_add", "try_subtract", "try_multiply", "try_mod", "try_element_at", "str_to_map", "format_number", "spark_partition_id"]
+    n.contains(name)
+}
+
+/// NULL in an argument is not NULL in the answer.
+fn keeps_null_extra(name: str) -> bool { name == "hash" || name == "xxhash64" || name == "format_string" || name == "array_append" || name == "array_prepend" || name == "array_repeat" || name == "elt" || name == "array_insert" || name == "mask" }
+
+priv fn fixed(v: str) -> Bound { Bound { what: .Literal { value: .Text(v.clone()), kind: .Text }, kind: .Text, nullable: false } }
+
+fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> Bound fails { SqlError } {
+    let n = b.len()
+    let bare = unsupported("$name with these arguments")
+    let whats: Vec<Expr> = []
+    for x in b { whats.push(x.what.clone()) }
+    match name {
+        "current_catalog" => { if n != 0 { fail bare }; return fixed("spark_catalog") },
+        "current_database" | "current_schema" => { if n != 0 { fail bare }; return fixed("default") },
+        "current_timezone" => { if n != 0 { fail bare }; return fixed("UTC") },
+        "spark_partition_id" => fail bare,
+        _ => if n == 0 { fail bare },
+    }
+    let of: Type = if b[0].kind is .List { of, .. } { of.view().to_owned() } else { .Null }
+    let holes = if b[0].kind is .List { nulls, .. } { nulls } else { false }
+    let own = b[0].kind is .List { .. }
+    match name {
+        "bit_count" => { if n != 1 || !(whole_kind(b[0].kind) || b[0].kind is .Bool) { fail bare }; Bound { what: call_of(name, whats), kind: .Int, nullable: any } },
+        "&" | "|" | "^" => {
+            if n != 2 || !whole_kind(b[0].kind) || !whole_kind(b[1].kind) { fail bare }
+            Bound { what: call_of(name, whats), kind: wider(b[0].kind, b[1].kind)?, nullable: any }
+        },
+        "to_char" | "to_varchar" => {
+            if n != 2 { fail bare }
+            if b[0].kind is .Date || b[0].kind is .Moment || b[0].kind is .Local { return bind(call_of("date_format", args), s)? }
+            let form = is_text(args[1])
+            if b[0].kind is .Binary {
+                let by = (form ?? (fail bare)).lower()
+                return match by { "base64" => bind(call_of("base64", [args[0].clone()]), s)?, "hex" => bind(call_of("hex", [args[0].clone()]), s)?, "utf-8" => bind(call_of("decode", [args[0].clone(), args[1].clone()]), s)?, _ => fail SqlError { class: "INVALID_PARAMETER_VALUE.BINARY_FORMAT", message: "The value of parameter `format` in `$name` is invalid: expects one of binary formats 'base64', 'hex', 'utf-8', but got '$by'." } }
+            }
+            if !(b[0].kind.is_number() || b[0].kind is .Text || b[0].kind is .Null) { fail bare }
+            let .Some(f) = form else { fail SqlError { class: "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", message: "the input `format` should be a foldable \"STRING\" expression" } }
+            let _ = number_kind(f)?
+            let digits: Expr = if b[0].kind is .Decimal { .. } || b[0].kind.is_whole() { args[0].clone() } else { .Cast { of: Box.new(args[0].clone()), to: .Decimal { precision: 18, scale: 6 }, lenient: false } }
+            Bound { what: call_of(name, [bind(.Cast { of: Box.new(digits), to: .Text, lenient: false }, s)?.what, whats[1].clone()]), kind: .Text, nullable: any || b[0].kind.is_float() || b[0].kind is .Text }
+        },
+        "to_number" | "try_to_number" => {
+            if n != 2 { fail bare }
+            let .Some(f) = is_text(args[1]) else { fail SqlError { class: "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", message: "the input `format` should be a foldable \"STRING\" expression" } }
+            if !(b[0].kind is .Text || b[0].kind is .Null) { fail unsupported("$name of ${sql_name(b[0].kind)}") }
+            Bound { what: call_of(name, whats), kind: number_kind(f)?, nullable: any || name != "to_number" }
+        },
+        "sentences" => {
+            if n > 3 { fail bare }
+            for x in b { if !(x.kind is .Text) { fail bare } }
+            Bound { what: call_of(name, [whats[0].clone()]), kind: list_of(list_of(.Text, false), false), nullable: true }
+        },
+        "xpath" | "xpath_boolean" | "xpath_short" | "xpath_int" | "xpath_long" | "xpath_float" | "xpath_double" | "xpath_number" | "xpath_string" => {
+            if n != 2 { fail bare }
+            if is_text(args[1]) is .None { fail SqlError { class: "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", message: "the input `path` should be a foldable \"STRING\" expression" } }
+            Bound { what: call_of(name, [given(b[0], .Text, name)?, whats[1].clone()]), kind: xpath_kind(name), nullable: true }
+        },
+        "raise_error" => {
+            if n > 2 { fail bare }
+            if n == 2 { fail unsupported("raise_error with a class") }
+            Bound { what: call_of(name, [given(b[0], .Text, name)?]), kind: .Null, nullable: true }
+        },
+        "~" => { if n != 1 || !whole_kind(b[0].kind) { fail bare }; Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } },
+        "shiftleft" | "shiftright" | "shiftrightunsigned" => {
+            if n != 2 || !whole_kind(b[0].kind) || !whole_kind(b[1].kind) { fail bare }
+            Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?, .Literal { value: .Whole(if b[0].kind is .Int { 32 } else { 64 }), kind: .Int }]), kind: b[0].kind.clone(), nullable: any }
+        },
+        "hex" => { if n != 1 || !(whole_kind(b[0].kind) || b[0].kind is .Text || b[0].kind is .Binary) { fail bare }; Bound { what: call_of(name, whats), kind: .Text, nullable: any } },
+        "positive" => { if n != 1 || !b[0].kind.is_number() { fail bare }; b[0].clone() },
+        "elt" => {
+            if n < 2 || !whole_kind(b[0].kind) { fail bare }
+            let list: Vec<Expr> = [given(b[0], .Int, name)?]
+            for i in 1..n { list.push(given(b[i], .Text, name)?) }
+            Bound { what: call_of(name, list), kind: .Text, nullable: true }
+        },
+        "equal_null" => { if n != 2 { fail bare }; bind(binary("<=>", args[0].clone(), args[1].clone()), s)? },
+        "nullifzero" => { if n != 1 { fail bare }; bind(.Case { whens: [When { on: binary("=", args[0].clone(), .Literal { value: .Whole(0), kind: .Int }), then: .Literal { value: .Null, kind: .Null } }], other: Box.new(args[0].clone()), style: .Else }, s)? },
+        "zeroifnull" => { if n != 1 { fail bare }; bind(call_of("coalesce", [args[0].clone(), .Literal { value: .Whole(0), kind: .Int }]), s)? },
+        "ilike" if n == 3 => { if !(b[0].kind is .Text) || !(b[1].kind is .Text) || !(b[2].kind is .Text) { fail bare }; Bound { what: call_of("like", [call_of("lower", [whats[0].clone()]), call_of("lower", [whats[1].clone()]), whats[2].clone()]), kind: .Bool, nullable: any } },
+        "ilike" => { if n != 2 || !(b[0].kind is .Text) || !(b[1].kind is .Text) { fail bare }; Bound { what: call_of("like", [call_of("lower", [whats[0].clone()]), call_of("lower", [whats[1].clone()])]), kind: .Bool, nullable: any } },
+        "timestamp_seconds" => {
+            if n != 1 || !(whole_kind(b[0].kind) || b[0].kind.is_float()) { fail bare }
+            Bound { what: call_of(name, whats), kind: .Moment, nullable: any || b[0].kind.is_float() }
+        },
+        "array_append" | "array_prepend" => {
+            if n != 2 || !own { fail bare }
+            let kind = wider(of, b[1].kind)?
+            if kind != of { fail bare }
+            Bound { what: call_of(name, [whats[0].clone(), widened(b[1], kind)]), kind: list_of(of, holes || b[1].nullable), nullable: b[0].nullable }
+        },
+        "array_compact" => { if n != 1 || !own { fail bare }; Bound { what: call_of(name, whats), kind: list_of(of, false), nullable: any } },
+        "array_insert" => {
+            if n != 3 || !own || !whole_kind(b[1].kind) || wider(of, b[2].kind)? != of { fail bare }
+            Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?, widened(b[2], of)]), kind: list_of(of, true), nullable: b[0].nullable || b[1].nullable }
+        },
+        "array_remove" => { if n != 2 || !own || wider(of, b[1].kind)? != of { fail bare }; Bound { what: call_of(name, [whats[0].clone(), widened(b[1], of)]), kind: b[0].kind.clone(), nullable: any } },
+        "array_repeat" => { if n != 2 || !whole_kind(b[1].kind) { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: list_of(b[0].kind, b[0].nullable), nullable: b[1].nullable } },
+        "arrays_overlap" => {
+            if n != 2 || !own || !same_shape(b[0].kind, b[1].kind) { fail bare }
+            let more = if b[1].kind is .List { nulls, .. } { nulls } else { false }
+            Bound { what: call_of(name, whats), kind: .Bool, nullable: any || holes || more }
+        },
+        "arrays_zip" => {
+            let fields: Vec<Field> = []
+            for i in 0..n {
+                let .List { of: inner, .. } = b[i].kind else { fail bare }
+                let label = if args[i] is .Name { name: x, .. } { x.clone() } else if args[i] is .Attr { name: x, .. } { x.clone() } else { "$i" }
+                for f in fields { if f.name == label { fail unsupported("arrays_zip with two fields of one name") } }
+                fields.push(Field { name: label, kind: inner.view().to_owned(), nullable: true })
+            }
+            Bound { what: call_of(name, whats), kind: list_of(.Record(fields), false), nullable: any }
+        },
+        "assert_true" => {
+            if n > 2 || !(b[0].kind is .Bool) { fail bare }
+            let text = if n == 2 { given(b[1], .Text, name)? } else { Expr.Literal { value: .Text("'${shown(args[0], s)?}' is not true!"), kind: .Text } }
+            Bound { what: call_of("\0assert", [call_of("coalesce", [whats[0].clone(), .Literal { value: .Bool(false), kind: .Bool }]), text]), kind: .Null, nullable: true }
+        },
+        "try_add" | "try_subtract" | "try_multiply" | "try_mod" => {
+            let fits = n == 2 && ((b[0].kind.is_number() && b[1].kind.is_number()) || (b[0].kind is .Date && whole_kind(b[1].kind) && (name == "try_add" || name == "try_subtract")))
+            if !fits { fail bare }
+            let x = bind(binary(match name { "try_add" => "+", "try_subtract" => "-", "try_multiply" => "*", _ => "%" }, args[0].clone(), args[1].clone()), s)?
+            Bound { what: call_of("\0try", [x.what]), kind: x.kind, nullable: true }
+        },
+        "try_element_at" => {
+            if own { if args.len() == 2 { if args[1] is .Literal { value: .Whole(0), .. } { fail SqlError { class: "INVALID_INDEX_OF_ZERO", message: "The index 0 is invalid" } } } }
+            let x = bind(call_of("element_at", args), s)?
+            Bound { what: call_of("\0try", [x.what]), kind: x.kind, nullable: true }
+        },
+        "str_to_map" => {
+            if n > 3 { fail bare }
+            for x in b { if !(x.kind is .Text) { fail bare } }
+            Bound { what: call_of(name, whats), kind: .Map { key: Box.new(.Text), value: Box.new(.Text), nulls: true }, nullable: any }
+        },
+        "format_number" => {
+            if n != 2 || !(whole_kind(b[0].kind) || b[0].kind is .Double) || !(b[1].kind is .Int) { fail bare }
+            Bound { what: call_of(name, whats), kind: .Text, nullable: true }
+        },
+        _ => fail bare,
+    }
+}
+
+/// How the name of the column writes a call: the name and arguments that nobody has to give. `None` when nothing is special.
+fn shown_extra(name: str, parts: Vec<str>) -> Option<str> {
+    let p = parts.clone()
+    if shown_clock(name, p) is .Some(t) { return .Some(t.clone()) }
+    match name {
+        "dateadd" => return .Some("date_add(${p[0]}, ${p[1]})"),
+        "pi" | "e" => return .Some("${name.upper()}()"),
+        "acosh" | "asinh" | "atanh" | "cot" | "csc" | "sec" | "degrees" | "radians" | "signum" => return .Some("${name.upper()}(${p[0]})"),
+        "percentile" if p.len() == 2 => p.push("1"),
+        "sentences" => { while p.len() < 3 { p.push("") } },
+        "to_char" | "to_varchar" => return .Some(match p[1].lower() { "base64" => "base64(${p[0]})", "hex" => "hex(${p[0]})", "utf-8" => "decode(${p[0]}, ${p[1]})", _ => "to_char(${p[0]}, ${p[1]})" }),
+        "percentile_approx" | "approx_percentile" if p.len() == 2 => p.push("10000"),
+        "approx_count_distinct" => return .Some("approx_count_distinct(${p[0]})"),
+        "shuffle" => return .Some("shuffle(${p[0]})"),
+        "random" | "rand" => return .Some("rand(${if p.len() > 0 { p[0] } else { "" }})"),
+        "spark_partition_id" => return .Some("SPARK_PARTITION_ID()"),
+        "~" => return .Some("~${p[0]}"),
+        "&" | "|" | "^" if p.len() == 2 => return .Some("(${p[0]} $name ${p[1]})"),
+        "raise_error" if p.len() == 1 => return .Some("raise_error(USER_RAISED_EXCEPTION, map(errorMessage, ${p[0]}))"),
+        "positive" => return .Some("(+ ${p[0]})"),
+        "ilike" => return .Some("ilike(${p[0]}, ${p[1]})"),
+        "current_database" => return .Some("current_schema()"),
+        "from_unixtime" if p.len() == 1 => p.push("yyyy-MM-dd HH:mm:ss"),
+        "months_between" if p.len() == 2 => p.push("true"),
+        "overlay" if p.len() == 3 => p.push("-1"),
+        "regexp_extract_all" if p.len() == 2 => p.push("1"),
+        "regexp_instr" if p.len() == 2 => p.push("0"),
+        "regexp_like" => return .Some("REGEXP_LIKE(${p[0]}, ${p[1]})"),
+        "regexp" => return .Some("REGEXP(${p[0]}, ${p[1]})"),
+        "position" if p.len() == 2 => p.push("1"),
+        "mask" => { for d in ["X", "x", "n", "NULL"][p.len() - 1..4] { p.push(d.clone()) } },
+        "assert_true" if p.len() == 1 => p.push("'${p[0]}' is not true!"),
+        "str_to_map" => { if p.len() < 2 { p.push(",") }; if p.len() < 3 { p.push(":") } },
+        "listagg" | "string_agg" if p.len() == 1 => p.push("NULL"),
+        "array_agg" => return .Some("collect_list(${p[0]})"),
+        "aggregate" | "reduce" if p.len() == 3 => p.push("lambdafunction(namedlambdavariable(), namedlambdavariable())"),
+        "std" | "stddev_samp" => return .None,
+        "unhex" | "unbase64" | "encode" | "decode" => return .None,
+        "aes_encrypt" => { if p.len() < 3 { p.push("GCM") }; if p.len() < 4 { p.push("DEFAULT") }; if p.len() < 5 { p.push("") }; if p.len() < 6 { p.push("") } },
+        "aes_decrypt" | "try_aes_decrypt" => { if p.len() < 3 { p.push("GCM") }; if p.len() < 4 { p.push("DEFAULT") }; if p.len() < 5 { p.push("") } },
+        "bround" if p.len() == 1 => p.push("0"),
+        "hypot" => return .Some("HYPOT(${p[0]}, ${p[1]})"),
+        "extract" | "datepart" => return .Some("$name(${p[0]} FROM ${p[1]})"),
+        "substr" | "substring" if p.len() == 2 => p.push("2147483647"),
+        "from_csv" | "from_json" => return .Some("$name(${p[0]})"),
+        "variant_get" | "try_variant_get" if p.len() > 1 => return .Some("$name(${p[0]}, ${p[1]})"),
+        "to_csv" => return .Some("$name(${p[0]})"),
+        "schema_of_json" | "schema_of_csv" => return .Some("$name(${p[0]})"),
+        _ => return .None,
+    }
+    .Some("$name(${std.text.join(p, ", ")})")
+}
+
+priv fn bits(n: i64, size: u64) -> u64 { if size == 32 { n.to_u64() & 4294967295 } else { n.to_u64() } }
+priv fn ones(n: u64) -> i64 { let c: i64 = 0; let x = n; while x > 0 { c += (x & 1).to_i64(); x = x >> 1 }; c }
+/// The low bits as a number with a sign.
+priv fn signed(x: u64, size: u64) -> i64 { if size == 32 { let y = (x & 4294967295).to_i64(); if y >= 2147483648 { y - 4294967296 } else { y } } else { x.to_i64() } }
+priv const DIGITS: str = "0123456789ABCDEF"
+
+priv fn soundex(t: str) -> str {
+    let b = t.upper()
+    if b.len() == 0 || !(b.byte(0) >= 'A' && b.byte(0) <= 'Z') { return t.clone() }
+    let table = "01230127022455012623010202"
+    let out = std.bytes.Bytes.new()
+    out.push_byte(b.byte(0))
+    let last = table.byte((b.byte(0) - 'A').to_u64())
+    for i in 1..b.len() {
+        let c = b.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            let code = table.byte((c - 'A').to_u64())
+            // H and W do not come between two letters of one sound: the 7 of this table.
+            if c == 'H' || c == 'W' { continue }
+            if code != '0' && code != last { out.push_byte(code); if out.len() == 4 { break } }
+            last = code
+        } else { last = '0' }
+    }
+    while out.len() < 4 { out.push_byte('0') }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn distance(a: Vec<str>, b: Vec<str>) -> i64 {
+    let row: Vec<i64> = []
+    for j in 0..b.len() + 1 { row.push(j.to_i64()) }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i.to_i64() + 1
+        for j in 0..b.len() {
+            let same: i64 = if a[i] == b[j] { corner } else { corner + 1 }
+            corner = row[j + 1]
+            let step = (if row[j] < row[j + 1] { row[j] } else { row[j + 1] }) + 1
+            row[j + 1] = if same < step { same } else { step }
+        }
+    }
+    row[b.len()]
+}
+
+priv const DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn months_between(a: i64, b: i64, round: bool) -> f64 {
+    let x = day_of(a.div_floor(DAY))
+    let y = day_of(b.div_floor(DAY))
+    let months = ((x.year - y.year) * 12 + x.month - y.month).to_f64()
+    let last_x = x.day == month_length(x.year, x.month)
+    let last_y = y.day == month_length(y.year, y.month)
+    if x.day == y.day || (last_x && last_y) { return months }
+    let seconds = (x.day - y.day) * 86400 + a.rem_floor(DAY) / 1000000 - b.rem_floor(DAY) / 1000000
+    let d = months + seconds.to_f64() / 2678400.0
+    // Eight digits are what Spark keeps.
+    if round { (if d < 0.0 { (d * 100000000.0 - 0.5).ceil() } else { (d * 100000000.0 + 0.5).floor() }) / 100000000.0 } else { d }
+}
+
+/// A unit of time as (months, microseconds); one of them is 0.
+fn unit_of(name: str) -> (i64, i64) fails { SqlError } {
+    match name.upper() {
+        "YEAR" => (12, 0), "QUARTER" => (3, 0), "MONTH" => (1, 0), "WEEK" => (0, 7 * DAY), "DAY" | "DAYOFYEAR" => (0, DAY),
+        "HOUR" => (0, 3600000000), "MINUTE" => (0, 60000000), "SECOND" => (0, 1000000), "MILLISECOND" => (0, 1000), "MICROSECOND" => (0, 1),
+        _ => fail unsupported("the unit $name"),
+    }
+}
+
+priv fn grouped(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.len() { if i > 0 && (t.len() - i) % 3 == 0 { out.push_str(",") }; out.push_byte(t.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    match name {
+        "pi" => .Double(3.141592653589793),
+        "e" => .Double(2.718281828459045),
+        "acosh" => { let x = as_double(a[0]); .Double(strict_ln(x + (x * x - 1.0).sqrt())) },
+        "asinh" => { let x = as_double(a[0]); .Double(if x < 0.0 && x - x != 0.0 { x } else { strict_ln(x + (x * x + 1.0).sqrt()) }) },
+        "atanh" => { let x = as_double(a[0]); .Double(0.5 * (strict_log1p(x) - strict_log1p(0.0 - x))) },
+        "cot" => .Double(1.0 / (strict_tan(as_double(a[0]))?)),
+        "csc" => .Double(1.0 / (strict_sin(as_double(a[0]))?)),
+        "sec" => .Double(1.0 / (strict_cos(as_double(a[0]))?)),
+        "degrees" => .Double(as_double(a[0]) * 57.29577951308232),
+        "radians" => .Double(as_double(a[0]) * 0.017453292519943295),
+        "rint" => {
+            let x = as_double(a[0])
+            if x != x || x.abs() >= 4503599627370496.0 { return .Double(x) }
+            let low = x.floor()
+            let half = x - low
+            let up = half > 0.5 || (half == 0.5 && low.to_i64() % 2 != 0)
+            let y = if up { low + 1.0 } else { low }
+            .Double(if y == 0.0 && x < 0.0 { -0.0 } else { y })
+        },
+        "factorial" => { let n = whole_of(a[0]); if n < 0 || n > 20 { return .Null }; let f: i64 = 1; for i in 1..n + 1 { f = f * i }; .Whole(f) },
+        "bin" => {
+            let x = whole_of(a[0]).to_u64()
+            if x == 0 { return .Text("0") }
+            let out = std.bytes.Bytes.new()
+            let at: u64 = 64
+            while at > 0 && (x >> (at - 1)) & 1 == 0 { at -= 1 }
+            while at > 0 { at -= 1; out.push_str(if (x >> at) & 1 == 1 { "1" } else { "0" }) }
+            .Text(std.bytes.to_str(out.view_of()) ?? "")
+        },
+        "hex" => {
+            if a[0] is .Text(t) { return .Text(std.enc.hex_str(raw_of(a[0])).upper()) }
+            let x = whole_of(a[0]).to_u64()
+            let out: Vec<u8> = []
+            let at: u64 = 16
+            while at > 1 && (x >> (4 * (at - 1))) == 0 { at -= 1 }
+            while at > 0 { at -= 1; out.push(DIGITS.byte((x >> (4 * at)) & 15)) }
+            .Text(std.bytes.to_str(out.view_of()) ?? "")
+        },
+        "lcase" => .Text(text_of(a[0]).lower()),
+        "ucase" => .Text(text_of(a[0]).upper()),
+        "btrim" => { let t = text_of(a[0]); let from: u64 = 0; let to = t.len(); while from < to && t.byte(from) == ' ' { from += 1 }; while to > from && t.byte(to - 1) == ' ' { to -= 1 }; .Text(t[from..to].clone()) },
+        "soundex" => .Text(soundex(text_of(a[0]))),
+        "md5" => .Text(std.enc.hex_str(std.crypto.md5(raw_of(a[0])))),
+        "sha" | "sha1" => .Text(std.enc.hex_str(std.crypto.sha1(raw_of(a[0])))),
+        "sha2" => {
+            match whole_of(a[1]) {
+                0 | 256 => .Text(std.enc.hex_str(std.crypto.sha256(raw_of(a[0])))),
+                384 => .Text(std.enc.hex_str(std.crypto.sha384(raw_of(a[0])))),
+                512 => .Text(std.enc.hex_str(std.crypto.sha512(raw_of(a[0])))),
+                224 => fail unsupported("sha2 with 224 bits"),
+                _ => .Null,
+            }
+        },
+        "crc32" => .Whole(std.hash.crc32(raw_of(a[0])).to_i64()),
+        "base64" => {
+            let all = std.enc.base64_str(raw_of(a[0]), .Standard)
+            // Lines of 76 letters.
+            let lines: Vec<str> = []
+            let i: u64 = 0
+            while i < all.len() { let end = if i + 76 < all.len() { i + 76 } else { all.len() }; lines.push(all[i..end].clone()); i = end }
+            .Text(std.text.join(lines, "\r\n"))
+        },
+        "char" | "chr" => {
+            let n = whole_of(a[0])
+            if n < 0 { return .Text("") }
+            let c = n % 256
+            if c < 128 { .Text(std.bytes.to_str([c.to_u8()]) ?? "") } else { .Text(std.bytes.to_str([(192 + c / 64).to_u8(), (128 + c % 64).to_u8()]) ?? "") }
+        },
+        "bit_length" => .Whole(text_of(a[0]).len().to_i64() * 8),
+        "octet_length" => .Whole(text_of(a[0]).len().to_i64()),
+        "find_in_set" => {
+            let want = text_of(a[0])
+            if want.contains(",") { return .Whole(0) }
+            let at: i64 = 0
+            for p in text_of(a[1]).split(",") { at += 1; if p == want { return .Whole(at) } }
+            .Whole(0)
+        },
+        "levenshtein" => { let d = distance(letters(text_of(a[0])), letters(text_of(a[1]))); .Whole(if a.len() == 3 && d > whole_of(a[2]) { -1 } else { d }) },
+        "overlay" => {
+            let t = letters(text_of(a[0]))
+            let r = text_of(a[1])
+            let from = whole_of(a[2])
+            let size = if a.len() == 4 { whole_of(a[3]) } else { -1 }
+            if from < 1 { fail unsupported("overlay from $from") }
+            let count = if size >= 0 { size } else { letters(r).len().to_i64() }
+            let out: Vec<str> = []
+            for i in 0..t.len() { if i.to_i64() < from - 1 { out.push(t[i].clone()) } }
+            out.push(r.clone())
+            for i in 0..t.len() { if i.to_i64() >= from - 1 + count { out.push(t[i].clone()) } }
+            .Text(std.text.join(out, ""))
+        },
+        "split_part" => {
+            let by = text_of(a[1])
+            let n = whole_of(a[2])
+            if n == 0 { fail SqlError { class: "INVALID_INDEX_OF_ZERO", message: "The index 0 is invalid" } }
+            let t = text_of(a[0])
+            let p: Vec<str> = if by == "" { [t.clone()] } else { let q: Vec<str> = []; for x in t.split(by) { q.push(x.clone()) }; q }
+            let i = if n > 0 { n - 1 } else { p.len().to_i64() + n }
+            .Text(if i < 0 || i >= p.len().to_i64() { "" } else { p[i.to_u64()].clone() })
+        },
+        "mask" => {
+            if a[0] is .Null { return .Null }
+            let with: Vec<str> = []
+            // NULL for a kind of letter leaves such letters as they are.
+            let leaves: Vec<bool> = []
+            for d in 1u64..5 { leaves.push(a.len() > d && a[d] is .Null) }
+            for d in 1u64..5 { with.push(if a.len() > d { text_of(a[d]) } else { match d { 1 => "X", 2 => "x", 3 => "n", _ => "" } }) }
+            let out: Vec<str> = []
+            for c in letters(text_of(a[0])) {
+                let b = c.byte(0)
+                if b >= 128 { fail unsupported("mask of letters beyond English") }
+                let kind: u64 = if b >= 'A' && b <= 'Z' { 0 } else if b >= 'a' && b <= 'z' { 1 } else if b >= '0' && b <= '9' { 2 } else { 3 }
+                out.push(if leaves[kind] || (kind == 3 && with[3] == "") { c.clone() } else { with[kind].clone() })
+            }
+            .Text(std.text.join(out, ""))
+        },
+        "regexp_like" | "regexp" => { m.prepare(text_of(a[1]), name)?; .Bool(!(m.find(text_of(a[0]), 0)? is .None)) },
+        "regexp_count" | "regexp_instr" | "regexp_substr" | "regexp_extract_all" => {
+            m.prepare(text_of(a[1]), if name == "regexp_count" { "regexp_extract_all" } else { name })?
+            let t = text_of(a[0])
+            let group: i64 = if name == "regexp_extract_all" { if a.len() == 3 { whole_of(a[2]) } else { 1 } } else { 0 }
+            let found: Vec<Value> = []
+            let at: u64 = 0
+            while at <= t.len() {
+                let .Some(g) = m.find(t, at)? else { break }
+                let .Some(all) = g[0] else { break }
+                if name == "regexp_instr" { return .Whole(letters_before(t, all.lo) + 1) }
+                if name == "regexp_substr" { return .Text(t[all.lo..all.hi].clone()) }
+                if group < 0 || group.to_u64() >= g.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", message: "Expects group index between 0 and ${g.len() - 1}, but got $group" } }
+                found.push(match g[group.to_u64()] { .Some(s) => .Text(t[s.lo..s.hi].clone()), .None => .Text("") })
+                if all.hi > all.lo { at = all.hi } else { at = all.hi + 1; while at < t.len() && (t.byte(at) & 192) == 128 { at += 1 } }
+            }
+            match name { "regexp_count" => .Whole(found.len().to_i64()), "regexp_instr" => .Whole(0), "regexp_substr" => .Null, _ => .List(found) }
+        },
+        "dayname" => .Text(DAYS[weekday(days_in(a[0])).to_u64()].clone()),
+        "monthname" => .Text(MONTHS[(day_of(days_in(a[0])).month - 1).to_u64()].clone()),
+        "next_day" => {
+            let want = text_of(a[1]).upper()
+            let to: i64 = match want { "MO" | "MON" | "MONDAY" => 0, "TU" | "TUE" | "TUESDAY" => 1, "WE" | "WED" | "WEDNESDAY" => 2, "TH" | "THU" | "THURSDAY" => 3, "FR" | "FRI" | "FRIDAY" => 4, "SA" | "SAT" | "SATURDAY" => 5, "SU" | "SUN" | "SUNDAY" => 6,
+                _ => fail SqlError { class: "ILLEGAL_DAY_OF_WEEK", message: "Illegal input for day of week: ${text_of(a[1])}" } }
+            let d = days_in(a[0])
+            let ahead = (to - weekday(d) + 7) % 7
+            .Date(d + (if ahead == 0 { 7 } else { ahead }))
+        },
+        "months_between" => .Double(months_between(micros_in(a[0]), micros_in(a[1]), a.len() < 3 || a[2] == Value.Bool(true))),
+        "date_from_unix_date" => .Date(whole_of(a[0])),
+        "unix_date" => .Whole(days_in(a[0])),
+        "timestamp_seconds" => if a[0] is .Double(d) { if d - d != 0.0 { .Null } else { .Moment((d * 1000000.0).to_i64()) } } else { .Moment(whole_of(a[0]).checked_mul(1000000) catch { std.Overflow => fail unsupported("seconds beyond any time") }) },
+        "timestamp_millis" => .Moment(whole_of(a[0]).checked_mul(1000) catch { std.Overflow => fail overflow(.Long) }),
+        "timestamp_micros" => .Moment(whole_of(a[0])),
+        "unix_seconds" => .Whole(micros_in(a[0]).div_floor(1000000)),
+        "unix_millis" => .Whole(micros_in(a[0]).div_floor(1000)),
+        "unix_micros" => .Whole(micros_in(a[0])),
+        "from_unixtime" => .Text(formatted(whole_of(a[0]).checked_mul(1000000) catch { std.Overflow => fail overflow(.Long) }, if a.len() == 2 { text_of(a[1]) } else { "yyyy-MM-dd HH:mm:ss" })?),
+        "timestampadd" => {
+            let (months, micros) = unit_of(text_of(a[0]))?
+            let t = micros_in(a[2])
+            let n = whole_of(a[1])
+            if months > 0 { .Moment(add_months(t.div_floor(DAY), n * months) * DAY + t.rem_floor(DAY)) } else { .Moment(t + n * micros) }
+        },
+        "timestampdiff" => {
+            let (months, micros) = unit_of(text_of(a[0]))?
+            let from = micros_in(a[1])
+            let to = micros_in(a[2])
+            if months == 0 { return .Whole((to - from) / micros) }
+            let x = day_of(from.div_floor(DAY))
+            let y = day_of(to.div_floor(DAY))
+            let n = (y.year - x.year) * 12 + y.month - x.month
+            let rest_x = x.day * DAY + from.rem_floor(DAY)
+            let rest_y = y.day * DAY + to.rem_floor(DAY)
+            if n > 0 && rest_y < rest_x { n -= 1 } else if n < 0 && rest_y > rest_x { n += 1 }
+            .Whole(n / months)
+        },
+        "bit_count" => .Whole(if a[0] is .Bool(b) { if b { 1 } else { 0 } } else { ones(whole_of(a[0]).to_u64()) }),
+        "bit_get" => {
+            let at = whole_of(a[1])
+            let size = whole_of(a[2])
+            if at < 0 || at >= size { fail SqlError { class: "INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE", message: "Expects an integer value in [0, $size), but got $at" } }
+            .Whole(((whole_of(a[0]).to_u64() >> at.to_u64()) & 1).to_i64())
+        },
+        "~" => .Whole(-1 - whole_of(a[0])),
+        "&" => .Whole(whole_of(a[0]) & whole_of(a[1])),
+        "|" => .Whole(whole_of(a[0]) | whole_of(a[1])),
+        "^" => .Whole(whole_of(a[0]) ^ whole_of(a[1])),
+        "to_char" | "to_varchar" => .Text(number_to_text(text_of(a[0]), text_of(a[1]))?),
+        "to_number" | "try_to_number" => match text_to_number(text_of(a[0]), text_of(a[1]))? { .Some(v) => v.clone(), .None => if name == "to_number" { fail SqlError { class: "INVALID_FORMAT.MISMATCH_INPUT", message: "The format is invalid: '${text_of(a[1])}'. The input \"STRING\" '${text_of(a[0])}' does not match the format." } } else { .Null } },
+        "sentences" => sentences_of(text_of(a[0]))?,
+        "xpath" | "xpath_boolean" | "xpath_short" | "xpath_int" | "xpath_long" | "xpath_float" | "xpath_double" | "xpath_number" | "xpath_string" => xpath_of(name, text_of(a[0]), text_of(a[1]))?,
+        "raise_error" => fail SqlError { class: "USER_RAISED_EXCEPTION", message: text_of(a[0]) },
+        "shiftleft" | "shiftright" | "shiftrightunsigned" => {
+            let size = whole_of(a[2]).to_u64()
+            // Java looks at the lowest bits of the distance only.
+            let by = whole_of(a[1]).to_u64() & (size - 1)
+            let x = whole_of(a[0])
+            match name { "shiftleft" => .Whole(signed(bits(x, size) << by, size)), "shiftright" => .Whole(if by == 63 { if x < 0 { -1 } else { 0 } } else { x.div_floor(1i64 << by.to_i64()) }), _ => .Whole(signed(bits(x, size) >> by, size)) }
+        },
+        "elt" => {
+            if a[0] is .Null { return .Null }
+            let i = whole_of(a[0])
+            if i < 1 || i >= a.len().to_i64() { fail SqlError { class: "INVALID_ARRAY_INDEX", message: "The index $i is out of bounds. The array has ${a.len() - 1} elements" } }
+            a[i.to_u64()].clone()
+        },
+        "array_append" => { if a[0] is .Null { return .Null }; let x = items_of(a[0]); x.push(a[1].clone()); .List(x) },
+        "array_prepend" => { if a[0] is .Null { return .Null }; let x: Vec<Value> = [a[1].clone()]; for i in items_of(a[0]) { x.push(i.clone()) }; .List(x) },
+        "array_compact" => { let x: Vec<Value> = []; for i in items_of(a[0]) { if !(i is .Null) { x.push(i.clone()) } }; .List(x) },
+        "array_remove" => { let x: Vec<Value> = []; for i in items_of(a[0]) { if i is .Null || !same(i, a[1]) { x.push(i.clone()) } }; .List(x) },
+        "array_repeat" => { if a[1] is .Null { return .Null }; let n = whole_of(a[1]); .List(if n <= 0 { [] } else { Vec.filled(n.to_u64(), a[0].clone()) }) },
+        "array_insert" => {
+            if a[0] is .Null || a[1] is .Null { return .Null }
+            let x = items_of(a[0])
+            let n = x.len().to_i64()
+            let at = whole_of(a[1])
+            if at == 0 { fail SqlError { class: "INVALID_INDEX_OF_ZERO", message: "The index 0 is invalid" } }
+            let out: Vec<Value> = []
+            if at > 0 {
+                for i in 0..(if at - 1 > n { at - 1 } else { n }) { if i == at - 1 { out.push(a[2].clone()) }; out.push(if i < n { x[i.to_u64()].clone() } else { .Null }) }
+                if at - 1 >= n { out.push(a[2].clone()) }
+            } else {
+                // -1 is behind the last one.
+                let place = n + at + 1
+                if place < 0 { out.push(a[2].clone()); for _ in 0..(0 - place) { out.push(.Null) }; for v in x { out.push(v.clone()) } }
+                else { for i in 0..n { if i == place { out.push(a[2].clone()) }; out.push(x[i.to_u64()].clone()) }; if place == n { out.push(a[2].clone()) } }
+            }
+            .List(out)
+        },
+        "arrays_overlap" => {
+            let x = items_of(a[0])
+            let y = items_of(a[1])
+            let unknown = false
+            for i in x { if i is .Null { unknown = true } else if holds(y, i) { return .Bool(true) } }
+            for i in y { if i is .Null { unknown = true } }
+            if unknown && x.len() > 0 && y.len() > 0 { .Null } else { .Bool(false) }
+        },
+        "arrays_zip" => {
+            let most: u64 = 0
+            for v in a { let n = items_of(v).len(); if n > most { most = n } }
+            let out: Vec<Value> = []
+            for i in 0..most { let r: Vec<Value> = []; for v in a { let l = items_of(v); r.push(if i < l.len() { l[i].clone() } else { .Null }) }; out.push(.Record(r)) }
+            .List(out)
+        },
+        "\0assert" => { if a[0] == Value.Bool(true) { .Null } else { fail SqlError { class: "USER_RAISED_EXCEPTION", message: text_of(a[1]) } } },
+        "str_to_map" => {
+            for i in 1..a.len() { let t = text_of(a[i]); if t.len() != 1 || "\\.[]{}()*+-?^$|".contains(t) { fail unsupported("the separator '$t' in str_to_map") } }
+            let pairs: Vec<Value> = []
+            for p in text_of(a[0]).split(if a.len() > 1 { text_of(a[1]) } else { "," }) {
+                let by = if a.len() > 2 { text_of(a[2]) } else { ":" }
+                match find_text(p, by, 0) {
+                    .Some(at) => pairs.push(.Record([.Text(p[0..at].clone()), .Text(p[at + by.len()..p.len()].clone())])),
+                    .None => pairs.push(.Record([.Text(p.clone()), .Null])),
+                }
+            }
+            map_of(pairs, m.last_wins)?
+        },
+        "format_number" => {
+            let d = whole_of(a[1])
+            if d < 0 { return .Null }
+            if a[0] is .Whole(n) {
+                let t = "$n"
+                let bare = if n < 0 { t[1..t.len()].clone() } else { t }
+                return .Text("${if n < 0 { "-" } else { "" }}${grouped(bare)}${if d > 0 { "." } else { "" }}${std.text.join(Vec.filled(d.to_u64(), "0"), "")}")
+            }
+            fail unsupported("format_number of DOUBLE")
+        },
+        _ => fail no_function(name),
+    }
+}
+
+priv fn raw_of(v: Value) -> Vec<u8> { bytes_in(v) }

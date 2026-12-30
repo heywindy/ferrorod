@@ -1,0 +1,237 @@
+/// Aggregates over pairs of numbers, and functions with a lambda beyond transform and filter.
+namespace ferrorod
+
+fn is_pair(name: str) -> bool { let n: Vec<str> = ["corr", "covar_pop", "covar_samp", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2"]; n.contains(name) }
+fn is_ranking(name: str) -> bool { name == "row_number" || name == "rank" || name == "dense_rank" || name == "ntile" || name == "percent_rank" || name == "cume_dist" }
+/// Aggregates that give a value also when there are no rows.
+fn never_null(name: str) -> bool { name == "count" || name == "count_if" || name == "approx_count_distinct" || name == "count_min_sketch" || name == "regr_count" || name == "array_agg" || name.starts_with("bitmap_") || name.starts_with("collect") }
+
+/// The regr functions take the dependent number first. The sums are made the way Spark merges rows that are each in a partition of their own.
+fn pair_result(name: str, pairs: Vec<Value>) -> Value {
+    let n = 0.0f64
+    let mx = 0.0f64
+    let my = 0.0f64
+    let ck = 0.0f64
+    let xx = 0.0f64
+    let yy = 0.0f64
+    let sum_x = 0.0f64
+    let sum_y = 0.0f64
+    for p in pairs {
+        let .Record(v) = p else { continue }
+        let turned = name.starts_with("regr")
+        let x = as_double(v[if turned { 1 } else { 0 }])
+        let y = as_double(v[if turned { 0 } else { 1 }])
+        sum_x += x
+        sum_y += y
+        let before = n
+        n = n + 1.0
+        let dx = x - mx
+        let dy = y - my
+        let px = dx / n
+        let py = dy / n
+        ck = ck + dx * py * before
+        xx = xx + dx * px * before
+        yy = yy + dy * py * before
+        mx = mx + px
+        my = my + py
+    }
+    if name == "regr_count" { return .Whole(pairs.len().to_i64()) }
+    if n == 0.0 { return .Null }
+    match name {
+        "covar_pop" => .Double(ck / n),
+        "covar_samp" => if n == 1.0 { .Null } else { .Double(ck / (n - 1.0)) },
+        "corr" => if n == 1.0 { .Null } else { .Double(ck / (xx * yy).sqrt()) },
+        "regr_avgx" => .Double(sum_x / n),
+        "regr_avgy" => .Double(sum_y / n),
+        "regr_sxx" => .Double(xx),
+        "regr_syy" => .Double(yy),
+        "regr_sxy" => .Double(ck),
+        "regr_slope" => if xx == 0.0 { .Null } else { .Double(ck / xx) },
+        "regr_intercept" => if xx == 0.0 { .Null } else { .Double(my - ck / xx * mx) },
+        _ => if xx == 0.0 { .Null } else if yy == 0.0 { .Double(1.0) } else { let c = ck / (xx * yy).sqrt(); .Double(c * c) },
+    }
+}
+
+/// The value that is there most often. Which one it is among equals, Spark leaves open.
+fn most_frequent(list: Vec<Value>, least: bool) -> Value needs { std.tasks.Tasks } fails { SqlError } {
+    let g = groups_of([Col.of(list.clone())], list.len())
+    let many: Vec<u64> = Vec.filled(g.first.len(), 0)
+    for x in g.of { many[x] += 1 }
+    let best: u64 = 0
+    let even = false
+    for i in 1..many.len() { if many[i] > many[best] { best = i; even = false } else if many[i] == many[best] { even = true } }
+    if even && least {
+        let low: Value = .Null
+        for i in 0..many.len() { if many[i] == many[best] { let v = list[g.first[i]].clone(); if low is .Null || compare(v, low) < 0 { low = v } } }
+        return low
+    }
+    if even { fail unsupported("mode where several values are the most frequent") }
+    list[g.first[best]].clone()
+}
+
+fn is_folding(name: str) -> bool { name == "aggregate" || name == "reduce" || name == "zip_with" || name == "map_zip_with" || name == "array_sort" || name == "map_filter" || name == "transform_keys" || name == "transform_values" }
+
+priv fn with_names(s: Scope, names: Vec<str>, kinds: Vec<(Type, bool)>) -> Scope fails { SqlError } {
+    for c in s.columns { if c.of == LAMBDA { fail unsupported("a lambda inside a lambda") } }
+    if names.len() != kinds.len() { fail SqlError { class: "INVALID_LAMBDA_FUNCTION_CALL.NUM_ARGS_MISMATCH", message: "A higher order function expects ${kinds.len()} arguments, but got ${names.len()}" } }
+    let columns = s.columns.clone()
+    for i in 0..names.len() { columns.push(Column { of: LAMBDA, name: names[i].clone(), kind: kinds[i].0.clone(), nullable: kinds[i].1 }) }
+    Scope { split: columns.len(), columns }
+}
+
+fn bind_folding(name: str, args: Vec<Expr>, s: Scope) -> Bound fails { SqlError } {
+    let bare = unsupported("$name with these arguments")
+    if args.len() < 2 { fail bare }
+    let first = bind(args[0], s)?
+    if name == "aggregate" || name == "reduce" {
+        if args.len() < 3 || args.len() > 4 { fail bare }
+        let .List { of, nulls } = first.kind else { fail bare }
+        let zero = bind(args[1], s)?
+        let .Lambda { names, body } = args[2] else { fail bare }
+        let merge = bind(body.view(), with_names(s, names, [(zero.kind.clone(), true), (of.view().to_owned(), nulls)])?)?
+        if !same_shape(merge.kind, zero.kind) { fail bare }
+        let list: Vec<Expr> = [first.what, zero.what, .Lambda { names: names.clone(), body: Box.new(merge.what) }]
+        let kind = zero.kind.clone()
+        if args.len() == 4 {
+            let .Lambda { names: last, body: end } = args[3] else { fail bare }
+            let f = bind(end.view(), with_names(s, last, [(zero.kind.clone(), true)])?)?
+            kind = f.kind
+            list.push(.Lambda { names: last.clone(), body: Box.new(f.what) })
+        }
+        return Bound { what: call_of(name, list), kind, nullable: true }
+    }
+    if name == "array_sort" {
+        let .List { of, nulls } = first.kind else { fail bare }
+        let .Lambda { names, body } = args[1] else { fail bare }
+        let b = bind(body.view(), with_names(s, names, [(of.view().to_owned(), nulls), (of.view().to_owned(), nulls)])?)?
+        if !(b.kind is .Int) { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_RETURN_TYPE", message: "The `lambda` function requires return \"INT\" type, but the actual is \"${sql_name(b.kind)}\" type." } }
+        return Bound { what: call_of(name, [first.what, .Lambda { names: names.clone(), body: Box.new(b.what) }]), kind: first.kind, nullable: first.nullable }
+    }
+    if name == "map_zip_with" {
+        if args.len() != 3 { fail bare }
+        let second = bind(args[1], s)?
+        let .Map { key: k, value: x, .. } = first.kind else { fail bare }
+        let .Map { key: l, value: y, .. } = second.kind else { fail bare }
+        if k.view() != l.view() { fail bare }
+        let .Lambda { names, body } = args[2] else { fail bare }
+        let b = bind(body.view(), with_names(s, names, [(k.view().to_owned(), false), (x.view().to_owned(), true), (y.view().to_owned(), true)])?)?
+        return Bound { what: call_of(name, [first.what, second.what, .Lambda { names: names.clone(), body: Box.new(b.what) }]), kind: .Map { key: Box.new(k.view().to_owned()), value: Box.new(b.kind), nulls: b.nullable }, nullable: first.nullable || second.nullable }
+    }
+    if name == "zip_with" {
+        if args.len() != 3 { fail bare }
+        let second = bind(args[1], s)?
+        let .List { of: x, .. } = first.kind else { fail bare }
+        let .List { of: y, .. } = second.kind else { fail bare }
+        let .Lambda { names, body } = args[2] else { fail bare }
+        let b = bind(body.view(), with_names(s, names, [(x.view().to_owned(), true), (y.view().to_owned(), true)])?)?
+        return Bound { what: call_of(name, [first.what, second.what, .Lambda { names: names.clone(), body: Box.new(b.what) }]), kind: list_of(b.kind, b.nullable), nullable: first.nullable || second.nullable }
+    }
+    if args.len() != 2 { fail bare }
+    let .Map { key, value, nulls } = first.kind else { fail bare }
+    let .Lambda { names, body } = args[1] else { fail bare }
+    let b = bind(body.view(), with_names(s, names, [(key.view().to_owned(), false), (value.view().to_owned(), nulls)])?)?
+    let kind: Type = match name {
+        "map_filter" => { if !(b.kind is .Bool) { fail bare }; first.kind.clone() },
+        "transform_keys" => .Map { key: Box.new(b.kind), value: Box.new(value.view().to_owned()), nulls },
+        _ => .Map { key: Box.new(key.view().to_owned()), value: Box.new(b.kind), nulls: b.nullable },
+    }
+    Bound { what: call_of(name, [first.what, .Lambda { names: names.clone(), body: Box.new(b.what) }]), kind, nullable: first.nullable }
+}
+
+fn call_folding(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let first = eval(args[0], row, mut m)?
+    if first is .Null { return .Null }
+    let items = items_of(first)
+    if name == "aggregate" || name == "reduce" {
+        let so_far = eval(args[1], row, mut m)?
+        let .Lambda { body, .. } = args[2] else { return .Null }
+        for x in items { let wide = row.clone(); wide.push(so_far.clone()); wide.push(x.clone()); so_far = eval(body.view(), wide, mut m)? }
+        if args.len() == 4 { if args[3] is .Lambda { body: end, .. } { let wide = row.clone(); wide.push(so_far.clone()); return eval(end.view(), wide, mut m)? } }
+        return so_far
+    }
+    if name == "array_sort" {
+        let .Lambda { body, .. } = args[1] else { return .Null }
+        return .List(merged(items, body.view(), row, mut m)?)
+    }
+    if name == "map_zip_with" {
+        let second = eval(args[1], row, mut m)?
+        if second is .Null { return .Null }
+        let others = items_of(second)
+        let .Lambda { body, .. } = args[2] else { return .Null }
+        let keys: Vec<Value> = []
+        for list in [items.clone(), others.clone()] { for p in list { if p is .Record(x) { if !holds(keys, x[0]) { keys.push(x[0].clone()) } } } }
+        let out: Vec<Value> = []
+        for k in keys {
+            let wide = row.clone()
+            wide.push(k.clone())
+            for list in [items.clone(), others.clone()] {
+                let v: Value = .Null
+                for p in list { if p is .Record(x) { if compare(x[0], k) == 0 { v = x[1].clone(); break } } }
+                wide.push(v)
+            }
+            out.push(.Record([k.clone(), eval(body.view(), wide, mut m)?]))
+        }
+        return .Map(out)
+    }
+    if name == "zip_with" {
+        let second = eval(args[1], row, mut m)?
+        if second is .Null { return .Null }
+        let others = items_of(second)
+        let .Lambda { body, .. } = args[2] else { return .Null }
+        let out: Vec<Value> = []
+        for i in 0..(if items.len() > others.len() { items.len() } else { others.len() }) {
+            let wide = row.clone()
+            wide.push(if i < items.len() { items[i].clone() } else { .Null })
+            wide.push(if i < others.len() { others[i].clone() } else { .Null })
+            out.push(eval(body.view(), wide, mut m)?)
+        }
+        return .List(out)
+    }
+    let .Lambda { body, .. } = args[1] else { return .Null }
+    let out: Vec<Value> = []
+    for p in items {
+        let .Record(pair) = p else { continue }
+        let wide = row.clone()
+        wide.push(pair[0].clone())
+        wide.push(pair[1].clone())
+        let v = eval(body.view(), wide, mut m)?
+        match name {
+            "map_filter" => if v == Value.Bool(true) { out.push(p.clone()) },
+            "transform_keys" => { if v is .Null { fail SqlError { class: "NULL_MAP_KEY", message: "Cannot use null as map key" } }; out.push(.Record([v, pair[1].clone()])) },
+            _ => out.push(.Record([pair[0].clone(), v])),
+        }
+    }
+    if name == "transform_keys" { map_of(out, m.last_wins)? } else { .Map(out) }
+}
+
+/// The items in the order that a lambda gives. Short lists are sorted by insertion, as Java does it; longer ones only when the lambda is consistent.
+priv fn merged(items: Vec<Value>, by: Expr, row: Vec<Value>, mut m: Memory) -> Vec<Value> fails { SqlError } {
+    if items.len() > 31 { fail unsupported("array_sort with a lambda for more than 31 items") }
+    let out: Vec<Value> = items.clone()
+    if out.len() < 2 { return out }
+    // Java looks for the run at the front first, and turns it when it falls.
+    let run: u64 = 2
+    if order_by(out[1], out[0], by, row, mut m)? < 0 {
+        while run < out.len() { if order_by(out[run], out[run - 1], by, row, mut m)? < 0 { run += 1 } else { break } }
+        let turned: Vec<Value> = []
+        for i in 0..run { turned.push(out[run - 1 - i].clone()) }
+        for i in 0..run { out[i] = turned[i].clone() }
+    } else { while run < out.len() { if order_by(out[run], out[run - 1], by, row, mut m)? >= 0 { run += 1 } else { break } } }
+    for at in run..out.len() {
+        let pivot = out[at].clone()
+        let left: u64 = 0
+        let right = at
+        while left < right { let mid = (left + right) / 2; if order_by(pivot, out[mid], by, row, mut m)? < 0 { right = mid } else { left = mid + 1 } }
+        let i = at
+        while i > left { out[i] = out[i - 1].clone(); i -= 1 }
+        out[left] = pivot
+    }
+    out
+}
+
+priv fn order_by(a: Value, b: Value, by: Expr, row: Vec<Value>, mut m: Memory) -> i64 fails { SqlError } {
+    let wide = row.clone()
+    wide.push(a.clone())
+    wide.push(b.clone())
+    match eval(by, wide, mut m)? { .Whole(n) => n, _ => fail SqlError { class: "COMPARATOR_RETURNS_NULL", message: "The comparator has returned a NULL for a comparison between ${written(a, "null")} and ${written(b, "null")}." } }
+}

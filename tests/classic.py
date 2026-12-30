@@ -1,0 +1,131 @@
+"""Programs that make a session with a master, as tests do that know of no server. Run by a Spark with a JVM and by `ferrorod run`.
+
+usage: classic.py servers.json [--fresh]   (`classic` in servers.json is a command that runs a Python program with a JVM)
+"""
+import json, os, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+PROGRAM = r'''
+import json, sys, datetime, decimal
+from pyspark.sql import SparkSession, DataFrame, Column, Row, Window, functions as F, types as T
+from pyspark.sql.functions import col, udf, pandas_udf
+from pyspark.errors import AnalysisException, PySparkException
+
+out = []
+def ask(name, f):
+    try:
+        v = f()
+        if isinstance(v, DataFrame): v = [v.schema.simpleString(), sorted(map(repr, v.collect()))]
+        out.append([name, "is", repr(v)])
+    except Exception as e:
+        kind = e.getErrorClass() if hasattr(e, "getErrorClass") else ""
+        out.append([name, "fails", type(e).__name__, (kind or "").split(".")[0], str(e)[:150] if "UNSUPPORTED_FEATURE" in str(e) else ""])
+
+@udf(T.IntegerType())
+def twice(x): return x * 2
+builder = SparkSession.builder.master("local[1]").appName("unit").config("spark.sql.shuffle.partitions", "1").config("spark.ui.enabled", "false").config("spark.sql.session.timeZone", "UTC").config("spark.driver.memory", "1g").config("spark.sql.warehouse.dir", "/tmp/no-such-warehouse").config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+s = builder.getOrCreate()
+s.sparkContext.setLogLevel("ERROR")
+df = s.createDataFrame([(1, "a", 1.5), (2, "b", None), (3, None, 2.5)], ["id", "name", "v"])
+ask("early", lambda: df.select((F.col("id") + 1).alias("x")))
+ask("isinstance", lambda: (isinstance(df, DataFrame), isinstance(F.col("a"), Column), isinstance(s, SparkSession)))
+ask("same session", lambda: builder.getOrCreate() is s or SparkSession.getActiveSession() is not None)
+ask("udf", lambda: df.select(twice("id")))
+ask("conf", lambda: (s.conf.get("spark.sql.shuffle.partitions"), s.conf.get("spark.sql.session.timeZone")))
+ask("app", lambda: (s.sparkContext.appName, s.sparkContext.master))
+ask("version", lambda: s.version.split(".")[0])
+ask("fixed settings", lambda: (s.conf.get("spark.sql.extensions"), s.conf.get("spark.sql.warehouse.dir").replace("file:", "")))
+ask("fixed later", lambda: s.conf.set("spark.sql.extensions", "x"))
+ask("driver memory", lambda: s.conf.get("spark.driver.memory"))
+def lazy():
+    try: df.select("nope")
+    except AnalysisException as e: return "at once " + e.getErrorClass()
+    return "late"
+ask("mistake", lazy)
+def lazy2():
+    try: df.where("id + ")
+    except Exception as e: return "at once " + type(e).__name__
+    return "late"
+ask("mistake in text", lazy2)
+def lazy3():
+    d = df.withColumn("q", F.col("name") / 0)
+    try: d.collect()
+    except Exception as e: return "when asked " + type(e).__name__ + " " + str(e.getErrorClass())
+ask("mistake in rows", lazy3)
+ask("no table", lambda: s.table("no_such"))
+ask("sql", lambda: s.sql("SELECT nope FROM range(1)"))
+ask("union", lambda: df.union(df.select("id")))
+df.createOrReplaceTempView("v")
+ask("view", lambda: s.sql("SELECT count(*) c FROM v"))
+held = s.table("v")
+df.where("id = 1").createOrReplaceTempView("v")
+ask("view held", lambda: held.count())
+changed = s.sql("SELECT id, id * 10 AS big FROM v")
+changed.createOrReplaceTempView("v")
+ask("view of itself", lambda: changed)
+ask("view of itself now", lambda: s.table("v"))
+for i in range(3):
+    more = s.sql("SELECT id + 1 AS id, big FROM v")
+    more.createOrReplaceTempView("v")
+ask("view in a loop", lambda: more)
+ask("view in a loop, on", lambda: more.where("id > 0").union(s.table("v")).union(held.selectExpr("id", "0")))
+s.catalog.dropTempView("v")
+ask("view dropped", lambda: more)
+ask("no view", lambda: s.table("v"))
+df.createOrReplaceTempView("v")
+ask("view again", lambda: s.table("v"))
+s.udf.register("thrice", lambda x: x * 3, "int")
+ask("registered", lambda: s.sql("SELECT thrice(id) t FROM v"))
+ask("window", lambda: df.withColumn("r", F.row_number().over(Window.orderBy(F.desc("id")))))
+ask("group", lambda: df.groupBy("name").agg(F.sum("v").alias("t")))
+ask("pandas", lambda: df.toPandas().to_dict("list")["id"])
+ask("from pandas", lambda: s.createDataFrame(df.toPandas()[["id"]]))
+ask("cache", lambda: df.cache().count())
+ask("broadcast", lambda: df.join(F.broadcast(df.select("id")), "id"))
+ask("columns", lambda: (df.columns, df.dtypes))
+ask("first", lambda: df.orderBy("id").first())
+ask("new session", lambda: s.newSession().sql("SELECT 1 a"))
+ask("new session views", lambda: s.newSession().catalog.tableExists("v"))
+ask("partitions", lambda: s.range(3).coalesce(1).count())
+ask("types", lambda: s.createDataFrame([(decimal.Decimal("1.10"), datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3))], T.StructType([T.StructField("d", T.DecimalType(38, 6)), T.StructField("e", T.DateType(), False), T.StructField("f", T.TimestampType())])))
+ask("equal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertDataFrameEqual(df, df))
+ask("unequal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertDataFrameEqual(df, df.limit(1)))
+ask("schema equal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertSchemaEqual(df.schema, df.schema))
+s.stop()
+s = builder.getOrCreate()
+ask("after stop", lambda: s.range(2))
+ask("view after stop", lambda: s.catalog.tableExists("v"))
+s.stop()
+json.dump(out, open(sys.argv[1], "w"))
+'''
+
+
+def run(command, program):
+    folder = tempfile.mkdtemp()
+    where = os.path.join(folder, "answers.json")
+    p = subprocess.run(command + [program, where], cwd=folder, env={k: v for k, v in os.environ.items() if k not in ("SPARK_REMOTE",)} | {"TZ": "UTC"}, capture_output=True, text=True)
+    if not os.path.exists(where): raise SystemExit("the program failed: " + p.stderr[-1500:])
+    return json.load(open(where))
+
+
+def main():
+    servers = json.load(open(sys.argv[1]))
+    program = os.path.join(tempfile.mkdtemp(), "program.py")
+    open(program, "w").write(PROGRAM)
+    book = os.path.join(HERE, "spark_classic.json")
+    known = json.load(open(book)) if os.path.exists(book) and "--fresh" not in sys.argv else {}
+    if known.get("program") != PROGRAM:
+        known = {"program": PROGRAM, "answers": run(servers["classic"], program)}
+        json.dump(known, open(book, "w"), indent=0)
+    ours = run([os.path.join(HERE, "..", "build", "ferrorod"), "run", sys.executable], program)
+    wrong = refused = 0
+    for a, b in zip(known["answers"], ours):
+        if a == b: continue
+        if "UNSUPPORTED_FEATURE" in str(b): refused += 1; print("refused", b[0], b[-1])
+        else: wrong += 1; print("WRONG", b[0], "\n  spark", str(a[1:])[:400], "\n  ours ", str(b[1:])[:400])
+    print(f"classic: {len(ours)} questions, {refused} refused, {wrong} wrong")
+    sys.exit(1 if wrong or len(ours) != len(known["answers"]) else 0)
+
+
+main()

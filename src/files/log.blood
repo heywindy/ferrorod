@@ -1,0 +1,226 @@
+/// Tables of Delta in a folder: files of Parquet, and a log that says which of them count.
+namespace ferrorod
+
+priv struct LogFile { path: str, parts: str }
+
+/// What a log says about one version.
+priv struct Log { last: i64, columns: Vec<Column>, schema: str, by: Vec<str>, pieces: Vec<LogFile>, id: str }
+
+priv fn no_log(what: str) -> SqlError { unsupported("a table of Delta with $what") }
+
+/// The number of a version as the name of its file.
+priv fn log_name(path: str, n: i64) -> str { let d = "$n"; "$path/_delta_log/${"00000000000000000000"[d.len()..20]}$d.json" }
+
+priv fn on_disk(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Reads the log up to a version. `None`: no table of Delta.
+priv fn read_log(path: str, version: Option<i64>) -> Option<Log> needs { std.sys.Fs } fails { SqlError } {
+    if !on_disk("$path/_delta_log") { return .None }
+    // Old parts of a long log may be gone once they are summed up in a file.
+    if !on_disk(log_name(path, 0)) { fail no_log("a log that does not begin at 0") }
+    let last: i64 = 0
+    while on_disk(log_name(path, last + 1)) { last += 1 }
+    let upto = version ?? last
+    if upto < 0 || upto > last { fail SqlError { class: DELTA, message: "Cannot time travel Delta table to version $upto. Available versions: [0, $last]." } }
+    let log = Log { last, columns: [], schema: "", by: [], pieces: [], id: "" }
+    for n in 0..upto.to_u64() + 1 {
+        let name = log_name(path, n.to_i64())
+        let text = std.sys.Fs.read_text(name) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail no_log("a log that cannot be read") }
+        for line in text.split("\n") {
+            if line.trim() == "" { continue }
+            if json_field(line, "remove")? is .Text(r) {
+                let gone = text_of(json_field(r, "path")?)
+                log.pieces.retain { p => p.path != gone }
+            }
+            if json_field(line, "add")? is .Text(a) {
+                if !(json_field(a, "deletionVector")? is .Null) { fail no_log("deletion vectors") }
+                let file = text_of(json_field(a, "path")?)
+                log.pieces.retain { p => p.path != file }
+                log.pieces.push(LogFile { path: file, parts: text_of(json_field(a, "partitionValues")?) })
+            }
+            if json_field(line, "protocol")? is .Text(p) { if json_field(p, "minReaderVersion")? != Value.Text("1") { fail no_log("a newer protocol") } }
+            if json_field(line, "metaData")? is .Text(m) {
+                log.schema = text_of(json_field(m, "schemaString")?)
+                log.columns = columns_of_json(log.schema)?
+                log.id = text_of(json_field(m, "id")?)
+                log.by = []
+                let names = text_of(json_field(m, "partitionColumns")?)
+                let list = std.json.Value.parse(names) catch { std.json.Bad { .. } => fail no_log("a log that cannot be read") }
+                if list is .List { items } { for i in 0..items.len() { log.by.push(items[i].as_str() ?? "") } }
+            }
+        }
+    }
+    .Some(log)
+}
+
+/// The rows that a log says are there.
+priv fn rows_of_log(path: str, log: Log) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
+    let inner: Vec<Column> = []
+    for c in log.columns { if !log.by.contains(c.name) { inner.push(c.clone()) } }
+    let all = Table.of(log.columns, [], false)
+    for p in log.pieces {
+        // The path is written as in an address.
+        if p.path.contains("%") || p.path.contains(":") { fail no_log("files with such names") }
+        let whole = "$path/${p.path}"
+        let data = std.sys.Fs.read(whole) catch { std.sys.IoError { kind, path: at } => fail trouble(std.sys.IoError { kind, path: at }, whole) }
+        let t = from_parquet(data, .Some(inner.clone()))?
+        let from: u64 = 0
+        for i in 0..log.columns.len() {
+            let c = log.columns[i]
+            if !log.by.contains(c.name) { all.cols[i] = all.cols[i].followed_by(t.cols[from]); from += 1; continue }
+            let text = json_field(p.parts, c.name)?
+            let m = Memory.new()
+            let one = column(.Cast { of: Box.new(.At(0)), to: c.kind.clone(), lenient: false }, [Col.of(Vec.filled(t.count, text))], t.count, mut m)?
+            all.cols[i] = all.cols[i].followed_by(one)
+        }
+        all.count += t.count
+    }
+    all.loose = all.count > 1
+    all
+}
+
+/// `spark.read.format("delta").load(path)`.
+fn delta_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
+    if w.columns is .Some(_) { fail SqlError { class: "_LEGACY_ERROR_TEMP_2242", message: "DeltaDataSource source does not support user-specified schema." } }
+    if w.paths.len() != 1 { fail unsupported("several paths of Delta") }
+    let version: Option<i64> = .None
+    for (k, v) in w.options {
+        if k.lower() != "versionasof" { fail unsupported("the option $k for Delta") }
+        version = .Some(std.num.parse_i64(v) ?? (fail unsupported("the version $v")))
+    }
+    let path = bare_path(w.paths[0])?
+    if !on_disk(path) { fail SqlError { class: "PATH_NOT_FOUND", message: "Path does not exist: $path. SQLSTATE: 42K03" } }
+    let .Some(log) = read_log(path, version)? else { fail SqlError { class: "DELTA_TABLE_NOT_FOUND", message: "Delta table `$path` doesn't exist." } }
+    rows_of_log(path, log)?
+}
+
+priv fn json_of_type(t: Type) -> str {
+    match t {
+        .List { of, nulls } => "{\"type\":\"array\",\"elementType\":${json_of_type(of.view())},\"containsNull\":$nulls}",
+        .Map { key, value, nulls } => "{\"type\":\"map\",\"keyType\":${json_of_type(key.view())},\"valueType\":${json_of_type(value.view())},\"valueContainsNull\":$nulls}",
+        .Record(fields) => { let all: Vec<Column> = []; for f in fields { all.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable }) }; json_of_columns(all) },
+        .Int => "\"integer\"", .Long => "\"long\"", .Small => "\"short\"", .Tiny => "\"byte\"",
+        _ => quoted(simple_name(t)),
+    }
+}
+
+priv fn json_of_columns(columns: Vec<Column>) -> str {
+    let out: Vec<str> = []
+    for c in columns { out.push("{\"name\":${quoted(c.name)},\"type\":${json_of_type(c.kind)},\"nullable\":${c.nullable},\"metadata\":{}}") }
+    "{\"type\":\"struct\",\"fields\":[${std.text.join(out, ",")}]}"
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { SqlError } {
+    let h = std.text.to_hex(std.sys.Random.bytes(16) catch { _ => fail unsupported("writing without random numbers") })
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+}
+
+/// `df.write.format("delta").save(path)`.
+fn put_delta(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
+    let path = bare_path(x.to)?
+    if !path.starts_with("/") { fail unsupported("writing to a relative path, because this server has another folder than the client") }
+    let merge = false
+    let fresh = false
+    for (k, v) in x.what.options { match k.lower() { "mergeschema" => { merge = v.lower() == "true" }, "overwriteschema" => { fresh = v.lower() == "true" }, _ => fail unsupported("the option $k for Delta") } }
+    let old = read_log(path, .None)?
+    if old is .Some(_) && x.how == NEW { fail SqlError { class: "DELTA_PATH_EXISTS", message: "Cannot write to already existent path file:$path without setting OVERWRITE = 'true'." } }
+    if old is .Some(_) && x.how == SKIP { return }
+    let over = x.how == REPLACE
+    for c in x.table.columns {
+        if c.kind is .Null || has_variant(c.kind) { fail unsupported("a file of Delta with ${sql_name(c.kind)}") }
+        for k in 0..c.name.len() { let b = c.name.byte(k); if b <= ' ' || b == ',' || b == ';' || b == '{' || b == '}' || b == '(' || b == ')' || b == '=' { fail SqlError { class: "DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES", message: "Found invalid character(s) in the column names of your schema." } } }
+    }
+    let rows = copy_of(x.table)
+    for c in mut rows.columns { c.of = ""; c.kind = opened(c.kind); c.nullable = true; c.notes = "" }
+    let columns = rows.columns.clone()
+    let by: Vec<str> = []
+    for p in x.parts { for c in columns { if c.name.lower() == p.lower() { by.push(c.name.clone()) } } }
+    if by.len() != x.parts.len() || by.len() >= columns.len() { fail unsupported("these partitions of Delta") }
+    let id = ""
+    if old is .Some(log) {
+        if by.len() > 0 && by != log.by { fail unsupported("other partitions than the table has") }
+        by = log.by.clone()
+        id = log.id.clone()
+        if !(over && fresh) {
+            // Columns go by their names, and new ones to the end.
+            let own = log.columns.clone()
+            let cols: Vec<Col> = []
+            let used: Vec<str> = []
+            for c in log.columns {
+                if !c.nullable { fail unsupported("writing to a folder of Delta with NOT NULL") }
+                let found: Option<u64> = .None
+                for i in 0..columns.len() { if columns[i].name.lower() == c.name.lower() { found = .Some(i) } }
+                let .Some(i) = found else { cols.push(Col.of(Vec.filled(rows.count, .Null))); continue }
+                if !shaped(columns[i].kind, c.kind) {
+                    if columns[i].kind.is_number() && c.kind.is_number() { fail unsupported("adding ${sql_name(columns[i].kind)} to a column of ${sql_name(c.kind)}") }
+                    fail SqlError { class: "DELTA_FAILED_TO_MERGE_FIELDS", message: "Failed to merge fields '${c.name}' and '${columns[i].name}'" }
+                }
+                used.push(c.name.lower())
+                cols.push(rows.cols[i].clone())
+            }
+            for i in 0..columns.len() { if !used.contains(columns[i].name.lower()) { own.push(columns[i].clone()); cols.push(rows.cols[i].clone()) } }
+            if own.len() > log.columns.len() && !merge { fail other_schema() }
+            rows = Table { columns: own.clone(), cols, count: rows.count }
+            columns = own
+        }
+        for b in by { let there = false; for c in columns { if c.name == b { there = true } }; if !there { fail unsupported("a new schema without a partition") } }
+    }
+    let now = std.sys.Clock.wall().ns.div_floor(1000000)
+    let lines: Vec<str> = []
+    let files: Vec<(str, Vec<u8>)> = []
+    let mode = if over { "Overwrite" } else if x.how == ADD { "Append" } else if x.how == SKIP { "Ignore" } else { "ErrorIfExists" }
+    let names: Vec<str> = []
+    for b in by { names.push(quoted(b)) }
+    let list = "[${std.text.join(names, ",")}]"
+    lines.push("{\"commitInfo\":{\"timestamp\":$now,\"operation\":\"WRITE\",\"operationParameters\":{\"mode\":\"$mode\",\"partitionBy\":${quoted(list)}},\"isolationLevel\":\"Serializable\",\"isBlindAppend\":${!over},\"engineInfo\":\"ferrorod/$VERSION\",\"txnId\":\"${new_id()?}\"}}")
+    let schema = json_of_columns(columns)
+    let same = if old is .Some(log) { json_of_columns(log.columns) == schema } else { false }
+    if !same {
+        if id == "" { id = new_id()?; lines.push("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}") }
+        lines.push("{\"metaData\":{\"id\":\"$id\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":${quoted(schema)},\"partitionColumns\":$list,\"configuration\":{},\"createdTime\":$now}}")
+    }
+    if over { if old is .Some(log) { for p in log.pieces { lines.push("{\"remove\":{\"path\":${quoted(p.path)},\"deletionTimestamp\":$now,\"dataChange\":true}}") } } }
+    // One file for each combination of the partitions.
+    let keys: Vec<Col> = []
+    let inside: Vec<u64> = []
+    let outside: Vec<u64> = []
+    for i in 0..columns.len() { if by.contains(columns[i].name) { outside.push(i) } else { inside.push(i) } }
+    for i in outside { keys.push(rows.cols[i].clone()) }
+    let sets: Vec<Vec<u64>> = []
+    if by.len() == 0 { let every: Vec<u64> = []; for i in 0..rows.count { every.push(i) }; if every.len() > 0 { sets.push(every) } } else {
+        let g = groups_of(keys, rows.count)
+        for _ in g.first { sets.push([]) }
+        for r in 0..rows.count { sets[g.of[r]].push(r) }
+    }
+    for places in sets {
+        let folder = ""
+        let values: Vec<str> = []
+        for b in by { for i in outside { if columns[i].name == b {
+            let v = rows.cols[i].at(places[0])
+            let text = if v is .Null { "__HIVE_DEFAULT_PARTITION__" } else { folder_text(v)? }
+            for k in 0..text.len() { let c = text.byte(k); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { fail unsupported("a partition with such letters") } }
+            folder.push("$b=$text/")
+            values.push("${quoted(b)}:${if v is .Null { "null" } else { quoted(text) }}")
+        } } }
+        let some: Vec<Column> = []
+        let cols: Vec<Col> = []
+        for i in inside { some.push(columns[i].clone()); cols.push(rows.cols[i].pick(places)) }
+        let data = to_parquet(Table { columns: some, cols, count: places.len() })?
+        let name = "${folder}part-00000-${new_id()?}-c000.parquet"
+        lines.push("{\"add\":{\"path\":${quoted(name)},\"partitionValues\":{${std.text.join(values, ",")}},\"size\":${data.len()},\"modificationTime\":$now,\"dataChange\":true}}")
+        files.push((name, data))
+    }
+    let nothing_new = files.len() == 0 && x.how == ADD && same
+    if nothing_new { return }
+    let next: i64 = if old is .Some(log) { log.last + 1 } else { 0 }
+    files.push(("_delta_log/.new-${new_id()?}", std.bytes.of_str("${std.text.join(lines, "\n")}\n")))
+    for i in 0..files.len() {
+        let whole = "$path/${files[i].0}"
+        let parts = whole.split("/")
+        let folder = std.text.join(parts[0..parts.len() - 1].to_vec(), "/")
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, folder) }
+        std.sys.Fs.write(whole, files[i].1.clone()) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, whole) }
+        // The version is there from the moment its log has its name.
+        if i == files.len() - 1 { let to = log_name(path, next); std.sys.Fs.rename(whole, to) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, to) } }
+    }
+}

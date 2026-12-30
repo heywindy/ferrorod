@@ -1,0 +1,288 @@
+/// Values, types and tables as the engine sees them.
+namespace ferrorod
+
+@derive(Eq, Show)
+pub enum Type {
+    Null, Bool, Tiny, Small, Int, Long, Double, Float, Text, Binary, Date,
+    /// A TIMESTAMP: a moment, not what a clock showed somewhere.
+    Moment,
+    /// A TIMESTAMP_NTZ: what a clock showed, wherever that was.
+    Local,
+    Decimal { precision: i64, scale: i64 },
+    /// `nulls`: whether an item can be NULL.
+    List { of: Box<Type>, nulls: bool },
+    Record(Vec<Field>),
+    /// `nulls`: whether a value can be NULL. A key never is.
+    Map { key: Box<Type>, value: Box<Type>, nulls: bool },
+    /// An interval from one field to another: see intervals.blood.
+    Span { from: i64, to: i64 },
+    /// An interval with months, days and microseconds.
+    Calendar,
+    /// Of any form: see variant.blood.
+    Variant,
+}
+
+@derive(Eq, Show)
+pub struct Field { pub name: str, pub kind: Type, pub nullable: bool }
+
+/// `Whole` holds both INT and BIGINT; the type of the column says which.
+@derive(Eq, Show)
+pub enum Value { Null, Bool(bool), Whole(i64), Double(f64), Text(str), Bytes(Vec<u8>), Date(i64), Moment(i64), Decimal { units: i64, scale: i64 },
+    /// A DECIMAL whose units need more than 64 bits, and only such a one.
+    Big { units: std.bigint.BigInt, scale: i64 }, List(Vec<Value>), Record(Vec<Value>),
+    /// Pairs of a key and a value.
+    Map(Vec<Value>),
+    /// Months or microseconds, and the fields of its type.
+    Span { n: i64, from: i64, to: i64 }, Calendar { months: i64, days: i64, micros: i64 },
+    /// In the form that variant.blood tells.
+    Variant(str) }
+
+@derive(Eq, Show)
+pub struct Column {
+    /// The table or alias in front of the name, or "".
+    pub of: str,
+    pub name: str,
+    pub kind: Type,
+    pub nullable: bool,
+    /// The same for every column that is this one passed on, and 0 for a column without a history.
+    pub id: u64 = 0,
+    /// What the user wrote down about it, as JSON.
+    pub notes: str = "",
+}
+
+@derive(Eq)
+pub struct Table {
+    pub columns: Vec<Column>,
+    /// The cells, one entry for each of `columns`.
+    pub cols: Vec<Col>,
+    pub count: u64,
+    /// True when Spark promises no order of the rows, so that the first of them could be any.
+    pub loose: bool = false,
+    pub parts: Parts = .Unknown,
+}
+
+/// `class` is an error class of Spark, such as `UNRESOLVED_COLUMN`. What we do not support has the class `UNSUPPORTED_FEATURE`:
+/// a wrong answer would be worse than none.
+@derive(Show)
+pub struct SqlError { pub class: str, pub message: str }
+
+pub fn unsupported(what: str) -> SqlError { SqlError { class: "UNSUPPORTED_FEATURE", message: "ferrorod cannot do this yet: $what" } }
+
+pub fn Type.is_number(t: Type) -> bool { t.is_whole() || t is .Double || t is .Float || t is .Decimal { .. } }
+pub fn Type.is_float(t: Type) -> bool { t is .Double || t is .Float }
+pub fn Type.is_whole(t: Type) -> bool { t is .Int || t is .Long || t is .Small || t is .Tiny }
+
+/// Equal but for what may be NULL inside, so that values of one are values of the other.
+pub fn same_shape(a: Type, b: Type) -> bool {
+    match a {
+        .List { of, .. } => if b is .List { of: other, .. } { same_shape(of.view(), other.view()) } else { false },
+        .Record(x) => if b is .Record(y) {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if x[i].name != y[i].name || !same_shape(x[i].kind, y[i].kind) { return false } }
+            true
+        } else { false },
+        .Map { key, value, .. } => if b is .Map { key: k, value: v, .. } { same_shape(key.view(), k.view()) && same_shape(value.view(), v.view()) } else { b is .Null },
+        _ => a == b || a is .Null || b is .Null,
+    }
+}
+
+/// How many digits a whole number needs as a DECIMAL.
+pub fn digits_of(t: Type) -> (i64, i64) { match t { .Tiny => (3, 0), .Small => (5, 0), .Int => (10, 0), .Long => (20, 0), .Decimal { precision, scale } => (precision, scale), _ => (38, 18) } }
+
+/// The type that holds both, as Spark widens them.
+pub fn wider(a: Type, b: Type) -> Type fails { SqlError } {
+    if a == b || b is .Null { return a.clone() }
+    if a is .Null { return b.clone() }
+    if a is .Span { from: f1, to: t1 } { if b is .Span { from: f2, to: t2 } { if (f1 < 2) == (f2 < 2) { return .Span { from: if f1 < f2 { f1 } else { f2 }, to: if t1 > t2 { t1 } else { t2 } } } } }
+    if a is .Decimal { .. } || b is .Decimal { .. } {
+        if a.is_float() || b.is_float() { return .Double }
+        if a.is_number() && b.is_number() { let x = digits_of(a); let y = digits_of(b); return decimal_both(x.0, x.1, y.0, y.1) }
+    }
+    if (a is .Date && b is .Local) || (a is .Local && b is .Date) { return .Local }
+    if (a is .Local && b is .Moment) || (a is .Moment && b is .Local) { return .Moment }
+    if (a is .Date && b is .Moment) || (a is .Moment && b is .Date) { return .Moment }
+    {
+        if a is .List { of, nulls } { if b is .List { of: other, nulls: more } { return .List { of: Box.new(wider(of.view(), other.view())?), nulls: nulls || more } } }
+        if a is .Record(x) { if b is .Record(y) {
+            if x.len() != y.len() { fail unsupported("mixing structs without a cast") }
+            for i in 0..x.len() { if x[i].name != y[i].name { fail unsupported("mixing structs without a cast") } }
+            let out: Vec<Field> = []
+            for i in 0..x.len() { out.push(Field { name: x[i].name.clone(), kind: wider(x[i].kind, y[i].kind)?, nullable: x[i].nullable || y[i].nullable }) }
+            return .Record(out)
+        } }
+        if a is .Map { key, value, nulls } { if b is .Map { key: k, value: v, nulls: more } { return .Map { key: Box.new(wider(key.view(), k.view())?), value: Box.new(wider(value.view(), v.view())?), nulls: nulls || more } } }
+    }
+    if a.is_whole() && b.is_whole() { return if digits_of(a).0 > digits_of(b).0 { a.clone() } else { b.clone() } }
+    if (a is .Float && digits_of(b).0 < 6) || (b is .Float && digits_of(a).0 < 6) { return .Float }
+    if a.is_number() && b.is_number() { return if a is .Double || b is .Double { .Double } else if a is .Float && b is .Float { .Float } else if a is .Float || b is .Float { .Double } else { .Long } }
+    fail unsupported("mixing $a and $b without a cast")
+}
+
+pub fn as_double(v: Value) -> f64 {
+    match v { .Whole(n) => n.to_f64(), .Double(d) => d, .Decimal { units, scale } => std.num.parse_f64(decimal_text(units, scale)) ?? 0.0, .Big { units, scale } => std.num.parse_f64(big_text(units, scale)) ?? 0.0, _ => 0.0 }
+}
+
+/// Negative, zero or positive. Both must be of one kind and not NULL. NaN equals itself and is larger than any number, as in Spark.
+pub fn compare(a: Value, b: Value) -> i64 {
+    match a {
+        .Variant(_) => 0,
+        .Bool(x) => if b is .Bool(y) { if x == y { 0 } else if y { -1 } else { 1 } } else { 0 },
+        .Text(x) => if b is .Text(y) { if x == y { 0 } else if x < y { -1 } else { 1 } } else { 0 },
+        .Bytes(x) => if b is .Bytes(y) { for i in 0..x.len() { if i == y.len() { return 1 }; if x[i] != y[i] { return if x[i] < y[i] { -1 } else { 1 } } }; if x.len() < y.len() { -1 } else { 0 } } else { 0 },
+        .Whole(x) => match b {
+            .Whole(y) => if x == y { 0 } else if x < y { -1 } else { 1 },
+            .Decimal { units, scale } => compare_units(x, 0, units, scale),
+            .Big { .. } => compare_big(a, b),
+            _ => compare_doubles(x.to_f64(), as_double(b)),
+        },
+        .Double(x) => compare_doubles(x, as_double(b)),
+        .Date(x) => if b is .Date(y) { if x == y { 0 } else if x < y { -1 } else { 1 } } else { 0 },
+        .Moment(x) => if b is .Moment(y) { if x == y { 0 } else if x < y { -1 } else { 1 } } else { 0 },
+        .Big { .. } => match b { .Whole(_) | .Decimal { .. } | .Big { .. } => compare_big(a, b), _ => compare_doubles(as_double(a), as_double(b)) },
+        .Decimal { units, scale } => match b { .Decimal { units: other, scale: s } => compare_units(units, scale, other, s), .Whole(y) => compare_units(units, scale, y, 0), .Big { .. } => compare_big(a, b), _ => compare_doubles(as_double(a), as_double(b)) },
+        .List(x) => if b is .List(y) { compare_all(x, y) } else { 0 },
+        .Record(x) | .Map(x) => match b { .Record(y) | .Map(y) => compare_all(x, y), _ => 0 },
+        .Null => 0,
+        .Span { n: x, .. } => if b is .Span { n: y, .. } { if x == y { 0 } else if x < y { -1 } else { 1 } } else { 0 },
+        .Calendar { months, days, micros } => if b is .Calendar { months: m, days: d, micros: u } { compare_all([.Whole(months), .Whole(days), .Whole(micros)], [.Whole(m), .Whole(d), .Whole(u)]) } else { 0 },
+    }
+}
+
+priv fn compare_units(a: i64, s1: i64, b: i64, s2: i64) -> i64 {
+    let s = if s1 > s2 { s1 } else { s2 }
+    let x = rescaled(a, s1, s) catch { SqlError { .. } => return compare_big(.Decimal { units: a, scale: s1 }, .Decimal { units: b, scale: s2 }) }
+    let y = rescaled(b, s2, s) catch { SqlError { .. } => return compare_big(.Decimal { units: a, scale: s1 }, .Decimal { units: b, scale: s2 }) }
+    if x == y { 0 } else if x < y { -1 } else { 1 }
+}
+
+/// Item by item, where NULL is less than anything.
+priv fn compare_all(a: Vec<Value>, b: Vec<Value>) -> i64 {
+    for i in 0..a.len() {
+        if i == b.len() { return 1 }
+        let c = if a[i] is .Null { if b[i] is .Null { 0 } else { -1 } } else if b[i] is .Null { 1 } else { compare(a[i], b[i]) }
+        if c != 0 { return c }
+    }
+    if a.len() < b.len() { -1 } else { 0 }
+}
+
+/// A value as text. NULL inside a list or a struct is `null` in a cast, and `NULL` in `show()`.
+pub fn written(v: Value, null: str) -> str {
+    match v {
+        .Null => null.clone(),
+        .Bool(b) => "$b",
+        .Whole(n) => "$n",
+        .Double(d) => java_double(d),
+        .Text(t) => t.clone(),
+        .Variant(t) => variant_text(t),
+        // `show()` lists the bytes, and a cast takes them as letters.
+        .Bytes(b) => if null == "NULL" { let p: Vec<str> = []; for x in b { p.push(std.enc.hex_str([x]).upper()) }; "[${std.text.join(p, " ")}]" } else { std.bytes.to_str(b.view_of()) ?? "" },
+        .Date(d) => date_text(d),
+        .Moment(m) => moment_text(m),
+        .Span { n, from, to } => span_text(n, from, to),
+        .Calendar { months, days, micros } => calendar_text(months, days, micros),
+        .Decimal { units, scale } => decimal_text(units, scale),
+        .Big { units, scale } => big_text(units, scale),
+        .List(x) => { let p: Vec<str> = []; for i in x { p.push(written(i, null)) }; "[${std.text.join(p, ", ")}]" },
+        .Record(x) => { let p: Vec<str> = []; for i in x { p.push(written(i, null)) }; "{${std.text.join(p, ", ")}}" },
+        .Map(x) => { let p: Vec<str> = []; for i in x { if i is .Record(pair) { p.push("${written(pair[0], null)} -> ${written(pair[1], null)}") } }; "{${std.text.join(p, ", ")}}" },
+    }
+}
+
+priv fn compare_doubles(x: f64, y: f64) -> i64 {
+    let x_nan = x != x
+    let y_nan = y != y
+    if x_nan || y_nan { return if x_nan && y_nan { 0 } else if x_nan { 1 } else { -1 } }
+    if x == y { 0 } else if x < y { -1 } else { 1 }
+}
+
+/// A DOUBLE as Java writes it: `1.0E10`, `0.001`, `NaN`.
+pub fn java_double(d: f64) -> str {
+    if d != d { return "NaN" }
+    if d == 0.0 { return if "$d".starts_with("-") { "-0.0" } else { "0.0" } }
+    if d - d != 0.0 { return if d > 0.0 { "Infinity" } else { "-Infinity" } }
+    if large_text(d, 53) is .Some(t) { return t.clone() }
+    java_digits("$d")
+}
+
+/// Java 17 does not look for the shortest text of whole numbers with more digits than the type can hold. It leaves out what it knows to mean nothing.
+priv fn large_text(d: f64, bits: i64) -> Option<str> {
+    let size = d.abs()
+    if size < (if bits == 53 { 9007199254740992.0 } else { 16777216.0 }) || size >= 9223372036854775808.0 || size.floor() != size { return .None }
+    let n = size.to_i64()
+    let top: i64 = 0
+    while (n >> top) > 1 { top += 1 }
+    let p = top - bits - 1
+    let drop = if p <= 1 { 0 } else { p * 30103 / 100000 }
+    for i in 0..drop.to_u64() { if i + 1 == drop.to_u64() { n = (n + 5) / 10 } else { n = n / 10 } }
+    .Some(java_digits("${if d < 0.0 { "-" } else { "" }}${n}e$drop"))
+}
+
+/// The same for a FLOAT, which needs fewer digits.
+pub fn java_float(d: f64) -> str {
+    if d != d || d == 0.0 || d - d != 0.0 { return java_double(d) }
+    if large_text(d, 24) is .Some(t) { return t.clone() }
+    // The shortest digits that still name the same FLOAT.
+    let all = java_digits_of("$d")
+    for n in 1..10 {
+        let k = n.to_i64()
+        let short = rounded_digits(all.0, k)
+        let text = "${all.2}0.${short.0}e${all.1 + short.1}"
+        if (std.num.parse_f64(text) catch { std.Malformed { .. } => return java_double(d) }).to_f32().to_f64() == d { return java_digits(text) }
+    }
+    java_double(d)
+}
+
+/// The digits after `0.`, the power of ten, and the sign.
+priv fn java_digits_of(shown: str) -> (str, i64, str) {
+    let sign = if shown.starts_with("-") { "-" } else { "" }
+    let parts = (if sign == "" { shown.clone() } else { shown[1..shown.len()].clone() }).split("e")
+    let exponent = if parts.len() == 2 { std.num.parse_i64(parts[1]) ?? 0 } else { 0 }
+    let halves = parts[0].split(".")
+    let digits = "${halves[0]}${if halves.len() == 2 { halves[1].clone() } else { "" }}"
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1 }
+    (digits[from..digits.len()].clone(), halves[0].len().to_i64() + exponent - from.to_i64(), sign)
+}
+
+/// The first `n` digits, rounded, and 1 when that made the number longer.
+priv fn rounded_digits(digits: str, n: i64) -> (str, i64) {
+    let keep = n.to_u64()
+    if digits.len() <= keep { return (digits.clone(), 0) }
+    let head = std.num.parse_i64(digits[0..keep]) ?? 0
+    // Exactly between two, the even one wins.
+    if digits.byte(keep) > '5' || (digits.byte(keep) == '5' && (digits.len() > keep + 1 || head % 2 == 1)) { head += 1 }
+    let text = "$head"
+    if text.len() > keep { (text, 1) } else { (padded(head, keep), 0) }
+}
+
+priv fn java_digits(shown: str) -> str {
+    let sign = if shown.starts_with("-") { "-" } else { "" }
+    let parts = (if sign == "" { shown.clone() } else { shown[1..shown.len()].clone() }).split("e")
+    let exponent = if parts.len() == 2 { std.num.parse_i64(parts[1]) ?? 0 } else { 0 }
+    let halves = parts[0].split(".")
+    let digits = "${halves[0]}${if halves.len() == 2 { halves[1].clone() } else { "" }}"
+    // The number is 0.digits times ten to the power of `point`.
+    let point = halves[0].len().to_i64() + exponent
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1; point -= 1 }
+    let to = digits.len()
+    while to > from + 1 && digits.byte(to - 1) == '0' { to -= 1 }
+    let kept = digits[from..to].clone()
+    let n = kept.len().to_i64()
+    if point > -3 && point <= 7 {
+        if point <= 0 { return "${sign}0.${std.text.join(Vec.filled((-point).to_u64(), "0"), "")}$kept" }
+        if point >= n { return "$sign$kept${std.text.join(Vec.filled((point - n).to_u64(), "0"), "")}.0" }
+        return "$sign${kept[0..point.to_u64()]}.${kept[point.to_u64()..kept.len()]}"
+    }
+    "$sign${kept[0..1]}.${if n == 1 { "0" } else { kept[1..kept.len()].clone() }}E${point - 1}"
+}
+
+test "Java writes a DOUBLE its own way" {
+    let given: Vec<f64> = [1.0e23, 0.1, 1.0e-7, 100.0, 5.0e-324, 1.7976931348623157e308, 123456789012.5, 1.0e7, 9999999.0, 0.001, 0.00012, -1.5e-10, 12345678.9, 0.0, 120.0]
+    let want: Vec<str> = ["1.0E23", "0.1", "1.0E-7", "100.0", "4.9E-324", "1.7976931348623157E308", "1.234567890125E11", "1.0E7", "9999999.0", "0.001", "1.2E-4", "-1.5E-10", "1.23456789E7", "0.0", "120.0"]
+    assert java_double(1152921504606846976.0) == "1.15292150460684698E18"
+    assert java_double(3458764513820540928.0) == "3.4587645138205409E18"
+    assert java_float(1152921504606846976.0) == "1.1529215E18"
+    // Java shows two digits for the smallest number of all.
+    for i in 0..given.len() { assert java_double(given[i]) == (if i == 4 { "5.0E-324" } else { want[i].clone() }) }
+}

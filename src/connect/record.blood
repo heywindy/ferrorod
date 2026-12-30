@@ -1,0 +1,61 @@
+/// Answers of a real Spark, kept in files: one for each question.
+namespace ferrorod
+
+/// What a server sends for one request.
+pub struct Answer {
+    pub payloads: Vec<Vec<u8>>,
+    pub status: grpc.Status,
+    /// What the client may ask about this error later.
+    pub details: Vec<u8>,
+}
+
+pub fn Answer.good(payloads: Vec<Vec<u8>>) -> Answer { Answer { payloads: payloads.clone(), status: grpc.Status.ok(), details: [] } }
+pub fn Answer.bad(status: grpc.Status) -> Answer { Answer { payloads: [], status: status.clone(), details: [] } }
+pub fn Answer.is_good(a: Answer) -> bool { a.status.code is .Ok }
+
+/// Fields: 1 the code, 2 the message, 3 its details, 4 what FetchErrorDetails says, 5 each payload.
+pub fn Answer.pack(a: Answer) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_varint(mut out, 8)
+    put_varint(mut out, a.status.code.to_u8().to_u64())
+    if a.status.message.len() > 0 { put_bytes(mut out, 2, std.bytes.of_str(a.status.message)) }
+    if a.status.details_bin is .Some(d) { put_bytes(mut out, 3, d.view_of()) }
+    if a.details.len() > 0 { put_bytes(mut out, 4, a.details.view_of()) }
+    for p in a.payloads { put_bytes(mut out, 5, p.view_of()) }
+    out.into_vec()
+}
+
+pub fn unpack(data: [u8]) -> Answer fails { Broken } {
+    let a = Answer.good([])
+    let at: u64 = 0
+    while at < data.len {
+        let tag = varint(data, mut at)?
+        if tag == 8 {
+            let code = varint(data, mut at)?
+            a.status.code = grpc.Code.from_u8(if code < 17 { code.to_u8() } else { 2 }) ?? .Unknown
+            continue
+        }
+        let end = end_of(data, tag, at)?
+        if tag & 7 != 2 { fail Broken { what: "not a recording" } }
+        let _ = varint(data, mut at)?
+        let part = data[at..end]
+        match tag >> 3 {
+            2 => { a.status.message = std.bytes.to_str(part) ?? "" },
+            3 => { a.status.details_bin = .Some(part.to_vec()) },
+            4 => { a.details = part.to_vec() },
+            5 => a.payloads.push(part.to_vec()),
+            _ => (),
+        }
+        at = end
+    }
+    a
+}
+
+pub fn digest(parts: Vec<Vec<u8>>) -> str {
+    let all = std.bytes.Bytes.new()
+    for p in parts { put_bytes(mut all, 1, p.view_of()) }
+    let hash = std.hash.blake3(all.view_of())
+    let half: Vec<u8> = []
+    for i in 0u64..16 { half.push(hash[i]) }
+    std.text.to_hex(half)
+}

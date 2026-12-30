@@ -1,0 +1,484 @@
+/// Partitions, and the numbers that Spark draws in them. The generators are those of Java, of Spark and of commons-math, so that the same seed gives the same rows.
+namespace ferrorod
+
+/// How Spark has the rows of a table spread over partitions.
+@derive(Eq)
+pub enum Parts {
+    /// Nobody can say.
+    Unknown,
+    /// Rows that came with the question. Spark works them out at once, as if in one partition, and spreads them only when it must.
+    Local,
+    /// Over all cores.
+    Spread,
+    /// What is left of so many rows that were spread over all cores.
+    Thinned { of: u64, kept: Vec<u64> },
+    /// So many rows in each.
+    Known(Vec<u64>),
+    /// The same, but which rows are where depends on more than we follow.
+    Mixed(Vec<u64>),
+}
+
+/// The size of `k` parts of `n` things.
+fn split_evenly(n: u64, k: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..k { out.push((i + 1) * n / k - i * n / k) }; out }
+
+priv fn unknown_parts() -> SqlError { unsupported("what depends on the partitions of such a table") }
+
+priv fn cores_of(m: Memory) -> u64 fails { SqlError } { m.cores ?? (fail SqlError { class: NEEDS_CORES, message: "" }) }
+
+/// How many of these rows are in every partition.
+priv fn counted(sizes: Vec<u64>, kept: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let end: u64 = 0
+    let i: u64 = 0
+    for n in sizes {
+        end += n
+        let from = i
+        while i < kept.len() && kept[i] < end { i += 1 }
+        out.push(i - from)
+    }
+    out
+}
+
+/// The partitions in which an expression is worked out.
+fn partitions_of(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
+    match t.parts {
+        .Unknown => .None,
+        .Local => .Some([t.count]),
+        .Spread => .Some(split_evenly(t.count, cores_of(m)?)),
+        .Thinned { of, kept } => .Some(counted(split_evenly(of, cores_of(m)?), kept)),
+        .Known(p) | .Mixed(p) => .Some(p.clone()),
+    }
+}
+
+/// The partitions when something has to read the table.
+fn scanned(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
+    if t.parts is .Local {
+        if t.count <= 1 { return .Some([t.count]) }
+        let n = cores_of(m)?
+        return .Some(split_evenly(t.count, if t.count < n { t.count } else { n }))
+    }
+    partitions_of(t, m)?
+}
+
+/// What is left of the partitions when only these rows stay, which keep their order.
+fn parts_left(t: Table, kept: [u64]) -> Parts {
+    match t.parts {
+        .Local => .Local,
+        .Known(p) => .Known(counted(p, kept)),
+        // To remember more than this costs more than the question is likely to be worth.
+        .Spread => if kept.len() > 100000 { .Unknown } else { .Thinned { of: t.count, kept: kept.to_vec() } },
+        .Thinned { of, kept: old } => { let out: Vec<u64> = Vec.with_capacity(kept.len()); for k in kept { out.push(old[k]) }; .Thinned { of, kept: out } },
+        _ => .Unknown,
+    }
+}
+
+/// java.util.Random with the numbers of Spark's XORShiftRandom.
+struct Dice { seed: u64, spare: Option<f64> }
+
+/// murmur3 of the eight bytes of a seed.
+@overflow(wrap)
+priv fn seed_hash(n: u64, from: u32) -> u32 {
+    let b: Vec<u32> = []
+    for i in 0..8 { b.push(((n >> (56 - 8 * i)) & 255).to_u32()) }
+    let h = mix32(from, b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24))
+    last32(mix32(h, b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)), 8)
+}
+
+fn Dice.new(seed: i64) -> Dice {
+    let low = seed_hash(seed.to_u64(), 0x3c074a61)
+    let high = seed_hash(seed.to_u64(), low)
+    Dice { seed: (high.to_u64() << 32) | low.to_u64(), spare: .None }
+}
+
+priv fn Dice.next(mut d: Dice, bits: u64) -> u64 {
+    let x = d.seed ^ (d.seed << 21)
+    x = x ^ (x >> 35)
+    x = x ^ (x << 4)
+    d.seed = x
+    x & ((1u64 << bits) - 1)
+}
+
+fn Dice.double(mut d: Dice) -> f64 { let high = d.next(26) << 27; (high + d.next(27)).to_f64() * 1.1102230246251565e-16 }
+
+/// A whole number with a sign, 32 bits long.
+priv fn Dice.whole(mut d: Dice) -> i64 { signed32(d.next(32)) }
+fn signed32(x: u64) -> i64 { if x >= 2147483648 { x.to_i64() - 4294967296 } else { x.to_i64() } }
+
+fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    if n & (n - 1) == 0 { return (n * d.next(31)) >> 31 }
+    loop { let u = d.next(31); let r = u % n; if u - r + (n - 1) < 2147483648 { return r } }
+}
+
+fn Dice.gaussian(mut d: Dice) -> f64 {
+    if d.spare is .Some(x) { let y = x + 0.0; d.spare = .None; return y }
+    loop {
+        let a = 2.0 * d.double() - 1.0
+        let b = 2.0 * d.double() - 1.0
+        let s = a * a + b * b
+        if s >= 1.0 || s == 0.0 { continue }
+        let by = (-2.0 * strict_ln(s) / s).sqrt()
+        d.spare = .Some(b * by)
+        return a * by
+    }
+}
+
+/// The Mersenne Twister as commons-math has it.
+struct Twister { state: Vec<u32>, at: u64 }
+
+@overflow(wrap)
+fn Twister.new(seed: i64) -> Twister {
+    let key: Vec<u32> = [low32(seed.to_u64() >> 32), low32(seed.to_u64())]
+    let s: Vec<u32> = [19650218]
+    for i in 1..624 { let x = s[i - 1]; s.push(1812433253u32 * (x ^ (x >> 30)) + low32(i)) }
+    let i: u64 = 1
+    let j: u64 = 0
+    for _ in 0..624 {
+        let x = s[i - 1]
+        s[i] = (s[i] ^ ((x ^ (x >> 30)) * 1664525u32)) + key[j] + low32(j)
+        i += 1
+        j += 1
+        if i >= 624 { s[0] = s[623]; i = 1 }
+        if j >= 2 { j = 0 }
+    }
+    for _ in 0..623 {
+        let x = s[i - 1]
+        s[i] = (s[i] ^ ((x ^ (x >> 30)) * 1566083941u32)) - low32(i)
+        i += 1
+        if i >= 624 { s[0] = s[623]; i = 1 }
+    }
+    s[0] = 0x80000000
+    Twister { state: s, at: 624 }
+}
+
+priv fn Twister.next(mut t: Twister, bits: u64) -> u64 {
+    if t.at >= 624 {
+        for k in 0..624 {
+            let y = (t.state[k] & 0x80000000) | (t.state[(k + 1) % 624] & 0x7fffffff)
+            t.state[k] = t.state[(k + 397) % 624] ^ (y >> 1) ^ (if y & 1 == 1 { 0x9908b0dfu32 } else { 0u32 })
+        }
+        t.at = 0
+    }
+    let y = t.state[t.at]
+    t.at += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680)
+    y = y ^ ((y << 15) & 0xefc60000)
+    y = y ^ (y >> 18)
+    y.to_u64() >> (32 - bits)
+}
+
+priv fn Twister.below(mut t: Twister, n: u64) -> u64 {
+    if n & (n - 1) == 0 { return (n * t.next(31)) >> 31 }
+    loop { let u = t.next(31); let r = u % n; if u - r + (n - 1) < 2147483648 { return r } }
+}
+
+priv fn Twister.long(mut t: Twister) -> u64 { let high = t.next(32) << 32; high | t.next(32) }
+
+priv const LETTERS: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// The functions whose answer is not made of their arguments alone.
+fn is_chance(name: str) -> bool { name == "rand" || name == "random" || name == "randn" || name == "uniform" || name == "randstr" || name == "shuffle" || name == "uuid" || name == "monotonically_increasing_id" || name == "spark_partition_id" }
+
+/// All of them in an expression. `sure`: every row gets there.
+priv fn chances_in(e: Expr, sure: bool, mut out: Vec<(Expr, bool)>) {
+    match e {
+        .Call { name, args, .. } => {
+            if is_chance(name) { out.push((e.clone(), sure)); return }
+            for a in args { chances_in(a, sure && name != "coalesce" && name != "nvl" && name != "ifnull", mut out) }
+        },
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => chances_in(of.view(), sure, mut out),
+        .Binary { op, left, right } => { let all = op != "AND" && op != "OR"; chances_in(left.view(), sure, mut out); chances_in(right.view(), sure && all, mut out) },
+        .In { of, list } => { chances_in(of.view(), sure, mut out); for a in list { chances_in(a, false, mut out) } },
+        .Case { whens, other, .. } => { for w in whens { chances_in(w.on, false, mut out); chances_in(w.then, false, mut out) }; chances_in(other.view(), false, mut out) },
+        _ => (),
+    }
+}
+
+/// One of them has a seed, or says where a row is.
+fn seeded(e: Expr) -> bool { let all: Vec<(Expr, bool)> = []; chances_in(e, true, mut all); for (x, _) in all { if x is .Call { name, args, .. } { if args.len() > before_seed(name) || name.contains("_") { return true } } }; false }
+
+fn has_chance(e: Expr) -> bool { let out: Vec<(Expr, bool)> = []; chances_in(e, true, mut out); out.len() > 0 }
+
+/// How many arguments come before the seed.
+priv fn before_seed(name: str) -> u64 { match name { "uniform" => 2, "randstr" | "shuffle" => 1, _ => 0 } }
+
+/// The expression with a column in place of everything that is drawn. The new columns are added to the table. `alone`: the query reads no column.
+fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    let found: Vec<(Expr, bool)> = []
+    chances_in(e, true, mut found)
+    let out = e.clone()
+    let columns = t.columns.clone()
+    for i in 0..found.len() {
+        let (what, sure) = found[i]
+        let .Call { name, args, .. } = what else { continue }
+        let place = name == "monotonically_increasing_id" || name == "spark_partition_id"
+        let first = before_seed(name)
+        if args.len() < first || args.len() > first + (if place { 0 } else { 1 }) { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires $first parameters but the actual number is ${args.len()}." } }
+        let seed: Option<i64> = .None
+        if args.len() > first {
+            let b = bind(args[first], Scope.of([])) catch { SqlError { .. } => fail SqlError { class: "SEED_EXPRESSION_IS_UNFOLDABLE", message: "The seed expression of `$name` must be foldable" } }
+            let v = eval(b.what, [], mut m)?
+            if v is .Whole(n) { seed = .Some(n + 0) } else if v is .Null { seed = .Some(0) } else { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The seed of `$name` must be a whole number" } }
+        }
+        // Two draws without a seed are two different ones.
+        if !place && seed is .None { for k in 0..i { if found[k].0 == what { fail unsupported("the same $name() twice without a seed") } } }
+        let known = partitions_of(t, m)?
+        if known is .None && !place && !(seed is .None) { fail unknown_parts() }
+        if (t.loose && !(seed is .None) || t.parts is .Mixed(_)) && t.count > 1 && !alone { fail unsupported("$name() where it is open which row is where") }
+        if !(seed is .None) && !sure { fail unsupported("$name() with a seed where not every row gets to it") }
+        let parts = known ?? [t.count]
+        let from = seed ?? (if place { 0 } else { m.time()?.wrapping_mul(2654435761).wrapping_add(i.to_i64()) })
+        let kind: Type = .Double
+        let nullable = false
+        let own: Vec<Bound> = []
+        for a in args[0..first] { own.push(bind(a, Scope.of(columns))?) }
+        let fixed: Vec<Value> = []
+        if name == "uniform" || name == "randstr" { for b in own { fixed.push(eval(b.what, [], mut m) catch { SqlError { .. } => fail unsupported("$name with arguments that are not fixed") }) } }
+        match name {
+            "uniform" => {
+                if !own[0].kind.is_number() || !own[1].kind.is_number() { fail unsupported("uniform of these types") }
+                if own[0].kind is .Decimal { .. } || own[1].kind is .Decimal { .. } { fail unsupported("uniform of a DECIMAL") }
+                kind = wider(own[0].kind, own[1].kind)?
+            },
+            "randstr" => { kind = .Text; if !own[0].kind.is_whole() || fixed[0] is .Null || whole_of(fixed[0]) < 0 { fail unsupported("randstr of this length") } },
+            "shuffle" => { kind = own[0].kind.clone(); nullable = own[0].nullable; if !(kind is .List { .. }) { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The first parameter of `shuffle` requires the \"ARRAY\" type" } } },
+            "uuid" => { kind = .Text },
+            "monotonically_increasing_id" => { kind = .Long },
+            "spark_partition_id" => { kind = .Int },
+            _ => (),
+        }
+        let values: Vec<Value> = Vec.with_capacity(t.count)
+        let row: u64 = 0
+        for p in 0..parts.len() {
+            let dice = Dice.new(from.wrapping_add(p.to_i64()))
+            let d = if name == "shuffle" || name == "uuid" { Twister.new(from.wrapping_add(p.to_i64())) } else { Twister { state: [], at: 0 } }
+            for k in 0..parts[p] {
+                values.push(match name {
+                    "rand" | "random" => .Double(dice.double()),
+                    "randn" => .Double(dice.gaussian()),
+                    "spark_partition_id" => .Whole(p.to_i64()),
+                    "monotonically_increasing_id" => .Whole((p.to_i64() << 33) + k.to_i64()),
+                    "uniform" => {
+                        let low = as_double(cast(fixed[0], .Double)?)
+                        cast(.Double(low + (as_double(cast(fixed[1], .Double)?) - low) * dice.double()), kind)?
+                    },
+                    "randstr" => {
+                        let s = ""
+                        for _ in 0..whole_of(fixed[0]).to_u64() { let n = dice.whole() % 62; let at = (if n < 0 { -n } else { n }).to_u64(); s.push(LETTERS[at..at + 1]) }
+                        .Text(s)
+                    },
+                    "uuid" => {
+                        let high = (d.long() & 0xffffffffffff0fff) | 0x4000
+                        let low = (d.long() | 0x8000000000000000) & 0xbfffffffffffffff
+                        let x = "${hex64(high)}${hex64(low)}"
+                        .Text("${x[0..8]}-${x[8..12]}-${x[12..16]}-${x[16..20]}-${x[20..32]}")
+                    },
+                    _ => {
+                        let list = eval(own[0].what, t.row(row), mut m)?
+                        if list is .List(x) {
+                            let out = x.clone()
+                            let order: Vec<u64> = []
+                            for i in 0..x.len() { order.push(i) }
+                            for i in 0..x.len() { let j = d.below(i + 1); order[i] = order[j]; order[j] = i }
+                            for i in 0..x.len() { out[i] = x[order[i]].clone() }
+                            .List(out)
+                        } else { .Null }
+                    },
+                })
+                row += 1
+            }
+        }
+        let at = t.columns.len()
+        t.columns.push(Column { of: "\0asked", name: "$at", kind, nullable })
+        t.cols.push(Col.of(values))
+        out = changed(out, .Put { what: what.clone(), by: .Name { of: "\0asked", name: "$at" } })?
+    }
+    out
+}
+
+priv fn hex64(n: u64) -> str { let s = ""; for i in 0..16 { let d = (n >> (60 - 4 * i)) & 15; s.push("0123456789abcdef"[d..d + 1]) }; s }
+
+/// The rows that a sample keeps. `sorted_first`: inside of every partition, so that the parts of a split never share a row.
+fn sampled(t: Table, low: f64, high: f64, seed: i64, sorted_first: bool, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let m = Memory.of(views)
+    if low <= 0.0 && high >= 1.0 { return t.clone() }
+    if high - low <= 0.0 { return t.pick([], false) }
+    let .Some(parts) = scanned(t, m)? else { fail unknown_parts() }
+    if t.loose && t.count > 1 && !(sorted_first && parts.len() == 1) { fail unsupported("a sample of rows without an order") }
+    let of = if sorted_first { let x = t.clone(); x.parts = .Known(parts.clone()); sorted_inside(x, everything_up(t), views)? } else { t.clone() }
+    let kept: Vec<u64> = []
+    let row: u64 = 0
+    for p in 0..parts.len() {
+        let dice = Dice.new(seed.wrapping_add(p.to_i64()))
+        for _ in 0..parts[p] { let x = dice.double(); if x >= low && x < high { kept.push(row) }; row += 1 }
+    }
+    of.parts = .Known(parts)
+    let out = of.pick(kept, t.loose)
+    out.parts = parts_left(of, kept)
+    out
+}
+
+/// A sample with its own share of every group.
+fn sampled_by(t: Table, by: Expr, shares: Vec<(Expr, f64)>, seed: i64, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let m = Memory.of(views)
+    let .Some(parts) = partitions_of(t, m)? else { fail unknown_parts() }
+    if t.loose && t.count > 1 { fail unsupported("a sample of rows without an order") }
+    let b = bind(by, Scope.of(t.columns))?
+    let groups: Vec<Value> = []
+    for (e, _) in shares { groups.push(eval(bind(e, Scope.of([]))?.what, [], mut m)?) }
+    let kept: Vec<u64> = []
+    let row: u64 = 0
+    for p in 0..parts.len() {
+        let dice = Dice.new(seed.wrapping_add(p.to_i64()))
+        for _ in 0..parts[p] {
+            let x = dice.double()
+            let v = eval(b.what, t.row(row), mut m)?
+            let share = 0.0f64
+            for i in 0..groups.len() { if same(groups[i], v) { share = shares[i].1 } }
+            if x < share { kept.push(row) }
+            row += 1
+        }
+    }
+    let out = t.pick(kept, false)
+    out.parts = parts_left(t, kept)
+    out
+}
+
+fn everything_up(t: Table) -> Vec<Order> { let out: Vec<Order> = []; for i in 0..t.columns.len() { if !(t.columns[i].kind is .Map { .. }) { out.push(Order { by: .At(i), down: false, nulls_first: true }) } }; out }
+
+/// Sorts every partition for itself.
+fn sorted_inside(t: Table, order: Vec<Order>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(parts) = scanned(t, Memory.of(views))? else { fail unknown_parts() }
+    if t.parts is .Mixed(_) { fail unsupported("sorting inside partitions where it is open which row is where") }
+    let out: Option<Table> = .None
+    let from: u64 = 0
+    for n in parts {
+        let places: Vec<u64> = []
+        for i in from..from + n { places.push(i) }
+        from += n
+        let q = query([Item { what: .Star(""), name: .None }], t.pick(places, t.loose))
+        let part = run_one(q, views, order, .None)?
+        out = match out { .Some(o) => .Some(stacked(o, part, true)?), .None => .Some(part) }
+    }
+    let all = out ?? t.clone()
+    all.columns = t.columns.clone()
+    all.parts = .Known(parts)
+    all
+}
+
+/// repartition(n): every partition deals its rows out in turn, and starts somewhere.
+fn dealt(t: Table, n: u64, views: Vec<View>) -> Table fails { SqlError } {
+    if n == 0 { fail SqlError { class: "INTERNAL_ERROR", message: "requirement failed: Number of partitions (0) must be positive." } }
+    let out = t.clone()
+    let known = scanned(t, Memory.of(views))?
+    let one = if known is .Some(p) { p.len() <= 1 } else { false }
+    if n == 1 { out.parts = .Known([t.count]); out.loose = t.loose || !one && t.count > 1; return out }
+    out.loose = t.count > 1
+    let .Some(parts) = known else { out.parts = .Unknown; return out }
+    let sizes: Vec<u64> = Vec.filled(n, 0)
+    for p in 0..parts.len() {
+        let dice = Dice.new(p.to_i64())
+        let at = dice.below(n)
+        for _ in 0..parts[p] { at = (at + 1) % n; sizes[at] += 1 }
+    }
+    out.parts = .Mixed(sizes)
+    out
+}
+
+/// coalesce(n): neighbours come together, and nothing moves.
+fn joined_parts(t: Table, n: u64, views: Vec<View>) -> Table fails { SqlError } {
+    let out = t.clone()
+    if n == 1 { out.parts = .Known([t.count]); return out }
+    let .Some(parts) = scanned(t, Memory.of(views))? else { out.parts = .Unknown; return out }
+    if n >= parts.len() { return out }
+    let sizes: Vec<u64> = []
+    for i in 0..n { let sum: u64 = 0; for k in i * parts.len() / n..(i + 1) * parts.len() / n { sum += parts[k] }; sizes.push(sum) }
+    out.parts = if t.parts is .Mixed(_) { .Mixed(sizes) } else { .Known(sizes) }
+    out
+}
+
+/// repartition(n, columns) and repartitionByRange(n, columns).
+fn dealt_by(t: Table, n: Option<u64>, by: Vec<Expr>, order: Vec<Order>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let m = Memory.of(views)
+    let out = t.clone()
+    // Without a number Spark puts so few rows together again.
+    let .Some(many) = n else { out.parts = .Known([t.count]); out.loose = t.count > 1; return out }
+    if many == 0 { fail SqlError { class: "INTERNAL_ERROR", message: "requirement failed: Number of partitions (0) must be positive." } }
+    let homes: Vec<u64> = Vec.filled(t.count, 0)
+    let count = many
+    if order.len() == 0 {
+        let args: Vec<Expr> = by.clone()
+        let b = bind(call_of("hash", args), Scope.of(t.columns))?
+        for i in 0..t.count { homes[i] = whole_of(eval(b.what, t.row(i), mut m)?).rem_floor(many.to_i64()).to_u64() }
+    } else {
+        // All rows are in the sample that says where a range ends.
+        let found: Vec<Column> = [plain_column("\0row", .Long, false)]
+        let cols: Vec<Col> = [Col.of(t.row_numbers())]
+        for c in t.columns { found.push(c.clone()) }
+        for c in t.cols { cols.push(c.clone()) }
+        let shifted: Vec<Item> = [Item { what: .At(0), name: .Some("row") }]
+        let given = Table { columns: found, cols, count: t.count }
+        let names: Vec<Order> = []
+        for o in order {
+            let b = bind(o.by, Scope.of(t.columns))?
+            let at = given.columns.len()
+            let values: Vec<Value> = []
+            for i in 0..t.count { values.push(eval(b.what, t.row(i), mut m)?) }
+            given.columns.push(Column { of: "\0key", name: "$at", kind: b.kind, nullable: true })
+            given.cols.push(Col.of(values))
+            names.push(Order { by: .Name { of: "\0key", name: "$at" }, down: o.down, nulls_first: o.nulls_first })
+        }
+        let line = run_one(query(shifted, given.clone()), views, names, .None)?
+        let first = given.columns.len() - order.len()
+        let ends: Vec<u64> = []
+        let step = t.count.to_f64() / (if many < t.count { many } else { t.count }).to_f64()
+        let target = step
+        let limit = if many < t.count { many } else { t.count }
+        for i in 0..t.count {
+            let at = whole_of(line.cols[0].at(i)).to_u64()
+            if ends.len() + 1 >= limit { break }
+            if (i + 1).to_f64() >= target {
+                let again = false
+                if ends.len() > 0 { again = true; let last = whole_of(line.cols[0].at(ends[ends.len() - 1])).to_u64(); for k in first..given.columns.len() { if !same(given.cols[k].at(at), given.cols[k].at(last)) { again = false } } }
+                if !again { ends.push(i); target += step }
+            }
+        }
+        // A row that equals the end of a range is in it.
+        let part: u64 = 0
+        for i in 0..t.count {
+            let at = whole_of(line.cols[0].at(i)).to_u64()
+            while part < ends.len() && i > ends[part] {
+                let last = whole_of(line.cols[0].at(ends[part])).to_u64()
+                let equal = true
+                for k in first..given.columns.len() { if !same(given.cols[k].at(at), given.cols[k].at(last)) { equal = false } }
+                if equal { break }
+                part += 1
+            }
+            homes[at] = part
+        }
+        count = ends.len() + 1
+    }
+    let places: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let loose = false
+    for p in 0..count {
+        let n: u64 = 0
+        for i in 0..t.count { if homes[i] == p { places.push(i); n += 1 } }
+        sizes.push(n)
+        if n > 1 { loose = true }
+    }
+    out = t.pick(places, loose)
+    out.parts = .Known(sizes)
+    out
+}
+
+fn Table.row_numbers(t: Table) -> Vec<Value> { let out: Vec<Value> = []; for i in 0..t.count { out.push(.Whole(i.to_i64())) }; out }
+
+test "the numbers of Spark" {
+    let d = Dice.new(42)
+    assert d.double() == 0.619189370225301
+    assert d.double() == 0.5096018842446481
+    let g = Dice.new(42)
+    assert g.gaussian() == 2.384479054241165
+    assert g.gaussian() == 0.1920934041293524
+}

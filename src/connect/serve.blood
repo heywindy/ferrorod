@@ -1,0 +1,63 @@
+/// gRPC over one connection. Unlike the server of `pkg/grpc`, an answer may take its time here: it can come from a file or another server.
+namespace ferrorod
+
+priv struct Call { stream: u32, path: str, body: std.bytes.Bytes }
+
+priv fn send(mut socket: http.H2Socket, stream: u32, a: Answer) fails { http.H2Error } {
+    socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)?
+    for p in a.payloads {
+        let frame = std.bytes.Bytes.with_capacity(p.len() + 5)
+        let n = p.len()
+        frame.push_byte(0)
+        for shift in [24u64, 16u64, 8u64, 0u64] { frame.push_byte(((n >> shift) & 255).to_u8()) }
+        frame.push_bytes(p.view_of())
+        socket.send_data(stream, frame.view_of(), false)?
+    }
+    socket.send_trailers(stream, grpc.response_trailers(a.status, grpc.Metadata.new()))?
+}
+
+/// The first message of a request body.
+priv fn message_of(body: [u8]) -> Option<[u8]> {
+    if body.len < 5 || body[0] != 0 { return .None }
+    let n = (body[1].to_u64() << 24) | (body[2].to_u64() << 16) | (body[3].to_u64() << 8) | body[4].to_u64()
+    if body.len < 5 + n { return .None }
+    .Some(body[5..5 + n])
+}
+
+pub fn serve(move fd: std.os.Fd, sessions: Registry) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+    let socket = http.H2Socket.accept(move fd, http.H2Config.streaming()) catch { e => return }
+    let calls: Vec<Call> = []
+    while true {
+        let polled = try { socket.poll_stream(std.sys.Clock.now() + 60000000000)? } catch { http.H2Error { stream, code: _ } => { if stream == 0 { break }; continue }, _ => break }
+        let done: Option<u32> = .None
+        match polled {
+            .Eof => break,
+            .Timeout | .Progress => (),
+            .Event(e) => match e {
+                .Headers { stream, headers, end_stream } => {
+                    let path = ""
+                    for h in headers { if std.bytes.eq(h.name.view_of(), ":path") { path = std.bytes.to_str(h.value.view_of()) ?? "" } }
+                    calls.push(Call { stream, path, body: std.bytes.Bytes.new() })
+                    if end_stream { done = .Some(stream) }
+                },
+                .Data { stream, bytes, end_stream } => {
+                    for c in mut calls { if c.stream == stream { c.body.push_bytes(bytes.view_of()) } }
+                    if end_stream { done = .Some(stream) }
+                },
+                .Trailers { stream, .. } => { done = .Some(stream) },
+                .Reset { stream, .. } => calls.retain { c => c.stream != stream },
+                .GoAway { .. } => (),
+                .Informational { .. } => (),
+            },
+        }
+        let .Some(stream) = done else { continue }
+        for c in calls {
+            if c.stream != stream { continue }
+            let name = if c.path.starts_with("/spark.connect.SparkConnectService/") { c.path[35..c.path.len()].clone() } else { c.path.clone() }
+            let a = match message_of(c.body.view_of()) { .Some(m) => sessions.answer(name, m), .None => Answer.bad(grpc.Status.internal("ferrorod cannot read a compressed or empty request")) }
+            send(mut socket, stream, a) catch { http.H2Error { .. } => () }
+        }
+        calls.retain { c => c.stream != stream }
+    }
+    socket.close()
+}

@@ -1,0 +1,652 @@
+/// Data in files of JSON, CSV and text: from text to rows and back. Where the files are is not known here.
+namespace ferrorod
+
+/// What `spark.read` asks for.
+pub struct Wanted { pub format: str, pub columns: Option<Vec<Column>>, pub options: Vec<(str, str)>, pub paths: Vec<str> }
+
+/// The class of the error with which a query asks for a file. The message is the message of the reader in hexadecimal.
+pub const NEEDS_FILE: str = "\0file"
+
+fn Wanted.option(w: Wanted, name: str) -> Option<str> {
+    let last: Option<str> = .None
+    for (k, v) in w.options { if k.lower() == name.lower() { last = .Some(v.clone()) } }
+    last
+}
+priv fn Wanted.yes(w: Wanted, name: str) -> bool { (w.option(name) ?? "false").lower() == "true" }
+
+/// How strict a reader is with rows that do not fit.
+@derive(Eq, Copy)
+priv enum Mode { Permissive, Drop, Fail }
+
+priv fn Wanted.mode(w: Wanted) -> Mode { match (w.option("mode") ?? "PERMISSIVE").upper() { "DROPMALFORMED" => .Drop, "FAILFAST" => .Fail, _ => .Permissive } }
+
+/// Refuses what is not known, because it could change every row.
+pub fn Wanted.check(w: Wanted) fails { SqlError } {
+    let known: Vec<str> = match w.format {
+        "json" => ["mode", "multiline", "path", "encoding"],
+        "csv" => ["mode", "multiline", "path", "encoding", "header", "sep", "delimiter", "quote", "escape", "comment", "nullvalue", "inferschema", "ignoreleadingwhitespace", "ignoretrailingwhitespace", "enforceschema"],
+        "text" => ["wholetext", "linesep", "path"],
+        "parquet" => ["path", "mergeschema"],
+        other => fail unsupported("files of the format $other"),
+    }
+    for (k, v) in w.options {
+        if !known.contains(k.lower()) { fail unsupported("the option $k of a file") }
+        if k.lower() == "encoding" && v.upper() != "UTF-8" { fail unsupported("files that are not UTF-8") }
+        if k.lower() == "enforceschema" && v.lower() != "true" { fail unsupported("enforceSchema=false") }
+    }
+}
+
+priv const CORRUPT: str = "_corrupt_record"
+priv fn failed_read(what: str) -> SqlError { SqlError { class: "FAILED_READ_FILE.NO_HINT", message: "Encountered error while reading file. $what" } }
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.split("\n") { out.push(if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() }) }
+    if out.len() > 0 && out[out.len() - 1] == "" { out.truncate(out.len() - 1) }
+    out
+}
+
+/// The parts of a list or a record in JSON: `(name, value)` with an empty name in a list. The text is known to be right.
+priv fn parts_of(s: str) -> Vec<(str, str)> fails { SqlError } {
+    let out: Vec<(str, str)> = []
+    let record = s.byte(0) == '{'
+    let at: u64 = 1
+    loop {
+        blank(s, mut at)
+        if s.byte(at) == '}' || s.byte(at) == ']' { return out }
+        let name = ""
+        if record {
+            let from = at
+            let _ = skip(s, mut at)
+            name = plain_text(s[from..at])?
+            blank(s, mut at)
+            at += 1
+            blank(s, mut at)
+        }
+        let from = at
+        let _ = skip(s, mut at)
+        out.push((name, s[from..at].clone()))
+        blank(s, mut at)
+        if s.byte(at) == ',' { at += 1 }
+    }
+}
+
+/// The type of a value in JSON as Spark guesses it. `Null` says that nothing is known.
+priv fn guessed(s: str) -> Type fails { SqlError } {
+    match s.byte(0) {
+        '"' | '\'' => .Text,
+        't' | 'f' => .Bool,
+        'n' => .Null,
+        '[' => {
+            let of: Type = .Null
+            for (_, v) in parts_of(s)? { of = both(of, guessed(v)?) }
+            .List { of: Box.new(of), nulls: true }
+        },
+        '{' => {
+            let fields: Vec<Field> = []
+            for (name, v) in parts_of(s)? {
+                for f in fields { if f.name == name { fail unsupported("a record in JSON with one name twice") } }
+                fields.push(Field { name: name.clone(), kind: guessed(v)?, nullable: true })
+            }
+            fields.sort_by(|a, b| { if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater } })
+            .Record(fields)
+        },
+        _ => {
+            if s.contains(".") || s.contains("e") || s.contains("E") { return .Double }
+            let _ = std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow => fail unsupported("a whole number in JSON beyond BIGINT") }
+            .Long
+        },
+    }
+}
+
+/// A type for values of both.
+priv fn both(a: Type, b: Type) -> Type {
+    if a == b || b is .Null { return a.clone() }
+    if a is .Null { return b.clone() }
+    if (a is .Long && b is .Double) || (a is .Double && b is .Long) { return .Double }
+    if a is .List { of: x, .. } { if b is .List { of: y, .. } { return .List { of: Box.new(both(x.view(), y.view())), nulls: true } } }
+    if a is .Record(x) { if b is .Record(y) {
+        let out: Vec<Field> = []
+        for f in x { out.push(f.clone()) }
+        for f in y {
+            let found = false
+            for o in mut out { if o.name == f.name { o.kind = both(o.kind, f.kind); found = true } }
+            if !found { out.push(f.clone()) }
+        }
+        out.sort_by(|p, q| { if p.name < q.name { .Less } else if p.name == q.name { .Equal } else { .Greater } })
+        return .Record(out)
+    } }
+    .Text
+}
+
+/// What is not known is a text, and records without fields do not count.
+priv fn settled(t: Type) -> Option<Type> {
+    match t {
+        .Null => .Some(.Text),
+        .List { of, .. } => match settled(of.view()) { .Some(x) => .Some(.List { of: Box.new(x), nulls: true }), .None => .None },
+        .Record(fields) => {
+            let out: Vec<Field> = []
+            for f in fields { if settled(f.kind) is .Some(k) { out.push(Field { name: f.name.clone(), kind: k, nullable: true }) } }
+            if out.len() == 0 { .None } else { .Some(.Record(out)) }
+        },
+        _ => .Some(t.clone()),
+    }
+}
+
+/// A value of JSON as a value of this type. `bad` becomes true when it is none, and then it is NULL.
+fn from_json_text(s: str, kind: Type, mut bad: bool) -> Value fails { SqlError } {
+    let c = s.byte(0)
+    if c == 'n' { return .Null }
+    let text = c == '"' || c == '\''
+    match kind {
+        .Text => return .Text(if text { plain_text(s)? } else { s.clone() }),
+        .Bool => if c == 't' || c == 'f' { return .Bool(c == 't') },
+        .Int | .Long => if !text && c != '[' && c != '{' && c != 't' && c != 'f' && !s.contains(".") && !s.contains("e") && !s.contains("E") {
+            let n = std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow => { bad = true; return .Null } }
+            if kind is .Long || (n >= -2147483648 && n <= 2147483647) { return .Whole(n) }
+        },
+        .Double | .Float => if !text && (is_digit(c) || c == '-') { let d = std.num.parse_f64(s) ?? 0.0; return .Double(if kind is .Float { d.to_f32().to_f64() } else { d }) }
+            else if text { match plain_text(s)? { "NaN" | "Infinity" | "-Infinity" | "+INF" | "INF" | "-INF" | "+Infinity" => fail unsupported("infinity and NaN in JSON"), _ => () } },
+        .Decimal { precision, scale } => if text || is_digit(c) || c == '-' {
+            let t = if text { plain_text(s)? } else { s.clone() }
+            if read_decimal(t)? is .Some(d) { let u: Option<Value> = try { .Some(fitted_value(d, precision, scale)?) } catch { SqlError { .. } => .None }; if u is .Some(x) { return x.clone() } }
+        },
+        .Date => if text { if parse_date(plain_text(s)?) is .Some(d) { return .Date(d) } },
+        .Moment => if text { if parse_moment(plain_text(s)?)? is .Some(d) { return .Moment(d) } },
+        .List { of, .. } => if c == '[' {
+            let out: Vec<Value> = []
+            for (_, v) in parts_of(s)? { out.push(from_json_text(v, of.view(), mut bad)?) }
+            return .List(out)
+        },
+        .Map { key, value, .. } => if c == '{' {
+            if !(key.view() is .Text) { fail unsupported("JSON into a map whose keys are no texts") }
+            let out: Vec<Value> = []
+            for (name, v) in parts_of(s)? { out.push(.Record([.Text(name.clone()), from_json_text(v, value.view(), mut bad)?])) }
+            return map_of(out, false)?
+        },
+        .Record(fields) => if c == '{' { return .Record(record_from(s, fields, mut bad)?) },
+        .Tiny | .Small => {
+            let v = from_json_text(s, .Int, mut bad)?
+            let most: i64 = if kind is .Tiny { 128 } else { 32768 }
+            if v is .Whole(n) { if n < most && n >= -most { return v } } else { return .Null }
+        },
+        .Local => return from_json_text(s, .Moment, mut bad)?,
+        .Binary => if text { let inner = plain_text(s)?; return .Bytes(std.enc.base64_decode_vec_with(std.bytes.of_str(inner).view_of(), .Standard, .Lenient) catch { std.Malformed { .. } => { bad = true; return .Null } }) },
+        .Null => return .Null,
+        .Span { .. } | .Calendar | .Variant => fail unsupported("${sql_name(kind)} in JSON"),
+    }
+    bad = true
+    .Null
+}
+
+priv fn record_from(s: str, fields: Vec<Field>, mut bad: bool) -> Vec<Value> fails { SqlError } {
+    let out: Vec<Value> = Vec.filled(fields.len(), .Null)
+    let seen: Vec<bool> = Vec.filled(fields.len(), false)
+    for (name, v) in parts_of(s)? {
+        for i in 0..fields.len() {
+            if fields[i].name != name { continue }
+            if seen[i] { fail unsupported("a record in JSON with one name twice") }
+            seen[i] = true
+            out[i] = from_json_text(v, fields[i].kind, mut bad)?
+        }
+    }
+    out
+}
+
+/// One text for each file.
+fn json_rows(w: Wanted, texts: Vec<str>) -> Table fails { SqlError } {
+    let records: Vec<str> = []
+    // Which records are broken, by their place among all.
+    let wrong: Vec<bool> = []
+    for t in texts {
+        let whole = w.yes("multiline")
+        let lines = lines_of(t)
+        if whole { lines = [t.clone()] }
+        for l in lines {
+            if l.trim() == "" { continue }
+            let at: u64 = 0
+            let good = skip(l, mut at)
+            if good { blank(l, mut at); good = at == l.len() }
+            let bare = l.trim()
+            if good && bare.byte(0) == '[' { for (_, v) in parts_of(bare)? { records.push(v.clone()); wrong.push(v.byte(0) != '{') } }
+            else { wrong.push(!good || bare.byte(0) != '{'); records.push(if good { bare.clone() } else { l.clone() }) }
+        }
+    }
+    let any = false
+    for x in wrong { if x { any = true } }
+    let mode = w.mode()
+    let columns: Vec<Column> = []
+    if w.columns is .Some(c) { for x in c { columns.push(Column { of: "", name: x.name.clone(), kind: opened(x.kind), nullable: true }) } } else {
+        if any && mode is .Fail { fail unsupported("broken JSON with FAILFAST and without a schema") }
+        let all: Type = .Record([])
+        for i in 0..records.len() { if !wrong[i] { all = both(all, guessed(records[i])?) } }
+        let .Record(fields) = (settled(all) ?? .Record([])) else { fail unsupported("such JSON") }
+        for f in fields { columns.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: true }) }
+        if any && mode is .Permissive {
+            columns.push(Column { of: "", name: CORRUPT, kind: .Text, nullable: true })
+            columns.sort_by(|a, b| { if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater } })
+        }
+        if columns.len() == 0 { fail unsupported("JSON without any field") }
+    }
+    let fields: Vec<Field> = []
+    let corrupt: Option<u64> = .None
+    for i in 0..columns.len() { if columns[i].name == CORRUPT { corrupt = .Some(i) }; fields.push(Field { name: columns[i].name.clone(), kind: columns[i].kind.clone(), nullable: true }) }
+    let rows: Vec<Vec<Value>> = []
+    for i in 0..records.len() {
+        let bad = wrong[i]
+        let row: Vec<Value> = if bad { Vec.filled(columns.len(), .Null) } else { record_from(records[i], fields, mut bad)? }
+        if bad && mode is .Drop { continue }
+        if bad && mode is .Fail { fail failed_read("Malformed records are detected in record parsing: ${records[i]}.") }
+        if corrupt is .Some(at) { if bad { row[at] = .Text(records[i].clone()) } }
+        rows.push(row)
+    }
+    Table.of(columns, rows, false)
+}
+
+priv struct Marks { sep: str, quote: u8, escape: u8, comment: u8, front: bool, back: bool }
+
+/// The fields of one record that starts at `at`. A field is `None` when nothing at all was written.
+priv fn fields_at(s: str, mut at: u64, m: Marks) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let n = s.len()
+    let step = m.sep.len()
+    loop {
+        if m.front { while at < n && (s.byte(at) == ' ' || s.byte(at) == '\t') && !here(s, at, m.sep) { at += 1 } }
+        if at < n && s.byte(at) == m.quote && m.quote != 0 {
+            let from = at
+            let text = std.bytes.Bytes.new()
+            at += 1
+            let closed = false
+            while at < n {
+                let c = s.byte(at)
+                if c == m.escape && at + 1 < n && (s.byte(at + 1) == m.quote || (s.byte(at + 1) == m.escape && m.escape != m.quote && false)) { text.push_byte(m.quote); at += 2; continue }
+                if c == m.quote { closed = true; at += 1; break }
+                text.push_byte(c)
+                at += 1
+            }
+            let after = at
+            while after < n && s.byte(after) == ' ' { after += 1 }
+            if !closed || after >= n || s.byte(after) == '\n' || s.byte(after) == '\r' || here(s, after, m.sep) { at = after; out.push(.Some(text.to_str() ?? "")) }
+            else {
+                // A quote inside of the field that nothing announces: then all of it stays as it is.
+                let raw = std.bytes.Bytes.new()
+                raw.push_byte(m.quote)
+                raw.push_bytes(text.view_of())
+                raw.push_byte(m.quote)
+                while at < n && s.byte(at) != '\n' && !here(s, at, m.sep) { raw.push_byte(s.byte(at)); at += 1 }
+                let _ = from
+                out.push(.Some(raw.to_str() ?? ""))
+            }
+        } else {
+            let from = at
+            while at < n && s.byte(at) != '\n' && s.byte(at) != '\r' && !here(s, at, m.sep) { at += 1 }
+            let end = at
+            if m.back { while end > from && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t') { end -= 1 } }
+            out.push(if end == from { .None } else { .Some(s[from..end].clone()) })
+        }
+        if here(s, at, m.sep) { at += step; continue }
+        if at < n && s.byte(at) == '\r' { at += 1 }
+        if at < n && s.byte(at) == '\n' { at += 1 }
+        return out
+    }
+}
+
+priv fn here(s: str, at: u64, sep: str) -> bool {
+    if at + sep.len() > s.len() { return false }
+    for i in 0..sep.len() { if s.byte(at + i) != sep.byte(i) { return false } }
+    true
+}
+
+priv fn sign_of(w: Wanted, name: str, usual: u8) -> u8 fails { SqlError } {
+    let .Some(v) = w.option(name) else { return usual }
+    if v == "" { return 0 }
+    if v.len() != 1 { fail unsupported("the option $name with more than one character") }
+    v.byte(0)
+}
+
+priv fn Wanted.marks(w: Wanted, trims: str) -> Marks fails { SqlError } {
+    let sep = w.option("sep") ?? w.option("delimiter") ?? ","
+    if sep == "\\t" { sep = "\t" }
+    if sep == "" { fail unsupported("an empty sep") }
+    Marks { sep, quote: sign_of(w, "quote", '"')?, escape: sign_of(w, "escape", '\\')?, comment: sign_of(w, "comment", 0)?, front: (w.option("ignoreleadingwhitespace") ?? trims).lower() == "true", back: (w.option("ignoretrailingwhitespace") ?? trims).lower() == "true" }
+}
+
+/// 0 nothing, 1 INT, 2 BIGINT, 3 DOUBLE, 4 DATE, 5 TIMESTAMP, 6 BOOLEAN, 7 STRING.
+priv fn rank_of(t: str) -> u64 fails { SqlError } {
+    let c = t.byte(0)
+    if is_digit(c) || c == '-' || c == '+' || c == '.' {
+        let whole = true
+        for i in 0..t.len() { if !is_digit(t.byte(i)) && !(i == 0 && t.len() > 1 && (c == '-' || c == '+')) { whole = false } }
+        if whole {
+            let n = std.num.parse_i64(if c == '+' { t[1..t.len()].clone() } else { t.clone() }) catch { std.Malformed { .. } | std.Overflow => fail unsupported("a whole number beyond BIGINT with inferSchema") }
+            return if n >= -2147483648 && n <= 2147483647 { 1 } else { 2 }
+        }
+        let ok = true
+        for i in 0..t.len() { let x = t.byte(i); if !is_digit(x) && x != '.' && x != '-' && x != '+' && x != 'e' && x != 'E' { ok = false } }
+        if ok { let n: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }; if n is .Some(_) { return 3 } }
+        let last = t.byte(t.len() - 1)
+        if (last == 'd' || last == 'D' || last == 'f' || last == 'F') && t.len() > 1 && (is_digit(t.byte(t.len() - 2)) || t.byte(t.len() - 2) == '.') { fail unsupported("inferSchema for a value such as $t") }
+        if t.len() >= 8 && is_digit(c) && t.contains("-") {
+            if t.len() == 10 { if parse_date(t) is .Some(_) { return 4 } }
+            if t.len() > 10 { if parse_moment(t)? is .Some(_) { return 5 } }
+        }
+        return 7
+    }
+    let low = t.lower()
+    if low == "true" || low == "false" { return 6 }
+    if t == "NaN" || t == "Infinity" || t == "-Infinity" || t == "Inf" || t == "-Inf" { return 3 }
+    7
+}
+
+priv fn rank_of_both(a: u64, b: u64) -> u64 {
+    if a == b || b == 0 { return a }
+    if a == 0 { return b }
+    if a <= 3 && b <= 3 { return if a > b { a } else { b } }
+    if (a == 4 && b == 5) || (a == 5 && b == 4) { return 5 }
+    7
+}
+
+/// A field of CSV as a value of this type.
+priv fn from_csv_text(t: str, kind: Type, mut bad: bool) -> Value fails { SqlError } {
+    match kind {
+        .Text => return .Text(t.clone()),
+        .Int | .Long => { let n = std.num.parse_i64(if t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }) catch { std.Malformed { .. } | std.Overflow => { bad = true; return .Null } }; if kind is .Long || (n >= -2147483648 && n <= 2147483647) { return .Whole(n) } },
+        .Double | .Float => {
+            let d = match t { "NaN" => { let z = 0.0f64; z / z }, "Infinity" | "Inf" => 1.0 / 0.0f64, "-Infinity" | "-Inf" => -1.0 / 0.0f64, _ => std.num.parse_f64(t) catch { std.Malformed { .. } => { bad = true; return .Null } } }
+            return .Double(if kind is .Float { d.to_f32().to_f64() } else { d })
+        },
+        .Bool => { let l = t.lower(); if l == "true" || l == "false" { return .Bool(l == "true") } },
+        .Date => if parse_date(t) is .Some(d) { return .Date(d) },
+        .Moment => if parse_moment(t)? is .Some(d) { return .Moment(d) },
+        .Decimal { precision, scale } => if read_decimal(t)? is .Some(d) { let u: Option<Value> = try { .Some(fitted_value(d, precision, scale)?) } catch { SqlError { .. } => .None }; if u is .Some(x) { return x.clone() } },
+        _ => fail SqlError { class: "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE", message: "The CSV datasource doesn't support a column of the type \"${sql_name(kind)}\"." },
+    }
+    bad = true
+    .Null
+}
+
+fn csv_rows(w: Wanted, texts: Vec<str>) -> Table fails { SqlError } {
+    let m = w.marks("false")?
+    let names: Vec<str> = []
+    let named = false
+    let records: Vec<Vec<Option<str>>> = []
+    for t in texts {
+        let first = w.yes("header")
+        let lines = lines_of(t)
+        if w.yes("multiline") { lines = [t.clone()] }
+        for l in lines {
+            let at: u64 = 0
+            while at < l.len() || (l.len() == 0 && false) {
+                if l.byte(at) == '\n' || l.byte(at) == '\r' { at += 1; continue }
+                if m.comment != 0 && l.byte(at) == m.comment { while at < l.len() && l.byte(at) != '\n' { at += 1 }; continue }
+                if l[at..l.len()].trim() == "" { break }
+                let f = fields_at(l, mut at, m)
+                if !named {
+                    named = true
+                    for i in 0..f.len() {
+                        let own = ""
+                        if f[i] is .Some(t) { own = t.clone() }
+                        let twice = false
+                        for j in 0..f.len() { if i != j { if f[j] is .Some(t) { if t.lower() == own.lower() { twice = true } } } }
+                        names.push(if !first || own == "" || own == (w.option("nullvalue") ?? "") { "_c$i" } else if twice { "$own$i" } else { own })
+                    }
+                }
+                if first { first = false; continue }
+                records.push(f)
+            }
+        }
+    }
+    let null = w.option("nullvalue") ?? ""
+    let columns: Vec<Column> = []
+    if w.columns is .Some(c) { for x in c { columns.push(Column { of: "", name: x.name.clone(), kind: opened(x.kind), nullable: true }) } } else {
+        if names.len() == 0 { fail unsupported("CSV without any row and without a schema") }
+        let ranks: Vec<u64> = Vec.filled(names.len(), 7)
+        if w.yes("inferschema") {
+            for i in 0..names.len() { ranks[i] = 0 }
+            for r in records { for i in 0..names.len() { if i < r.len() { if r[i] is .Some(t) { if t != null && t != "" { ranks[i] = rank_of_both(ranks[i], rank_of(t)?) } } } } }
+        }
+        for i in 0..names.len() { columns.push(Column { of: "", name: names[i].clone(), kind: match ranks[i] { 1 => .Int, 2 => .Long, 3 => .Double, 4 => .Date, 5 => .Moment, 6 => .Bool, _ => .Text }, nullable: true }) }
+    }
+    let mode = w.mode()
+    let rows: Vec<Vec<Value>> = []
+    for c in columns { if c.name == CORRUPT { fail unsupported("the column _corrupt_record with CSV") } }
+    for r in records {
+        let bad = r.len() != columns.len()
+        let row: Vec<Value> = []
+        for i in 0..columns.len() {
+            let v: Value = .Null
+            if i < r.len() { if r[i] is .Some(t) { if t != null { v = from_csv_text(t, columns[i].kind, mut bad)? } } }
+            row.push(v)
+        }
+        if bad && mode is .Drop { continue }
+        if bad && mode is .Fail { fail failed_read("Malformed records are detected in record parsing.") }
+        rows.push(row)
+    }
+    Table.of(columns, rows, false)
+}
+
+fn text_rows(w: Wanted, texts: Vec<str>) -> Table fails { SqlError } {
+    let name = "value"
+    if w.columns is .Some(c) { if c.len() != 1 || !(c[0].kind is .Text) { fail unsupported("this schema for text") }; name = c[0].name.clone() }
+    let rows: Vec<Vec<Value>> = []
+    for t in texts {
+        if w.yes("wholetext") { rows.push([.Text(t.clone())]); continue }
+        if w.option("linesep") is .Some(sep) {
+            if sep == "" { fail unsupported("an empty lineSep") }
+            let parts = t.split(sep)
+            for i in 0..parts.len() { if i + 1 < parts.len() || parts[i] != "" { rows.push([.Text(parts[i].clone())]) } }
+            continue
+        }
+        for l in lines_of(t) { rows.push([.Text(l.clone())]) }
+    }
+    Table.of([Column { of: "", name, kind: .Text, nullable: true }], rows, false)
+}
+
+pub fn rows_from(w: Wanted, texts: Vec<str>) -> Table fails { SqlError } {
+    match w.format { "json" => json_rows(w, texts)?, "csv" => csv_rows(w, texts)?, _ => text_rows(w, texts)? }
+}
+
+/// The type and the value that the name of a folder such as `day=2024-01-01` gives.
+pub fn folder_value(t: str) -> (Type, Value) fails { SqlError } {
+    if t == "__HIVE_DEFAULT_PARTITION__" { return (.Null, .Null) }
+    if t == "" || t.contains("%") { fail unsupported("a folder with such a name") }
+    let bad = false
+    let kind: Type = match rank_of(t)? { 1 => .Int, 2 => .Long, 3 => .Double, 4 => .Date, 5 => .Moment, _ => .Text }
+    if kind is .Double && !is_digit(t.byte(t.len() - 1)) { kind = .Text }
+    let v = from_csv_text(t, kind, mut bad)?
+    (kind, v)
+}
+
+/// The type for all values that a folder name has.
+pub fn folder_type(a: Type, b: Type) -> Type fails { SqlError } {
+    if a == b || b is .Null { return a.clone() }
+    if a is .Null { return b.clone() }
+    if a.is_number() && b.is_number() { return wider(a, b)? }
+    .Text
+}
+
+pub fn folder_text(v: Value) -> str fails { SqlError } {
+    if v is .Null { return "__HIVE_DEFAULT_PARTITION__" }
+    let t = written(v, "")
+    for i in 0..t.len() { let c = t.byte(i); if !(is_letter(c) || is_digit(c) || c == '-' || c == '.' || c == ' ' || c == ',' || c == '+' || c == '@') { fail unsupported("the value $t in the name of a folder") } }
+    if t == "" { fail unsupported("an empty text in the name of a folder") }
+    t
+}
+
+priv fn moment_in_file(m: i64) -> str {
+    let t = moment_text(m)
+    let day = t.split(" ")
+    let clock = day[1].split(".")
+    let part = if clock.len() == 2 { clock[1].clone() } else { "" }
+    while part.len() < 3 { part.push("0") }
+    "${day[0]}T${clock[0]}.${part[0..3]}Z"
+}
+
+/// Rows as the text of one file.
+pub fn text_from(w: Wanted, t: Table) -> str fails { SqlError } {
+    let out = std.bytes.Bytes.new()
+    if w.format == "json" {
+        let fields: Vec<Field> = []
+        for c in t.columns { fields.push(Field { name: c.name.clone(), kind: c.kind.clone(), nullable: true }) }
+        let kind: Type = .Record(fields)
+        for r in t.rows() { out.push_str(json_of(.Record(r.clone()), kind, false)?); out.push_byte('\n') }
+        return out.to_str() ?? ""
+    }
+    if w.format == "text" {
+        if t.columns.len() != 1 { fail SqlError { class: "_LEGACY_ERROR_TEMP_1290", message: "Text data source supports only a single column, and you have ${t.columns.len()} columns." } }
+        if !(t.columns[0].kind is .Text) { fail SqlError { class: "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE", message: "The Text datasource doesn't support the column `${t.columns[0].name}` of the type \"${sql_name(t.columns[0].kind)}\"." } }
+        for r in t.rows() { if r[0] is .Text(s) { out.push_str(s) }; out.push_byte('\n') }
+        return out.to_str() ?? ""
+    }
+    let m = w.marks("true")?
+    let null = w.option("nullvalue") ?? ""
+    let all = w.yes("quoteall")
+    for c in t.columns { if c.kind is .List { .. } || c.kind is .Map { .. } || c.kind is .Record(_) { fail SqlError { class: "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE", message: "The CSV datasource doesn't support the column `${c.name}` of the type \"${sql_name(c.kind)}\"." } } }
+    if w.yes("header") {
+        for i in 0..t.columns.len() { if i > 0 { out.push_str(m.sep) }; out.push_str(in_csv(t.columns[i].name, m, all)?) }
+        out.push_byte('\n')
+    }
+    for r in t.rows() {
+        for i in 0..r.len() {
+            if i > 0 { out.push_str(m.sep) }
+            let s = match r[i] { .Null => null.clone(), .Moment(x) => moment_in_file(x), _ => written(r[i], "") }
+            if r[i] is .Null && !all { out.push_str(s) } else { out.push_str(in_csv(s, m, all)?) }
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn in_csv(text: str, m: Marks, all: bool) -> str fails { SqlError } {
+    let s = text.clone()
+    if m.front { s = s.trim_start() }
+    if m.back { s = s.trim_end() }
+    if s == "" { return if text == "" || all { "\"\"" } else { "" } }
+    let need = all || s.contains(m.sep) || s.contains("\n") || s.contains("\r")
+    for i in 0..s.len() { if s.byte(i) == m.quote { need = true } }
+    if !need { return s }
+    if s.contains("\\") { fail unsupported("a backslash in quoted CSV") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(m.quote)
+    for i in 0..s.len() { if s.byte(i) == m.quote { out.push_byte(m.escape) }; out.push_byte(s.byte(i)) }
+    out.push_byte(m.quote)
+    out.to_str() ?? ""
+}
+
+/// Refuses options of a writer that are not known.
+pub fn Wanted.check_writer(w: Wanted) fails { SqlError } {
+    let known: Vec<str> = match w.format {
+        "json" => ["path", "encoding"],
+        "csv" => ["path", "encoding", "header", "sep", "delimiter", "quote", "escape", "nullvalue", "quoteall", "ignoreleadingwhitespace", "ignoretrailingwhitespace"],
+        "text" => ["path"],
+        "parquet" => ["path", "compression"],
+        "delta" => ["path", "mergeschema", "overwriteschema"],
+        other => fail unsupported("files of the format $other"),
+    }
+    for (k, _) in w.options { if !known.contains(k.lower()) { fail unsupported("the option $k of a file") } }
+}
+
+/// The answer of from_json: NULL for what is no JSON at all, and NULL fields for what does not fit.
+fn from_json(given: str, kind: Type, w: Wanted) -> Value fails { SqlError } {
+    let text = if w.yes("allowunquotedfieldnames") { with_quotes(given) } else { given.clone() }
+    for (k, v) in w.options { if k.lower() != "mode" && k.lower() != "allowunquotedfieldnames" && !(k.lower() == "allownumericleadingzeros" && v == "false") { fail unsupported("the option $k of from_json") } }
+    let mode = w.mode()
+    if mode is .Drop { fail SqlError { class: "PARSE_MODE_UNSUPPORTED", message: "The function `from_json` doesn't support the DROPMALFORMED mode. Acceptable modes are PERMISSIVE and FAILFAST." } }
+    if text.trim() == "" { return .Null }
+    let at: u64 = 0
+    let good = skip(text, mut at)
+    let t = text.trim()
+    let bad = !good
+    let v: Value = .Null
+    if good {
+        let c = t.byte(0)
+        // One record where a list is wanted is a list of one, and the other way round.
+        if kind is .List { of, .. } { if of.view() is .Record(_) && c == '{' { v = .List([from_json_text(t, of.view(), mut bad)?]) } else { v = from_json_text(t, kind, mut bad)? } }
+        else if kind is .Record(_) && c == '[' { let p = parts_of(t)?; if p.len() == 1 { v = from_json_text(p[0].1, kind, mut bad)? } else { bad = true } }
+        else { v = from_json_text(t, kind, mut bad)? }
+    }
+    if bad && mode is .Fail { fail SqlError { class: "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION", message: "Malformed records are detected in record parsing: $text. Parse Mode: FAILFAST." } }
+    if v is .Null { if kind is .Record(fields) {
+        let row: Vec<Value> = []
+        for f in fields { row.push(if f.name == CORRUPT { .Text(text.clone()) } else { .Null }) }
+        return .Record(row)
+    } }
+    if bad { if v is .Record(row) { if kind is .Record(fields) { let r = row.clone(); for i in 0..fields.len() { if fields[i].name == CORRUPT { r[i] = .Text(text.clone()) } }; return .Record(r) } } }
+    v
+}
+
+fn from_csv(text: str, kind: Type, w: Wanted) -> Value fails { SqlError } {
+    let .Record(fields) = kind else { return .Null }
+    let columns: Vec<Column> = []
+    for f in fields { columns.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: true }) }
+    let mode = w.mode()
+    if mode is .Drop { fail SqlError { class: "PARSE_MODE_UNSUPPORTED", message: "The function `from_csv` doesn't support the DROPMALFORMED mode. Acceptable modes are PERMISSIVE and FAILFAST." } }
+    let t = csv_rows(Wanted { format: "csv", columns: .Some(columns), options: w.options.clone(), paths: [] }, [text.clone()])?
+    if t.count == 1 { return .Record(t.row(0)) }
+    if t.count > 1 { fail unsupported("from_csv of several lines") }
+    .Record(Vec.filled(fields.len(), .Null))
+}
+
+fn json_type(given: str, options: Vec<(str, str)>) -> Type fails { SqlError } {
+    let text = given.clone()
+    for (k, v) in options { if k.lower() == "allowunquotedfieldnames" { if v.lower() == "true" { text = with_quotes(given) }; continue }; fail unsupported("the option $k of schema_of_json") }
+    let at: u64 = 0
+    if text.trim() == "" || !skip(text, mut at) { fail unsupported("the schema of such JSON") }
+    settled(guessed(text.trim())?) ?? .Text
+}
+
+fn csv_type(text: str, options: Vec<(str, str)>) -> Type fails { SqlError } {
+    let o = options.clone()
+    o.push(("inferSchema", "true"))
+    let t = csv_rows(Wanted { format: "csv", columns: .None, options: o, paths: [] }, [text.clone()])?
+    let fields: Vec<Field> = []
+    for c in t.columns { fields.push(Field { name: c.name.clone(), kind: c.kind.clone(), nullable: true }) }
+    .Record(fields)
+}
+
+/// A list and the like inside of a cell: of what is NULL only the comma is left.
+priv fn in_a_cell(v: Value) -> str {
+    match v {
+        .List(x) | .Record(x) => {
+            let s = ""
+            for i in 0..x.len() { if i > 0 { s.push(",") }; if !(x[i] is .Null) { if i > 0 { s.push(" ") }; s.push(in_a_cell(x[i])) } }
+            if v is .List(_) { "[$s]" } else { "{$s}" }
+        },
+        .Map(x) => {
+            let s = ""
+            for i in 0..x.len() { if i > 0 { s.push(", ") }; if x[i] is .Record(p) { s.push("${in_a_cell(p[0])} ->"); if !(p[1] is .Null) { s.push(" ${in_a_cell(p[1])}") } } }
+            "{$s}"
+        },
+        _ => written(v, "null"),
+    }
+}
+
+fn csv_line(v: Value, w: Wanted) -> Value fails { SqlError } {
+    let .Record(row) = v else { return .Null }
+    let m = w.marks("true")?
+    let out = ""
+    for i in 0..row.len() {
+        if i > 0 { out.push(m.sep) }
+        let s = match row[i] { .Null => w.option("nullvalue") ?? "", .Moment(x) => moment_in_file(x), .List(_) | .Record(_) | .Map(_) => in_a_cell(row[i]), _ => written(row[i], "") }
+        out.push(if row[i] is .Null { s } else { in_csv(s, m, w.yes("quoteall"))? })
+    }
+    .Text(out)
+}
+
+fn json_keys(text: str) -> Value fails { SqlError } {
+    let at: u64 = 0
+    let t = text.trim()
+    if !t.starts_with("{") || !skip(text, mut at) { return .Null }
+    let out: Vec<Value> = []
+    for (n, _) in parts_of(t)? { out.push(.Text(n.clone())) }
+    .List(out)
+}
+
+/// A field of a record as json_tuple gives it.
+fn json_field(text: str, name: str) -> Value fails { SqlError } {
+    let at: u64 = 0
+    let t = text.trim()
+    if !t.starts_with("{") || !skip(text, mut at) { return .Null }
+    for (n, v) in parts_of(t)? { if n == name { return if v == "null" { .Null } else if v.starts_with("\"") { .Text(plain_text(v)?) } else { .Text(squeezed(v)?) } } }
+    .Null
+}

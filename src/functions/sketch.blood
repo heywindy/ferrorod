@@ -1,0 +1,211 @@
+/// Aggregates that look at many numbers at once: percentiles, counts that are nearly right, and histograms.
+namespace ferrorod
+
+fn is_sketch(name: str) -> bool { name == "percentile" || name == "percentile_approx" || name == "approx_percentile" || name == "approx_count_distinct" || name == "histogram_numeric" || name == "count_min_sketch" }
+
+priv fn real(x: f64) -> Expr { .Literal { value: .Double(x), kind: .Double } }
+
+/// All that such an aggregate has to know, as one struct.
+fn sketch_argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlError } {
+    let most: u64 = match name { "approx_count_distinct" => 2, "count_min_sketch" => 4, _ => 3 }
+    let least: u64 = match name { "approx_count_distinct" => 1, "count_min_sketch" => 4, _ => 2 }
+    if name == "histogram_numeric" { most = 2 }
+    if args.len() < least || args.len() > most { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires $least parameters but the actual number is ${args.len()}." } }
+    let of = bind(args[0], scope)?
+    let kind = of.kind.clone()
+    let m = Memory.new()
+    let list: Vec<Expr> = [args[0].clone(), .Literal { value: .Text(sql_name(kind)), kind: .Text }]
+    if name == "percentile" {
+        if !(kind.is_number() || kind is .Null || kind is .Text) { fail unsupported("percentile of ${sql_name(kind)}") }
+        list[0] = .Cast { of: Box.new(args[0].clone()), to: .Double, lenient: false }
+    } else if name == "percentile_approx" || name == "approx_percentile" || name == "histogram_numeric" {
+        if !(kind.is_whole() || kind.is_float() || kind is .Date || kind is .Moment || kind is .Local) { fail unsupported("$name of ${sql_name(kind)}") }
+    }
+    for i in 1..args.len() {
+        if name == "percentile" && i == 2 { list.push(args[2].clone()); continue }
+        let b = bind(args[i], Scope.of([])) catch { SqlError { .. } => fail SqlError { class: "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", message: "the input of `$name` should be a foldable expression" } }
+        let v = eval(b.what, [], mut m)?
+        if v is .Null { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_NULL", message: "an argument of `$name` must not be null" } }
+        if name.contains("percentile") && i == 1 {
+            let places: Vec<Value> = if v is .List(x) { x.clone() } else { [v.clone()] }
+            for p in places {
+                if p is .Null { fail unsupported("a percentage that is NULL") }
+                let x = as_double(cast(p, .Double)?)
+                if !(x >= 0.0 && x <= 1.0) { fail SqlError { class: "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE", message: "The percentage must be between [0.0, 1.0]" } }
+            }
+        }
+        let shape: Type = if b.kind is .List { .. } { list_of(.Double, false) } else if i == 1 || name != "count_min_sketch" { .Double } else { .Double }
+        list.push(.Known { value: if name == "count_min_sketch" && i == 3 { v } else { cast(v, shape)? }, kind: if name == "count_min_sketch" && i == 3 { b.kind } else { shape }, nullable: false })
+    }
+    if name.ends_with("percentile_approx") || name == "approx_percentile" { if list.len() == 3 { list.push(real(10000.0)) } }
+    if name == "percentile" && list.len() == 3 { list.push(.Literal { value: .Whole(1), kind: .Long }) }
+    if name == "approx_count_distinct" && list.len() == 2 { list.push(real(0.05)) }
+    bind(call_of("struct", list), scope)?
+}
+
+fn type_of_sketch(name: str, kind: Type) -> Type fails { SqlError } {
+    let .Record(f) = kind else { fail unsupported("$name of this") }
+    match name {
+        "approx_count_distinct" => .Long,
+        "count_min_sketch" => .Binary,
+        "histogram_numeric" => list_of(.Record([Field { name: "x", kind: f[0].kind.clone(), nullable: true }, Field { name: "y", kind: .Double, nullable: true }]), true),
+        _ => { let one: Type = if name == "percentile" { .Double } else { f[0].kind.clone() }; if f[2].kind is .List { .. } { list_of(one, false) } else { one } },
+    }
+}
+
+priv fn as_number(v: Value) -> f64 { match v { .Date(n) | .Moment(n) => n.to_f64(), _ => as_double(v) } }
+/// A number of the kind that `like` has.
+priv fn like_value(x: f64, like: Value) -> Value { match like { .Whole(_) => .Whole(x.to_i64()), .Date(_) => .Date(x.to_i64()), .Moment(_) => .Moment(x.to_i64()), _ => .Double(x) } }
+
+/// `rows`: the structs, without those whose value is NULL. `last`: one of them, or of the others.
+/// `together`: they were all in one partition, one after the other.
+fn sketch_result(name: str, rows: Vec<Value>, last: Value, together: bool) -> Value fails { SqlError } {
+    let .Record(given) = last else { return if name == "approx_count_distinct" { .Whole(0) } else { .Null } }
+    let values: Vec<Value> = []
+    for r in rows { if r is .Record(x) { values.push(x[0].clone()) } }
+    let shares: Vec<Value> = if given.len() < 3 { [] } else if given[2] is .List(x) { x.clone() } else { [given[2].clone()] }
+    match name {
+        "approx_count_distinct" => near_count(values, text_of(given[1]), as_double(given[2]))?,
+        "count_min_sketch" => count_min(values, text_of(given[1]), as_double(given[2]), as_double(given[3]), whole_of(given[4]))?,
+        "histogram_numeric" => {
+            if values.len() == 0 { return .Null }
+            let bins: Vec<(f64, f64)> = []
+            let most = as_double(given[2]).to_i64().to_u64()
+            let coin = JavaRandom.new(31183)
+            for v in values {
+                let x = as_number(v)
+                let at: u64 = 0
+                while at < bins.len() && bins[at].0 < x { at += 1 }
+                if at < bins.len() && bins[at].0 == x { bins[at] = (x, bins[at].1 + 1.0); continue }
+                let wider: Vec<(f64, f64)> = bins[0..at].to_vec()
+                wider.push((x, 1.0))
+                for b in bins[at..bins.len()] { wider.push(b) }
+                bins = wider
+                if bins.len() <= most { continue }
+                if !together { fail unsupported("histogram_numeric with more values than bins, over several partitions") }
+                // The two that are the closest become one. Between equals a coin decides.
+                let near: u64 = 0
+                let least = bins[1].0 - bins[0].0
+                let equal = 1.0f64
+                for i in 1..bins.len() - 1 {
+                    let d = bins[i + 1].0 - bins[i].0
+                    if d < least { least = d; near = i; equal = 1.0 } else if d == least { equal += 1.0; if coin.double() <= 1.0 / equal { near = i } }
+                }
+                let sum = bins[near].1 + bins[near + 1].1
+                bins[near] = (bins[near].0 * (bins[near].1 / sum) + bins[near + 1].0 / sum * bins[near + 1].1, sum)
+                for k in near + 1..bins.len() - 1 { bins[k] = bins[k + 1] }
+                bins.truncate(bins.len() - 1)
+            }
+            let out: Vec<Value> = []
+            for b in bins { out.push(.Record([like_value(b.0, values[0]), .Double(b.1)])) }
+            .List(out)
+        },
+        "percentile" => {
+            let pairs: Vec<(f64, i64)> = []
+            for r in rows { if r is .Record(x) {
+                if x[3] is .Null { continue }
+                let n = whole_of(x[3])
+                if n < 0 { fail SqlError { class: "_LEGACY_ERROR_TEMP_2013", message: "Negative values found in frequency" } }
+                if n > 0 { pairs.push((as_double(x[0]), n)) }
+            } }
+            if pairs.len() == 0 { return .Null }
+            pairs.sort_by(|a, b| { let c = compare_doubles(a.0, b.0); if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal } })
+            let sums: Vec<i64> = []
+            let total: i64 = 0
+            for p in pairs { total += p.1; sums.push(total) }
+            let out: Vec<Value> = []
+            for p in shares {
+                let at = (total - 1).to_f64() * as_double(p)
+                let low = pairs[reaches(sums, at.floor().to_i64() + 1)].0
+                let high = pairs[reaches(sums, at.ceil().to_i64() + 1)].0
+                out.push(.Double(if at.floor() == at.ceil() || low == high { low } else { (at.ceil() - at) * low + (at - at.floor()) * high }))
+            }
+            if given[2] is .List(_) { .List(out) } else { out[0].clone() }
+        },
+        _ => {
+            if values.len() == 0 { return .Null }
+            let accuracy = as_double(given[3])
+            if accuracy < 1.0 { fail SqlError { class: "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE", message: "The accuracy must be between (0, 2147483647]" } }
+            // What it answers then depends on which rows were together.
+            if 2.0 * values.len().to_f64() / accuracy >= 1.0 && !together { fail unsupported("$name of so many rows with so little accuracy") }
+            let r = Ranks.new(1.0 / accuracy)
+            for v in values { r.add(as_number(v)) }
+            let places: Vec<f64> = []
+            for p in shares { places.push(as_double(p)) }
+            let out: Vec<Value> = []
+            for x in r.at(places) { out.push(like_value(x, values[0])) }
+            if given[2] is .List(_) { .List(out) } else { out[0].clone() }
+        },
+    }
+}
+
+/// The first place whose sum is at least `n`.
+priv fn reaches(sums: Vec<i64>, n: i64) -> u64 { let low: u64 = 0; let high = sums.len() - 1; while low < high { let mid = (low + high) / 2; if sums[mid] >= n { high = mid } else { low = mid + 1 } }; low }
+
+/// HyperLogLog++ as Spark has it. Between few and many it corrects itself with tables of measurements, which are not here.
+priv fn near_count(values: Vec<Value>, kind: str, error: f64) -> Value fails { SqlError } {
+    let p = (2.0 * (1.106 / error).ln() / 2.0f64.ln()).ceil().to_i64().to_u64()
+    if p < 4 { fail SqlError { class: "_LEGACY_ERROR_TEMP_3230", message: "HLL++ requires at least 4 bits for addressing. Use a lower error, at most 39%." } }
+    let m = 1u64 << p
+    let seen: Vec<u64> = Vec.filled(m, 0)
+    for v in values {
+        let x = xx_of(if v is .Double(d) { if d == 0.0 { .Double(0.0) } else { v.clone() } } else { v.clone() }, kind, 42)?
+        let at = x >> (64 - p)
+        let rest = (x << p) | (1u64 << (p - 1))
+        let zeros: u64 = 1
+        while rest & 0x8000000000000000 == 0 { zeros += 1; rest = rest << 1 }
+        if zeros > seen[at] { seen[at] = zeros }
+    }
+    let empty: u64 = 0
+    let sum = 0.0f64
+    for n in seen { if n == 0 { empty += 1 }; sum += 1.0 / (1u64 << n).to_f64() }
+    let size = m.to_f64()
+    let limits: Vec<f64> = [10.0, 20.0, 40.0, 80.0, 220.0, 400.0, 900.0, 1800.0, 3100.0, 6500.0, 11500.0, 20000.0, 50000.0, 120000.0, 350000.0]
+    if empty > 0 && p < 19 {
+        let few = size * (size / empty.to_f64()).ln()
+        if few <= limits[p - 4] { return .Whole((few + 0.5).floor().to_i64()) }
+    }
+    let alpha = match p { 4 => 0.673, 5 => 0.697, 6 => 0.709, _ => 0.7213 / (1.0 + 1.079 / size) }
+    let many = alpha * size * size / sum
+    if many < 5.0 * size { fail unsupported("approx_count_distinct of so many values") }
+    .Whole((many + 0.5).floor().to_i64())
+}
+
+/// java.util.Random.
+priv struct JavaRandom { state: u64 }
+priv fn JavaRandom.new(seed: i64) -> JavaRandom { JavaRandom { state: (seed.to_u64() ^ 0x5DEECE66D) & 0xffffffffffff } }
+@overflow(wrap)
+priv fn JavaRandom.next(mut r: JavaRandom, bits: u64) -> u64 { r.state = (r.state * 0x5DEECE66D + 11) & 0xffffffffffff; r.state >> (48 - bits) }
+priv fn JavaRandom.double(mut r: JavaRandom) -> f64 { let high = r.next(26) << 27; (high + r.next(27)).to_f64() * 1.1102230246251565e-16 }
+
+/// The bytes of a count-min sketch.
+@overflow(wrap)
+priv fn count_min(values: Vec<Value>, kind: str, eps: f64, sure: f64, seed: i64) -> Value fails { SqlError } {
+    let wide = (2.0 / eps).ceil().to_i64()
+    let deep = (-(1.0 - sure).ln() / 2.0f64.ln()).ceil().to_i64()
+    let dice = JavaRandom.new(signed32(seed.to_u64() & 0xffffffff))
+    let by: Vec<u64> = []
+    for _ in 0..deep { loop {
+        let u = dice.next(31)
+        let r = u % 2147483647
+        if u - r + 2147483646 < 2147483648 { by.push(r); break }
+    } }
+    let table: Vec<i64> = Vec.filled((wide * deep).to_u64(), 0)
+    for v in values {
+        let .Whole(n) = v else { fail unsupported("count_min_sketch of $kind") }
+        for d in 0..deep.to_u64() {
+            let h = by[d] * n.to_u64()
+            h = h + (h >> 32 | (if h >= 0x8000000000000000 { 0xffffffff00000000u64 } else { 0u64 }))
+            let x = signed32(h & 2147483647) % wide
+            table[d * wide.to_u64() + x.to_u64()] += 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(1)
+    out.push_u64_be(values.len())
+    out.push_u32_be(deep.to_u32())
+    out.push_u32_be(wide.to_u32())
+    for h in by { out.push_u64_be(h) }
+    for n in table { out.push_u64_be(n.to_u64()) }
+    .Bytes(out.into_vec())
+}

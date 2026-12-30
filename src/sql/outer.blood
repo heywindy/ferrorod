@@ -1,0 +1,152 @@
+/// Queries inside of a query that use its columns: they are asked once for every row.
+namespace ferrorod
+
+/// The view that holds the row around a query.
+pub const OUTER: str = "\0outer"
+
+/// Puts the values of the row around in place of the names that only it has. None when there is no such row.
+fn outer_of(known: Vec<Column>, views: Vec<View>) -> Option<Change> {
+    for v in views { if v.name == OUTER { return .Some(.Outer { known: known.clone(), columns: v.table.columns.clone(), row: v.table.row(0) }) } }
+    .None
+}
+
+/// The query with the values of the row around it.
+fn with_outer(q: Select, known: Vec<Column>, views: Vec<View>) -> Option<Select> needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(c) = outer_of(known, views) else { return .None }
+    let items: Vec<Item> = []
+    for i in q.items { items.push(Item { what: changed(i.what, c)?, name: i.name.clone(), more: i.more.clone() }) }
+    let out = Select { with: [], distinct: q.distinct, items, source: .Nothing, filter: .None, group: changed_all(q.group, c)?, having: .None, qualify: .None, more: [], order: [], limit: q.limit, sets: q.sets.clone() }
+    if q.filter is .Some(e) { out.filter = .Some(changed(e, c)?) }
+    if q.having is .Some(e) { out.having = .Some(changed(e, c)?) }
+    if q.qualify is .Some(e) { out.qualify = .Some(changed(e, c)?) }
+    .Some(out)
+}
+
+fn sorted_outer(sorting: Vec<Order>, known: Vec<Column>, views: Vec<View>) -> Vec<Order> needs { std.tasks.Tasks } fails { SqlError } {
+    let c = outer_of(known, views)
+    let out: Vec<Order> = []
+    for o in sorting { out.push(Order { by: if c is .Some(x) { changed(o.by, x)? } else { o.by.clone() }, down: o.down, nulls_first: o.nulls_first }) }
+    out
+}
+
+/// The views, and this row with what was around it before.
+priv fn around(views: Vec<View>, columns: Vec<Column>, row: Vec<Value>) -> Vec<View> {
+    let out: Vec<View> = []
+    let all: Vec<Column> = columns.clone()
+    let cells = row.clone()
+    for v in views {
+        if v.name != OUTER { out.push(v.again()); continue }
+        // A name of the nearer row hides the same name further out.
+        let r = v.table.row(0)
+        for i in 0..r.len() {
+            let hidden = false
+            for c in columns { if c.name.lower() == v.table.columns[i].name.lower() && c.of.lower() == v.table.columns[i].of.lower() { hidden = true } }
+            if !hidden { all.push(v.table.columns[i].clone()); cells.push(r[i].clone()) }
+        }
+    }
+    out.push(View { name: OUTER, table: Table.of(all, [cells], false), home: NEEDS_FILE })
+    out
+}
+
+/// The queries in an expression, with the test around them.
+priv fn queries_in(e: Expr, mut out: Vec<Expr>) {
+    match e {
+        .Query { .. } | .Call { name: "\0exists", .. } => out.push(e.clone()),
+        .In { of, list } => {
+            if list.len() == 1 && list[0] is .Query { .. } { out.push(e.clone()); return }
+            queries_in(of.view(), mut out)
+            for x in list { queries_in(x, mut out) }
+        },
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => queries_in(of.view(), mut out),
+        .Binary { left, right, .. } => { queries_in(left.view(), mut out); queries_in(right.view(), mut out) },
+        .Call { args, .. } => for a in args { queries_in(a, mut out) },
+        .Case { whens, other, .. } => { for w in whens { queries_in(w.on, mut out); queries_in(w.then, mut out) }; queries_in(other.view(), mut out) },
+        _ => (),
+    }
+}
+
+priv fn is_missing(e: SqlError) -> bool { e.class.starts_with("UNRESOLVED_COLUMN") || e.class == "MISSING_AGGREGATION" }
+
+/// The expression with a column in place of every query that uses the row around it. The new columns are added to the table.
+fn answered(e: Expr, mut t: Table, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    let found: Vec<Expr> = []
+    queries_in(e, mut found)
+    let out = e.clone()
+    let columns = t.columns.clone()
+    let count = t.count
+    for q in found {
+        let of: Select = match q {
+            .Query { of, .. } => of.view().to_owned(),
+            .Call { args, .. } => if args[0] is .Query { of, .. } { of.view().to_owned() } else { continue },
+            .In { list, .. } => if list[0] is .Query { of, .. } { of.view().to_owned() } else { continue },
+            _ => continue,
+        }
+        let alone = try { let _ = run(of, views)?; true } catch { x => if is_missing(x) { false } else { fail x } }
+        if alone { continue }
+        // Once without values, to learn the type.
+        let nothing: Vec<Value> = []
+        for _ in columns { nothing.push(.Null) }
+        let shape = run(of, around(views, columns, nothing))?
+        let kind: Type = .Bool
+        let nullable = false
+        if q is .Query { .. } {
+            if shape.columns.len() != 1 { fail SqlError { class: "INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN", message: "A subquery here must return one column, not ${shape.columns.len()}" } }
+            kind = shape.columns[0].kind.clone()
+            nullable = true
+        } else if q is .In { .. } { nullable = shape.columns[0].nullable }
+        let values: Vec<Value> = []
+        let m = Memory.of(views)
+        for i in 0..count {
+            let row = t.row(i)[0..columns.len()].to_vec()
+            let got = run(of, around(views, columns, row))?
+            match q {
+                .Query { .. } => {
+                    if got.count > 1 { fail SqlError { class: "SCALAR_SUBQUERY_TOO_MANY_ROWS", message: "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned by a subquery used as an expression." } }
+                    values.push(if got.count == 0 { .Null } else { got.cols[0].at(0) })
+                },
+                .In { of: what, .. } => {
+                    let list: Vec<Expr> = []
+                    for v in got.cols[0].values() { list.push(.Known { value: v.clone(), kind: got.columns[0].kind.clone(), nullable: true }) }
+                    if list.len() == 0 { values.push(.Bool(false)); continue }
+                    let b = bind(.In { of: Box.new(what.view().to_owned()), list }, Scope.of(columns))?
+                    if b.nullable { let own = bind(what.view(), Scope.of(columns))?; nullable = nullable || own.nullable }
+                    values.push(eval(b.what, row, mut m)?)
+                },
+                _ => values.push(.Bool(got.count > 0)),
+            }
+        }
+        let at = t.columns.len()
+        t.columns.push(Column { of: "\0asked", name: "$at", kind, nullable })
+        t.cols.push(Col.of(values))
+        out = changed(out, .Put { what: q.clone(), by: .Name { of: "\0asked", name: "$at" } })?
+    }
+    out
+}
+
+/// Every row of the left with what the right makes of it.
+enum Side { Query(Source), Plan(spark.connect.Relation) }
+
+fn lateral_join(left: Table, right: Side, kind: Joining, on: Option<Expr>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if !(kind is .Inner || kind is .Left) { fail unsupported("this join with LATERAL") }
+    let m = Memory.of(views)
+    let nothing: Vec<Value> = []
+    for _ in left.columns { nothing.push(.Null) }
+    let all: Option<Table> = .None
+    let rows: Vec<Vec<Value>> = []
+    let loose = left.loose
+    for i in 0..left.count + 1 {
+        // The last turn has no row, and only says which columns there are.
+        let last = i == left.count
+        let seen = around(views, left.columns, if last { nothing.clone() } else { left.row(i) })
+        let part = match right { .Query(s) => load(s, seen, Reads.everything())?, .Plan(r) => table_of(r, seen)? }
+        let place: Vec<u64> = []
+        if !last { place.push(i) }
+        let one = left.pick(place, left.loose)
+        let joined = join(one, part, kind, on, [], Reads.everything(), mut m)?
+        for r in joined.rows() { rows.push(r.clone()) }
+        loose = loose || part.loose
+        if last { all = .Some(joined) }
+    }
+    let .Some(shape) = all else { fail unsupported("a join of nothing") }
+    Table.of(shape.columns, rows, loose)
+}

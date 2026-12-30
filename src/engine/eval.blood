@@ -1,0 +1,750 @@
+/// The value of a bound expression for one row.
+namespace ferrorod
+
+/// Keeps the last pattern, because a query uses one for all its rows.
+/// `zone`: of the session. `now`: when the question came.
+pub struct Memory { priv pattern: str, priv matcher: Option<regex.PcreMatcher>, pub zone: Zone = Zone {}, pub zones: Vec<Zone> = [], pub now: Option<i64> = .None, pub last_wins: bool = false, pub cores: Option<u64> = .None }
+
+pub fn Memory.new() -> Memory { Memory { pattern: "", matcher: .None } }
+
+/// The same for another thread, which has to find its patterns itself.
+fn Memory.twin(m: Memory) -> Memory { let t = Memory.new(); t.zone = m.zone.clone(); t.zones = m.zones.clone(); t.now = m.now; t.last_wins = m.last_wins; t.cores = m.cores; t }
+
+/// The names of what only the session can find out: a time zone, and what time it is.
+pub const NEEDS_ZONE: str = "\0zone"
+pub const NEEDS_NOW: str = "\0now"
+pub const NEEDS_CORES: str = "\0cores"
+/// The view that tells it.
+pub const WORLD: str = "\0world"
+
+/// Knows what the session has found out.
+pub fn Memory.of(views: Vec<View>) -> Memory {
+    let m = Memory.new()
+    for v in views {
+        if v.name != WORLD { continue }
+        for i in 0..v.table.count {
+            let r = v.table.row(i)
+            match text_of(r[0]) {
+                "now" => m.now = .Some(whole_of(r[2])),
+                "last" => m.last_wins = true,
+                "cores" => m.cores = .Some(whole_of(r[2]).to_u64()),
+                what => {
+                    let steps: Vec<i64> = []
+                    for x in items_of(r[3]) { steps.push(whole_of(x)) }
+                    let z = Zone { name: text_of(r[1]), steps, again: r[2] == Value.Whole(1) }
+                    if what == "session" { m.zone = Zone { name: z.name.clone(), steps: z.steps.clone(), again: z.again } }
+                    m.zones.push(z)
+                },
+            }
+        }
+    }
+    m
+}
+
+/// A row of that view.
+pub fn world_row(what: str, name: str, n: i64, steps: Vec<i64>) -> Vec<Value> {
+    let list: Vec<Value> = []
+    for x in steps { list.push(.Whole(x)) }
+    [.Text(what.clone()), .Text(name.clone()), .Whole(n), .List(list)]
+}
+
+fn Memory.is_utc(m: Memory) -> bool { m.zone.steps.len() == 0 }
+
+/// The zone of this name.
+fn Memory.find_zone(m: Memory, name: str) -> u64 fails { SqlError } {
+    for i in 0..m.zones.len() { if m.zones[i].name == name { return i } }
+    fail SqlError { class: NEEDS_ZONE, message: name.clone() }
+}
+
+fn Memory.time(m: Memory) -> i64 fails { SqlError } { m.now ?? (fail SqlError { class: NEEDS_NOW, message: "" }) }
+
+/// True for what may not be turned into NULL: a refusal, and a question to the session.
+fn is_no_answer(e: SqlError) -> bool { e.class == "UNSUPPORTED_FEATURE" || e.class.starts_with("\0") }
+
+/// The value with every moment in it as a clock in the zone shows it.
+fn on_the_wall(v: Value, z: Zone) -> Value {
+    match v {
+        .Moment(t) => .Moment(z.to_local(t)),
+        .List(x) => { let out: Vec<Value> = []; for i in x { out.push(on_the_wall(i, z)) }; .List(out) },
+        .Record(x) => { let out: Vec<Value> = []; for i in x { out.push(on_the_wall(i, z)) }; .Record(out) },
+        .Map(x) => { let out: Vec<Value> = []; for i in x { out.push(on_the_wall(i, z)) }; .Map(out) },
+        _ => v.clone(),
+    }
+}
+
+fn has_time(t: Type) -> bool {
+    match t { .Moment | .Local | .Date => true, .List { of, .. } => has_time(of.view()), .Record(f) => { for x in f { if has_time(x.kind) { return true } }; false }, .Map { key, value, .. } => has_time(key.view()) || has_time(value.view()), _ => false }
+}
+
+priv fn holds_moment(v: Value) -> bool {
+    match v { .Moment(_) => true, .List(x) | .Record(x) | .Map(x) => { for i in x { if holds_moment(i) { return true } }; false }, _ => false }
+}
+
+/// A cast in a session that is not in UTC.
+priv fn cast_there(v: Value, to: Type, z: Zone) -> Value fails { SqlError } {
+    match to {
+        .Text => return cast(on_the_wall(v, z), to)?,
+        .Date | .Local => return cast(on_the_wall(v, z), to)?,
+        .Moment => {
+            if v is .Text(t) { if read_moment(t)? is .Some((shown, own)) { return .Moment(if own is .Some(o) { shown - o } else { z.to_utc(shown) }) } }
+            let x = cast(v, to)?
+            if v is .Whole(_) || v is .Text(_) { return x }
+            if x is .Moment(t) { return .Moment(z.to_utc(t)) }
+            return x
+        },
+        .List { .. } | .Record(_) | .Map { .. } => if has_time(to) { fail unsupported("a cast of nested times in another time zone than UTC") },
+        _ => (),
+    }
+    cast(v, to)?
+}
+
+/// Functions that look at the clock on the wall, in a session that is not in UTC.
+priv fn call_there(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let a = args.clone()
+    let back = false
+    match name {
+        "hour" | "minute" | "second" | "\0seconds" | "date_format" => a[0] = on_the_wall(a[0], m.zone),
+        "months_between" => { a[0] = on_the_wall(a[0], m.zone); a[1] = on_the_wall(a[1], m.zone) },
+        "timestampdiff" => { a[1] = on_the_wall(a[1], m.zone); a[2] = on_the_wall(a[2], m.zone) },
+        "date_trunc" => { a[1] = on_the_wall(a[1], m.zone); back = true },
+        "\0between" | "\0times" => return call_span(name, args, m.zone)?,
+        "from_unixtime" => { let t = whole_of(a[0]).checked_mul(1000000) catch { std.Overflow => fail overflow(.Long) }; a[0] = .Whole(m.zone.to_local(t).div_floor(1000000)) },
+        "\0read" => back = true,
+        "to_json" | "to_csv" => if holds_moment(a[0]) { fail unsupported("$name of a TIMESTAMP in another time zone than UTC") },
+        "\0+shift" | "\0-shift" | "timestampadd" | "\0ago" => {
+            let at: u64 = if name.starts_with("\0") && name != "\0ago" { 0 } else { 2 }
+            if at == 0 { return shifted(name, a, m.zone)? }
+            if a[at] is .Date(_) { return call(name, args, mut m)? }
+            // Months and days are counted on the calendar, what is left over on a stopwatch.
+            let whole: Value = .Null
+            let (months, micros) = unit_of(text_of(a[0]))?
+            if name == "\0ago" { fail unsupported("this in another time zone than UTC") }
+            if months == 0 && micros < DAY { return call_plain(name, args, mut m)? }
+            a[at] = on_the_wall(a[at], m.zone)
+            whole = call_plain(name, a, mut m)?
+            if whole is .Moment(t) { return .Moment(m.zone.to_utc(t)) }
+            return whole
+        },
+        _ => (),
+    }
+    let v = call_plain(name, a, mut m)?
+    if name == "from_json" || name == "from_csv" { if holds_moment(v) { fail unsupported("$name with a TIMESTAMP in another time zone than UTC") } }
+    if back { if v is .Moment(t) { return .Moment(m.zone.to_utc(t)) } }
+    v
+}
+
+/// A cast or a call with the values of its operands in place of them.
+priv fn with_values(e: Expr, row: Vec<Value>, mut m: Memory) -> Expr fails { SqlError } {
+    match e {
+        .Cast { of, to, lenient } => .Cast { of: Box.new(.Literal { value: eval(of.view(), row, mut m)?, kind: .Null }), to: to.clone(), lenient },
+        .Call { name, args, distinct } => {
+            let values: Vec<Expr> = []
+            for a in args { values.push(if a is .Lambda { .. } { a.clone() } else { .Literal { value: eval(a, row, mut m)?, kind: .Null } }) }
+            .Call { name: name.clone(), args: values, distinct }
+        },
+        _ => e.clone(),
+    }
+}
+
+/// Functions that name a zone, or ask for the time.
+priv fn call_zoned(name: str, a: Vec<Value>, m: Memory) -> Option<Value> fails { SqlError } {
+    match name {
+        "\0getfield" => .Some(if a[0] is .Record(x) { x[whole_of(a[1]).to_u64()].clone() } else { .Null }),
+        "\0setfield" => .Some(if a[0] is .Record(x) {
+            let out = x.clone()
+            let at = whole_of(a[1]).to_u64()
+            if at < out.len() { out[at] = a[2].clone() } else { out.push(a[2].clone()) }
+            .Record(out)
+        } else { .Null }),
+        "\0dropfield" => .Some(if a[0] is .Record(x) {
+            let out: Vec<Value> = []
+            for i in 0..x.len() { if i.to_i64() != whole_of(a[1]) { out.push(x[i].clone()) } }
+            .Record(out)
+        } else { .Null }),
+        "window_time" => .Some(if a[0] is .Record(x) { if x[1] is .Moment(n) { .Moment(n - 1) } else { .Null } } else { .Null }),
+        "\0nowat" => .Some(.Moment(m.time()?)),
+        "\0today" => .Some(.Date(m.zone.to_local(m.time()?).div_floor(DAY))),
+        "\0wall" => .Some(.Moment(m.zone.to_local(m.time()?))),
+        "current_timezone" => .Some(.Text(m.zone.name.clone())),
+        "from_utc_timestamp" => { let i = m.find_zone(text_of(a[1]))?; .Some(.Moment(m.zones[i].to_local(micros_in(a[0])))) },
+        "to_utc_timestamp" => { let i = m.find_zone(text_of(a[1]))?; .Some(.Moment(m.zones[i].to_utc(micros_in(a[0])))) },
+        "convert_timezone" => { let i = m.find_zone(text_of(a[0]))?; let j = m.find_zone(text_of(a[1]))?; .Some(.Moment(m.zones[j].to_local(m.zones[i].to_utc(micros_in(a[2]))))) },
+        // Year, month, day, hour, minute, microseconds, and the zone: none at all for a TIMESTAMP_NTZ.
+        "\0made" => {
+            let bad = SqlError { class: "DATETIME_FIELD_OUT_OF_BOUNDS.WITH_SUGGESTION", message: "Invalid value for a field of the date and time. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error." }
+            let micros = match a[5] { .Decimal { units, scale } => units * power(6 - scale)?, _ => whole_of(a[5]) * 1000000 }
+            if micros < 0 || micros > 60000000 { fail bad }
+            // Second 60 is the next minute.
+            let (sec, part) = if micros == 60000000 { (0i64, 60000000i64) } else { (micros / 1000000, micros % 1000000) }
+            let .Some(.Moment(t)) = moment_of(whole_of(a[0]), whole_of(a[1]), whole_of(a[2]), whole_of(a[3]), whole_of(a[4]), sec) else { fail bad }
+            let at = t + part
+            if a.len() == 6 { return .Some(.Moment(m.zone.to_utc(at))) }
+            if text_of(a[6]) == "" { return .Some(.Moment(at)) }
+            let i = m.find_zone(text_of(a[6]))?
+            .Some(.Moment(m.zones[i].to_utc(at)))
+        },
+        _ => .None,
+    }
+}
+
+priv fn overflow(kind: Type) -> SqlError { SqlError { class: "ARITHMETIC_OVERFLOW", message: "[ARITHMETIC_OVERFLOW] ${if kind is .Int { "integer" } else { "long" }} overflow" } }
+
+pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    match e {
+        .Literal { value, kind: _ } => value.clone(),
+        .At(i) => row[i].clone(),
+        .IsNull { of, negated } => { let v = eval(of.view(), row, mut m)?; .Bool((v is .Null) != negated) },
+        .Unary { op, of } => match eval(of.view(), row, mut m)? {
+            .Bool(b) => .Bool(!b),
+            .Whole(n) => {
+                if op == "INT" {
+                    if n > 2147483647 || n < -2147483648 { fail overflow(.Int) }
+                    return .Whole(n)
+                }
+                if op == "TINYINT" || op == "SMALLINT" {
+                    let most: i64 = if op == "TINYINT" { 128 } else { 32768 }
+                    if n >= most || n < -most { fail SqlError { class: "BINARY_ARITHMETIC_OVERFLOW", message: "[BINARY_ARITHMETIC_OVERFLOW] a value beyond $op caused overflow." } }
+                    return .Whole(n)
+                }
+                .Whole(n.checked_neg() catch { std.Overflow => fail overflow(.Long) })
+            },
+            .Double(d) => .Double(if op == "FLOAT" { d.to_f32().to_f64() } else { -d }),
+            .Decimal { units, scale } => .Decimal { units: -units, scale },
+            .Big { units, scale } => decimal_of(units.neg(), scale),
+            _ => .Null,
+        },
+        .Binary { op, left, right } => {
+            let a = eval(left.view(), row, mut m)?
+            // FALSE AND NULL is false, and TRUE OR NULL is true.
+            if op == "AND" || op == "OR" {
+                let ends = op == "OR"
+                if a is .Bool(x) { if x == ends { return .Bool(ends) } }
+                let b = eval(right.view(), row, mut m)?
+                if b is .Bool(y) { if y == ends { return .Bool(ends) } }
+                return if a is .Null || b is .Null { .Null } else { .Bool(!ends) }
+            }
+            let b = eval(right.view(), row, mut m)?
+            if op == "<=>" { return .Bool(if a is .Null || b is .Null { a is .Null && b is .Null } else { compare(a, b) == 0 }) }
+            if a is .Null || b is .Null { return .Null }
+            operate(op, a, b)?
+        },
+        .Case { whens, other, .. } => {
+            for w in whens { if eval(w.on, row, mut m)? is .Bool(yes) { if yes { return eval(w.then, row, mut m)? } } }
+            eval(other.view(), row, mut m)?
+        },
+        .Cast { of, to, lenient } => {
+            let v = eval(of.view(), row, mut m)?
+            if !m.is_utc() { return cast_there(v, to, m.zone) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } } }
+            cast(v, to) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } }
+        },
+        .In { of, list } => {
+            let v = eval(of.view(), row, mut m)?
+            if v is .Null { return .Null }
+            let unknown = false
+            for e in list {
+                let x = eval(e, row, mut m)?
+                if x is .Null { unknown = true } else if compare(v, x) == 0 { return .Bool(true) }
+            }
+            if unknown { .Null } else { .Bool(false) }
+        },
+        .Call { name, args, distinct: _ } => {
+            if (name == "from_json" || name == "from_csv") && args.len() == 3 { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, .. } { return read_text(name, text_of(v), kind, eval(args[2], row, mut m)?)? } }
+            if name == "greatest" || name == "least" {
+                let best: Value = .Null
+                for a in args {
+                    let v = eval(a, row, mut m)?
+                    if v is .Null { continue }
+                    if best is .Null { best = v; continue }
+                    let c = compare(v, best)
+                    if (name == "greatest" && c > 0) || (name == "least" && c < 0) { best = v }
+                }
+                return best
+            }
+            if name == "to_json" { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, value } { return .Text(json_of(v, kind, !(value is .Null))?) } }
+            if name.len() == 2 && name.byte(0) == 0 {
+                let a = eval(args[0], row, mut m)?
+                let b = eval(args[1], row, mut m)?
+                if a is .Null || b is .Null { return .Null }
+                let .Literal { kind: .Decimal { precision, scale }, .. } = args[2] else { return .Null }
+                return decimal_operate(name[1..2], a, b, precision, scale)?
+            }
+            if is_folding(name) && args.len() > 1 { return call_folding(name, args, row, mut m)? }
+            if args.len() > 1 { if args[1] is .Lambda { body, names } { return over_items(name, eval(args[0], row, mut m)?, names.len(), body.view(), row, mut m)? } }
+            // What cannot be worked out is NULL here.
+            if name == "\0try" { return eval(args[0], row, mut m) catch { e => if is_no_answer(e) { fail e } else { .Null } } }
+            // A TIMESTAMP_NTZ shows the same everywhere.
+            if name == "\0plain" {
+                if m.is_utc() { return eval(args[0], row, mut m)? }
+                // Only the operation itself has no zone. What it is done to has been worked out in the zone of the session.
+                let own = with_values(args[0], row, mut m)?
+                let zone = std.mem.replace(mut m.zone, Zone {})
+                let v: std.Result<Value, SqlError> = try { .Ok(eval(own, row, mut m)?) } catch { e => .Err(e) }
+                m.zone = zone
+                match v { .Ok(x) => return x, .Err(e) => fail e }
+            }
+            if name.starts_with("\0variant") || name == "\0tovariant" || name == "\0parsed" || name == "\0tryparsed" {
+                let values: Vec<Value> = []
+                for x in args { values.push(eval(x, row, mut m)?) }
+                let kind: Type = if args[args.len() - 1] is .Literal { kind, .. } { kind.clone() } else { .Variant }
+                return call_variant(name, values, kind, m.zone)?
+            }
+            let keep = keeps_null(name)
+            let values: Vec<Value> = []
+            for a in args {
+                let v = eval(a, row, mut m)?
+                if name == "coalesce" { if !(v is .Null) { return v } } else if v is .Null && !keep { return .Null }
+                values.push(v)
+            }
+            call(name, values, mut m)?
+        },
+        .Name { .. } | .Attr { .. } | .Window { .. } | .Star(_) | .Lambda { .. } | .Query { .. } | .Known { .. } => fail SqlError { class: "INTERNAL_ERROR", message: "an expression was not bound" },
+    }
+}
+
+priv fn operate(op: str, a: Value, b: Value) -> Value fails { SqlError } {
+    match op {
+        "=" => return .Bool(compare(a, b) == 0),
+        "<>" => return .Bool(compare(a, b) != 0),
+        "<" => return .Bool(compare(a, b) < 0),
+        "<=" => return .Bool(compare(a, b) <= 0),
+        ">" => return .Bool(compare(a, b) > 0),
+        ">=" => return .Bool(compare(a, b) >= 0),
+        "||" => return .Text("${text_of(a)}${text_of(b)}"),
+        _ => (),
+    }
+    let zero = SqlError { class: "DIVIDE_BY_ZERO", message: "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead." }
+    if op == "/" { return if as_double(b) == 0.0 { fail zero } else { .Double(as_double(a) / as_double(b)) } }
+    if a is .Whole(x) {
+        if b is .Whole(y) {
+            if op == "%" { return if y == 0 { fail zero } else if y == -1 { .Whole(0) } else { .Whole(x % y) } }
+            return .Whole(try { match op { "+" => x.checked_add(y)?, "-" => x.checked_sub(y)?, _ => x.checked_mul(y)? } } catch { std.Overflow => fail overflow(.Long) })
+        }
+    }
+    let x = as_double(a)
+    let y = as_double(b)
+    match op { "+" => .Double(x + y), "-" => .Double(x - y), "*" => .Double(x * y), _ => { if y == 0.0 { fail zero }; .Double(x % y) } }
+}
+
+priv fn cast(v: Value, to: Type) -> Value fails { SqlError } {
+    if !(v is .Null) && (v is .Span { .. } || v is .Calendar { .. } || to is .Span { .. }) { return cast_more(v, to)? }
+    if to is .Tiny || to is .Small {
+        if v is .Null || v is .Whole(_) { () } else if v is .Bytes(_) { fail unsupported("a cast of BINARY to ${sql_name(to)}") }
+        let most: i64 = if to is .Tiny { 128 } else { 32768 }
+        let n = cast(v, .Long) catch { e => fail SqlError { class: e.class.clone(), message: e.message.replace("BIGINT", sql_name(to)) } }
+        if n is .Whole(x) { if x >= most || x < -most {
+            if v is .Text(t) { fail SqlError { class: "CAST_INVALID_INPUT", message: "The value '$t' of the type \"STRING\" cannot be cast to \"${sql_name(to)}\" because it is malformed" } }
+            fail SqlError { class: "CAST_OVERFLOW", message: "The value ${written(v, "")} cannot be cast to \"${sql_name(to)}\" due to an overflow" }
+        } }
+        return n
+    }
+    if !(v is .Null) && (v is .Bytes(_) || v is .Date(_) || v is .Moment(_) || v is .Decimal { .. } || v is .Big { .. } || v is .List(_) || v is .Record(_) || v is .Map(_) || to is .Float || to is .Binary || to is .Local || to is .Map { .. } || to is .Date || to is .Moment || to is .Decimal { .. } || to is .List { .. } || to is .Record(_)) { return cast_more(v, to)? }
+    let shown = match to { .Int => "INT", .Long => "BIGINT", .Double => "DOUBLE", .Bool => "BOOLEAN", _ => "STRING" }
+    match v {
+        .Null => .Null,
+        .Bool(b) => match to { .Bool => v.clone(), .Text => .Text("$b"), .Double => .Double(if b { 1.0 } else { 0.0 }), _ => .Whole(if b { 1 } else { 0 }) },
+        .Whole(n) => match to {
+            .Bool => .Bool(n != 0),
+            .Text => .Text("$n"),
+            .Double => .Double(n.to_f64()),
+            .Int => { if n > 2147483647 || n < -2147483648 { fail SqlError { class: "CAST_OVERFLOW", message: "The value ${n}L of the type \"BIGINT\" cannot be cast to \"INT\" due to an overflow" } }; .Whole(n) },
+            _ => .Whole(n),
+        },
+        .Double(d) => match to {
+            .Bool => .Bool(d != 0.0),
+            .Double => .Double(d),
+            .Int | .Long => {
+                let most = if to is .Int { 2147483648.0 } else { 9223372036854775808.0 }
+                let least = if to is .Int { -2147483649.0 } else { -9223372036854775809.0 }
+                if !(d < most && (d > least || d == -9223372036854775808.0)) { fail SqlError { class: "CAST_OVERFLOW", message: "The value ${d}D of the type \"DOUBLE\" cannot be cast to \"$shown\" due to an overflow" } }
+                .Whole(d.to_i64())
+            },
+            _ => .Text(java_double(d)),
+        },
+        .Text(t) => {
+            let s = t.trim().lower()
+            let bad = SqlError { class: "CAST_INVALID_INPUT", message: "The value '$t' of the type \"STRING\" cannot be cast to \"$shown\" because it is malformed" }
+            match to {
+                .Text => .Text(t.clone()),
+                .Bool => match s { "t" | "true" | "y" | "yes" | "1" => .Bool(true), "f" | "false" | "n" | "no" | "0" => .Bool(false), _ => fail bad },
+                .Double => {
+                    let zero = 0.0f64
+                    match s { "nan" => return .Double(zero / zero), "inf" | "+inf" | "infinity" | "+infinity" => return .Double(1.0 / zero), "-inf" | "-infinity" => return .Double(-1.0 / zero), _ => () }
+                    for i in 0..s.len() { let c = s.byte(i); if !(is_digit(c) || c == '.' || c == '-' || c == '+' || c == 'e') { fail if is_digit(s.byte(0)) || s.contains("inf") || s.contains("nan") { unsupported("a cast of '$t' to DOUBLE") } else { bad } } }
+                    .Double(std.num.parse_f64(s) catch { std.Malformed { .. } => fail bad })
+                },
+                _ => {
+                    let digits = if s.starts_with("+") { s[1..s.len()].clone() } else { s }
+                    if digits.starts_with("+") { fail bad }
+                    let n = std.num.parse_i64(digits) catch { std.Malformed { .. } | std.Overflow => fail bad }
+                    if to is .Int && (n > 2147483647 || n < -2147483648) { fail bad }
+                    .Whole(n)
+                },
+            }
+        },
+        _ => fail unsupported("this cast"),
+    }
+}
+
+/// `%` is any text, `_` one letter, and a backslash takes the next as it is.
+priv fn like(text: str, t: u64, pattern: str, p: u64) -> bool {
+    if p == pattern.len() { return t == text.len() }
+    let c = pattern.byte(p)
+    if c == '%' {
+        for i in t..text.len() + 1 { if like(text, i, pattern, p + 1) { return true } }
+        return false
+    }
+    if t == text.len() { return false }
+    if c == '_' {
+        let next = t + 1
+        while next < text.len() && (text.byte(next) & 192) == 128 { next += 1 }
+        return like(text, next, pattern, p + 1)
+    }
+    let at = if c == '\\' && p + 1 < pattern.len() { p + 1 } else { p }
+    text.byte(t) == pattern.byte(at) && like(text, t + 1, pattern, at + 1)
+}
+
+/// Counts letters from 1, or from the end when `from` is negative.
+priv fn part(text: str, from: i64, count: i64) -> str {
+    let starts: Vec<u64> = []
+    for i in 0..text.len() { if (text.byte(i) & 192) != 128 { starts.push(i) } }
+    let n = starts.len().to_i64()
+    starts.push(text.len())
+    let first = if from > 0 { from - 1 } else if from < 0 { n + from } else { 0 }
+    let end = if count > n - first { n } else { first + count }
+    if first < 0 { first = 0 }
+    if end <= first || first >= n { return "" }
+    text[starts[first.to_u64()]..starts[end.to_u64()]].clone()
+}
+
+priv fn whole_of(v: Value) -> i64 { match v { .Whole(n) => n, _ => 0 } }
+
+fn text_of(v: Value) -> str { match v { .Text(t) => t.clone(), _ => "" } }
+
+priv fn call(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    if call_zoned(name, args, m)? is .Some(v) { return v }
+    if !m.is_utc() { return call_there(name, args, mut m)? }
+    call_plain(name, args, mut m)?
+}
+
+priv fn call_plain(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    if args.len() > 0 { if args[0] is .Bytes(x) { if on_bytes(name, x, args) is .Some(v) { return v } } }
+    match name {
+        n if is_span_run(n) => call_span(n, args, Zone {})?,
+        n if is_wire(n) || n == "unhex\0" || n == "unbase64\0" || n == "encode\0" || n == "\0bround" || n == "\0seconds" => call_wire(name, args)?,
+        "upper" => .Text(text_of(args[0]).upper()),
+        "lower" => .Text(text_of(args[0]).lower()),
+        "length" => {
+            let t = text_of(args[0])
+            let n: i64 = 0
+            for i in 0..t.len() { if (t.byte(i) & 192) != 128 { n += 1 } }
+            .Whole(n)
+        },
+        "concat" if !(args[0] is .Text(_)) => call_more(name, args, mut m)?,
+        "concat" => { let parts: Vec<str> = []; for a in args { parts.push(text_of(a)) }; .Text(std.text.join(parts, "")) },
+        "regexp_replace" => .Text(replace_all(text_of(args[0]), text_of(args[1]), text_of(args[2]), mut m)?),
+        "trim" | "ltrim" | "rtrim" if args.len() == 2 => {
+            let chars = letters(text_of(args[0]))
+            let l = letters(text_of(args[1]))
+            let from: u64 = 0
+            let to = l.len()
+            if name != "rtrim" { while from < to && chars.contains(l[from]) { from += 1 } }
+            if name != "ltrim" { while to > from && chars.contains(l[to - 1]) { to -= 1 } }
+            .Text(std.text.join(l[from..to].to_vec(), ""))
+        },
+        "trim" | "ltrim" | "rtrim" => {
+            let t = text_of(args[0])
+            let from: u64 = 0
+            let to = t.len()
+            if name != "rtrim" { while from < to && t.byte(from) == ' ' { from += 1 } }
+            if name != "ltrim" { while to > from && t.byte(to - 1) == ' ' { to -= 1 } }
+            .Text(t[from..to].clone())
+        },
+        "substring" | "substr" => .Text(part(text_of(args[0]), whole_of(args[1]), if args.len() == 3 { whole_of(args[2]) } else { 2147483647 })),
+        "like" if args.len() == 3 => .Bool(like(text_of(args[0]), 0, escaped_by(text_of(args[1]), text_of(args[2]))?, 0)),
+        "like" => .Bool(like(text_of(args[0]), 0, text_of(args[1]), 0)),
+        "btrim" if args.len() == 2 => call("trim", [args[1].clone(), args[0].clone()], mut m)?,
+        "contains" => .Bool(text_of(args[0]).contains(text_of(args[1]))),
+        "startswith" => .Bool(text_of(args[0]).starts_with(text_of(args[1]))),
+        "endswith" => .Bool(text_of(args[0]).ends_with(text_of(args[1]))),
+        "rlike" => {
+            m.prepare(text_of(args[1]), "rlike")?
+            .Bool(!(m.find(text_of(args[0]), 0)? is .None))
+        },
+        "regexp_extract" => {
+            m.prepare(text_of(args[1]), "regexp_extract")?
+            let group = if args.len() == 3 { whole_of(args[2]) } else { 1 }
+            let text = text_of(args[0])
+            let .Some(g) = m.find(text, 0)? else { return .Text("") }
+            if group < 0 || group.to_u64() >= g.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", message: "Expects group index between 0 and ${g.len() - 1}, but got $group" } }
+            match g[group.to_u64()] { .Some(s) => .Text(text[s.lo..s.hi].clone()), .None => .Text("") }
+        },
+        "abs" => match args[0] { .Decimal { units, scale } => .Decimal { units: if units < 0 { -units } else { units }, scale }, .Big { units, scale } => .Big { units: units.abs(), scale }, .Double(d) => .Double(if d < 0.0 || d == 0.0 { 0.0 - d } else { d }), .Whole(n) => .Whole(if n < 0 { n.checked_neg() catch { std.Overflow => fail overflow(.Long) } } else { n }), _ => .Null },
+        "round" => match args[0] {
+            .Double(d) => {
+                // From here on every DOUBLE is whole.
+                if d != d || d >= 4503599627370496.0 || d <= -4503599627370496.0 { return .Double(d) }
+                let whole = d.to_i64().to_f64()
+                .Double(if d - whole >= 0.5 { whole + 1.0 } else if d - whole <= -0.5 { whole - 1.0 } else { whole })
+            },
+            _ => args[0].clone(),
+        },
+        "floor" | "ceil" | "ceiling" => match args[0] {
+            .Double(d) => {
+                // Java ends at the largest BIGINT, and makes 0 of NaN.
+                if d != d { return .Whole(0) }
+                if d >= 9223372036854775807.0 { return .Whole(9223372036854775807) }
+                if d <= -9223372036854775807.0 { return .Whole(-9223372036854775807 - 1) }
+                let n = d.to_i64()
+                let whole = n.to_f64()
+                .Whole(if name == "floor" && whole > d { n - 1 } else if name != "floor" && whole < d { n + 1 } else { n })
+            },
+            _ => args[0].clone(),
+        },
+        "coalesce" => .Null,
+        _ => call_more(name, args, mut m)?,
+    }
+}
+
+priv fn no_pattern(what: str) -> SqlError { unsupported("$what in a regular expression") }
+
+/// The pattern of Java as PCRE reads it, or a refusal where they differ: that is better than another result.
+fn from_java(pattern: str) -> str fails { SqlError } {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 16)
+    let folds = pattern.contains("(?i")
+    let in_class = false
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == '\\' && i + 1 < pattern.len() {
+            let next = pattern.byte(i + 1)
+            if next == 'p' || next == 'P' {
+                let (name, end) = property_at(pattern, i + 2) ?? (fail no_pattern("\\p"))
+                let .Some(members) = property_of(name) else { fail no_pattern("\\p{$name}") }
+                // `\p{L}` is one of PCRE too. The others are ranges, which need a class around them.
+                if members.starts_with("\\p") { out.push_str(if next == 'P' { "\\P${members[2..members.len()]}" } else { members.clone() }) }
+                else if !in_class { out.push_str(if next == 'P' { "[^$members]" } else { "[$members]" }) }
+                else if next == 'p' && !(end + 1 < pattern.len() && pattern.byte(end) == '-' && pattern.byte(end + 1) != ']') { out.push_str(members) }
+                else { fail no_pattern("\\p{$name} like this in a class") }
+                i = end
+                continue
+            }
+            if next == 'u' {
+                if i + 6 > pattern.len() { fail no_pattern("\\u") }
+                let digits = pattern[i + 2..i + 6].clone()
+                for k in 0u64..4 { let d = digits.byte(k); if !(is_digit(d) || (d >= 'a' && d <= 'f') || (d >= 'A' && d <= 'F')) { fail no_pattern("\\u") } }
+                // Half of a character beyond U+FFFF.
+                if digits.lower().starts_with("d") && digits.byte(1) >= '8' { fail no_pattern("\\u$digits") }
+                if folds { fail no_pattern("(?i) with \\u") }
+                out.push_str("\\x{$digits}")
+                i += 6
+                continue
+            }
+            if next == 'R' || next == 'X' || next == 'Q' || next == 'N' || next == 'K' || next == 'g' || next == 'o' || next == 'v' || next == 'h' || next >= 128 { fail no_pattern("\\${pattern[i + 1..next_letter(pattern, i + 1)]}") }
+            // After these a minus is only a minus, and not what is between two letters.
+            if in_class && !(short_of(next) is .None) && i + 3 < pattern.len() && pattern.byte(i + 2) == '-' && pattern.byte(i + 3) != ']' { fail no_pattern("a - after \\${pattern[i + 1..i + 2]} in a class") }
+            // These know ASCII only in Java.
+            match short_of(next) {
+                .Some(members) => out.push_str(if in_class { members.clone() } else { "[$members]" }),
+                .None => out.push_str(pattern[i..i + 2]),
+            }
+            i += 2
+            continue
+        }
+        if c >= 128 {
+            let end = next_letter(pattern, i)
+            // Java looks at the case of ASCII letters only. Han and kana have none.
+            if folds && !(pattern[i..end] >= "\u{2E80}" && pattern[i..end] < "\u{A000}") { fail no_pattern("(?i) with letters outside ASCII") }
+            out.push_str(pattern[i..end])
+            i = end
+            continue
+        }
+        if in_class {
+            if c == '[' { fail no_pattern("a class inside a class") }
+            if c == '&' && i + 1 < pattern.len() && pattern.byte(i + 1) == '&' { fail no_pattern("&&") }
+            if c == ']' { in_class = false }
+        } else if c == '[' {
+            in_class = true
+            if i + 1 < pattern.len() && pattern.byte(i + 1) == '^' { out.push_byte(c); i += 1; c = '^' }
+            if i + 1 < pattern.len() && pattern.byte(i + 1) == ']' { fail no_pattern("] at the start of a class") }
+        } else if c == '(' && i + 2 < pattern.len() && pattern.byte(i + 1) == '?' {
+            let next = pattern.byte(i + 2)
+            if !(next == ':' || next == '=' || next == '!' || next == '<' || next == '>' || next == 'i') { fail no_pattern("(?${pattern[i + 2..next_letter(pattern, i + 2)]}") }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? (fail no_pattern("this"))
+}
+
+/// The members of `\d` and its like, as they stand in a class.
+priv fn short_of(letter: u8) -> Option<str> {
+    match letter {
+        'd' => .Some("0-9"),
+        'D' => .Some("\\x00-\\/:-\\x{10FFFF}"),
+        'w' => .Some("a-zA-Z0-9_"),
+        'W' => .Some("\\x00-\\/:-@\\[-\\^`{-\\x{10FFFF}"),
+        's' => .Some("\\x09-\\x0D "),
+        'S' => .Some("\\x00-\\x08\\x0E-\\x1F!-\\x{10FFFF}"),
+        _ => .None,
+    }
+}
+
+/// Where the letter after the one at `i` begins.
+priv fn next_letter(text: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < text.len() && (text.byte(end) & 192) == 128 { end += 1 }
+    end
+}
+
+/// The name in `{Lu}` or `L`, and where it ends.
+priv fn property_at(pattern: str, i: u64) -> Option<(str, u64)> {
+    if i >= pattern.len() || pattern.byte(i) >= 128 { return .None }
+    if pattern.byte(i) != '{' { return .Some((pattern[i..i + 1].clone(), i + 1)) }
+    for k in i..pattern.len() { if pattern.byte(k) == '}' { return .Some((pattern[i + 1..k].clone(), k + 1)) } }
+    .None
+}
+
+/// What a property of Java stands for: the same one of PCRE, or the ranges of a class.
+priv fn property_of(name: str) -> Option<str> {
+    match name {
+        "L" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo" | "M" | "Mn" | "Mc" | "Me" | "N" | "Nd" | "Nl" | "No" | "P" | "Pc" | "Pd" | "Ps" | "Pe" | "Pi" | "Pf" | "Po" | "S" | "Sm" | "Sc" | "Sk" | "So" | "Z" | "Zs" | "Zl" | "Zp" => .Some("\\p{$name}"),
+        "IsL" | "IsLu" | "IsLl" | "IsLo" | "IsLm" | "IsN" | "IsNd" | "IsP" | "IsS" | "IsZ" => .Some("\\p{${name[2..name.len()]}}"),
+        "IsHan" | "script=Han" | "sc=Han" | "IsHani" => .Some("\\p{Han}"),
+        "IsHiragana" | "script=Hiragana" | "sc=Hiragana" | "IsHira" => .Some("\\p{Hiragana}"),
+        "IsKatakana" | "script=Katakana" | "sc=Katakana" | "IsKana" => .Some("\\p{Katakana}"),
+        "IsLatin" | "script=Latin" | "sc=Latin" => .Some("\\p{Latin}"),
+        "InHiragana" => .Some("\\x{3040}-\\x{309F}"),
+        "InKatakana" => .Some("\\x{30A0}-\\x{30FF}"),
+        "InCJKUnifiedIdeographs" | "InCJK_UNIFIED_IDEOGRAPHS" => .Some("\\x{4E00}-\\x{9FFF}"),
+        "InHalfwidthAndFullwidthForms" => .Some("\\x{FF00}-\\x{FFEF}"),
+        "InCJKSymbolsAndPunctuation" => .Some("\\x{3000}-\\x{303F}"),
+        "Lower" => .Some("a-z"),
+        "Upper" => .Some("A-Z"),
+        "Alpha" => .Some("a-zA-Z"),
+        "Digit" => .Some("0-9"),
+        "Alnum" => .Some("a-zA-Z0-9"),
+        "XDigit" => .Some("0-9a-fA-F"),
+        "Punct" => .Some("!-\\/:-@\\[-`{-~"),
+        "ASCII" => .Some("\\x00-\\x7F"),
+        "Space" => .Some("\\x09-\\x0D "),
+        "Blank" => .Some("\\x09 "),
+        _ => .None,
+    }
+}
+
+fn Memory.prepare(mut m: Memory, pattern: str, name: str) fails { SqlError } {
+    if m.matcher is .None || m.pattern != pattern {
+        let same = from_java(pattern)?
+        m.matcher = .Some(regex.compile_pcre(same) catch { regex.Refused { .. } => fail SqlError { class: "INVALID_PARAMETER_VALUE.PATTERN", message: "The value of parameter(s) `regexp` in `$name` is invalid: '$pattern'" } })
+        m.pattern = pattern.clone()
+    }
+}
+
+/// The groups of the first match from `at` on.
+fn Memory.find(m: Memory, text: str, at: u64) -> Option<Vec<Option<regex.Span>>> fails { SqlError } {
+    match m.matcher {
+        .Some(r) => r.try_captures_at(text, at) catch { regex.MatchLimitExceeded { .. } => fail unsupported("a regular expression that needs this many steps") },
+        .None => .None,
+    }
+}
+
+priv fn replace_all(text: str, pattern: str, with: str, mut m: Memory) -> str fails { SqlError } {
+    m.prepare(pattern, "regexp_replace")?
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let copied: u64 = 0
+    while at <= text.len() {
+        let .Some(g) = m.find(text, at)? else { break }
+        let .Some(whole) = g[0] else { break }
+        out.push_str(text[copied..whole.lo])
+        fill(with, text, g, mut out)?
+        copied = whole.hi
+        if whole.hi > whole.lo { at = whole.hi; continue }
+        // After an empty match go on at the next character.
+        at = whole.hi + 1
+        while at < text.len() && (text.byte(at) & 192) == 128 { at += 1 }
+    }
+    out.push_str(text[copied..text.len()])
+    out.to_str() ?? ""
+}
+
+/// The replacement as Java reads it: `$1` is a group, and a backslash takes the next character as it is.
+priv fn fill(with: str, text: str, groups: Vec<Option<regex.Span>>, mut out: std.bytes.Bytes) fails { SqlError } {
+    let i: u64 = 0
+    while i < with.len() {
+        let c = with.byte(i)
+        if c == '\\' {
+            if i + 1 == with.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE", message: "character to be escaped is missing" } }
+            out.push_byte(with.byte(i + 1))
+            i += 2
+        } else if c == '$' {
+            i += 1
+            if i == with.len() || !is_digit(with.byte(i)) { fail unsupported("a $ without a number in a replacement") }
+            let group = (with.byte(i) - '0').to_u64()
+            i += 1
+            if group >= groups.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE", message: "No group $group" } }
+            while i < with.len() && is_digit(with.byte(i)) && group * 10 + (with.byte(i) - '0').to_u64() < groups.len() {
+                group = group * 10 + (with.byte(i) - '0').to_u64()
+                i += 1
+            }
+            if groups[group] is .Some(s) { out.push_str(text[s.lo..s.hi]) }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+/// The functions on texts that also work on bytes.
+priv fn on_bytes(name: str, x: Vec<u8>, args: Vec<Value>) -> Option<Value> {
+    let other = if args.len() > 1 { bytes_in(args[1]) } else { [] }
+    match name {
+        "length" | "octet_length" => .Some(.Whole(x.len().to_i64())),
+        "bit_length" => .Some(.Whole(x.len().to_i64() * 8)),
+        "hex" => .Some(.Text(std.enc.hex_str(x.view_of()).upper())),
+        "concat" => { let b = std.bytes.Bytes.new(); for a in args { b.push_bytes(bytes_in(a).view_of()) }; .Some(.Bytes(b.into_vec())) },
+        "lpad" | "rpad" => {
+            let n = whole_of(args[1])
+            let size = x.len().to_i64()
+            if n <= size { return .Some(.Bytes(if n <= 0 { [] } else { x[0..n.to_u64()].to_vec() })) }
+            let with = bytes_in(args[2])
+            if with.len() == 0 { return .Some(.Bytes(x.clone())) }
+            let more: Vec<u8> = []
+            for i in 0..(n - size).to_u64() { more.push(with[i % with.len()]) }
+            let b = std.bytes.Bytes.new()
+            if name == "lpad" { b.push_bytes(more.view_of()) }
+            b.push_bytes(x.view_of())
+            if name == "rpad" { b.push_bytes(more.view_of()) }
+            .Some(.Bytes(b.into_vec()))
+        },
+        "contains" | "startswith" | "endswith" => {
+            if other.len() > x.len() { return .Some(.Bool(false)) }
+            let last = x.len() - other.len()
+            for i in (if name == "endswith" { last } else { 0 })..(if name == "startswith" { 1 } else { last + 1 }) { if x[i..i + other.len()] == other[0..other.len()] { return .Some(.Bool(true)) } }
+            .Some(.Bool(false))
+        },
+        _ => .None,
+    }
+}
+
+/// A pattern with a sign of its own in front of what is meant as it is, as one with backslashes.
+priv fn escaped_by(pattern: str, sign: str) -> str fails { SqlError } {
+    if letters(sign).len() != 1 { fail SqlError { class: "INVALID_ESCAPE_CHAR", message: "`EscapeChar` should be a string literal of length one, but got \"$sign\"." } }
+    let l = letters(pattern)
+    let out = ""
+    let i: u64 = 0
+    while i < l.len() {
+        if l[i] == sign {
+            if i + 1 == l.len() { fail SqlError { class: "INVALID_FORMAT.ESC_AT_THE_END", message: "The format is invalid: '$pattern'. The escape character is not allowed to end with." } }
+            if l[i + 1] != "_" && l[i + 1] != "%" && l[i + 1] != sign { fail SqlError { class: "INVALID_FORMAT.ESC_IN_THE_MIDDLE", message: "The format is invalid: '$pattern'. The escape character is not allowed to precede '${l[i + 1]}'." } }
+            out.push("\\")
+            out.push(l[i + 1])
+            i += 2
+            continue
+        }
+        if l[i] == "\\" { out.push("\\") }
+        out.push(l[i])
+        i += 1
+    }
+    out
+}

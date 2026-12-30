@@ -1,0 +1,400 @@
+/// Lengths of time: of years and months, of days and less, and the old kind that has all of them.
+///
+/// The fields of a type are numbers: 0 YEAR, 1 MONTH, 2 DAY, 3 HOUR, 4 MINUTE, 5 SECOND.
+/// A length of the first two is a number of months, and one of the others a number of microseconds.
+namespace ferrorod
+
+priv fn unit_name(i: i64) -> str { match i { 0 => "YEAR", 1 => "MONTH", 2 => "DAY", 3 => "HOUR", 4 => "MINUTE", _ => "SECOND" } }
+
+/// How many months or microseconds one of them is.
+priv fn unit_size(i: i64) -> i64 { match i { 0 => 12, 1 => 1, 2 => DAY, 3 => 3600000000, 4 => 60000000, _ => 1000000 } }
+
+fn span_type_text(from: i64, to: i64) -> str { if from == to { unit_name(from) } else { "${unit_name(from)} TO ${unit_name(to)}" } }
+
+/// Seconds with their fraction, but no zeros at its end.
+priv fn seconds_text(micros: i64, wide: bool) -> str {
+    let whole = micros / 1000000
+    let rest = micros % 1000000
+    let head = if wide { padded(whole, 2) } else { "$whole" }
+    if rest == 0 { return head }
+    let tail = padded(rest, 6)
+    while tail.ends_with("0") { tail = tail[0..tail.len() - 1].clone() }
+    "$head.$tail"
+}
+
+/// The length as SQL writes it.
+fn span_text(n: i64, from: i64, to: i64) -> str {
+    let minus = n < 0
+    let left = if minus { -n } else { n }
+    let s = if minus { "-" } else { "" }
+    if to == 5 && from == 5 { s.push(seconds_text(left, true)) } else {
+        for i in from..to + 1 {
+            if i > from { s.push(if i == 1 { "-" } else if i == 3 { " " } else { ":" }) }
+            if i == 5 { s.push(seconds_text(left, true)); continue }
+            let size = unit_size(i)
+            s.push(if i < 3 { "${left / size}" } else { padded(left / size, 2) })
+            left = left % size
+        }
+    }
+    "INTERVAL '$s' ${span_type_text(from, to)}"
+}
+
+/// The old kind as text.
+fn calendar_text(months: i64, days: i64, micros: i64) -> str {
+    let out: Vec<str> = []
+    if months / 12 != 0 { out.push("${months / 12} years") }
+    if months % 12 != 0 { out.push("${months % 12} months") }
+    if days != 0 { out.push("$days days") }
+    if micros / 3600000000 != 0 { out.push("${micros / 3600000000} hours") }
+    let left = micros % 3600000000
+    if left / 60000000 != 0 { out.push("${left / 60000000} minutes") }
+    left = left % 60000000
+    if left != 0 { out.push("${if left < 0 { "-" } else { "" }}${seconds_text(if left < 0 { -left } else { left }, false)} seconds") }
+    if out.len() == 0 { "0 seconds" } else { std.text.join(out, " ") }
+}
+
+priv fn too_long() -> SqlError { SqlError { class: "INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION", message: "Integer overflow while operating with intervals" } }
+
+/// One number of an interval. `None` when it is none.
+priv fn span_number(t: str, unit: i64) -> Option<i64> fails { SqlError } {
+    if t == "" { return .None }
+    let whole = t.clone()
+    let rest = ""
+    for i in 0..t.len() { if t.byte(i) == '.' { if unit != 5 { return .None }; whole = t[0..i].clone(); rest = t[i + 1..t.len()].clone(); break } }
+    for i in 0..whole.len() { if !is_digit(whole.byte(i)) { return .None } }
+    for i in 0..rest.len() { if !is_digit(rest.byte(i)) { return .None } }
+    if rest.len() > 9 || (whole == "" && rest == "") { return .None }
+    let n = if whole == "" { 0 } else { std.num.parse_i64(whole) catch { std.Malformed { .. } | std.Overflow => return .None } }
+    while rest.len() < 6 { rest.push("0") }
+    let part = std.num.parse_i64(rest[0..6]) catch { std.Malformed { .. } | std.Overflow => return .None }
+    .Some(try { n.checked_mul(unit_size(unit))?.checked_add(if unit == 5 { part } else { 0 })? } catch { std.Overflow => fail too_long() })
+}
+
+/// The length in a text like `1 02:03:04.5`, which must have every field of the type.
+fn parse_span(text: str, from: i64, to: i64) -> Option<i64> fails { SqlError } {
+    let t = text.trim().clone()
+    if t.upper().starts_with("INTERVAL ") {
+        // As it is written in SQL.
+        let end = "' ${span_type_text(from, to)}"
+        let rest = t[9..t.len()].trim().clone()
+        let turned = rest.starts_with("-")
+        if turned { rest = rest[1..rest.len()].trim().clone() }
+        if !rest.starts_with("'") || !rest.upper().ends_with(end) || rest.len() <= end.len() { return .None }
+        let n = parse_span(rest[1..rest.len() - end.len()], from, to)?
+        return if n is .Some(x) { .Some(if turned { -x } else { x }) } else { .None }
+    }
+    let minus = t.starts_with("-")
+    if minus || t.starts_with("+") { t = t[1..t.len()].clone() }
+    let sum: i64 = 0
+    for i in from..to + 1 {
+        let part = t.clone()
+        if i < to {
+            let mark = if i == 0 { "-" } else if i == 2 { " " } else { ":" }
+            let at = t.find(mark) catch { std.NotFound { .. } => return .None }
+            part = t[0..at].clone()
+            t = t[at + 1..t.len()].clone()
+        }
+        let .Some(n) = span_number(part, i)? else { return .None }
+        if i > from && n >= (match i { 1 => 12, 3 => DAY, 4 => 3600000000, _ => 60000000 }) { return .None }
+        sum = sum.checked_add(n) catch { std.Overflow => fail too_long() }
+    }
+    .Some(if minus { -sum } else { sum })
+}
+
+fn is_span(t: Type) -> bool { t is .Span { .. } || t is .Calendar }
+priv fn is_time(t: Type) -> bool { t is .Date || t is .Moment || t is .Local }
+
+/// Months, days and microseconds.
+fn parts_of_span(v: Value) -> (i64, i64, i64) {
+    match v {
+        .Span { n, from, .. } => if from < 2 { (n, 0i64, 0i64) } else { (0i64, n / DAY, n % DAY) },
+        .Calendar { months, days, micros } => (months, days, micros),
+        _ => (0i64, 0i64, 0i64),
+    }
+}
+
+/// The time so much later, on the calendar for months and days.
+priv fn moved(t: Value, months: i64, days: i64, micros: i64) -> Value fails { SqlError } {
+    if t is .Date(d) {
+        if micros != 0 { fail SqlError { class: "INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION", message: "Cannot add an interval to a date because its microseconds part is not 0." } }
+        return .Date(small(add_months(d, months) + days)?)
+    }
+    let at = micros_in(t)
+    .Moment(((if months == 0 { floor_div(at, DAY) } else { add_months(floor_div(at, DAY), months) }) + days) * DAY + floor_mod(at, DAY) + micros)
+}
+
+fn shifted(name: str, a: Vec<Value>, zone: Zone) -> Value fails { SqlError } {
+    let (months, days, micros) = parts_of_span(a[1])
+    if name == "\0-shift" { months = -months; days = -days; micros = -micros }
+    if a[0] is .Date(_) || zone.steps.len() == 0 { return moved(a[0], months, days, micros)? }
+    // Months and days are counted on the calendar, what is left over on a stopwatch.
+    if months == 0 && days == 0 { return .Moment(micros_in(a[0]) + micros) }
+    let v = moved(on_the_wall(a[0], zone), months, days, 0)?
+    .Moment(zone.to_utc(micros_in(v)) + micros)
+}
+
+fn is_span_name(name: str) -> bool {
+    match name {
+        "abs" | "sign" | "signum" | "negative" | "positive" | "extract" | "date_part" | "datepart" | "make_dt_interval" | "make_ym_interval" | "make_interval" | "try_make_interval" | "try_add" | "try_subtract" | "try_multiply" | "try_divide" | "sequence" => true,
+        _ => false,
+    }
+}
+
+/// `a op b` when one of them is an interval, or when two times are taken from each other.
+fn bind_span_operation(op: str, a: Bound, b: Bound) -> Option<Bound> fails { SqlError } {
+    let nulls = a.nullable || b.nullable
+    let times = is_time(a.kind) && is_time(b.kind)
+    if op == "-" && times {
+        if a.kind is .Date && b.kind is .Date { return .Some(Bound { what: call_of("\0between", [a.what.clone(), b.what.clone()]), kind: .Span { from: 2, to: 2 }, nullable: nulls }) }
+        let kind: Type = .Span { from: 2, to: 5 }
+        let local = a.kind is .Local || b.kind is .Local
+        if local && (a.kind is .Moment || b.kind is .Moment) { fail unsupported("a TIMESTAMP and a TIMESTAMP_NTZ taken from each other") }
+        let to: Type = if local { .Local } else { .Moment }
+        let what = call_of("\0between", [widened(a, to), widened(b, to)])
+        return .Some(Bound { what: if local { call_of("\0plain", [what]) } else { what }, kind, nullable: nulls })
+    }
+    if !is_span(a.kind) && !is_span(b.kind) { return .None }
+    let no = SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "Cannot resolve \"$op\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"${sql_name(a.kind)}\" and \"${sql_name(b.kind)}\")." }
+    if a.kind is .Null || b.kind is .Null { fail unsupported("$op of an interval and NULL") }
+    if a.kind is .Text || b.kind is .Text { fail unsupported("$op of an interval and a STRING") }
+    if op == "+" || op == "-" {
+        if is_time(a.kind) || (is_time(b.kind) && op == "+") {
+            let (time, span) = if is_time(a.kind) { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+            let kind = time.kind.clone()
+            if kind is .Date { if span.kind is .Span { to, .. } { if to > 2 { kind = .Moment } } }
+            let what = call_of("\0${op}shift", [widened(time, kind), span.what.clone()])
+            return .Some(Bound { what: if kind is .Local { call_of("\0plain", [what]) } else { what }, kind, nullable: nulls })
+        }
+        if !is_span(a.kind) || !is_span(b.kind) { fail no }
+        let kind = wider(a.kind, b.kind) catch { SqlError { .. } => fail no }
+        return .Some(Bound { what: call_of("\0span$op", [a.what.clone(), b.what.clone()]), kind, nullable: nulls })
+    }
+    if op == "*" || op == "/" {
+        let (span, number) = if is_span(a.kind) { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+        if !number.kind.is_number() || (op == "/" && is_span(b.kind)) { fail no }
+        let kind: Type = if span.kind is .Span { from, .. } { if from < 2 { .Span { from: 0, to: 1 } } else { .Span { from: 2, to: 5 } } } else { .Calendar }
+        let by = if span.kind is .Calendar { widened(number, .Double) } else { number.what.clone() }
+        return .Some(Bound { what: call_of("\0span$op", [span.what.clone(), by]), kind, nullable: nulls || span.kind is .Calendar })
+    }
+    if a.kind is .Calendar || b.kind is .Calendar { fail unsupported("$op of an INTERVAL") }
+    let _ = wider(a.kind, b.kind) catch { SqlError { .. } => fail no }
+    .None
+}
+
+/// The functions that take or make intervals. `None` when this call has nothing to do with them.
+fn bind_span_call(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlError } {
+    let b: Vec<Bound> = []
+    let any = false
+    let spans = false
+    for a in args { if a is .Star(_) { return .None }; let x = bind(a, s)?; if x.nullable { any = true }; if is_span(x.kind) { spans = true }; b.push(x) }
+    let n = b.len()
+    let wrong = SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` does not take $n parameters" }
+    match name {
+        "make_dt_interval" | "make_ym_interval" | "make_interval" | "try_make_interval" => {
+            let most: u64 = match name { "make_dt_interval" => 4, "make_ym_interval" => 2, _ => 7 }
+            if n > most { fail wrong }
+            let list: Vec<Expr> = []
+            for i in 0..most {
+                if i >= n { list.push(.Literal { value: .Whole(0), kind: .Int }); continue }
+                let want: Type = if i == most - 1 && most != 2 { .Decimal { precision: 18, scale: 6 } } else { .Int }
+                if !(b[i].kind.is_number() || b[i].kind is .Null) { fail unsupported("$name of ${sql_name(b[i].kind)}") }
+                list.push(if b[i].kind == want || b[i].kind is .Null { b[i].what.clone() } else { casting(b[i].what, b[i].kind, want, false)? })
+            }
+            let kind: Type = match name { "make_dt_interval" => .Span { from: 2, to: 5 }, "make_ym_interval" => .Span { from: 0, to: 1 }, _ => .Calendar }
+            if name == "try_make_interval" { return .Some(Bound { what: call_of("\0try", [call_of("make_interval", list)]), kind, nullable: true }) }
+            return .Some(Bound { what: call_of(name, list), kind, nullable: any })
+        },
+        "sequence" => {
+            if n < 2 || n > 3 || !is_time(b[0].kind) { return .None }
+            if b[0].kind != b[1].kind { fail unsupported("sequence of ${sql_name(b[0].kind)} and ${sql_name(b[1].kind)}") }
+            if n == 3 { if !is_span(b[2].kind) { fail unsupported("sequence of times by ${sql_name(b[2].kind)}") } }
+            let list: Vec<Expr> = []
+            for x in b { list.push(x.what.clone()) }
+            let what = call_of("\0times", list)
+            return .Some(Bound { what: if b[0].kind is .Local { call_of("\0plain", [what]) } else { what }, kind: list_of(b[0].kind, false), nullable: any })
+        },
+        _ => (),
+    }
+    if name.starts_with("try_") {
+        if n != 2 || !(spans || (is_time(b[0].kind) && is_time(b[1].kind))) { return .None }
+        let op = match name { "try_add" => "+", "try_subtract" => "-", "try_multiply" => "*", _ => "/" }
+        let .Some(x) = bind_span_operation(op, b[0], b[1])? else { return .None }
+        return .Some(Bound { what: call_of("\0try", [x.what.clone()]), kind: x.kind.clone(), nullable: true })
+    }
+    if !spans { return .None }
+    match name {
+        "abs" | "negative" | "sign" | "signum" => {
+            if n != 1 { fail wrong }
+            if b[0].kind is .Calendar { fail unsupported("$name of an INTERVAL") }
+            let signs = name.starts_with("sign")
+            .Some(Bound { what: call_of("\0span$name", [b[0].what.clone()]), kind: if signs { .Double } else { b[0].kind.clone() }, nullable: any || signs })
+        },
+        "positive" => .Some(b[0].clone()),
+        _ => {
+            if n != 2 { fail wrong }
+            let field = (is_text(args[0]) ?? (fail unsupported("$name with a field that is not written out"))).upper()
+            let .Span { from, to } = b[1].kind else { fail unsupported("$name from an INTERVAL") }
+            let at: i64 = match field {
+                "YEAR" | "Y" | "YEARS" | "YR" | "YRS" => 0, "MONTH" | "MON" | "MONS" | "MONTHS" => 1, "DAY" | "D" | "DAYS" => 2, "HOUR" | "H" | "HOURS" | "HR" | "HRS" => 3,
+                "MINUTE" | "M" | "MIN" | "MINS" | "MINUTES" => 4, "SECOND" | "S" | "SEC" | "SECONDS" | "SECS" => 5, _ => 9,
+            }
+            if at < from || at > to { fail SqlError { class: "INVALID_EXTRACT_FIELD", message: "Cannot extract `$field` from \"${sql_name(b[1].kind)}\"." } }
+            let kind: Type = match at { 0 | 2 => .Int, 5 => .Decimal { precision: 8, scale: 6 }, _ => .Tiny }
+            .Some(Bound { what: call_of("\0spanpart", [b[1].what.clone(), .Literal { value: .Whole(at), kind: .Int }]), kind, nullable: any })
+        },
+    }
+}
+
+fn is_span_run(name: str) -> bool { name.starts_with("\0span") || name == "\0between" || name == "\0times" || name == "make_dt_interval" || name == "make_ym_interval" || name == "make_interval" }
+
+priv fn rounded(d: f64) -> i64 fails { SqlError } {
+    if d - d != 0.0 || d >= 9.2e18f64 || d <= -9.2e18f64 { fail too_long() }
+    let n = d.to_i64()
+    let rest = d - n.to_f64()
+    if rest >= 0.5 { n + 1 } else if rest <= -0.5 { n - 1 } else { n }
+}
+
+fn call_span(name: str, a: Vec<Value>, zone: Zone) -> Value fails { SqlError } {
+    match name {
+        "make_dt_interval" => .Span { n: try { whole_of(a[0]).checked_mul(DAY)?.checked_add(whole_of(a[1]) * 3600000000)?.checked_add(whole_of(a[2]) * 60000000)?.checked_add(second_units(a[3]))? } catch { std.Overflow => fail too_long() }, from: 2, to: 5 },
+        "make_ym_interval" => { let n = whole_of(a[0]) * 12 + whole_of(a[1]); if n > 2147483647 || n < -2147483648 { fail too_long() }; .Span { n, from: 0, to: 1 } },
+        "make_interval" => {
+            let months = whole_of(a[0]) * 12 + whole_of(a[1])
+            let days = whole_of(a[2]) * 7 + whole_of(a[3])
+            if months > 2147483647 || months < -2147483648 || days > 2147483647 || days < -2147483648 { fail SqlError { class: "ARITHMETIC_OVERFLOW", message: "integer overflow" } }
+            .Calendar { months, days, micros: try { (whole_of(a[4]) * 3600000000).checked_add(whole_of(a[5]) * 60000000)?.checked_add(second_units(a[6]))? } catch { std.Overflow => fail too_long() } }
+        },
+        "\0between" => {
+            if a[0] is .Date(x) { if a[1] is .Date(y) { return .Span { n: (x - y) * DAY, from: 2, to: 2 } } }
+            .Span { n: micros_in(on_the_wall(a[0], zone)).checked_sub(micros_in(on_the_wall(a[1], zone))) catch { std.Overflow => fail too_long() }, from: 2, to: 5 }
+        },
+        "\0times" => {
+            if zone.steps.len() > 0 && a[0] is .Moment(_) { fail unsupported("sequence of TIMESTAMP in another time zone than UTC") }
+            let up = compare(a[0], a[1]) <= 0
+            let step: Value = if a.len() == 3 { a[2].clone() } else { .Calendar { months: 0, days: if up { 1 } else { -1 }, micros: 0 } }
+            let (months, days, micros) = parts_of_span(step)
+            if a[0] is .Date(_) && micros != 0 { fail unsupported("sequence of DATE by less than a day") }
+            // Only to see which way it goes.
+            let way = months * 28 * DAY + days * DAY + micros
+            if (way == 0 && compare(a[0], a[1]) != 0) || (way > 0 && !up) || (way < 0 && compare(a[0], a[1]) < 0) { {
+                let ends: Vec<i64> = []
+                for t in a[0..2] { ends.push(match t { .Date(d) => d, _ => micros_in(t) }) }
+                if months != 0 || (days != 0 && micros != 0) { fail unsupported("a sequence that goes the wrong way") }
+                fail SqlError { class: "\0sequence", message: "requirement failed: Illegal sequence boundaries: ${ends[0]} to ${ends[1]} by ${if a[0] is .Date(_) { days } else { way }}" }
+            } }
+            let out: Vec<Value> = [a[0].clone()]
+            let i: i64 = 1
+            while way != 0 {
+                let t = moved(a[0], months * i, days * i, micros * i)?
+                let c = compare(t, a[1])
+                if (way > 0 && c > 0) || (way < 0 && c < 0) { break }
+                out.push(t)
+                i += 1
+            }
+            .List(out)
+        },
+        "\0spanpart" => {
+            let .Span { n, from, .. } = a[0] else { return .Null }
+            let at = whole_of(a[1])
+            let left = if at == from { n } else { n % unit_size(at - 1) }
+            if at == 5 { .Decimal { units: left % 60000000, scale: 6 } } else { .Whole(left / unit_size(at)) }
+        },
+        "\0spanabs" | "\0spannegative" | "\0spansign" | "\0spansignum" => {
+            let .Span { n, from, to } = a[0] else { return .Null }
+            if name.starts_with("\0spansign") { return .Double(if n > 0 { 1.0 } else if n < 0 { -1.0 } else { 0.0 }) }
+            if name == "\0spanabs" && n >= 0 { a[0].clone() } else { .Span { n: 0i64.checked_sub(n) catch { std.Overflow => fail too_long() }, from, to } }
+        },
+        "\0span+" | "\0span-" => {
+            let minus = name == "\0span-"
+            if a[0] is .Span { n: x, from: f1, to: t1 } { if a[1] is .Span { n: y, from: f2, to: t2 } {
+                let n = try { if minus { x.checked_sub(y)? } else { x.checked_add(y)? } } catch { std.Overflow => fail too_long() }
+                if f1 < 2 && (n > 2147483647 || n < -2147483648) { fail too_long() }
+                return .Span { n, from: if f1 < f2 { f1 } else { f2 }, to: if t1 > t2 { t1 } else { t2 } }
+            } }
+            let (m1, d1, u1) = parts_of_span(a[0])
+            let (m2, d2, u2) = parts_of_span(a[1])
+            if minus { .Calendar { months: m1 - m2, days: d1 - d2, micros: u1 - u2 } } else { .Calendar { months: m1 + m2, days: d1 + d2, micros: u1 + u2 } }
+        },
+        _ => {
+            let times = name == "\0span*"
+            let zero = SqlError { class: "INTERVAL_DIVIDED_BY_ZERO", message: "Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead." }
+            if !times && as_double(a[1]) == 0.0 { fail zero }
+            let .Span { n, from, .. } = a[0] else {
+                let (months, days, micros) = parts_of_span(a[0])
+                let by = as_double(a[1])
+                let x = if times { months.to_f64() * by } else { months.to_f64() / by }
+                let y = if times { days.to_f64() * by } else { days.to_f64() / by }
+                let z = if times { micros.to_f64() * by } else { micros.to_f64() / by }
+                if x > 2147483647.0 || x < -2147483648.0 || y > 2147483647.0 || y < -2147483648.0 { fail too_long() }
+                return .Calendar { months: x.to_i64(), days: y.to_i64(), micros: rounded(z + 86400000000.0 * (y - y.to_i64().to_f64()))? }
+            }
+            let out = try { match a[1] {
+                .Whole(m) => if times { n.checked_mul(m)? } else { divided(n, m) },
+                .Decimal { units, scale } => { if scale > 18 { fail unsupported("an interval times a DECIMAL as small as this") }; if times { divided(n.checked_mul(units)?, power(scale)?) } else { divided(n.checked_mul(power(scale)?)?, units) } },
+                .Big { .. } => fail too_large(),
+                _ => rounded(if times { n.to_f64() * as_double(a[1]) } else { n.to_f64() / as_double(a[1]) })?,
+            } } catch { std.Overflow => fail unsupported("an interval as long as this"), SqlError { class, message } => fail SqlError { class, message } }
+            if from < 2 && (out > 2147483647 || out < -2147483648) { fail too_long() }
+            .Span { n: out, from: if from < 2 { 0 } else { 2 }, to: if from < 2 { 1 } else { 5 } }
+        },
+    }
+}
+
+/// Seconds, with six digits behind the point, as microseconds.
+priv fn second_units(v: Value) -> i64 { match v { .Decimal { units, .. } => units, _ => whole_of(v) * 1000000 } }
+
+/// A cast from or to an interval. `None` when Spark has no such cast.
+fn cast_span(v: Value, to: Type) -> Option<Value> fails { SqlError } {
+    if v is .Span { n, from, to: last } {
+        if to is .Span { from: f, to: t } {
+            if (f < 2) != (from < 2) { return .None }
+            return .Some(.Span { n: n - n % (if t == 5 { 1 } else { unit_size(t) }), from: f, to: t })
+        }
+        if to.is_whole() {
+            let x = n / unit_size(last)
+            let most: i64 = match to { .Tiny => 127, .Small => 32767, .Int => 2147483647, _ => 9223372036854775807 }
+            if x > most || x < -most - 1 { fail SqlError { class: "CAST_OVERFLOW", message: "The value ${span_text(n, from, last)} of the type \"INTERVAL ${span_type_text(from, last)}\" cannot be cast to \"${sql_name(to)}\" due to an overflow." } }
+            return .Some(.Whole(x))
+        }
+        if to is .Decimal { precision, scale } {
+            // Only seconds have a fraction here.
+            return .Some(fitted_value(if last == 5 { .Decimal { units: n, scale: 6 } } else { .Whole(n / unit_size(last)) }, precision, scale)?)
+        }
+        return .None
+    }
+    let .Span { from: f, to: t } = to else { return .None }
+    match v {
+        .Whole(x) if f == t => .Some(.Span { n: x.checked_mul(unit_size(f)) catch { std.Overflow => fail too_long() }, from: f, to: t }),
+        .Decimal { .. } | .Big { .. } => {
+            let (units, scale) = java_times(v, unit_size(t))?
+            let whole = big_moved(units, scale, 0)?
+            let n = whole.to_i64_checked() catch { std.Overflow => fail SqlError { class: "CAST_OVERFLOW", message: "The value ${written(v, "")} cannot be cast to \"${sql_name(to)}\" due to an overflow" } }
+            if t < 2 && (n > 2147483647 || n < -2147483648) { fail SqlError { class: "CAST_OVERFLOW", message: "The value ${written(v, "")} cannot be cast to \"${sql_name(to)}\" due to an overflow" } }
+            .Some(.Span { n, from: f, to: t })
+        },
+        .Text(s) => {
+            let .Some(n) = parse_span(s, f, t)? else { fail SqlError { class: "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE", message: "Error parsing '$s' to interval. Interval string does not match the format of \"${sql_name(to)}\"." } }
+            .Some(.Span { n, from: f, to: t })
+        },
+        _ => .None,
+    }
+}
+
+fn span_castable(from: Type, to: Type) -> bool {
+    if to is .Text { return true }
+    if from is .Span { from: a, to: b } { return if to is .Span { from: c, .. } { (a < 2) == (c < 2) } else { to.is_whole() || (to is .Decimal { .. } && a == b) } }
+    if to is .Span { from: a, to: b } { return from is .Null || from is .Text || from is .Decimal { .. } || (from.is_whole() && a == b) }
+    from is .Null
+}
+
+test "intervals are written as SQL has them" {
+    assert span_text(-DAY - 3600000000, 2, 3) == "INTERVAL '-1 01' DAY TO HOUR"
+    assert span_text(1500000, 5, 5) == "INTERVAL '01.5' SECOND"
+    assert span_text(14, 0, 1) == "INTERVAL '1-2' YEAR TO MONTH"
+    assert span_text(14, 1, 1) == "INTERVAL '14' MONTH"
+    assert (parse_span("1 02:03:04.5", 2, 5) catch { SqlError { .. } => Option.Some(7i64) }) == .Some(93784500000)
+    assert (parse_span("1 25:03:04.5", 2, 5) catch { SqlError { .. } => Option.Some(7i64) }) is .None
+    assert (parse_span("INTERVAL '-1-2' YEAR TO MONTH", 0, 1) catch { SqlError { .. } => Option.Some(7i64) }) == .Some(-14)
+    assert calendar_text(14, 25, 18367500000) == "1 years 2 months 25 days 5 hours 6 minutes 7.5 seconds"
+    assert calendar_text(0, 0, 0) == "0 seconds"
+}

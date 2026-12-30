@@ -1,0 +1,21 @@
+#!/bin/sh
+# Every check that needs no JVM: what real Spark answered is in the files beside the tests.
+# usage: tools/check.sh [python]   (a Python with tests/requirements.txt)
+set -e
+cd "$(dirname "$0")/.."; here=$PWD; py=${1:-python3}
+out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+"$py" tests/fields.py
+blood check --all-errors </dev/null
+blood test </dev/null
+blood build ferrorod.main --release -o build/ferrorod </dev/null
+printf '{"ours": ["sh", "-c", "exec %s/build/ferrorod $PORT"]}' "$here" >"$out/servers.json"
+export TZ=UTC PYSPARK_PYTHON="$(command -v "$py")"
+run() { name=$1; shift; { perl -e 'alarm 300; exec @ARGV' "$@" >"$out/$name.txt" 2>"$out/$name.err" || echo "$name" >>"$out/bad"; } & }
+run many "$py" tests/many.py "$here/build/ferrorod \$PORT" 40
+run frames "$py" tests/frames.py "$out/servers.json"
+run stories "$py" tests/stories.py "$out/servers.json"
+run classic "$py" tests/classic.py "$out/servers.json"
+run suite build/ferrorod run "$py" -m pytest -q -p no:cacheprovider tests/suite
+wait
+for n in many frames stories classic suite; do tail -12 "$out/$n.txt" | cut -c1-300; done
+if [ -s "$out/bad" ]; then for n in $(cat "$out/bad"); do echo "FAILED: $n"; tail -15 "$out/$n.err" | cut -c1-300; done; exit 1; fi

@@ -1,0 +1,127 @@
+/// Changes to an expression before its names get their places.
+namespace ferrorod
+
+/// What is replaced.
+pub enum Change {
+    /// A name that no column has and an earlier item of the same SELECT made.
+    Earlier { names: Vec<str>, items: Vec<Expr>, known: Vec<Column> },
+    /// The same names, as Spark writes them in the name of a column.
+    Naming { names: Vec<str>, known: Vec<Column> },
+    /// The names between `x ->` and the end of a lambda.
+    Inside(Vec<str>),
+    /// The windows with a name, and what each is.
+    Windows(Vec<(str, Expr)>),
+    /// Names that no column has get their value from the row around the query.
+    Outer { known: Vec<Column>, columns: Vec<Column>, row: Vec<Value> },
+    /// One expression stands for another.
+    Put { what: Expr, by: Expr },
+    /// Queries inside of expressions become their values.
+    Queries(Vec<View>),
+    /// Names without a routine that the user gave to Python functions.
+    Functions(Vec<View>),
+}
+
+/// The namespace of the arguments of a lambda.
+const LAMBDA: str = "\0lambda"
+
+priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+    match c {
+        .Earlier { names, items, known } => {
+            let .Name { of: "", name } = e else { return .None }
+            for k in known { if k.name.lower() == name.lower() { return .None } }
+            let found: Option<Expr> = .None
+            for i in 0..items.len() { if names[i].lower() == name.lower() { if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_LATERAL_COLUMN_ALIAS", message: "Lateral column alias `$name` is ambiguous" } }; found = .Some(items[i].clone()) } }
+            found
+        },
+        .Inside(names) => {
+            let .Name { of, name } = e else { return .None }
+            if of == "" { for n in names { if n.lower() == name.lower() { return .Some(.Name { of: LAMBDA, name: n.clone() }) } } }
+            for n in names { if n.lower() == of.lower() { return .Some(call_of(FIELD, [.Name { of: LAMBDA, name: n.clone() }, .Literal { value: .Text(name.clone()), kind: .Text }])) } }
+            .None
+        },
+        .Naming { names, known } => {
+            let .Name { of: "", name } = e else { return .None }
+            for k in known { if k.name.lower() == name.lower() { return .None } }
+            for n in names { if n.lower() == name.lower() { return .Some(.Name { of: "", name: "lateralAliasReference($name)" }) } }
+            .None
+        },
+        .Windows(known) => {
+            let .Window { name, args, partition, .. } = e else { return .None }
+            if partition.len() != 1 { return .None }
+            let .Name { of: "\0over", name: called } = partition[0] else { return .None }
+            for k in known { if k.0.lower() == called.lower() { if k.1 is .Window { partition: by, order, frame, .. } {
+                return .Some(.Window { name: name.clone(), args: args.clone(), partition: by.clone(), order: order.clone(), frame: same_frame(frame) })
+            } } }
+            fail SqlError { class: "MISSING_WINDOW_SPECIFICATION", message: "Window specification is not defined in the WINDOW clause for `$called`." }
+        },
+        .Outer { known, columns, row } => {
+            let forced = if e is .Call { name: "outer", args, .. } { args.len() == 1 } else { false }
+            let name = if forced { if e is .Call { args, .. } { args[0].clone() } else { e.clone() } } else { e.clone() }
+            if !(name is .Name { .. }) { return .None }
+            if name is .Name { of, .. } { if of.starts_with("\0") { return .None } }
+            if !forced { let here = try { let _ = bind(name, Scope.of(known))?; true } catch { x => !x.class.starts_with("UNRESOLVED_COLUMN") }; if here { return .None } }
+            let b: Bound = try { bind(name, Scope.of(columns))? } catch { SqlError { .. } => return .None }
+            let m = Memory.new()
+            .Some(.Known { value: eval(b.what, row, mut m)?, kind: b.kind, nullable: b.nullable })
+        },
+        .Functions(views) => match named_python(e, views)? {
+            .Some(.Call { name, args, distinct }) => .Some(.Call { name: name.clone(), args: changed_all(args, c)?, distinct }),
+            _ => .None,
+        },
+        .Put { what, by } => if e == what { .Some(by.clone()) } else { .None },
+        .Queries(views) => {
+            if e is .Call { name: "\0exists", args, .. } { if args[0] is .Query { of, .. } {
+                let t = run(of.view(), views) catch { x => fail if x.class.starts_with("UNRESOLVED_COLUMN") { unsupported("a query that uses columns from around it") } else { x } }
+                return .Some(.Known { value: .Bool(t.count > 0), kind: .Bool, nullable: false })
+            } }
+            let .Query { of, one } = e else { return .None }
+            let t = run(of.view(), views) catch { x => fail if x.class.starts_with("UNRESOLVED_COLUMN") { unsupported("a query that uses columns from around it") } else { x } }
+            if t.columns.len() != 1 { fail SqlError { class: "INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN", message: "A subquery here must return one column, not ${t.columns.len()}" } }
+            let kind = t.columns[0].kind.clone()
+            if one {
+                if t.count > 1 { fail SqlError { class: "SCALAR_SUBQUERY_TOO_MANY_ROWS", message: "More than one row returned by a subquery used as an expression." } }
+                // Without rows the value is NULL, so the type says that it can be.
+                return .Some(.Known { value: if t.count == 0 { .Null } else { t.cols[0].at(0) }, kind, nullable: true })
+            }
+            let list: Vec<Expr> = []
+            for v in t.cols[0].values() { list.push(.Known { value: v.clone(), kind: kind.clone(), nullable: t.columns[0].nullable }) }
+            .Some(call_of("\0rows", list))
+        },
+    }
+}
+
+/// The expression with every replacement made. What a replacement brings in is not looked at again.
+pub fn changed(e: Expr, c: Change) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    if c.replace(e)? is .Some(new) { return new.clone() }
+    match e {
+        .Unary { op, of } => .Unary { op: op.clone(), of: Box.new(changed(of.view(), c)?) },
+        .Binary { op, left, right } => .Binary { op: op.clone(), left: Box.new(changed(left.view(), c)?), right: Box.new(changed(right.view(), c)?) },
+        .IsNull { of, negated } => .IsNull { of: Box.new(changed(of.view(), c)?), negated },
+        .Call { name, args, distinct } => .Call { name: name.clone(), args: changed_all(args, c)?, distinct },
+        .Cast { of, to, lenient } => .Cast { of: Box.new(changed(of.view(), c)?), to: to.clone(), lenient },
+        .Case { whens, other, style } => {
+            let out: Vec<When> = []
+            for w in whens { out.push(When { on: changed(w.on, c)?, then: changed(w.then, c)? }) }
+            .Case { whens: out, other: Box.new(changed(other.view(), c)?), style }
+        },
+        .In { of, list } => {
+            let out = changed_all(list, c)?
+            // The rows of a query stand for themselves.
+            if out.len() == 1 { if out[0] is .Call { name: "\0rows", args, .. } { return .In { of: Box.new(changed(of.view(), c)?), list: args.clone() } } }
+            .In { of: Box.new(changed(of.view(), c)?), list: out }
+        },
+        .Window { name, args, partition, order, frame } => {
+            let sorts: Vec<Order> = []
+            for o in order { sorts.push(Order { by: changed(o.by, c)?, down: o.down, nulls_first: o.nulls_first }) }
+            .Window { name: name.clone(), args: changed_all(args, c)?, partition: changed_all(partition, c)?, order: sorts, frame: same_frame(frame) }
+        },
+        .Lambda { names, body } => .Lambda { names: names.clone(), body: Box.new(changed(body.view(), c)?) },
+        _ => e.clone(),
+    }
+}
+
+pub fn changed_all(list: Vec<Expr>, c: Change) -> Vec<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+    let out: Vec<Expr> = []
+    for e in list { out.push(changed(e, c)?) }
+    out
+}

@@ -1,0 +1,60 @@
+/// All sessions of the server. Clients share one connection between sessions, so a session belongs to its name and not to a connection.
+namespace ferrorod
+
+priv struct Seats { idle: Vec<Session>, busy: Vec<str>, shelf: Shelf }
+
+pub struct Registry { priv place: Place, priv seats: std.sync.Mutex<Seats> }
+
+pub fn Registry.new(move place: Place) -> Registry {
+    Registry { place: move place, seats: std.sync.Mutex.new(Seats { idle: Vec.new_linear<Session>(), busy: [], shelf: Shelf.new() }) }
+}
+
+/// The session while nobody else uses it, or `None` while somebody does.
+priv fn Registry.take(r: Registry, id: str) -> Option<Session> needs { std.tasks.Tasks } {
+    std.sync.Mutex.with(r.seats) { mut seats =>
+        if seats.busy.contains(id) { Option.None } else {
+            seats.busy.push(id.clone())
+            let at = seats.idle.len()
+            for i in 0..seats.idle.len() { if seats.idle[i].id == id { at = i } }
+            // There is none at the end of the list, and then the session is new.
+            let s = seats.idle.swap_remove(at) catch { std.NotFound { .. } => Session.new(r.place, id) }
+            s.engine.sync(seats.shelf)
+            Option.Some(move s)
+        }
+    }
+}
+
+/// Calls of one session wait for each other; those of different sessions do not.
+pub fn Registry.answer(r: Registry, path: str, request: [u8]) -> Answer needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+    let id = std.bytes.to_str(inside(request, 1) catch { Broken { .. } => request[0..0] }) ?? ""
+    let taken = r.take(id)
+    while taken is .None {
+        std.sys.Clock.sleep(std.time.millis(1))
+        let again = r.take(id)
+        let none = std.mem.replace(mut taken, move again)
+        if move none is .Some(s) { s.close() }
+    }
+    match move taken {
+        .None => Answer.bad(grpc.Status.internal("a session was lost")),
+        .Some(session) => {
+            let a = session.answer(path, request)
+            if path == "ReleaseSession" {
+                session.close()
+                std.sync.Mutex.with(r.seats) { mut seats => seats.busy.retain { b => b != id } }
+            } else {
+                std.sync.Mutex.with(r.seats) { mut seats =>
+                    seats.busy.retain { b => b != id }
+                    session.engine.publish(mut seats.shelf)
+                    seats.idle.push_linear(move session)
+                }
+            }
+            a
+        },
+    }
+}
+
+pub fn Registry.close(move r: Registry) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
+    let Registry { seats, .. } = move r
+    let Seats { idle, .. } = std.sync.Mutex.into_inner(move seats)
+    Vec.drain_with(move idle) { move s => s.close() }
+}

@@ -1,0 +1,93 @@
+namespace ferrorod
+
+priv fn people() -> Vec<View> {
+    let columns: Vec<Column> = [Column { of: "", name: "id", kind: .Long, nullable: true }, Column { of: "", name: "team", kind: .Text, nullable: true }, Column { of: "", name: "points", kind: .Long, nullable: true }]
+    let rows: Vec<Vec<Value>> = [
+        [.Whole(1), .Text("a"), .Whole(10)],
+        [.Whole(2), .Text("a"), .Whole(30)],
+        [.Whole(3), .Text("b"), .Null],
+        [.Whole(4), .Text("b"), .Whole(5)],
+        [.Whole(5), .Null, .Whole(7)],
+        [.Whole(6), .Text("a"), .Whole(30)],
+    ]
+    [View { name: "people", table: Table.of(columns, rows, false) }]
+}
+
+/// Rows as text: columns with `,` and rows with `;` between them.
+priv fn show(sql: str) -> str needs { std.tasks.Tasks } {
+    try {
+        let t = run(parse(sql)?, people())?
+        let lines: Vec<str> = []
+        for r in t.rows() {
+            let cells: Vec<str> = []
+            for v in r { cells.push(match v { .Null => "NULL", .Bool(b) => "$b", .Whole(n) => "$n", .Double(d) => "$d", .Text(s) => s.clone(), _ => written(v, "null") }) }
+            lines.push(std.text.join(cells, ","))
+        }
+        std.text.join(lines, ";")
+    } catch { SqlError { class, .. } => "! $class" }
+}
+
+test "a query without a table" { provide { std.tasks.PoolTasks } {
+    assert show("SELECT 1") == "1"
+    assert show("select 1 + 2 * 3 as n, 'x' || 'y', NULL IS NULL") == "7,xy,true"
+    assert show("SELECT 7 / 2, -7 % 3, 1 = NULL") == "3.5,-1,NULL"
+} }
+
+test "errors have the classes of Spark" { provide { std.tasks.PoolTasks } {
+    assert show("SELECT nope FROM people") == "! UNRESOLVED_COLUMN.WITH_SUGGESTION"
+    assert show("SELECT * FROM nope") == "! TABLE_OR_VIEW_NOT_FOUND"
+    assert show("SELECT 1 / 0") == "! DIVIDE_BY_ZERO"
+    assert show("SELECT 2147483647 + 1") == "! ARITHMETIC_OVERFLOW"
+    assert show("SELECT 9223372036854775807L + 1") == "! ARITHMETIC_OVERFLOW"
+    assert show("SELECT CAST(1.5D AS STRING), CAST(1e10D AS STRING)") == "1.5,1.0E10"
+    assert show("SELECT FROM") == "! PARSE_SYNTAX_ERROR"
+} }
+
+test "what is not supported says so" { provide { std.tasks.PoolTasks } {
+    for sql in ["SELECT version()"] {
+        assert show(sql) == "! UNSUPPORTED_FEATURE"
+    }
+} }
+
+test "NULL in conditions" { provide { std.tasks.PoolTasks } {
+    assert show("SELECT id FROM people WHERE points > 6") == "1;2;5;6"
+    assert show("SELECT id FROM people WHERE NOT points > 6") == "4"
+    assert show("SELECT id FROM people WHERE points IS NULL OR team = 'b'") == "3;4"
+    assert show("SELECT FALSE AND NULL, TRUE OR NULL, TRUE AND NULL") == "false,true,NULL"
+} }
+
+test "NULL comes first when rising and last when falling" { provide { std.tasks.PoolTasks } {
+    assert show("SELECT id FROM people ORDER BY points, id") == "3;4;5;1;2;6"
+    assert show("SELECT id FROM people ORDER BY points DESC, id DESC") == "6;2;1;5;4;3"
+    assert show("SELECT id FROM people ORDER BY points NULLS LAST, id LIMIT 2") == "4;5"
+} }
+
+test "window functions and QUALIFY" { provide { std.tasks.PoolTasks } {
+    assert show("SELECT id, row_number() OVER (PARTITION BY team ORDER BY points DESC, id) AS n FROM people ORDER BY id") == "1,3;2,1;3,2;4,1;5,1;6,2"
+    assert show("SELECT id, rank() OVER (ORDER BY points DESC) r, dense_rank() OVER (ORDER BY points DESC) d FROM people ORDER BY id") == "1,3,2;2,1,1;3,6,5;4,5,4;5,4,3;6,1,1"
+    assert show("SELECT id FROM people QUALIFY row_number() OVER (PARTITION BY team ORDER BY points DESC, id) = 1 ORDER BY id") == "2;4;5"
+    assert show("SELECT id, row_number() OVER (ORDER BY id DESC) AS n FROM people QUALIFY n <= 2 ORDER BY n") == "6,1;5,2"
+    assert show("SELECT x.id FROM (SELECT id, team FROM people WHERE team = 'a') AS x ORDER BY x.id DESC") == "6;2;1"
+} }
+
+test "regular expressions replace as in Java" { provide { std.tasks.PoolTasks } {
+    assert show(r"SELECT regexp_replace('1234567', '(\\d)(?=(\\d{3})+$)', '$1,')") == "1,234,567"
+    assert show(r"SELECT regexp_replace('foobar foobaz', 'foo(?!bar)', 'X')") == "foobar Xbaz"
+    assert show(r"SELECT regexp_replace('price: 5', '(?<=: )\\d', '\\$')") == "price: $"
+    assert show("SELECT regexp_replace('ab', '', '-')") == "-a-b-"
+    assert show("SELECT regexp_replace('aé', '', '-')") == "-a-é-"
+    assert show("SELECT regexp_replace(NULL, 'a', 'b')") == "NULL"
+    assert show("SELECT regexp_replace('a', '(', 'b')") == "! INVALID_PARAMETER_VALUE.PATTERN"
+    assert show("SELECT regexp_replace('a', '[a-z&&[^b]]', 'b')") == "! UNSUPPORTED_FEATURE"
+} }
+
+test "groups, and what is not in them" { provide { std.tasks.PoolTasks } {
+    assert show("SELECT team, count(*), sum(points) FROM people GROUP BY team ORDER BY team").contains(";")
+    assert show("SELECT id FROM people GROUP BY team") == "! MISSING_AGGREGATION"
+    assert show("SELECT count(*), sum(points) FROM people WHERE id > 100") == "0,NULL"
+    assert show("SELECT team FROM people GROUP BY 1 HAVING count(*) > 100") == ""
+} }
+
+test "NULL in a list" { provide { std.tasks.PoolTasks } {
+    assert show("SELECT 1 IN (1, NULL) AS a, 2 IN (1, NULL) AS b, 2 NOT IN (1, NULL) AS c, 2 NOT IN (1, 3) AS d") == "true,NULL,NULL,true"
+} }

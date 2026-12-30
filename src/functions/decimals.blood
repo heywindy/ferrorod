@@ -1,0 +1,243 @@
+/// Decimals: a whole number of units and how many digits are behind the point. What fits into 64 bits is a `.Decimal`,
+/// and only what does not is a `.Big`.
+namespace ferrorod
+
+/// The units need more than 64 bits.
+struct TooWide {}
+
+fn too_large() -> SqlError { unsupported("a DECIMAL with more than 18 digits here") }
+
+priv fn ten(n: i64) -> i64 fails { TooWide } {
+    if n < 0 || n > 18 { fail TooWide {} }
+    let p: i64 = 1
+    for _ in 0..n.to_u64() { p *= 10 }
+    p
+}
+
+pub fn power(n: i64) -> i64 fails { SqlError } { ten(n) catch { TooWide {} => fail too_large() } }
+
+priv fn times(a: i64, b: i64) -> i64 fails { TooWide } { a.checked_mul(b) catch { std.Overflow => fail TooWide {} } }
+
+/// Rounds half away from zero.
+fn divided(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    let far = if r < 0 { -r } else { r }
+    let half = if b < 0 { -b } else { b }
+    if far >= half - far { if (a < 0) == (b < 0) { q + 1 } else { q - 1 } } else { q }
+}
+
+priv fn shifted_to(units: i64, from: i64, to: i64) -> i64 fails { TooWide } { if to >= from { times(units, ten(to - from)?)? } else if from - to > 18 { 0 } else { divided(units, ten(from - to)?) } }
+
+pub fn rescaled(units: i64, from: i64, to: i64) -> i64 fails { SqlError } { shifted_to(units, from, to) catch { TooWide {} => fail too_large() } }
+
+priv fn no_room(v: Value, precision: i64, scale: i64) -> SqlError { SqlError { class: "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION", message: "${written(v, "")} cannot be represented as Decimal($precision, $scale)" } }
+
+/// The value in a type, or a failure when it does not fit.
+pub fn fitted(units: i64, from: i64, precision: i64, scale: i64) -> Value fails { SqlError } {
+    let n = shifted_to(units, from, scale) catch { TooWide {} => return big_fitted(std.bigint.BigInt.from_i64(units), from, precision, scale)? }
+    if precision < 19 { let most = power(precision)?; if n >= most || n <= -most { fail no_room(.Decimal { units, scale: from }, precision, scale) } }
+    .Decimal { units: n, scale }
+}
+
+// Beyond 64 bits
+
+/// A number of units in the form that it has to have.
+fn decimal_of(units: std.bigint.BigInt, scale: i64) -> Value { .Decimal { units: units.to_i64_checked() catch { std.Overflow => return .Big { units: units.clone(), scale } }, scale } }
+
+/// The units and the scale of a number that is no DOUBLE.
+fn big_parts(v: Value) -> (std.bigint.BigInt, i64) { match v { .Whole(n) => (std.bigint.BigInt.from_i64(n), 0), .Decimal { units, scale } => (std.bigint.BigInt.from_i64(units), scale), .Big { units, scale } => (units.clone(), scale), _ => (std.bigint.BigInt.zero(), 0) } }
+
+fn big_power(n: i64) -> std.bigint.BigInt {
+    let p = std.bigint.BigInt.one()
+    for _ in 0..n.to_u64() / 18 { p = p.mul(std.bigint.BigInt.from_i64(1000000000000000000)) }
+    let rest: i64 = 1
+    for _ in 0..n.to_u64() % 18 { rest *= 10 }
+    p.mul(std.bigint.BigInt.from_i64(rest))
+}
+
+/// Rounds half away from zero.
+priv fn big_divided(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { SqlError } {
+    let (q, r) = a.div_rem(b) catch { std.DivByZero => fail unsupported("a division by zero") }
+    let twice = r.abs().add(r.abs())
+    if twice.sub(b.abs()).is_neg() { q } else if a.is_neg() == b.is_neg() { q.add(std.bigint.BigInt.one()) } else { q.sub(std.bigint.BigInt.one()) }
+}
+
+fn big_moved(units: std.bigint.BigInt, from: i64, to: i64) -> std.bigint.BigInt fails { SqlError } {
+    if to == from { return units.clone() }
+    if to > from { if to - from > 400 { fail too_large() }; return units.mul(big_power(to - from)) }
+    if from - to > 400 { return std.bigint.BigInt.zero() }
+    big_divided(units, big_power(from - to))?
+}
+
+fn big_fitted(units: std.bigint.BigInt, from: i64, precision: i64, scale: i64) -> Value fails { SqlError } {
+    let n = big_moved(units, from, scale)?
+    if !n.abs().sub(big_power(precision)).is_neg() { fail no_room(decimal_of(units, from), precision, scale) }
+    decimal_of(n, scale)
+}
+
+/// A number of 128 bits.
+fn wide_units(high: i64, low: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(high).mul(std.bigint.BigInt.from_i64(4294967296)).mul(std.bigint.BigInt.from_i64(4294967296)).add(std.bigint.BigInt.from_u64(low)) }
+
+/// Any number that is no DOUBLE in a type.
+fn fitted_value(v: Value, precision: i64, scale: i64) -> Value fails { SqlError } {
+    match v { .Whole(n) => fitted(n, 0, precision, scale)?, .Decimal { units, scale: s } => fitted(units, s, precision, scale)?, .Big { units, scale: s } => big_fitted(units, s, precision, scale)?, _ => fail unsupported("this as a DECIMAL") }
+}
+
+/// Another scale for a DECIMAL.
+fn moved_value(v: Value, to: i64) -> Value fails { SqlError } { let (units, scale) = big_parts(v); decimal_of(big_moved(units, scale, to)?, to) }
+
+/// A DECIMAL times a whole number as Java works it out here: it keeps 34 digits, so what is behind them is rounded away before the caller rounds again.
+fn java_times(v: Value, by: i64) -> (std.bigint.BigInt, i64) fails { SqlError } {
+    let (units, scale) = big_parts(v)
+    let n = units.mul(std.bigint.BigInt.from_i64(by))
+    let extra = digits_in(decimal_of(n, 0)) - 34
+    if extra <= 0 { return (n, scale) }
+    let (q, r) = n.div_rem(big_power(extra)) catch { std.DivByZero => fail unsupported("a division by zero") }
+    let side = r.abs().add(r.abs()).sub(big_power(extra))
+    let odd = !(q.sub(q.shr(1).add(q.shr(1))).is_zero())
+    let up = side.is_pos() || (side.is_zero() && odd)
+    (if !up { q } else if n.is_neg() { q.sub(std.bigint.BigInt.one()) } else { q.add(std.bigint.BigInt.one()) }, scale - extra)
+}
+
+fn compare_big(a: Value, b: Value) -> i64 {
+    let (x, s1) = big_parts(a)
+    let (y, s2) = big_parts(b)
+    let d = (if s1 < s2 { x.mul(big_power(s2 - s1)) } else { x }).sub(if s2 < s1 { y.mul(big_power(s1 - s2)) } else { y })
+    if d.is_neg() { -1 } else if d.is_zero() { 0 } else { 1 }
+}
+
+/// The digits before all of a scale, without a sign.
+fn digits_in(v: Value) -> i64 { let (n, _) = big_parts(v); n.abs().to_str().len().to_i64() }
+
+pub fn decimal_text(units: i64, scale: i64) -> str { pointed("$units", scale) }
+
+fn big_text(units: std.bigint.BigInt, scale: i64) -> str { pointed(units.to_str(), scale) }
+
+priv fn pointed(digits: str, scale: i64) -> str {
+    let minus = digits.starts_with("-")
+    let sign = if minus { "-" } else { "" }
+    let s = digits[(if minus { 1 } else { 0 })..digits.len()].clone()
+    if scale == 0 { return "$sign$s" }
+    while s.len().to_i64() <= scale { s = "0$s" }
+    let at = s.len() - scale.to_u64()
+    "$sign${s[0..at]}.${s[at..s.len()]}"
+}
+
+/// Reads `-12.50`, also with an exponent. `None` when it is no number.
+pub fn parse_decimal(text: str) -> Option<(i64, i64)> fails { SqlError } {
+    match read_decimal(text)? { .Some(.Decimal { units, scale }) => .Some((units, scale)), .Some(_) => fail too_large(), .None => .None }
+}
+
+/// The same with any number of digits.
+fn read_decimal(text: str) -> Option<Value> fails { SqlError } {
+    let parts = text.trim().lower().split("e")
+    if parts.len() > 2 { return .None }
+    let s = parts[0].clone()
+    let shift = if parts.len() == 2 { std.num.parse_i64(parts[1]) catch { std.Malformed { .. } | std.Overflow => return .None } } else { 0 }
+    let i: u64 = 0
+    let minus = s.starts_with("-")
+    if minus || s.starts_with("+") { i = 1 }
+    let n: i64 = 0
+    let scale: i64 = 0
+    let seen = false
+    let point = false
+    // Digits that `n` has no room for.
+    let more = ""
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '.' && !point { point = true }
+        else if is_digit(c) {
+            seen = true
+            if more != "" { more.push(s[i..i + 1]) }
+            else if n > 922337203685477579 { more = "$n${s[i..i + 1]}" }
+            else { n = n * 10 + (c - '0').to_i64() }
+            if point { scale += 1 }
+        } else { return .None }
+        i += 1
+    }
+    if !seen { return .None }
+    scale -= shift
+    if more == "" && scale >= 0 { return .Some(.Decimal { units: if minus { -n } else { n }, scale }) }
+    if scale < -400 { fail too_large() }
+    let units = if more != "" { std.bigint.BigInt.parse_radix(more, 10) catch { std.Malformed { .. } => return .None } } else { std.bigint.BigInt.from_i64(n) }
+    if scale < 0 { units = units.mul(big_power(-scale)); scale = 0 }
+    .Some(decimal_of(if minus { units.neg() } else { units }, scale))
+}
+
+/// Keeps a type within 38 digits as Spark does: digits before the point matter more than those behind.
+priv fn bounded(precision: i64, scale: i64) -> Type {
+    if precision <= 38 { return .Decimal { precision, scale } }
+    let before = precision - scale
+    let least = if scale < 6 { scale } else { 6 }
+    .Decimal { precision: 38, scale: if 38 - before > least { 38 - before } else { least } }
+}
+
+priv fn larger(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+pub fn decimal_result(op: str, p1: i64, s1: i64, p2: i64, s2: i64) -> Type {
+    let s = larger(s1, s2)
+    match op {
+        "+" | "-" => bounded(larger(p1 - s1, p2 - s2) + s + 1, s),
+        "*" => bounded(p1 + p2 + 1, s1 + s2),
+        "/" => { let scale = larger(6, s1 + p2 + 1); bounded(p1 - s1 + s2 + scale, scale) },
+        _ => bounded((if p1 - s1 < p2 - s2 { p1 - s1 } else { p2 - s2 }) + s, s),
+    }
+}
+
+/// A type that holds both, without loss when 38 digits are enough.
+pub fn decimal_both(p1: i64, s1: i64, p2: i64, s2: i64) -> Type {
+    let s = larger(s1, s2)
+    let p = larger(p1 - s1, p2 - s2) + s
+    // The digits before the point matter more.
+    if p > 38 { .Decimal { precision: 38, scale: larger(s - (p - 38), 0) } } else { .Decimal { precision: p, scale: s } }
+}
+
+pub fn decimal_operate(op: str, a: Value, b: Value, precision: i64, scale: i64) -> Value fails { SqlError } {
+    let no = match b { .Whole(n) => n == 0, .Decimal { units, .. } => units == 0, _ => false }
+    if no && op != "+" && op != "-" && op != "*" { fail SqlError { class: "DIVIDE_BY_ZERO", message: "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead." } }
+    if !(a is .Big { .. } || b is .Big { .. }) {
+        let x = match a { .Decimal { units, scale: s } => (units, s), .Whole(n) => (n, 0i64), _ => (0i64, 0i64) }
+        let y = match b { .Decimal { units, scale: s } => (units, s), .Whole(n) => (n, 0i64), _ => (0i64, 0i64) }
+        let done: Option<(i64, i64)> = try { .Some(small_operate(op, x.0, x.1, y.0, y.1, scale)?) } catch { TooWide {} => .None }
+        if done is .Some((units, s)) { return fitted(units, s, precision, scale)? }
+    }
+    let (x, s1) = big_parts(a)
+    let (y, s2) = big_parts(b)
+    let s = larger(s1, s2)
+    match op {
+        "+" => big_fitted(big_moved(x, s1, s)?.add(big_moved(y, s2, s)?), s, precision, scale)?,
+        "-" => big_fitted(big_moved(x, s1, s)?.sub(big_moved(y, s2, s)?), s, precision, scale)?,
+        "*" => big_fitted(x.mul(y), s1 + s2, precision, scale)?,
+        // Spark rounds to 38 digits behind the point first.
+        "/" => big_fitted(big_divided(x.mul(big_power(38 + s2)), y.mul(big_power(s1)))?, 38, precision, scale)?,
+        _ => { let (p, q) = (big_moved(x, s1, s)?, big_moved(y, s2, s)?); big_fitted(p.rem(q) catch { std.DivByZero => fail unsupported("a division by zero") }, s, precision, scale)? },
+    }
+}
+
+/// The units and their scale.
+priv fn small_operate(op: str, a: i64, s1: i64, b: i64, s2: i64, scale: i64) -> (i64, i64) fails { TooWide } {
+    let s = larger(s1, s2)
+    match op {
+        "+" => { let (x, y) = (shifted_to(a, s1, s)?, shifted_to(b, s2, s)?); (x.checked_add(y) catch { std.Overflow => fail TooWide {} }, s) },
+        "-" => { let (x, y) = (shifted_to(a, s1, s)?, shifted_to(b, s2, s)?); (x.checked_sub(y) catch { std.Overflow => fail TooWide {} }, s) },
+        "*" => (times(a, b)?, s1 + s2),
+        "/" => (divided(times(a, ten(scale + s2 - s1)?)?, b), scale),
+        _ => (shifted_to(a, s1, s)? % shifted_to(b, s2, s)?, s),
+    }
+}
+
+test "decimals" {
+    assert decimal_text(-5, 2) == "-0.05"
+    assert decimal_text(110, 2) == "1.10"
+    assert decimal_operate("/", .Decimal { units: 10, scale: 1 }, .Whole(3), 10, 6)? == Value.Decimal { units: 333333, scale: 6 }
+    assert decimal_operate("*", .Decimal { units: 15, scale: 1 }, .Decimal { units: -15, scale: 1 }, 5, 1)? == Value.Decimal { units: -23, scale: 1 }
+    let .Some((n, s)) = parse_decimal("-1.2e1")? else { assert false; return }
+    assert n == -12 && s == 0
+    let most = "99999999999999999999999999999999.999999"
+    let v = read_decimal(most)? ?? .Null
+    assert written(v, "") == most
+    assert written(decimal_operate("-", v, .Decimal { units: 1, scale: 6 }, 38, 6)?, "") == "99999999999999999999999999999999.999998"
+    assert decimal_operate("-", v, v, 38, 6)? == Value.Decimal { units: 0, scale: 6 }
+    assert compare_big(v, .Whole(5)) == 1
+}
