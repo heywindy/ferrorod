@@ -19,6 +19,8 @@ pub enum Change {
     Queries(Vec<View>),
     /// Names without a routine that the user gave to Python functions.
     Functions(Vec<View>),
+    /// The parameters of the function `of` become the arguments of a call, all at once.
+    Parameters { of: str, names: Vec<str>, values: Vec<Expr> },
 }
 
 /// One row of a query of several columns, as IN takes them.
@@ -104,6 +106,18 @@ priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tas
             let b: Bound = try { bind(name, Scope.of(columns))? } catch { SqlError { .. } => return .None }
             let m = Memory.new()
             .Some(.Known { value: eval(b.what, row, mut m)?, kind: b.kind, nullable: b.nullable })
+        },
+        .Parameters { of, names, values } => {
+            let .Name { of: table, name } = e else { return .None }
+            if table != "" && !same_name(table, of) { return .None }
+            for i in 0..names.len() { if same_name(names[i], name) { return .Some(values[i].clone()) } }
+            .None
+        },
+        .Functions(views) if !(named_sql(e, views) is .None) => {
+            let .Some((name, text, how)) = named_sql(e, views) else { return .None }
+            let .Call { args, distinct, .. } = e else { return .None }
+            if distinct { fail unsupported("DISTINCT in a function of SQL") }
+            .Some(called_routine(name, text, how, changed_all(args, c)?, views)?)
         },
         .Functions(views) => match named_python(e, views)? {
             .Some(.Call { name, args, distinct }) => .Some(.Call { name: name.clone(), args: changed_all(args, c)?, distinct }),

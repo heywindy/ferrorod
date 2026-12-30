@@ -15,7 +15,7 @@ fn View.again(v: View) -> View { v.with(copy_of(v.table)) }
 fn View.as_columns(v: View) -> View { v.with(Table.of(v.table.columns.clone(), [], false)) }
 
 priv fn View.with(v: View, move table: Table) -> View {
-    View { name: v.name.clone(), form: v.form.clone(), stale: v.stale, exact: v.exact, table, home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, id: v.id, waits: v.waits, sees: v.sees.clone(), olds: v.olds.clone(), text: v.text, names: v.names.clone(), broken: v.broken.clone(), was: v.was.clone(), base: v.base.clone(), world: v.world.clone(), cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, table: copy_of(x.table) }) }; all } }
+    View { name: v.name.clone(), form: v.form.clone(), stale: v.stale, exact: v.exact, reads: v.reads.clone(), table, home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, id: v.id, waits: v.waits, sees: v.sees.clone(), olds: v.olds.clone(), text: v.text, names: v.names.clone(), broken: v.broken.clone(), was: v.was.clone(), base: v.base.clone(), world: v.world.clone(), cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, table: copy_of(x.table) }) }; all } }
 }
 
 pub fn Shelf.apply(mut s: Shelf, changes: Vec<Deed>) {
@@ -56,6 +56,8 @@ enum Statement {
     MakeView { name: str, replace: bool, names: Vec<str>, text: str },
     Drop { name: str, view: bool, if_there: bool },
     DropFunction { name: str, if_there: bool },
+    /// `text`: from the parameters on.
+    MakeFunction { name: str, replace: bool, routine: Routine, text: str },
     /// `itself`: it reads from the table that it writes over.
     Insert { name: str, columns: Vec<str>, of: Select, over: bool, itself: bool },
     Empty(str),
@@ -211,6 +213,14 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             return .Some(.MakeFolder { name, if_new, place, about })
         }
         if p.word("TEMPORARY") || p.word("TEMP") {
+            if p.word("FUNCTION") {
+                if p.if_word(true)? { fail SqlError { class: "INVALID_SQL_SYNTAX.CREATE_TEMP_FUNC_WITH_IF_NOT_EXISTS", message: "Invalid SQL syntax: CREATE TEMPORARY FUNCTION with IF NOT EXISTS is not allowed." } }
+                let name = p.name()?
+                if p.peek() != Token.Sign("(") { fail bare }
+                let routine = p.routine(name)?
+                let from = after_name(sql, name) ?? (fail bare)
+                return .Some(.MakeFunction { name, replace, routine, text: from })
+            }
             p.need_word("VIEW")?
             let name = p.name()?
             let names: Vec<str> = []
@@ -280,6 +290,21 @@ priv fn Parser.names_delta(p: Parser) -> bool {
 }
 
 /// The query behind `CREATE VIEW name AS`.
+/// The text of a function from its parameters on.
+priv fn after_name(sql: str, name: str) -> Option<str> {
+    let at = sql.lower().find("function") catch { std.NotFound => return .None }
+    if sql.lower().len() != sql.len() { return .None }
+    let i = at + 8
+    // The name may stand in quotes and hold a bracket itself.
+    let quoted = false
+    while i < sql.len() {
+        if sql.byte(i) == '`' { quoted = !quoted }
+        if sql.byte(i) == '(' && !quoted { return .Some(sql[i..sql.len()].clone()) }
+        i += 1
+    }
+    .None
+}
+
 priv fn after_as(sql: str) -> Option<str> {
     let up = sql.upper()
     if up.len() != sql.len() { return .None }
@@ -408,32 +433,50 @@ fn Service.put(mut s: Service, move v: View) needs { std.tasks.Tasks } {
     s.changed(name)
 }
 
+/// `name`: a table, or the place of files.
+priv fn View.reads_from(v: View, name: str) -> bool {
+    let what = if name.contains("/") { "/" } else { name }
+    name.contains("`") || v.reads.contains("*") || v.reads.contains(what)
+}
+
+/// Its rows are worked out again when somebody asks for them.
+priv fn View.wait_again(mut v: View) { v.waits = true; v.wrong = .None; v.table = Table.of(v.table.columns.clone(), [], false) }
+
+/// The tables that a plan with this text reads, itself or through the views that it sees.
+priv fn Service.tables_below(s: Service, text: str) -> Vec<str> {
+    if is_built(text) { return ["*"] }
+    let out: Vec<str> = []
+    if text.contains("/") { out.push("/") }
+    let seen = s.seen_by(text)
+    for v in s.views {
+        if v.home != "" && !v.home.starts_with("\0") { let n = v.name.lower(); if !out.contains(n) && mentions(text, n) { out.push(n) } }
+        if v.id > 0 && seen.contains(v.id) { for n in v.reads { if !out.contains(n) { out.push(n.clone()) } } }
+    }
+    out
+}
+
+/// Whether the views that it was made from are still needed: always when it may have to be worked out again.
+priv fn View.needs_others(v: View) -> bool { v.waits || v.text || v.reads.len() > 0 }
+
 /// Spark works a view out when it is asked for, so it shows what a table holds now.
 fn Service.changed(mut s: Service, name: str) needs { std.tasks.Tasks } {
     s.last = .None
     let others: Vec<str> = []
     for i in 0..s.views.len() {
-        if s.views[i].home == PAST && mentions(lower_text(s.views[i].made.view_of()), name) { s.views[i].lost = true }
-        if s.views[i].home == HIDDEN_VIEW && !s.views[i].waits && mentions(lower_text(s.views[i].made.view_of()), name) { s.views[i].lost = true }
-        if s.views[i].home != "" { continue }
-        let r = spark.connect.Relation.decode(s.views[i].made.view_of(), DEEP) catch { proto.Error { .. } => { s.views[i].lost = true; continue } }
-        let text = lower_text(s.views[i].made.view_of())
-        if s.views[i].text { if mentions(text, name) { others.push(s.views[i].name.clone()) }; continue }
-        if !mentions(text, name) && !(s.temporary(text, s.views[i].name)) { continue }
-        others.push("\0${s.views[i].name}")
-        s.freshen(text, false)
-        if s.views[i].waits {
-            let now: Option<Table> = try { .Some(table_of(r, without_rows(s.views_of(s.views[i]), false, text))?) } catch { SqlError { .. } => .None }
-            match now { .Some(t) => { s.views[i].table = t }, .None => { s.views[i].lost = true } }
+        let kind = s.views[i].home.clone()
+        if kind == HIDDEN_VIEW || kind == PAST {
+            // Only those who were made from it still ask for it.
+            if !s.views[i].waits && s.views[i].reads_from(name) { s.views[i].wait_again() }
             continue
         }
-        // A view that was made from another view keeps the one of that time, which may be another one by now.
-        if s.views[i].own || s.temporary(text, s.views[i].name) { s.views[i].lost = true; continue }
-        let now: Option<Table> = try { .Some(table_of(r, without_rows(s.views, false, text))?) } catch { SqlError { .. } => .None }
-        match now {
-            .Some(t) => { let sees = s.seen_by(text); s.views[i].table = t; s.views[i].waits = true; s.views[i].wrong = .None; s.views[i].sees = sees },
-            .None => { s.views[i].lost = true },
-        }
+        if kind != "" { continue }
+        if s.views[i].text { if mentions(lower_text(s.views[i].made.view_of()), name) { others.push(s.views[i].name.clone()) }; continue }
+        if !s.views[i].reads_from(name) { continue }
+        let r = spark.connect.Relation.decode(s.views[i].made.view_of(), DEEP) catch { proto.Error { .. } => { s.views[i].lost = true; continue } }
+        let text = lower_text(s.views[i].made.view_of())
+        others.push("\0${s.views[i].name}")
+        let now: Option<Table> = try { .Some(table_of(r, without_rows(s.views_of(s.views[i]), false, text))?) } catch { SqlError { .. } => .None }
+        match now { .Some(t) => { s.views[i].wait_again(); s.views[i].table = t }, .None => { s.views[i].lost = true } }
     }
     for o in others {
         if o.starts_with("\0") { s.follow(o[1..o.len()]); continue }
@@ -504,7 +547,7 @@ priv fn Service.read_again(mut s: Service, name: str) needs { std.tasks.Tasks } 
     let old = s.views[i].again()
     // Those that wait keep the one that they were made from.
     let needed = false
-    for w in s.views { if (w.waits || w.text) && w.id != old.id && w.sees.contains(old.id) { needed = true } }
+    for w in s.views { if w.needs_others() && w.id != old.id && w.sees.contains(old.id) { needed = true } }
     let v = old.again()
     s.born += 1
     v.id = s.born + 0
@@ -514,6 +557,7 @@ priv fn Service.read_again(mut s: Service, name: str) needs { std.tasks.Tasks } 
     v.broken = .None
     v.wrong = .None
     v.sees = []
+    for n in s.tables_below(lower_text(v.made.view_of())) { if !v.reads.contains(n) { v.reads.push(n.clone()) } }
     for x in s.views {
         if x.home == "" && v.names.contains(x.name.lower()) { v.sees.push(x.id + 0) }
         let home = if x.home == HIDDEN_VIEW { x.was.clone() } else { x.home.clone() }
@@ -663,17 +707,19 @@ pub fn Service.fill(mut s: Service, id: str) needs { std.tasks.Tasks } fails { S
     check_views(r, views)?
     let (all, _, wrong) = tried_out(r, views)?
     let table = if v.text { as_first(all, v.table.columns)? } else { all }
-    for x in mut s.views { if x.id == v.id { x.table = copy_of(table); x.wrong = wrong.clone(); x.waits = false; if !x.text { x.sees = [] } } }
+    for x in mut s.views { if x.id == v.id { x.table = copy_of(table); x.wrong = wrong.clone(); x.waits = false; if !x.needs_others() { x.sees = [] } } }
     s.sweep()
 }
 
 /// Lets go of what is hidden and no longer needed.
-priv fn Service.sweep(mut s: Service) {
+fn Service.sweep(mut s: Service) {
     loop {
         let needed: Vec<u64> = []
-        for v in s.views { if v.waits || v.text { for n in v.sees { needed.push(n + 0) } } }
+        for v in s.views {
+            if v.needs_others() { for n in v.sees { needed.push(n + 0) }; for n in v.olds { needed.push(n + 0) } }
+        }
         let before = s.views.len()
-        s.views.retain { v => v.home != HIDDEN_VIEW || needed.contains(v.id) }
+        s.views.retain { v => !(v.home == HIDDEN_VIEW || (v.home == PAST && v.asked.len() == 0)) || needed.contains(v.id) }
         if s.views.len() == before { return }
     }
 }
@@ -684,17 +730,12 @@ fn Service.hide(mut s: Service, home: str, name: str) {
     for v in s.views {
         if v.home != home || v.id == 0 || !same_name(v.name, name) { continue }
         let needed = false
-        for w in s.views { if (w.waits || w.text) && w.id != v.id && w.sees.contains(v.id) { needed = true } }
+        for w in s.views { if w.needs_others() && w.id != v.id && w.sees.contains(v.id) { needed = true } }
         if needed { let x = v.again(); x.was = v.home.clone(); x.stale = false; x.home = HIDDEN_VIEW; kept.push(x) }
     }
     s.views.retain { v => v.home != home || !same_name(v.name, name) }
     for v in kept { s.views.push(v.again()) }
     s.sweep()
-}
-
-priv fn Service.temporary(s: Service, text: str, but: str) -> bool {
-    for v in s.views { if v.home == "" && v.name != but && mentions(text, v.name.lower()) { return true } }
-    false
 }
 
 /// Takes over what other sessions did.
@@ -818,8 +859,23 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             if names.len() > 0 { r = spark.connect.Relation { rel_type: .Some(.ToDf(Box.new(spark.connect.ToDF { input: .Some(Box.new(r)), column_names: names.clone() }))) } }
             s.name_view(name, r, replace, true)?
         },
+        .MakeFunction { name, replace, routine, text } => {
+            let old = s.has_function(name)
+            if (old || is_function(name)) && !replace { fail already_there(name) }
+            let known: Vec<View> = []
+            for v in s.views { if v.home == FUNCTION { known.push(v.again()) } }
+            let how = if s.zone == "UTC" { SQL_TEXT } else { SQL_TEXT_IN_ZONE }
+            let v = function_view(std.bytes.of_str(text), .Text, name, how)
+            if is_function(name) || (old && named_sql(call_of("$NO_ROUTINE$name", []), known) is .None) { fail SqlError { class: "USER_DEFINED_FUNCTIONS.CANNOT_REPLACE_NON_SQL_UDF_WITH_SQL_UDF", message: "User defined function is invalid: Cannot replace the non-SQL function $name with a SQL function." } }
+            check_routine(name, routine, text, how, known)?
+            s.forget_function(name)
+            s.born += 1
+            v.id = s.born + 0
+            s.views.push(v)
+            s.follow("$FUNCTION${name.lower()}")
+        },
         .DropFunction { name, if_there } => {
-            if !s.has_function(name) && !if_there { fail unsupported("DROP of a function that is not there") }
+            if !s.has_function(name) && !if_there { fail SqlError { class: "ROUTINE_NOT_FOUND", message: "The routine `$name` cannot be found. Verify the spelling and correctness of the schema and catalog." } }
             s.forget_function(name)
             s.follow("$FUNCTION${name.lower()}")
         },
@@ -968,7 +1024,7 @@ fn Service.name_view(mut s: Service, name: str, r: spark.connect.Relation, repla
     s.born += 1
     let world: Vec<Vec<Value>> = []
     for v in s.views { if v.name == WORLD { for i in 0..v.table.count { let r = v.table.row(i); if is_setting(r) { world.push(r) } } } }
-    s.views.push(View { name: "\0new", table, home: NEW_VIEW, made, own: itself, wrong, waits, text: by_text, names, exact, id: s.born, sees: if waits || by_text { s.seen_by(text) } else { [] }, olds: { let all: Vec<u64> = []; for v in s.views { if v.home == PAST { all.push(v.id + 0) } }; all }, base: s.here.clone(), world })
+    s.views.push(View { name: "\0new", table, home: NEW_VIEW, made, own: itself, wrong, waits, text: by_text, names, exact, id: s.born, reads: s.tables_below(text), sees: s.seen_by(text), olds: { let all: Vec<u64> = []; for v in s.views { if v.home == PAST && mentions(text, v.name.lower()) { all.push(v.id + 0) } }; all }, base: s.here.clone(), world })
     s.forget(name)
     for v in mut s.views { if v.home == NEW_VIEW { v.home = ""; v.name = name.clone() } }
     s.follow(name)

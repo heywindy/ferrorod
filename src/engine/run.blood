@@ -5,14 +5,15 @@ namespace ferrorod
 @derive(Eq)
 /// `home` is the database of a table, and empty for a temporary view. `here` says that this database is the current one.
 /// `made` is what a view was made from, `own` says that its own name is in there, and `lost` that its rows are no longer known.
-pub struct View { pub name: str, pub table: Table, pub home: str = "", pub here: bool = false, pub made: Vec<u8> = [], pub lost: bool = false, pub wrong: Option<(str, str)> = .None, pub own: bool = false, pub cached: bool = false, pub parts: Vec<str> = [], pub buckets: Vec<str> = [], pub versions: Vec<Version> = [], pub asked: Vec<i64> = [], pub id: u64 = 0, pub waits: bool = false, pub sees: Vec<u64> = [], pub olds: Vec<u64> = [], pub text: bool = false, pub names: Vec<str> = [], pub broken: Option<(str, str)> = .None, pub was: str = "", pub base: str = "", pub world: Vec<Vec<Value>> = [], pub form: str = "", pub stale: bool = false, pub exact: bool = false }
+pub struct View { pub name: str, pub table: Table, pub home: str = "", pub here: bool = false, pub made: Vec<u8> = [], pub lost: bool = false, pub wrong: Option<(str, str)> = .None, pub own: bool = false, pub cached: bool = false, pub parts: Vec<str> = [], pub buckets: Vec<str> = [], pub versions: Vec<Version> = [], pub asked: Vec<i64> = [], pub id: u64 = 0, pub waits: bool = false, pub sees: Vec<u64> = [], pub olds: Vec<u64> = [], pub text: bool = false, pub names: Vec<str> = [], pub broken: Option<(str, str)> = .None, pub was: str = "", pub base: str = "", pub world: Vec<Vec<Value>> = [], pub form: str = "", pub stale: bool = false, pub exact: bool = false, pub reads: Vec<str> = [] }
 
 /// `stale`: something that this view reads is another one since. It is read again when somebody asks for it by its name.
 /// `form`: a table that Spark would keep in files of text, `csv` or `json`. They do not hold every value.
 /// A view whose rows nobody has read yet has only columns, and `made` says how to get the rows. `id` is the number of a view,
 /// `sees` the numbers of those that it may read, which are the ones of the time when it was made, and `olds` those that were past by then. `base` was the current database
 /// then, and `world` the settings. `text`: it was made by a command in SQL, which is read again whenever one of the views `names`
-/// becomes another one; `broken` is what went wrong with that.
+/// becomes another one; `broken` is what went wrong with that. `reads`: the tables below it, through all the views in between.
+/// `/` stands for all files, and `*` for anything.
 pub const NEEDS_VIEW: str = "\0view"
 /// This view has to be read again first.
 pub const NEEDS_FRESH: str = "\0stale"
@@ -929,7 +930,19 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
                 for c in a.columns { for d in b.columns { if same_name(c.name, d.name) && !both.contains(c.name) { both.push(c.name.clone()) } } }
                 return join_with_python(a, b, kind, on, both, r, views, mut m)?
             } }
-            join_with_python(load(left.view(), views, inside)?, load(right.view(), views, inside)?, kind, on, using, r, views, mut m)?
+            let a = load(left.view(), views, inside)?
+            let b = load(right.view(), views, inside)?
+            let asks: Vec<Expr> = []
+            if on is .Some(e) { queries_in(e, mut asks) }
+            if asks.len() == 0 { return join_with_python(a, b, kind, on, using, r, views, mut m)? }
+            let what: Option<Expr> = if on is .Some(e) { .Some(changed(answered_on(e, mut a, mut b, views)?, .Queries(copies(views)))?) } else { .None }
+            let t = join_with_python(a, b, kind, what, using, r, views, mut m)?
+            let columns: Vec<Column> = []
+            let cols: Vec<Col> = []
+            for i in 0..t.columns.len() { if t.columns[i].of != ASKED { columns.push(t.columns[i].clone()); cols.push(t.cols[i].clone()) } }
+            t.columns = columns
+            t.cols = cols
+            t
         },
     }
 }
@@ -1300,7 +1313,7 @@ priv fn by_all(sorting: Vec<Order>, many: u64) -> Vec<Order> {
 priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let input = given
     let m = Memory.of(views)
-    if with_functions(q, sorting, views)? is .Some(own) { let (next, order) = own; return run_over(next, input, views, order, limit)? }
+    if with_functions(q, sorting, views, input.columns)? is .Some(own) { let (next, order) = own; return run_over(next, input, views, order, limit)? }
     if with_python(q, input, views, sorting, limit, mut m)? is .Some(t) { return t.clone() }
     if q.filter is .Some(f) {
         if aggregates_in(f) { fail SqlError { class: "INVALID_WHERE_CONDITION", message: "The WHERE condition contains invalid expressions. Rewrite the query to avoid window functions, aggregate functions, and generator functions in the WHERE clause." } }
@@ -1508,7 +1521,12 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     let was = input.columns.clone()
     let sorting = by_all(sorting, items.len())
     let sorts: Vec<Expr> = []
-    for o in sorting { sorts.push(at_number(o.by, items, "ORDER_BY_POS_OUT_OF_RANGE")?) }
+    for o in sorting {
+        let asks: Vec<Expr> = []
+        queries_in(o.by, mut asks)
+        for q in asks { if !(q is .Query { .. }) { fail SqlError { class: "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_IN_EXISTS_SUBQUERY", message: "Unsupported subquery expression: IN/EXISTS predicate subqueries can only be used in filters, joins, aggregations, window functions, projections, and UPDATE/MERGE/DELETE commands." } } }
+    }
+    for o in sorting { sorts.push(changed(at_number(o.by, items, "ORDER_BY_POS_OUT_OF_RANGE")?, queries)?) }
     let having: Option<Expr> = match q.having { .Some(h) => .Some(changed(h, queries)?), .None => .None }
     let late: Option<Expr> = q.qualify.clone()
     let grouped = q.group.len() > 0 || !(having is .None)
@@ -1521,7 +1539,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         if group.len() == 1 && group[0] == Expr.Star("\0all") { group = []; for e in items { if !aggregates_in(e) { group.push(e.clone()) } } }
         let places: Vec<u64> = []
         for e in group {
-            let by = at_number(e, items, "GROUP_BY_POS_OUT_OF_RANGE")?
+            let by = changed(at_number(e, items, "GROUP_BY_POS_OUT_OF_RANGE")?, queries)?
             // The name of an item counts when no column has it.
             if by is .Name { of, name } {
                 if of == "" && (try { let _ = bind(by, g.scope)?; false } catch { SqlError { .. } => true }) { for i in 0..names.len() { if same_name(names[i], name) { by = items[i].clone(); break } } }
@@ -1719,7 +1737,7 @@ priv fn own_select(q: Select) -> Select {
     Select { with: [], distinct: q.distinct, items, source: .Nothing, filter: q.filter.clone(), group: q.group.clone(), having: q.having.clone(), qualify: q.qualify.clone(), more: [], order: [], limit: q.limit, sets: q.sets.clone() }
 }
 
-priv fn copies(views: Vec<View>) -> Vec<View> { let out: Vec<View> = []; for v in views { out.push(v.again()) }; out }
+fn copies(views: Vec<View>) -> Vec<View> { let out: Vec<View> = []; for v in views { out.push(v.again()) }; out }
 
 /// The rows of `a` that `b` does not have, or those that both have. With `all` every row counts for one.
 fn sifted(a: Table, b: Table, without: bool, all: bool) -> Table needs { std.tasks.Tasks } fails { SqlError } {

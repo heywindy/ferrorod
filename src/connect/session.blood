@@ -65,6 +65,7 @@ priv fn refused(e: SqlError) -> grpc.Status {
         "\0plan" => "org.apache.spark.sql.connect.common.InvalidPlanInput",
         "INVALID_FORMAT" if e.class.ends_with("MISMATCH_INPUT") => "java.lang.IllegalArgumentException",
         "INVALID_INTERVAL_FORMAT" if !e.class.ends_with("NOTICE") => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "INVALID_SQL_SYNTAX" if e.class.ends_with("IF_NOT_EXISTS") => "org.apache.spark.sql.catalyst.parser.ParseException",
         "_LEGACY_ERROR_TEMP_0029" | "_LEGACY_ERROR_TEMP_0035" | "MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_INTERVAL_FORMAT" | "INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION" => "java.lang.IllegalArgumentException",
         "INTERVAL_DIVIDED_BY_ZERO" | "INTERVAL_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
@@ -472,6 +473,7 @@ fn Session.zone_now(s: Session) -> Zone needs { std.sys.Fs } fails { SqlError } 
 
 priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     defer { s.engine.lift() }
+    s.engine.let_go(req.client_type ?? "")
     s.engine.writing = .None
     // Spark runs no function before somebody wants the rows.
     let only_types = !(sql_in(req) is .None) && effect_of(req) is .None
@@ -491,6 +493,7 @@ priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest
 
 priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     defer { s.engine.lift() }
+    s.engine.let_go(req.client_type ?? "")
     let rows = s.world_now()?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     loop {

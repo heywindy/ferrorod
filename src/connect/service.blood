@@ -73,6 +73,21 @@ priv fn Service.remember(mut s: Service, r: spark.connect.Relation) {
     s.asked.push((id + 0, lower_text(r.encode().view_of())))
 }
 
+/// How a client says which DataFrames its program no longer has: `ferrorod-gone:` and their numbers, at the end of its name.
+priv const GONE: str = " ferrorod-gone:"
+
+/// Lets go of what was kept for them.
+pub fn Service.let_go(mut s: Service, client: str) {
+    let at = client.find(GONE) catch { std.NotFound => return }
+    let gone: Map<i64, bool> = Map.new()
+    let numbers = client[at + GONE.len()..client.len()].clone()
+    for n in numbers.split(",") { gone.insert(std.num.parse_i64(n) catch { std.Malformed => continue, std.Overflow => continue }, true) }
+    s.asked.retain { a => !gone.contains(a.0) }
+    let any = false
+    for v in mut s.views { if v.home == PAST { let n = v.asked.len(); v.asked.retain { a => !gone.contains(a) }; if v.asked.len() < n { any = true } } }
+    if any { s.sweep() }
+}
+
 /// Takes a view away. Those who were made from it go on with it.
 fn Service.retire(mut s: Service, name: str) {
     s.last = .None
