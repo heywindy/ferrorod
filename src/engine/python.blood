@@ -148,12 +148,13 @@ fn has_sql_call(e: Expr, views: Vec<View>) -> bool {
 }
 
 /// What a walk through an expression collects.
-priv enum Sought { Python, Folds, Windows }
+priv enum Sought { Python, Folds, Windows, Lambdas, Times }
 
 priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
     match e {
         .Call { name, args, .. } => {
             if what is .Folds && (is_python_fold(e) || aggregates().contains(name) || name == "\0filter") { out.push(e.clone()); return }
+            if what is .Times && name == "\0at" { out.push(e.clone()); return }
             for a in args { seek(a, what, mut out) }
             // The inner ones come first.
             if what is .Python && name == PYTHON && !is_python_fold(e) { out.push(e.clone()) }
@@ -169,12 +170,21 @@ priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
         .Binary { left, right, .. } => { seek(left.view(), what, mut out); seek(right.view(), what, mut out) },
         .Case { whens, other, .. } => { for w in whens { seek(w.on, what, mut out); seek(w.then, what, mut out) }; seek(other.view(), what, mut out) },
         .In { of, list } => { seek(of.view(), what, mut out); for a in list { seek(a, what, mut out) } },
-        .Lambda { body, .. } => seek(body.view(), what, mut out),
+        .Lambda { body, .. } => if what is .Lambdas { out.push(e.clone()) } else { seek(body.view(), what, mut out) },
         _ => (),
     }
 }
 
 priv fn sought(e: Expr, what: Sought) -> Vec<Expr> { let out: Vec<Expr> = []; seek(e, what, mut out); out }
+
+/// Whether a TIMESTAMP is written with a zone. In names Spark shows it in the zone of the session.
+fn has_times(e: Expr) -> bool { sought(e, .Times).len() > 0 }
+
+fn with_times(given: Expr, mut m: Memory) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    let e = given.clone()
+    for t in sought(given, .Times) { e = changed(e, .Put { what: t.clone(), by: .Literal { value: eval(bind(t, Scope.of([]))?.what, [], mut m)?, kind: .Moment } })? }
+    e
+}
 
 fn has_python(e: Expr) -> bool { if sought(e, .Python).len() > 0 { return true }; for f in sought(e, .Folds) { if is_python_fold(f) { return true } }; false }
 
@@ -254,7 +264,7 @@ priv fn cuts_of(t: Table, m: Memory) -> str fails { SqlError } {
 }
 
 /// The groups with the items that numbers and aliases stand for.
-priv fn plain_groups(q: Select, input: Table) -> Vec<Expr> fails { SqlError } {
+fn plain_groups(q: Select, input: Table) -> Vec<Expr> fails { SqlError } {
     let items: Vec<Expr> = []
     for i in q.items { items.push(i.what.clone()) }
     let out: Vec<Expr> = []
@@ -270,12 +280,10 @@ priv fn plain_groups(q: Select, input: Table) -> Vec<Expr> fails { SqlError } {
 
 /// Spark runs no Python inside of a lambda.
 priv fn no_lambda(e: Expr) fails { SqlError } {
-    for c in sought(e, .Python) { let .Call { args, .. } = c else { continue }; for i in FIRST..args.len() { if reads_lambda(args[i]) {
+    for l in sought(e, .Lambdas) { let .Lambda { body, .. } = l else { continue }; for c in sought(body.view(), .Python) { if c is .Call { args, .. } {
         fail SqlError { class: "UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF", message: "The feature is not supported: Lambda function with Python UDF \"${is_text(args[2]) ?? ""}\" in a higher order function." }
     } } }
 }
-
-priv fn reads_lambda(e: Expr) -> bool { let r = Reads {}; r.add(e); for n in r.names { if n == LAMBDA.lower() { return true } }; false }
 
 priv fn is_guess(t: Table) -> bool { t.columns.len() == 1 && t.columns[0].name == GUESS && t.columns[0].kind is .Null }
 
@@ -413,7 +421,7 @@ priv fn parted(e: Expr, mut plain: Option<Expr>, mut snakes: Option<Expr>) {
     if has_python(e) { snakes = and_also(snakes, e) } else { plain = and_also(plain, e) }
 }
 
-priv fn shown_name(i: Item, t: Table) -> Option<str> fails { SqlError } { .Some(match i.name { .Some(n) => n.clone(), .None => title(i.what, Scope.of(t.columns))? }) }
+fn shown_name(i: Item, t: Table) -> Option<str> fails { SqlError } { .Some(match i.name { .Some(n) => n.clone(), .None => title(i.what, Scope.of(t.columns))? }) }
 
 /// The answer to a query with Python functions, or `None` when it has none.
 fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, mut m: Memory) -> Option<Table> needs { std.tasks.Tasks } fails { SqlError } {

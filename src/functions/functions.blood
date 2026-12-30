@@ -173,8 +173,9 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             let kind: Type = .Null
             for x in b { kind = wider(kind, x.kind)? }
             let list: Vec<Expr> = []
-            for x in b { list.push(widened(x, kind)) }
-            Bound { what: call_of(name, list), kind: list_of(kind, any), nullable: false }
+            let open = any
+            for x in b { if time_lost(x.kind, kind) { open = true }; list.push(widened(x, kind)) }
+            Bound { what: call_of(name, list), kind: list_of(kind, open), nullable: false }
         },
         "\0field" => {
             let label = is_text(args[1]) ?? ""
@@ -200,7 +201,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             let holes_in_values = false
             for i in 0..n { if i % 2 == 0 { key = wider(key, b[i].kind)? } else { value = wider(value, b[i].kind)?; if b[i].nullable { holes_in_values = true } } }
             let list: Vec<Expr> = []
-            for i in 0..n { list.push(widened(b[i], if i % 2 == 0 { key } else { value })) }
+            for i in 0..n { if i % 2 == 1 && time_lost(b[i].kind, value) { holes_in_values = true }; list.push(widened(b[i], if i % 2 == 0 { key } else { value })) }
             Bound { what: call_of("map", list), kind: .Map { key: Box.new(key), value: Box.new(value), nulls: holes_in_values }, nullable: false }
         },
         "map_keys" | "map_values" | "map_entries" => {

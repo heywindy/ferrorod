@@ -1,6 +1,6 @@
 # Changes
 
-## Next
+## 0.0.8
 
 - Functions of SQL that stay: `CREATE FUNCTION`, `DROP FUNCTION`, with a schema in the name, defaults and arguments by name.
 - Variables of a session: `DECLARE`, `SET VARIABLE`, `DROP TEMPORARY VARIABLE`.
@@ -8,6 +8,16 @@
 - `IDENTIFIER(…)` for the name of a table that is made, filled or dropped.
 - A function of SQL in the condition of a join. In ORDER BY, in a generator and in a lambda it is an error, as in Spark.
 - A view whose function calls another function finds that one too, and sees when it changes.
+- **Wrong before:** a DECIMAL without digits behind the point, such as 100, made the whole VARIANT around it NULL, and so did NaN. What ferrorod cannot read back from a VARIANT is an error now and never NULL.
+- **Wrong before:** `parse_json` took `Infinity`, and long numbers that end with a point.
+- `\Q…\E` in regular expressions.
+- The keys that `USING` and `NATURAL` hide: `o.k` and `o.*` behind `a LEFT JOIN o USING (k)`.
+- A Python function may take what a lambda gives. Only inside of a lambda it is an error.
+- `explode` and `inline` of an aggregate, also with GROUP BY, and aggregates inside of a lambda.
+- `ALTER TABLE … RENAME TO`, and new names for temporary views.
+- VARIANT columns in `createDataFrame`, and a VARIANT beside a STRING in `coalesce`, `CASE`, `array` and UNION.
+- ORDER BY a number or a name when one column is chosen twice.
+- `delta.enableTypeWidening` is accepted. A new type for a column is not there yet.
 
 ## 0.0.7
 

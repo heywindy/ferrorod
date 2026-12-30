@@ -54,7 +54,7 @@ priv fn holes_in(values: [Value]) -> arrow.NullBuffer {
 }
 
 /// The values of one column, or of what is inside of one.
-priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { arrow.Error } {
+priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { SqlError } {
     match kind {
         .Null => arrow.Array.Null(arrow.NullArray.new(values.len())),
         .Bool => {
@@ -81,7 +81,7 @@ priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { 
                 let n = data.len()
                 for i in 0u64..4 { ends.push_byte(((n >> (i * 8)) & 255).to_u8()) }
             }
-            arrow.Array.Binary(arrow.BinaryArray.from_parts(.Binary, arrow.Buffer.from_bytes(ends), arrow.Buffer.from_bytes(data), holes_in(values), 0, values.len())?)
+            arrow.Array.Binary(arrow.BinaryArray.from_parts(.Binary, arrow.Buffer.from_bytes(ends), arrow.Buffer.from_bytes(data), holes_in(values), 0, values.len()) catch { e => fail arrow_failure(e) })
         },
         .Int => {
             let b: arrow.PrimitiveBuilder<i32> = arrow.PrimitiveBuilder.new()
@@ -110,23 +110,23 @@ priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { 
         },
         .Text => {
             let b = arrow.StringBuilder.new()
-            for r in values { if r is .Text(v) { b.append(v)? } else { b.append_null() } }
+            for r in values { if r is .Text(v) { (b.append(v) catch { e => fail arrow_failure(e) }) } else { b.append_null() } }
             b.finish()
         },
         .Date => {
             let b: arrow.PrimitiveBuilder<i32> = arrow.PrimitiveBuilder.new()
             for r in values { if r is .Date(v) { b.append(v.to_i32()) } else { b.append_null() } }
-            b.finish_as(.Date32)?
+            b.finish_as(.Date32) catch { e => fail arrow_failure(e) }
         },
         .Span { .. } | .Calendar => {
             let b: arrow.PrimitiveBuilder<i64> = arrow.PrimitiveBuilder.new()
             for r in values { if r is .Span { n, .. } { b.append(n) } else { b.append_null() } }
-            b.finish_as(arrow_type(kind, zone))?
+            b.finish_as(arrow_type(kind, zone)) catch { e => fail arrow_failure(e) }
         },
         .Moment | .Local => {
             let b: arrow.PrimitiveBuilder<i64> = arrow.PrimitiveBuilder.new()
             for r in values { if r is .Moment(v) { b.append(v) } else { b.append_null() } }
-            b.finish_as(arrow_type(kind, zone))?
+            b.finish_as(arrow_type(kind, zone)) catch { e => fail arrow_failure(e) }
         },
         .Decimal { .. } => {
             let bytes = std.bytes.Bytes.new()
@@ -134,7 +134,7 @@ priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { 
                 let (n, high) = match r { .Decimal { units, .. } => (units, if units < 0 { -1i64 } else { 0i64 }), .Big { units, .. } => (units.to_i64_wrapping(), units.shr(64).to_i64_wrapping()), _ => (0i64, 0i64) }
                 for part in [n, high] { let x = part; for _ in 0..8 { bytes.push_byte((x & 255).to_u8()); x = x >> 8 } }
             }
-            arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow_type(kind, zone), arrow.Buffer.from_bytes(bytes), holes_in(values), 0, values.len())?)
+            arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow_type(kind, zone), arrow.Buffer.from_bytes(bytes), holes_in(values), 0, values.len()) catch { e => fail arrow_failure(e) })
         },
         .List { of, nulls } => {
             let inner: Vec<Value> = []
@@ -146,7 +146,8 @@ priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { 
                 for i in 0u64..4 { bytes.push_byte(((n >> (i * 8)) & 255).to_u8()) }
             }
             let item = arrow.Field.new("element", arrow_type(of.view(), zone), nulls || of.view() is .Null)
-            arrow.Array.List(arrow.ListArray.from_parts(item, false, arrow.Buffer.from_bytes(bytes), array_of(inner, of.view(), zone)?, holes_in(values), 0, values.len())?)
+            let inside = array_of(inner, of.view(), zone)?
+            arrow.Array.List(arrow.ListArray.from_parts(item, false, arrow.Buffer.from_bytes(bytes), inside, holes_in(values), 0, values.len()) catch { e => fail arrow_failure(e) })
         },
         .Record(fields) => {
             let columns: Vec<arrow.Array> = []
@@ -155,26 +156,28 @@ priv fn array_of(values: [Value], kind: Type, zone: str) -> arrow.Array fails { 
                 for r in values { if r is .Record(x) { inner.push(x[i].clone()) } else { inner.push(.Null) } }
                 columns.push(array_of(inner, fields[i].kind, zone)?)
             }
-            arrow.Array.Struct(arrow.StructArray.from_parts(arrow_fields(fields, zone), columns, holes_in(values), values.len())?)
+            arrow.Array.Struct(arrow.StructArray.from_parts(arrow_fields(fields, zone), columns, holes_in(values), values.len()) catch { e => fail arrow_failure(e) })
         },
         .Variant => {
             let parts: Vec<Value> = []
             let names: Vec<Value> = []
             for r in values {
                 if r is .Variant(t) {
-                    let (value, metadata) = variant_bytes(t)
+                    let (value, metadata) = variant_bytes(t)?
                     parts.push(.Bytes(value))
                     names.push(.Bytes(metadata))
                 } else { parts.push(.Bytes([])); names.push(.Bytes([])) }
             }
             let .Struct { fields } = arrow_type(kind, zone) else { return arrow.Array.Null(arrow.NullArray.new(values.len())) }
-            arrow.Array.Struct(arrow.StructArray.from_parts(fields.clone(), [array_of(parts, .Binary, zone)?, array_of(names, .Binary, zone)?], holes_in(values), values.len())?)
+            let values_in = array_of(parts, .Binary, zone)?
+            let names_in = array_of(names, .Binary, zone)?
+            arrow.Array.Struct(arrow.StructArray.from_parts(fields.clone(), [values_in, names_in], holes_in(values), values.len()) catch { e => fail arrow_failure(e) })
         },
     }
 }
 
 /// The common types without a detour.
-priv fn array_of_col(c: Col, kind: Type, zone: str) -> arrow.Array fails { arrow.Error } {
+priv fn array_of_col(c: Col, kind: Type, zone: str) -> arrow.Array fails { SqlError } {
     let open = c.holes.len() > 0
     match c.cells {
         .Whole { of, .. } if kind is .Long || kind is .Moment => {
@@ -196,14 +199,14 @@ priv fn array_of_col(c: Col, kind: Type, zone: str) -> arrow.Array fails { arrow
 pub fn to_arrow(t: Table, zone: str = "UTC") -> Vec<u8> fails { SqlError } {
     // PySpark itself has no Python value for these.
     for c in t.columns { if holds_months(c.kind) { fail unsupported("the values of a column of the type ${sql_name(c.kind)} outside of show()") } }
+    let fields: Vec<arrow.Field> = []
+    let arrays: Vec<arrow.Array> = []
+    for i in 0..t.columns.len() {
+        let c = t.columns[i]
+        fields.push(arrow.Field.new(c.name, arrow_type(c.kind, zone), c.nullable || c.kind is .Null))
+        arrays.push(array_of_col(t.cols[i], c.kind, zone)?)
+    }
     try {
-        let fields: Vec<arrow.Field> = []
-        let arrays: Vec<arrow.Array> = []
-        for i in 0..t.columns.len() {
-            let c = t.columns[i]
-            fields.push(arrow.Field.new(c.name, arrow_type(c.kind, zone), c.nullable || c.kind is .Null))
-            arrays.push(array_of_col(t.cols[i], c.kind, zone)?)
-        }
         let schema = arrow.Schema.new(fields)
         let batch = arrow.RecordBatch.with_row_count(schema.clone(), arrays, t.count)?
         let bytes = arrow.write_stream(schema, [batch])?

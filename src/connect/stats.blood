@@ -218,6 +218,7 @@ fn turned_around(t: Table, by: u64) -> Table fails { SqlError } {
 
 /// The same rows with the columns of another schema, by their names.
 fn fitted_to(t: Table, wanted: Vec<Column>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let whole = copy_of(t)
     let items: Vec<Item> = []
     for c in wanted {
         let at = place_of(t, c.name)?
@@ -229,12 +230,20 @@ fn fitted_to(t: Table, wanted: Vec<Column>, views: Vec<View>) -> Table needs { s
         let own = t.columns[i]
         if own.nullable && !c.nullable { fail SqlError { class: "NULLABLE_COLUMN_OR_FIELD", message: "The column or field `${c.name}` is nullable while it's required to be non-nullable." } }
         if same_shape(own.kind, c.kind) { items.push(Item { what: .At(i), name: .Some(c.name.clone()) }); continue }
+        if has_variant(c.kind) && fits_variant(own.kind, c.kind) {
+            let values: Vec<Value> = []
+            for v in t.cols[i].values() { values.push(with_variants(v, own.kind, c.kind)?) }
+            whole.columns[i].kind = c.kind.clone()
+            whole.cols[i] = Col.of(values)
+            items.push(Item { what: .At(i), name: .Some(c.name.clone()) })
+            continue
+        }
         let deep = own.kind is .List { .. } || own.kind is .Record(_) || own.kind is .Map { .. }
         let moves = own.kind.is_number() && c.kind.is_number() || (c.kind is .Text && !deep) || (own.kind is .Date && c.kind is .Moment)
         if deep || !moves { fail if deep { unsupported("another schema for a column that holds others") } else { SqlError { class: "INVALID_COLUMN_OR_FIELD_DATA_TYPE", message: "Column or field `${c.name}` is of type \"${sql_name(own.kind)}\" while it's required to be \"${sql_name(c.kind)}\"." } } }
         items.push(Item { what: .Cast { of: Box.new(.At(i)), to: c.kind.clone(), lenient: false }, name: .Some(c.name.clone()) })
     }
-    let out = run_one(query(items, t.clone()), views, [], .None)?
+    let out = run_one(query(items, whole), views, [], .None)?
     for i in 0..wanted.len() { out.columns[i].nullable = wanted[i].nullable || out.columns[i].nullable }
     out
 }

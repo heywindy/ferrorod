@@ -59,7 +59,16 @@ pub struct Table {
     /// True when Spark promises no order of the rows, so that the first of them could be any.
     pub loose: bool = false,
     pub parts: Parts = .Unknown,
+    /// The keys of a join with USING that it does not show. Only a name with a table in front reaches them.
+    pub behind: Vec<Column> = [],
+    pub behind_cols: Vec<Col> = [],
 }
+
+/// What Spark notes about such a column when it is chosen.
+pub const HIDDEN_KEY: str = "{\"__metadata_col\":"
+
+/// In front of the table of such a column, once a query asks for it.
+pub const BEHIND: str = "\0behind"
 
 /// `class` is an error class of Spark, such as `UNRESOLVED_COLUMN`. What we do not support has the class `UNSUPPORTED_FEATURE`:
 /// a wrong answer would be worse than none.
@@ -115,6 +124,7 @@ pub fn wider(a: Type, b: Type) -> Type fails { SqlError } {
     if a.is_whole() && b.is_whole() { return if digits_of(a).0 > digits_of(b).0 { a.clone() } else { b.clone() } }
     if (a is .Float && digits_of(b).0 < 6) || (b is .Float && digits_of(a).0 < 6) { return .Float }
     if a.is_number() && b.is_number() { return if a is .Double || b is .Double { .Double } else if a is .Float && b is .Float { .Float } else if a is .Float || b is .Float { .Double } else { .Long } }
+    if (a is .Variant && b is .Text) || (a is .Text && b is .Variant) { return .Variant }
     fail unsupported("mixing $a and $b without a cast")
 }
 
