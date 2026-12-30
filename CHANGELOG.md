@@ -6,6 +6,8 @@
 - Tables at a place of their own: `CREATE TABLE … LOCATION '…'`, `CREATE EXTERNAL TABLE`, `OPTIONS (path '…')`, `CREATE TABLE … LIKE … LOCATION` and `df.write.option("path", …).saveAsTable`. The rows are files there, so whatever else reads or writes these files sees the same. `DROP TABLE` leaves them.
 - `INSERT INTO … PARTITION (p = 3)` and `MSCK REPAIR TABLE`.
 - Columns of Parquet read as a wider type, such as INT as BIGINT. A type that Spark does not read is its error, once somebody reads the column.
+- STRING beside another type, in CASE, IF, COALESCE, IN, arrays, maps, UNION, EXCEPT, INTERSECT, `sequence` and joins with USING: it is read as BIGINT, DOUBLE, BOOLEAN, DATE and so on, as Spark does. Where Spark does not, such as in `greatest`, `stack`, VALUES and `array_position`, it is the error of Spark.
+- EXCEPT and INTERSECT over columns of different types.
 
 ## 0.0.10
 

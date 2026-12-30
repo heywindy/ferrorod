@@ -98,8 +98,9 @@ pub fn same_shape(a: Type, b: Type) -> bool {
 /// How many digits a whole number needs as a DECIMAL.
 pub fn digits_of(t: Type) -> (i64, i64) { match t { .Tiny => (3, 0), .Small => (5, 0), .Int => (10, 0), .Long => (20, 0), .Decimal { precision, scale } => (precision, scale), _ => (38, 18) } }
 
-/// The type that holds both, as Spark widens them.
-pub fn wider(a: Type, b: Type) -> Type fails { SqlError } {
+/// The type that holds both, as Spark widens them. `text`: a STRING beside something else is read as that, which not every
+/// function does.
+pub fn wider(a: Type, b: Type, text: bool = false) -> Type fails { SqlError } {
     if a == b || b is .Null { return a.clone() }
     if a is .Null { return b.clone() }
     if a is .Span { from: f1, to: t1 } { if b is .Span { from: f2, to: t2 } { if (f1 < 2) == (f2 < 2) { return .Span { from: if f1 < f2 { f1 } else { f2 }, to: if t1 > t2 { t1 } else { t2 } } } } }
@@ -111,21 +112,43 @@ pub fn wider(a: Type, b: Type) -> Type fails { SqlError } {
     if (a is .Local && b is .Moment) || (a is .Moment && b is .Local) { return .Moment }
     if (a is .Date && b is .Moment) || (a is .Moment && b is .Date) { return .Moment }
     {
-        if a is .List { of, nulls } { if b is .List { of: other, nulls: more } { return .List { of: Box.new(wider(of.view(), other.view())?), nulls: nulls || more } } }
+        if a is .List { of, nulls } { if b is .List { of: other, nulls: more } { return .List { of: Box.new(wider(of.view(), other.view(), text)?), nulls: nulls || more || text_read(of.view(), other.view()) } } }
         if a is .Record(x) { if b is .Record(y) {
             if x.len() != y.len() { fail unsupported("mixing structs without a cast") }
             for i in 0..x.len() { if x[i].name != y[i].name { fail unsupported("mixing structs without a cast") } }
             let out: Vec<Field> = []
-            for i in 0..x.len() { out.push(Field { name: x[i].name.clone(), kind: wider(x[i].kind, y[i].kind)?, nullable: x[i].nullable || y[i].nullable }) }
+            for i in 0..x.len() { out.push(Field { name: x[i].name.clone(), kind: wider(x[i].kind, y[i].kind, text)?, nullable: x[i].nullable || y[i].nullable || text_read(x[i].kind, y[i].kind) }) }
             return .Record(out)
         } }
-        if a is .Map { key, value, nulls } { if b is .Map { key: k, value: v, nulls: more } { return .Map { key: Box.new(wider(key.view(), k.view())?), value: Box.new(wider(value.view(), v.view())?), nulls: nulls || more } } }
+        if a is .Map { key, value, nulls } { if b is .Map { key: k, value: v, nulls: more } { return .Map { key: Box.new(wider(key.view(), k.view(), text)?), value: Box.new(wider(value.view(), v.view(), text)?), nulls: nulls || more } } }
     }
     if a.is_whole() && b.is_whole() { return if digits_of(a).0 > digits_of(b).0 { a.clone() } else { b.clone() } }
     if (a is .Float && digits_of(b).0 < 6) || (b is .Float && digits_of(a).0 < 6) { return .Float }
     if a.is_number() && b.is_number() { return if a is .Double || b is .Double { .Double } else if a is .Float && b is .Float { .Float } else if a is .Float || b is .Float { .Double } else { .Long } }
     if (a is .Variant && b is .Text) || (a is .Text && b is .Variant) { return .Variant }
+    if text && (a is .Text) != (b is .Text) {
+        let other = if a is .Text { b.clone() } else { a.clone() }
+        if other.is_whole() { return .Long }
+        if other.is_number() { return .Double }
+        if other is .Binary || other is .Bool || other is .Date || other is .Moment || other is .Local { return other }
+    }
+    if text { fail SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input should all be the same type, but it's [\"${sql_name(a)}\", \"${sql_name(b)}\"]." } }
     fail unsupported("mixing $a and $b without a cast")
+}
+
+/// The type that holds both, or this error where Spark finds none. What is only not done here stays that.
+fn wider_or(a: Type, b: Type, text: bool, instead: SqlError) -> Type fails { SqlError } {
+    wider(a, b, text) catch { e => {
+        if e.class == "UNSUPPORTED_FEATURE" { let _ = wider(a, b, true) catch { f => fail if f.class == "UNSUPPORTED_FEATURE" { f } else { instead.clone() } } }
+        fail instead.clone()
+    } }
+}
+
+/// Whether a STRING is read as something else beside this, which Spark says may give NULL, although it never does.
+fn text_read(a: Type, b: Type) -> bool {
+    if (a is .Text) == (b is .Text) { return false }
+    let other = if a is .Text { b.clone() } else { a.clone() }
+    other.is_number() || other is .Bool || other is .Date || other is .Moment || other is .Local
 }
 
 pub fn as_double(v: Value) -> f64 {

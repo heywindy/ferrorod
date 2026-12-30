@@ -43,8 +43,10 @@ priv fn refused(e: SqlError) -> grpc.Status {
         "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => "java.lang.ArrayIndexOutOfBoundsException",
         "STRUCT_ARRAY_LENGTH_MISMATCH" | "INVALID_UTF8_STRING" | "INVALID_EMPTY_LOCATION" => "java.lang.IllegalArgumentException",
         "INVALID_TIMEZONE" | "DATETIME_FIELD_OUT_OF_BOUNDS" | "CANNOT_PARSE_TIMESTAMP" => "java.time.DateTimeException",
-        "CAST_INVALID_INPUT" if e.message.contains("to \"DATE\"") || e.message.contains("to \"TIMESTAMP\"") => "java.time.DateTimeException",
+        "CAST_INVALID_INPUT" if e.message.contains("to \"DATE\"") || e.message.contains("to \"TIMESTAMP\"") || e.message.contains("to \"TIMESTAMP_NTZ\"") => "java.time.DateTimeException",
+        "CAST_INVALID_INPUT" if e.message.contains("to \"BOOLEAN\"") => "org.apache.spark.SparkRuntimeException",
         "CAST_INVALID_INPUT" => "java.lang.NumberFormatException",
+        "INVALID_INLINE_TABLE" if e.message.starts_with(INLINE) => "org.apache.spark.sql.catalyst.parser.ParseException",
         "ILLEGAL_DAY_OF_WEEK" | "CONVERSION_INVALID_INPUT" | "CANNOT_DECODE_URL" | "INVALID_URL" => "java.lang.IllegalArgumentException",
         "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION" if e.message.starts_with("[") => "java.lang.ArithmeticException",
         // One that is asked for every row fails while the rows are made; one that stands alone fails before.

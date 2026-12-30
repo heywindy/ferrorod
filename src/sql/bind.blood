@@ -63,7 +63,7 @@ fn may_lose(from: Type, to: Type) -> bool {
 }
 
 /// A DATE that has to become a TIMESTAMP_NTZ beside one, or a STRING a VARIANT. Spark thinks that it can be NULL then.
-fn time_lost(a: Type, b: Type) -> bool { (a is .Text && b is .Variant) || (a is .Variant && b is .Text) || (a is .Date && b is .Local) || (a is .Local && b is .Date) }
+fn time_lost(a: Type, b: Type) -> bool { (a is .Text && text_read(a, b)) || (a is .Text && b is .Variant) || (a is .Variant && b is .Text) || (a is .Date && b is .Local) || (a is .Local && b is .Date) }
 
 /// True when no value is lost on the way from one type to the other.
 priv fn always_fits(from: Type, to: Type) -> bool { from == to || from is .Null || to is .Text || (from.is_whole() && to.is_whole() && digits_of(from).0 < digits_of(to).0) || (from.is_whole() && to is .Double) || (to.is_float() && from.is_whole()) || (from is .Float && to is .Double) }
@@ -221,7 +221,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let thens: Vec<Bound> = []
             for w in whens {
                 let t = bind(w.then, s)?
-                kind = wider(kind, t.kind)?
+                kind = wider(kind, t.kind, true)?
                 if open && t.nullable { nullable = true }
                 if w.on is .Literal { value: .Bool(true), .. } { if style is .Else || style is .Bare { open = false } }
                 thens.push(t)
@@ -250,7 +250,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let kind = b.kind.clone()
             no_variant(kind, "in")?
             let all: Vec<Bound> = []
-            for e in list { let x = bind(e, s)?; x.kind = named_like(x.kind, b.kind); kind = wider(kind, x.kind)?; all.push(x) }
+            for e in list { let x = bind(e, s)?; x.kind = named_like(x.kind, b.kind); kind = wider(kind, x.kind, true)?; all.push(x) }
             for x in all { if x.nullable || time_lost(x.kind, kind) { nullable = true }; out.push(widened(x, kind)) }
             if time_lost(b.kind, kind) { nullable = true }
             Bound { what: .In { of: Box.new(widened(b, kind)), list: out }, kind: .Bool, nullable }
@@ -500,7 +500,10 @@ priv fn type_of_call(name: str, kinds: Vec<Type>) -> Type fails { SqlError } {
         "greatest" | "least" => {
             if n < 2 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "`$name` needs more than one argument" } }
             let kind: Type = .Null
-            for k in kinds { let w = wider(kind, k)?; kind = w }
+            for k in kinds {
+                let w = wider_or(kind, k, false, SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `$name` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(k)}\"]." })?
+                kind = w
+            }
             let same = true
             for k in kinds { if k != kind { same = false } }
             if has_variant(kind) { fail SqlError { class: "DATATYPE_MISMATCH.${if same { "INVALID_ORDERING_TYPE" } else { "DATA_DIFF_TYPES" }}", message: "The `$name` does not support ordering on type \"${sql_name(kind)}\"." } }
@@ -509,7 +512,7 @@ priv fn type_of_call(name: str, kinds: Vec<Type>) -> Type fails { SqlError } {
         "coalesce" => {
             if n == 0 { fail unsupported("coalesce without arguments") }
             let kind: Type = .Null
-            for k in kinds { let w = wider(kind, k)?; kind = w }
+            for k in kinds { let w = wider(kind, k, true)?; kind = w }
             kind
         },
         _ => fail no_function(name),

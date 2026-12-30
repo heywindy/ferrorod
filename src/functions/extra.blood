@@ -143,6 +143,7 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
         },
         "array_append" | "array_prepend" => {
             if n != 2 || !own { fail bare }
+            if text_read(of, b[1].kind) { fail SqlError { class: "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES", message: "Input to `$name` should have been \"ARRAY\" followed by a value with same element type." } }
             let kind = wider(of, b[1].kind)?
             if kind != of { fail bare }
             Bound { what: call_of(name, [whats[0].clone(), widened(b[1], kind)]), kind: list_of(of, true), nullable: b[0].nullable }

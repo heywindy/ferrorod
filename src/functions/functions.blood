@@ -127,7 +127,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
         "element_at", "get", "sequence", "to_json", "to_date", "date", "to_timestamp", "timestamp", "concat_ws", "nvl", "ifnull", "nvl2", "ceil", "ceiling", "floor", "pmod", "mod", "typeof", "round", "reverse", "concat", "isnan", "nanvl", "map", "create_map", "map_keys", "map_values", "map_entries", "map_from_arrays", "map_from_entries", "map_contains_key", "map_concat", "\0+shift", "\0-shift", "transform", "filter", "exists", "forall", "try_divide", "to_unix_timestamp", "unix_timestamp", "version", "log"]
     if is_cast(name) && args.len() == 1 { return .Some(bind(.Cast { of: Box.new(args[0].clone()), to: parse_kind(name)?, lenient: false }, s)?) }
     let form = shape_of(name)
-    if form is .None && !lists.contains(name) && !is_extra(name) && !is_folding(name) && !is_wire(name) && !is_variant_call(name) && !is_clock(name) { return .None }
+    if form is .None && name != "\0rows of stack" && !lists.contains(name) && !is_extra(name) && !is_folding(name) && !is_wire(name) && !is_variant_call(name) && !is_clock(name) { return .None }
     if is_folding(name) && !(name == "array_sort" && args.len() < 2) { return .Some(bind_folding(name, args, s)?) }
     if name == "transform" || name == "filter" || name == "exists" || name == "forall" { return .Some(bind_lambda(name, args, s)?) }
     if name == "version" { fail unsupported("version()") }
@@ -169,13 +169,13 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
     let holes = if own { if b[0].kind is .List { nulls, .. } { nulls } else { false } } else { false }
     let bare = unsupported("$name with these arguments")
     let done: Bound = match name {
-        "array" => {
+        "array" | "\0rows of stack" => {
             let kind: Type = .Null
-            for x in b { kind = wider(kind, x.kind)? }
+            for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(x.kind)}\"]." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } })? }
             let list: Vec<Expr> = []
             let open = any
             for x in b { if time_lost(x.kind, kind) { open = true }; list.push(widened(x, kind)) }
-            Bound { what: call_of(name, list), kind: list_of(kind, open), nullable: false }
+            Bound { what: call_of("array", list), kind: list_of(kind, open), nullable: false }
         },
         "\0field" => {
             let label = is_text(args[1]) ?? ""
@@ -190,7 +190,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             if !own || !b[1].kind.is_whole() { fail bare }
             Bound { what: call_of(name, whats), kind: of, nullable: if n == 2 && !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 0, s)? } }
         },
-        "element_at" if b[0].kind is .Map { .. } => { if n != 2 { fail wrong }; let .Map { key, value, .. } = b[0].kind else { fail bare }; if wider(key.view(), b[1].kind)? != key.view().to_owned() { fail bare }; Bound { what: call_of("\0key", whats), kind: value.view().to_owned(), nullable: true } },
+        "element_at" if b[0].kind is .Map { .. } => { if n != 2 { fail wrong }; let .Map { key, value, .. } = b[0].kind else { fail bare }; if text_read(key.view(), b[1].kind) { fail SqlError { class: "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES", message: "Input to `element_at` should have been \"MAP\" followed by a value with same key type." } }; if wider(key.view(), b[1].kind)? != key.view().to_owned() { fail bare }; Bound { what: call_of("\0key", whats), kind: value.view().to_owned(), nullable: true } },
         "element_at" => { if own && n == 2 { if b[1].kind is .Long { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve \"element_at\" due to data type mismatch: The second parameter requires the \"INT\" type, however it has the type \"BIGINT\"." } } }; if !own || n != 2 || !b[1].kind.is_whole() { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of, nullable: if !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 1, s)? } } },
         "get" => { if !own || n != 2 || !b[1].kind.is_whole() { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of, nullable: item_may_miss(args, 0, s)? } },
         "size" | "cardinality" if b[0].kind is .Map { .. } => Bound { what: call_of("size", whats), kind: .Int, nullable: any },
@@ -199,7 +199,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             let key: Type = .Null
             let value: Type = .Null
             let holes_in_values = false
-            for i in 0..n { if i % 2 == 0 { key = wider(key, b[i].kind)? } else { value = wider(value, b[i].kind)?; if b[i].nullable { holes_in_values = true } } }
+            for i in 0..n { if i % 2 == 0 { key = wider_or(key, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_KEY_DIFF_TYPES", message: "The given keys of function `map` should all be the same type, but they are [\"${sql_name(key)}\", \"${sql_name(b[i].kind)}\"]." })? } else { value = wider_or(value, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES", message: "The given values of function `map` should all be the same type, but they are [\"${sql_name(value)}\", \"${sql_name(b[i].kind)}\"]." })?; if b[i].nullable { holes_in_values = true } } }
             let list: Vec<Expr> = []
             for i in 0..n { if i % 2 == 1 && time_lost(b[i].kind, value) { holes_in_values = true }; list.push(widened(b[i], if i % 2 == 0 { key } else { value })) }
             Bound { what: call_of("map", list), kind: .Map { key: Box.new(key), value: Box.new(value), nulls: holes_in_values }, nullable: false }
@@ -244,11 +244,12 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
         "size" | "cardinality" | "array_size" => { if !own || n != 1 { fail bare }; Bound { what: call_of("size", whats), kind: .Int, nullable: any } },
         "array_contains" => {
             if !own || n != 2 { fail bare }
-            if (of is .Text) != (b[1].kind is .Text) && !(of is .Null || b[1].kind is .Null) { fail mismatch(name, b[1].kind) }
+            if (of is .Text) != (b[1].kind is .Text) && !(of is .Null || b[1].kind is .Null) { fail SqlError { class: "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES", message: "Input to `$name` should have been \"ARRAY\" followed by a value with same element type." } }
             let both = wider(of, b[1].kind)?
             if both != of || b[1].kind is .Null { fail bare }
             Bound { what: call_of(name, [whats[0].clone(), widened(b[1], both)]), kind: .Bool, nullable: any || holes }
         },
+        "array_position" if own && n == 2 && text_read(of, b[1].kind) => fail SqlError { class: "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES", message: "Input to `$name` should have been \"ARRAY\" followed by a value with same element type." },
         "array_position" => { if !own || n != 2 || wider(of, b[1].kind)? != of { fail bare }; Bound { what: call_of(name, [whats[0].clone(), widened(b[1], of)]), kind: .Long, nullable: any } },
         "sort_array" => { if !own || n > 2 || (n == 2 && !(b[1].kind is .Bool)) { fail bare }; Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } },
         "array_sort" | "array_distinct" => { if !own || n != 1 { fail bare }; Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } },
@@ -261,6 +262,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             Bound { what: call_of(name, whats), kind: list_of(deep.view(), nulls), nullable: any || holes }
         },
         "array_union" | "array_intersect" | "array_except" => {
+            if own && n == 2 { if b[1].kind is .List { of: other, .. } { if text_read(of, other.view()) { fail SqlError { class: "DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES", message: "Input to function `$name` should have been two \"ARRAY\" with same element type." } } } }
             if !own || n != 2 || !same_shape(b[0].kind, b[1].kind) { fail bare }
             let more = if b[1].kind is .List { nulls, .. } { nulls } else { false }
             Bound { what: call_of(name, whats), kind: list_of(of, match name { "array_union" => holes || more, "array_intersect" => holes && more, _ => holes }), nullable: any }
@@ -275,8 +277,12 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
         "sequence" => {
             if n < 2 || n > 3 { fail bare }
             let kind = b[0].kind.clone()
-            for x in b { if !x.kind.is_whole() { fail bare }; kind = wider(kind, x.kind)? }
-            Bound { what: call_of(name, whats), kind: list_of(kind, false), nullable: any }
+            // A STRING beside whole numbers is read as BIGINT.
+            for x in b { kind = wider(kind, x.kind, true)? }
+            if !kind.is_whole() { fail bare }
+            let list: Vec<Expr> = []
+            for x in b { if time_lost(x.kind, kind) { any = true }; list.push(widened(x, kind)) }
+            Bound { what: call_of(name, list), kind: list_of(kind, false), nullable: any }
         },
         "to_json" => {
             if n > 2 || !(own || b[0].kind is .Record(_) || b[0].kind is .Map { .. } || b[0].kind is .Variant) { fail bare }
@@ -934,7 +940,7 @@ priv fn as_inline(call: Expr) -> Expr fails { SqlError } {
             for c in 0..wide { let i = 1 + r * wide + c; row.push(call_of("\0as", [if i < args.len() { args[i].clone() } else { .Literal { value: .Null, kind: .Null } }, .Literal { value: .Text("col$c"), kind: .Text }])) }
             list.push(call_of("struct", row))
         }
-        return call_of("inline", [call_of("array", list)])
+        return call_of("inline", [call_of("\0rows of stack", list)])
     }
     if name == "json_tuple" {
         if args.len() < 2 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `json_tuple` requires > 1 parameters" } }
