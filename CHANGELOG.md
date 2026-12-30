@@ -1,7 +1,11 @@
 # Changes
 
-## Next
+## 0.0.4
 
+- A server that ran under a long suite got slower and bigger all the time: `ferrorod run` kept every view that a test had replaced, with its rows, and copied them for each question. 300 rounds of views on views went from 14 to 98 ms a round and now stay at 9. All versions before this one have it.
+- Writing a table no longer works out again the views that have nothing to do with it, and no longer refuses to read views on views that were read before.
+- `tests/long.py` checks both.
+- A program that stops a session and makes another one could hang, or fail with `cannot schedule new futures after shutdown`: PySpark closes the threads of all sessions when it collects an old one. With `ferrorod run` it no longer does.
 - Functions in SQL: `CREATE TEMPORARY FUNCTION f(x INT, y INT DEFAULT 5) RETURNS INT RETURN x * y`.
 - Queries in the condition of a join, in `GROUP BY` and in `ORDER BY`.
 

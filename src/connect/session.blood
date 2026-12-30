@@ -473,6 +473,7 @@ fn Session.zone_now(s: Session) -> Zone needs { std.sys.Fs } fails { SqlError } 
 
 priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     defer { s.engine.lift() }
+    s.engine.let_go(req.client_type ?? "")
     s.engine.writing = .None
     // Spark runs no function before somebody wants the rows.
     let only_types = !(sql_in(req) is .None) && effect_of(req) is .None
@@ -492,6 +493,7 @@ priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest
 
 priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     defer { s.engine.lift() }
+    s.engine.let_go(req.client_type ?? "")
     let rows = s.world_now()?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     loop {

@@ -4,10 +4,12 @@
 namespace ferrorod
 
 const BESIDE: str = "# Python reads this file when it starts. `ferrorod run` puts it there, so that a session of PySpark with a master is one of ferrorod.
-import importlib.util, os, sys
+import importlib.util, os, sys, weakref
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAM = os.environ.get('FERROROD_PROGRAM')
+# For each client, the numbers of the DataFrames that are gone and that it has not told yet.
+GONE = weakref.WeakKeyDictionary()
 
 def others():
     # Somebody else may have a file with this name too.
@@ -93,6 +95,9 @@ def connect_session_module(m):
         before(self)
         Server.close()
     m.SparkSession.stop = stop
+    # PySpark closes the threads that all sessions share when a session is collected. That may happen in the middle of a question
+    # of another session, which then waits forever or fails. The connection of a session closes itself.
+    m.SparkSession.__del__ = lambda self: None
     def newSession(self):
         other = m.SparkSession(connection=self.client._builder if hasattr(self.client, '_builder') else os.environ['SPARK_REMOTE'])
         other.__dict__['_ferrorod'] = dict(self.__dict__.get('_ferrorod', {}))
@@ -112,7 +117,39 @@ def dataframe_module(m):
             if isinstance(e, AnalysisException) and 'UNSUPPORTED_FEATURE' not in str(e): raise
     m.DataFrame.__init__ = init
 
-CHANGES = {'pyspark.sql.session': session_module, 'pyspark.sql.connect.session': connect_session_module, 'pyspark.sql.connect.dataframe': dataframe_module}
+def plan_module(m):
+    # The server keeps the views that a DataFrame was made from, with their rows, for as long as the program has the DataFrame.
+    # It cannot see when that ends, so it is told.
+    before = m.LogicalPlan.__reduce_ex__
+    def reduce(self, protocol):
+        # A copy has the same number, and nobody counts the copies: such a number stays.
+        self._ferrorod_copied = True
+        return before(self, protocol)
+    def gone(self):
+        if self.__dict__.get('_ferrorod_copied'): return
+        for name in ('_root_plan_id', '_plan_id_with_rel'):
+            number = self.__dict__.get(name)
+            if number is not None:
+                for numbers in list(GONE.values()): numbers.append(number)
+    # Those that can name a view. What `sql()` returns is the last.
+    for kind in (m.Read, m.SQL, m.CachedRelation):
+        kind.__reduce_ex__ = reduce
+        kind.__del__ = gone
+
+def client_module(m):
+    # The name of the client is text that every request has.
+    def telling(before):
+        def request(self, *a, **k):
+            req = before(self, *a, **k)
+            numbers, told = GONE.setdefault(self, []), []
+            while numbers and len(told) < 5000: told.append(str(numbers.pop()))
+            if told: req.client_type += ' ferrorod-gone:' + ','.join(told)
+            return req
+        return request
+    for name in ('_execute_plan_request_with_metadata', '_analyze_plan_request_with_metadata'):
+        setattr(m.SparkConnectClient, name, telling(getattr(m.SparkConnectClient, name)))
+
+CHANGES = {'pyspark.sql.connect.plan': plan_module, 'pyspark.sql.connect.client.core': client_module, 'pyspark.sql.session': session_module, 'pyspark.sql.connect.session': connect_session_module, 'pyspark.sql.connect.dataframe': dataframe_module}
 
 class Finder:
     # Changes a module right after it is loaded.

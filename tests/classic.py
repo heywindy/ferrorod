@@ -98,6 +98,38 @@ ask("numbers after a group", lambda: s.range(5).groupBy((F.col("id") % 3).alias(
 ask("equal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertDataFrameEqual(df, df))
 ask("unequal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertDataFrameEqual(df, df.limit(1)))
 ask("schema equal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertSchemaEqual(df.schema, df.schema))
+# A DataFrame has the views of the time when it was made, for as long as the program has the DataFrame.
+import gc
+def lives():
+    seen = []
+    s.range(1).createOrReplaceTempView("lv")
+    first, by_text = s.table("lv"), s.sql("select id + 10 as id from lv")
+    first.filter("id < 5").createOrReplaceTempView("over"); s.table("over").collect()
+    for n in range(2, 30):
+        s.range(n).createOrReplaceTempView("lv"); s.table("lv").count(); s.sql("select count(*) from lv").collect()
+    gc.collect(); s.range(1).count()
+    seen.append([first.count(), by_text.count(), s.table("over").count(), s.table("lv").count()])
+    kept = first.select("id"); del first, by_text; gc.collect(); s.range(1).count()
+    s.range(3).createOrReplaceTempView("lv")
+    seen.append([kept.count(), s.table("over").count(), s.table("lv").count()])
+    return seen
+ask("views of a DataFrame that lives on", lives)
+def written_below():
+    # A DataFrame that is collected again itself has its old rows with a JVM, so this asks another one.
+    # Views over views over a table show what the table holds now, also those that were read before.
+    seen = []
+    s.sql("drop table if exists below"); s.sql("create table below (id int) using parquet"); s.sql("insert into below values (1)")
+    s.sql("drop table if exists other"); s.sql("create table other (id int) using parquet")
+    s.table("below").createOrReplaceTempView("v0")
+    for n in range(3): s.table("v%d" % n).withColumn("c%d" % n, F.col("id") + n).createOrReplaceTempView("v%d" % (n + 1))
+    d = s.table("v2"); d.collect()
+    seen.append(s.table("v3").collect())
+    s.sql("insert into other values (7)"); seen.append(s.table("v3").collect())
+    s.sql("insert into below values (2)"); seen.append(sorted(s.table("v3").collect())); seen.append(sorted(d.select("*").collect()))
+    s.range(1).createOrReplaceTempView("v0"); seen.append(sorted(s.table("v3").collect())); seen.append(sorted(d.select("*").collect()))
+    s.sql("drop table below"); s.sql("drop table other")
+    return seen
+ask("a table below views that were read", written_below)
 s.stop()
 s = builder.getOrCreate()
 ask("after stop", lambda: s.range(2))
