@@ -150,7 +150,7 @@ fn Reads.add(mut r: Reads, e: Expr) {
         .Literal { .. } | .Known { .. } => (),
         .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => r.add(of.view()),
         .Binary { left, right, .. } => { r.add(left.view()); r.add(right.view()) },
-        .Call { name, args, .. } => { if name == "count" && args.len() == 1 && args[0] == Expr.Star("") { return }; for a in args { r.add(a) } },
+        .Call { name, args, distinct } => { if name == PUT { r.all = true }; if name == "count" && !distinct && args.len() == 1 && args[0] == Expr.Star("") { return }; for a in args { r.add(a) } },
         .Case { whens, other, .. } => { for w in whens { r.add(w.on); r.add(w.then) }; r.add(other.view()) },
         .In { of, list } => { r.add(of.view()); for a in list { r.add(a) } },
         .Lambda { body, .. } => r.add(body.view()),

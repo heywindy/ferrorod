@@ -105,6 +105,7 @@ fn table_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails
         for i in 0..names.len() {
             if f.folders[i].0 != names[i] { fail unsupported("folders that divide the data in several ways") }
             let (k, v) = folder_value(f.folders[i].1)?
+            if k is .Moment && w.zone.steps.len() > 0 { fail unsupported("a folder named by a TIMESTAMP in another time zone than UTC") }
             kinds[i] = folder_type(kinds[i], k)?
             row.push(v)
         }
@@ -112,12 +113,12 @@ fn table_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails
     }
     // Their types from the schema of the user, who may name them there.
     let own = w.columns.clone()
-    let inner = Wanted { format: w.format.clone(), columns: .None, options: w.options.clone(), paths: [] }
+    let inner = Wanted { format: w.format.clone(), columns: .None, options: w.options.clone(), paths: [], zone: w.zone.clone() }
     if own is .Some(c) {
         let rest: Vec<Column> = []
         for x in c {
             let at: Option<u64> = .None
-            for i in 0..names.len() { if names[i].lower() == x.name.lower() { at = .Some(i) } }
+            for i in 0..names.len() { if same_name(names[i], x.name) { at = .Some(i) } }
             if at is .Some(i) { if kinds[i] != x.kind && !(kinds[i] is .Null) { fail unsupported("another type for a column that folders make") }; kinds[i] = x.kind.clone() } else { rest.push(x.clone()) }
         }
         if rest.len() == 0 { fail unsupported("a schema with nothing but folders") }
@@ -159,7 +160,7 @@ fn table_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails
     }
     for i in 0..names.len() {
         let kind: Type = if kinds[i] is .Null { .Text } else { kinds[i].clone() }
-        for c in all.columns { if c.name.lower() == names[i].lower() { fail unsupported("a column in the files with the name of a folder") } }
+        for c in all.columns { if same_name(c.name, names[i]) { fail unsupported("a column in the files with the name of a folder") } }
         let cells: Vec<Value> = []
         for f in 0..files.len() {
             // A number among texts is a text again, as it was written.
@@ -184,7 +185,7 @@ pub const REPLACE: u64 = 2
 pub const NEW: u64 = 3
 pub const SKIP: u64 = 4
 
-fn put_on_disk(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
+fn put_on_disk(x: Writing, zone: Zone) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
     if x.what.format == "delta" { return put_delta(x)? }
     let path = bare_path(x.to)?
     if !path.starts_with("/") { fail unsupported("writing to a relative path, because this server has another folder than the client") }
@@ -198,17 +199,17 @@ fn put_on_disk(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, 
     let mark = std.text.to_hex(std.sys.Random.bytes(8) catch { _ => fail unsupported("writing without random numbers") })
     let end = if x.what.format == "parquet" { "parquet" } else if x.what.format == "text" { "txt" } else { x.what.format.clone() }
     let name = "part-00000-$mark-c000.$end"
-    if x.parts.len() == 0 { files.push((name, content(x.what, x.table)?)) } else {
+    if x.parts.len() == 0 { files.push((name, content(x.what, zone, x.table)?)) } else {
         let by: Vec<u64> = []
         let rest: Vec<u64> = []
         for i in 0..x.table.columns.len() {
             let part = false
-            for p in x.parts { if p.lower() == x.table.columns[i].name.lower() { part = true } }
+            for p in x.parts { if same_name(p, x.table.columns[i].name) { part = true } }
             if part { () } else { rest.push(i) }
         }
         for p in x.parts {
             let at: Option<u64> = .None
-            for i in 0..x.table.columns.len() { if p.lower() == x.table.columns[i].name.lower() { at = .Some(i) } }
+            for i in 0..x.table.columns.len() { if same_name(p, x.table.columns[i].name) { at = .Some(i) } }
             by.push(at ?? (fail SqlError { class: "COLUMN_NOT_FOUND", message: "The column `$p` cannot be found." }))
         }
         if rest.len() == 0 { fail SqlError { class: "ALL_PARTITION_COLUMNS_NOT_ALLOWED", message: "Cannot use all columns for partition columns." } }
@@ -223,7 +224,7 @@ fn put_on_disk(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, 
             let columns: Vec<Column> = []
             let cols: Vec<Col> = []
             for i in rest { columns.push(x.table.columns[i].clone()); cols.push(x.table.cols[i].pick(places)) }
-            files.push(("$folder$name", content(x.what, Table { columns, cols, count: places.len() })?))
+            files.push(("$folder$name", content(x.what, zone, Table { columns, cols, count: places.len() })?))
         }
     }
     if there && x.how == REPLACE {
@@ -243,7 +244,7 @@ fn put_on_disk(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, 
     }
 }
 
-priv fn content(w: Wanted, t: Table) -> Vec<u8> fails { SqlError } { if w.format == "parquet" { to_parquet(t)? } else { std.bytes.of_str(text_from(w, t)?) } }
+priv fn content(w: Wanted, zone: Zone, t: Table) -> Vec<u8> fails { SqlError } { if w.format == "parquet" { to_parquet(t)? } else { std.bytes.of_str(text_from(w, t, zone)?) } }
 
 /// The zone of this name, from what every Unix keeps.
 fn zone_on_disk(name: str) -> Zone needs { std.sys.Fs } fails { SqlError } {

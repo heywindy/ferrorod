@@ -1,5 +1,31 @@
 # Changes
 
+## 0.0.3
+
+Spark's own SQL tests, 14,000 queries from its source, now run against ferrorod too. They found answers that were wrong without a word:
+
+- `EXISTS`, `IN` and scalar subqueries that use a column of a join gave no rows, unless the query also read that column elsewhere.
+- Subqueries that use the row around them lost their `UNION`, `EXCEPT`, `INTERSECT`, `ORDER BY`, `LIMIT` and `OFFSET` when there were eight rows or more around them.
+- Outside of UTC, times in JSON, in CSV and inside of lists, maps and structs were read and written as UTC, and so was a DATE in a `UNION` with a TIMESTAMP. Files with times can be read in every time zone now.
+- `GROUPING SETS` with a key in several sets or by number, and with no rows; `count(DISTINCT *)`.
+- An item of the wrong type in JSON makes the whole list NULL, as in Spark. JSON writes milliseconds.
+- `var_pop` and the like of an infinity, `power(1, NaN)`, `try_to_binary` of a bad base64, `uniform` of NULL.
+
+- `.`, `^` and `$` in a regular expression know every end of a line that Java knows, such as `\r`. `(?s)` and `(?m)` work.
+
+Suites with many views were slower in 0.0.2 than in 0.0.1: a new table read every view above it again at once. Now a view is read again when somebody asks for it. A new table below twenty views takes 9 ms and not 80 ms. The first reading of a view after a change still takes longer than in 0.0.1, which did not look at what had changed.
+
+A mistake in a branch that is not taken beside an aggregate, as in `coalesce(max(k), raise_error('none'))`, no longer fails the query.
+
+New:
+
+- The pipes of Spark 4, `FROM t |> WHERE … |> AGGREGATE … GROUP BY …`.
+- Tables `USING csv` and `USING json`.
+- Date patterns with offsets (`XXX`, `Z`), quoted text, names of months and days, AM and PM, fractions, and fields of any width such as `yyyy/M/d`.
+- Parameters in `INSERT`, `CREATE TABLE … AS` and other commands; `explode(m) AS (key, value)` in `selectExpr`.
+
+Nothing that a query says may end the server. A new check calls every function of Spark with every number of arguments and with values at the edges, 88,000 calls; 651 of them ended the server before, among them `SELECT x + 1 FROM (SELECT rand() x)`.
+
 ## 0.0.2
 
 Found by running a large suite of PySpark tests that was not written for ferrorod, and by asking every example of Spark's manual.

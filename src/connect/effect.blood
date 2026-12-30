@@ -56,7 +56,7 @@ fn effect_of_sql(sql: str) -> Effect {
     let effect: Effect = match first {
         "SELECT" | "VALUES" | "TABLE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" => return .None,
         "WITH" | "FROM" => {
-            for t in w.tokens { if t is .Word(x) { if x.upper() == "INSERT" { return .World } } }
+            for t in w.tokens { if t is .Word(x) { if is_word(x, "INSERT") { return .World } } }
             return .None
         },
         "CREATE" => {
@@ -88,7 +88,7 @@ fn effect_of_sql(sql: str) -> Effect {
         "UPDATE" => .Changes(w.name()),
         "TRUNCATE" => if w.eat("TABLE") { .Changes(w.name()) } else { .World },
         "ALTER" => {
-            for t in w.tokens { if t is .Word(x) { if x.upper() == "RENAME" { return .World } } }
+            for t in w.tokens { if t is .Word(x) { if is_word(x, "RENAME") { return .World } } }
             if w.eat("TABLE") || w.eat("VIEW") { .Changes(w.name()) } else { .World }
         },
         _ => .World,

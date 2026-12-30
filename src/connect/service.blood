@@ -78,7 +78,7 @@ fn Service.retire(mut s: Service, name: str) {
     s.last = .None
     if s.classic {
         let past: Vec<View> = []
-        for v in s.views { if v.home == "" && v.name.lower() == name.lower() {
+        for v in s.views { if v.home == "" && same_name(v.name, name) {
             let old = v.again()
             old.home = PAST
             for a in s.asked { if mentions(a.1, name.lower()) { old.asked.push(a.0) } }
@@ -119,6 +119,7 @@ fn answer_with(t: Table, zone: str = "UTC") -> Vec<u8> fails { SqlError } {
 
 /// Everything but the names of sessions, which the caller adds.
 fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { SqlError } {
+    if s.has_stale() { s.freshen(lower_text(req.encode().view_of()), true) }
     let .Some(plan) = req.plan else { fail unsupported("a request without a plan") }
     let .Some(kind) = plan.op_type else { fail unsupported("an empty plan") }
     let a = spark.connect.ExecutePlanResponse {}
@@ -151,8 +152,10 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 let relation = match q.input { .Some(r) => r.clone(), .None => spark.connect.Relation { rel_type: .Some(.Sql(spark.connect.SQL { query: q.sql.clone(), pos_args: q.pos_args.clone(), args, named_arguments, pos_arguments: q.pos_arguments.clone() })) } }
                 let text = if relation.rel_type is .Some(.Sql(x)) { x.query.clone() } else { "" }
                 if s.here != "default" { let low = text.lower(); if low.contains("current_database") || low.contains("current_schema") { fail unsupported("current_database() after USE") } }
-                if text != "" { if statement_of(text, s.zone != "UTC")? is .Some(what) {
-                    if relation.rel_type is .Some(.Sql(x)) { if x.args.len() + x.named_arguments.len() + x.pos_args.len() + x.pos_arguments.len() > 0 { fail unsupported("a command with parameters") } }
+                let given: Vec<(str, Expr)> = if relation.rel_type is .Some(.Sql(x)) { given_to(x, Memory.of(s.views).zone)? } else { [] }
+                if text != "" { if statement_of(text, s.zone != "UTC", given)? is .Some(what) {
+                    // A view keeps its text, and the values would be lost.
+                    if given.len() > 0 && what is .MakeView { .. } { fail unsupported("a view with parameters") }
                     let t = s.obey(what)?
                     return [answer_with(t, s.zone)?]
                 } }
@@ -211,6 +214,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
 fn Service.forget(mut s: Service, name: str) { s.retire(name) }
 
 fn Service.analyze(mut s: Service, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks } fails { SqlError } {
+    if s.has_stale() { s.freshen(lower_text(req.encode().view_of()), true) }
     let result: spark.connect.AnalyzePlanResponse_Result = match req.analyze {
         .Some(.SparkVersion(_)) => .SparkVersion(spark.connect.AnalyzePlanResponse_SparkVersion { version: "4.0.1" }),
         .Some(.Schema(x)) => {

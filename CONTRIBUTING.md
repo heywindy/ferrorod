@@ -30,6 +30,7 @@ All files are one namespace, so a name exists once.
 
 - Inner loop: `blood check` and `blood test`
 - `tools/check.sh python` runs every check that needs no JVM; CI runs the same.
+- `python tests/speed.py build/ferrorod old/ferrorod` times the steps of a test suite, and fails when one is slower than in an older build. Run it against the last release before a new one.
 - With a real Spark at hand, before a pull request: `./test.sh python servers.json questions.json book-folder`. `servers.json` says how to start `ours`, `spark` and `delta` (a Spark with Delta), each listening on `$PORT`.
 - A new behaviour gets a line in the file of `tests/` it belongs to. The first run asks a real Spark and keeps the answer in `tests/spark_answers.json`.
 - `tests/manual.txt` has the examples of Spark's own manual. `tests/gaps.py` asks for them anew, and lists by kind what is missing.

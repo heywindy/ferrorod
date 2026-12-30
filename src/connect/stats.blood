@@ -103,7 +103,9 @@ fn summary_of(t: Table, wanted: Vec<str>, cols: Vec<str>, views: Vec<View>) -> T
                 },
             }
             let cell: Expr = .Cast { of: Box.new(what), to: .Text, lenient: false }
-            row.push(run_one(query([Item { what: cell, name: .Some("x") }], t.clone()), views, [], .None)?.cols[0].at(0))
+            // While only the columns are asked for there is no row.
+            let one = run_one(query([Item { what: cell, name: .Some("x") }], t.clone()), views, [], .None)?
+            row.push(if one.count == 0 { .Null } else { one.cols[0].at(0) })
         }
         rows.push(row)
     }
@@ -149,7 +151,7 @@ fn pair_statistic(t: Table, name: str, a: str, b: str, views: Vec<View>) -> Tabl
     }
     let what = call_of(if name == "corr" { "corr" } else { "covar_samp" }, args)
     let out = run_one(query([Item { what, name: .Some(name.clone()) }], t.clone()), views, [], .None)?
-    if out.cols[0].at(0) is .Null { fail unsupported("$name of so few rows") }
+    if out.count > 0 && out.cols[0].at(0) is .Null { fail unsupported("$name of so few rows") }
     out
 }
 
@@ -177,7 +179,7 @@ fn replaced(t: Table, cols: Vec<str>, pairs: Vec<(Expr, Expr)>, views: Vec<View>
     for i in 0..t.columns.len() {
         let c = t.columns[i]
         let named = cols.len() == 0
-        for n in cols { if n.lower() == c.name.lower() { named = true } }
+        for n in cols { if same_name(n, c.name) { named = true } }
         let fits = if c.kind.is_number() { family == 1 } else if c.kind is .Text { family == 2 } else if c.kind is .Bool { family == 3 } else { false }
         if !named || !fits { items.push(Item { what: .At(i), name: .None }); continue }
         let whens: Vec<When> = []

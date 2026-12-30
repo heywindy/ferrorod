@@ -16,7 +16,8 @@ run many "$py" tests/many.py "$here/build/ferrorod \$PORT" 40
 run frames "$py" tests/frames.py "$out/servers.json"
 run stories "$py" tests/stories.py "$out/servers.json"
 run classic "$py" tests/classic.py "$out/servers.json"
+run hostile "$py" -W ignore tests/hostile.py "$here/build/ferrorod"
 run suite build/ferrorod run "$py" -m pytest -q -p no:cacheprovider tests/suite
 wait
-for n in many frames stories classic suite; do grep -A2 '^WRONG' "$out/$n.txt" | cut -c1-600 || true; tail -1 "$out/$n.txt"; done
+for n in many frames stories classic hostile suite; do grep -A2 '^WRONG' "$out/$n.txt" | cut -c1-600 || true; tail -1 "$out/$n.txt"; done
 if [ -s "$out/bad" ]; then for n in $(cat "$out/bad"); do echo "FAILED: $n"; tail -15 "$out/$n.err" | cut -c1-300; done; exit 1; fi

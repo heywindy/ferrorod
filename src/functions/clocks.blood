@@ -68,7 +68,7 @@ fn bind_clock(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
             let soft = name.starts_with("try_")
             if n == 2 && b[0].kind is .Text {
                 if !(b[1].kind is .Text) { fail bare }
-                let read = call_of(if to is .Moment { "\0read" } else { "\0readplain" }, whats)
+                let read = call_of(if to is .Moment { "\0read" } else if to is .Date { "\0readday" } else { "\0readplain" }, whats)
                 let what: Expr = if to is .Date { call_of("\0plain", [.Cast { of: Box.new(read), to: .Date, lenient: false }]) } else { read }
                 return Bound { what: if soft { call_of("\0try", [what]) } else { what }, kind: to, nullable: any || soft }
             }

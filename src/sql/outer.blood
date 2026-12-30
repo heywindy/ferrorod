@@ -45,7 +45,7 @@ priv fn around(views: Vec<View>, columns: Vec<Column>, row: Vec<Value>) -> Vec<V
         let r = v.table.row(0)
         for i in 0..r.len() {
             let hidden = false
-            for c in columns { if c.name.lower() == v.table.columns[i].name.lower() && c.of.lower() == v.table.columns[i].of.lower() { hidden = true } }
+            for c in columns { if same_name(c.name, v.table.columns[i].name) && same_name(c.of, v.table.columns[i].of) { hidden = true } }
             if !hidden { all.push(v.table.columns[i].clone()); cells.push(r[i].clone()) }
         }
     }
@@ -76,7 +76,7 @@ priv fn is_missing(e: SqlError) -> bool { e.class.starts_with("UNRESOLVED_COLUMN
 /// the rows of that table which can be good. The condition is still asked, so this only leaves out what it would.
 priv fn shared_out(q: Select, t: Table, columns: Vec<Column>, views: Vec<View>, mut m: Memory) -> Option<(Table, Vec<Vec<u64>>)> needs { std.tasks.Tasks } {
     let .Some(filter) = q.filter else { return .None }
-    if q.with.len() > 0 || t.count < 8 || has_chance(filter) { return .None }
+    if q.with.len() > 0 || q.more.len() > 0 || q.order.len() > 0 || q.skip > 0 || !(q.limit is .None) || t.count < 8 || has_chance(filter) { return .None }
     // The order in a set depends on how many rows there were.
     for i in q.items { if tells_parts(i.what) { return .None } }
     let own = try { load(q.source, views, Reads.everything())? } catch { SqlError { .. } => return .None }

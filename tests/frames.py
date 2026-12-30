@@ -178,7 +178,7 @@ t.select("score", "note")._show_string(20, 4, False)
 [r.id for r in t.orderBy("id").toLocalIterator()]
 """.strip().split("\n")
 # Programs that belong together. `issues` are the reports of users of Spark on GitHub.
-for name in ("types", "thousands", "functions", "large", "japanese", "variant", "decimals", "python", "issues", "grammar", "manual", "joins", "lambdas"): PROGRAMS += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".txt")).read().strip().split("\n")
+for name in ("types", "thousands", "functions", "large", "japanese", "variant", "decimals", "python", "issues", "grammar", "manual", "joins", "lambdas", "queries"): PROGRAMS += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".txt")).read().strip().split("\n")
 
 TYPED = """SELECT * FROM VALUES
  (1, DATE '2024-01-31', TIMESTAMP '2024-01-31 10:20:30.5', cast(1.10 AS decimal(10,2)), array('b', 'a'), named_struct('x', 'p', 'y', 1), 'hello world'),
@@ -224,6 +224,12 @@ def run(s, program, frame):
         return ["error", type(e).__name__, text.split(".")[0]]
 
 
+def stop():
+    for p in STARTED:
+        try: os.killpg(p, signal.SIGKILL)
+        except ProcessLookupError: pass
+
+
 def main():
     servers = json.load(open(sys.argv[1]))
     for k in ("FERROROD_BOOK", "FERROROD_SPARK"): os.environ.pop(k, None)
@@ -244,7 +250,13 @@ def main():
         else: t, u = s.createDataFrame(T, SCHEMA), s.createDataFrame([("a", 1), ("b", 25), ("c", 3)], "grp string, w int")
         t.createOrReplaceTempView("t"); x = s.sql(TYPED); x.createOrReplaceTempView("x")
         KEEP.append(s)
-        return [json.loads(json.dumps(run(s, q, {"t": t, "u": u, "x": x}))) for q in programs]
+        s.client._retry_policies = []
+        out = []
+        for q in programs:
+            out.append(json.loads(json.dumps(run(s, q, {"t": t, "u": u, "x": x}))))
+            # A server that ended would let all that follows wait.
+            if p.poll() is not None: raise SystemExit(f"{name} ended at {q}")
+        return out
 
     with ThreadPoolExecutor(len(names)) as pool:
         jobs = {n: pool.submit(ask, n, 15050 + i, missing if n == "spark" else PROGRAMS) for i, n in enumerate(names)}
@@ -273,7 +285,7 @@ def main():
             print(f"  {n}: of {len(shared)} without createDataFrame {c[0]} the same, {c[1]} when nullable does not count, {c[2]} fail where Spark answers")
     print(f"frames: {len(PROGRAMS)} programs: {same} the same as Spark, {refused} refused, {other} right where Spark is not or cannot, {wrong} wrong")
     sys.stdout.flush()
-    for p in STARTED: os.killpg(p, signal.SIGKILL)
+    stop()
     os._exit(wrong > 0)
 
 
@@ -281,5 +293,5 @@ if __name__ == "__main__":
     try: main()
     except BaseException:
         traceback.print_exc(); sys.stderr.flush()
-        for p in STARTED: os.killpg(p, signal.SIGKILL)
+        stop()
         os._exit(2)

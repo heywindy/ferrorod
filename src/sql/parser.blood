@@ -101,6 +101,8 @@ pub struct Select {
     pub skip: u64 = 0,
     /// Which of `group` are together, for ROLLUP and the like. Empty for one plain grouping.
     pub sets: Vec<Vec<u64>> = [],
+    /// With WITH: every word of the text, in small letters. No other view can be meant.
+    pub words: Vec<str> = [],
 }
 
 /// `there`: the session is in another time zone than UTC.
@@ -119,9 +121,20 @@ pub fn parse_item(text: str, there: bool = false) -> Item needs { std.tasks.Task
     let p = Parser { tokens: lex(text)?, at: 0, there }
     if p.sign("*") { let what = p.star("")?; if !(p.peek() is .End) { fail p.wrong() }; return Item { what, name: .None } }
     let what = p.expr()?
-    let name = p.alias()?
+    let item = p.named(what)?
     if !(p.peek() is .End) { fail p.wrong() }
-    Item { what, name }
+    item
+}
+
+/// An item with the name behind it, or with several as in `explode(m) AS (key, value)`.
+priv fn Parser.named(mut p: Parser, move what: Expr) -> Item fails { SqlError } {
+    let several = match p.tokens[p.at] { .Word(w) => is_word(w, "AS") && p.tokens[p.at + 1] == Token.Sign("("), _ => false }
+    if !several { return Item { what, name: p.alias()? } }
+    p.at += 2
+    let names: Vec<str> = []
+    loop { names.push(p.name()?); if !p.sign(",") { break } }
+    p.need_sign(")")?
+    Item { what, name: .Some(names[0].clone()), more: names[1..names.len()].to_vec() }
 }
 
 pub fn parse_kind(text: str) -> Type fails { SqlError } {
@@ -166,13 +179,29 @@ pub const NO_ROUTINE: str = "\0none"
 fn Parser.peek(p: Parser) -> Token { p.tokens[p.at].clone() }
 
 fn Parser.wrong(p: Parser) -> SqlError {
-    if p.is_sign("|>") { return unsupported("the pipe |>") }
     let near = match p.peek() { .Word(w) | .Name(w) | .Text(w) | .Number(w) | .Sign(w) => "'$w'", .End => "end of input" }
     SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near $near" }
 }
 
+/// Whether `w` is this word, which is given in capital letters.
+fn is_word(w: str, want: str) -> bool {
+    if w.len() != want.len() { return false }
+    for i in 0..w.len() { let c = w.byte(i); if (if c >= 'a' && c <= 'z' { c - 32 } else { c }) != want.byte(i) { return false } }
+    true
+}
+
+/// Whether two names are the same but for capital letters.
+pub fn same_name(a: str, b: str) -> bool {
+    for i in 0..(if a.len() < b.len() { a.len() } else { b.len() }) {
+        let (c, d) = (a.byte(i), b.byte(i))
+        if c >= 128 || d >= 128 { return a.lower() == b.lower() }
+        if c != d && ((if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != (if d >= 'A' && d <= 'Z' { d + 32 } else { d })) { return false }
+    }
+    a.len() == b.len()
+}
+
 fn Parser.word(mut p: Parser, want: str) -> bool {
-    let yes = match p.tokens[p.at] { .Word(w) => w.upper() == want, _ => false }
+    let yes = match p.tokens[p.at] { .Word(w) => is_word(w, want), _ => false }
     if yes { p.at += 1 }
     yes
 }
@@ -190,7 +219,8 @@ fn Parser.need_sign(mut p: Parser, want: str) fails { SqlError } { if !p.sign(wa
 priv fn is_reserved(w: str) -> bool {
     let words: Vec<str> = ["FROM", "WHERE", "QUALIFY", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "EXCEPT", "MINUS", "INTERSECT", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "SEMI", "ANTI", "NATURAL",
      "ON", "USING", "LATERAL", "WINDOW", "AND", "OR", "NOT", "IS", "ASC", "DESC", "NULLS", "AS", "THEN", "WHEN", "ELSE", "END", "PARTITION", "BETWEEN", "IN", "LIKE", "ILIKE", "RLIKE", "PLACING", "TABLESAMPLE", "PIVOT", "UNPIVOT", "SORT", "CLUSTER", "DISTRIBUTE", "OFFSET"]
-    words.contains(w.upper())
+    for x in words { if is_word(w, x) { return true } }
+    false
 }
 
 /// Whether what is at this place can only come after a name: so `order` is one in `SELECT order, a`.
@@ -205,23 +235,23 @@ priv fn Parser.infix(mut p: Parser, want: str) -> bool { !p.closes(p.at + 1) && 
 /// A word that starts an expression, and is no name by itself.
 priv fn Parser.opens(mut p: Parser, want: str) -> bool {
     if p.closes(p.at + 1) { return false }
-    let name = match p.tokens[p.at + 1] { .Sign(s) => !(s == "(" || s == "-" || s == "+" || s == "~" || s == "!" || s == ":" || s == "?" || s == "*"), .Word(w) => w.upper() == "FROM" || w.upper() == "AS", _ => false }
+    let name = match p.tokens[p.at + 1] { .Sign(s) => !(s == "(" || s == "-" || s == "+" || s == "~" || s == "!" || s == ":" || s == "?" || s == "*"), .Word(w) => is_word(w, "FROM") || is_word(w, "AS"), _ => false }
     !name && p.word(want)
 }
 
 /// WINDOW is a word of SQL only in `WINDOW w AS (…)`.
 priv fn Parser.reserved(p: Parser, w: str) -> bool {
     if p.closes(p.at + 1) { return false }
-    if w.upper() == "OFFSET" {
+    if is_word(w, "OFFSET") {
         // Spark takes it for a name wherever that makes sense.
         return p.at + 1 < p.tokens.len() && (match p.tokens[p.at + 1] { .Number(_) => true, .Sign(s) => s == "-" || s == ":" || s == "?" || s == "(", _ => false })
     }
     // `t VERSION AS OF 1`, and otherwise a name as any other.
-    if w.upper() == "VERSION" || w.upper() == "TIMESTAMP" { return p.at + 2 < p.tokens.len() && (match p.tokens[p.at + 2] { .Word(x) => x.upper() == "OF", _ => false }) }
-    if w.upper() != "WINDOW" { return is_reserved(w) }
+    if is_word(w, "VERSION") || is_word(w, "TIMESTAMP") { return p.at + 2 < p.tokens.len() && (match p.tokens[p.at + 2] { .Word(x) => is_word(x, "OF"), _ => false }) }
+    if !is_word(w, "WINDOW") { return is_reserved(w) }
     if p.at + 2 >= p.tokens.len() { return false }
-    let named = match p.tokens[p.at + 1] { .Name(_) => true, .Word(x) => x.upper() != "AS", _ => false }
-    let after = match p.tokens[p.at + 2] { .Word(x) => x.upper() == "AS", _ => false }
+    let named = match p.tokens[p.at + 1] { .Name(_) => true, .Word(x) => !is_word(x, "AS"), _ => false }
+    let after = match p.tokens[p.at + 2] { .Word(x) => is_word(x, "AS"), _ => false }
     named && after
 }
 
@@ -238,8 +268,8 @@ priv fn in_round(all: Vec<Expr>) -> Expr {
 
 /// After `*`: what EXCEPT leaves out.
 priv fn Parser.star(mut p: Parser, of: str) -> Expr fails { SqlError } {
-    if !(match p.tokens[p.at] { .Word(w) => w.upper() == "EXCEPT", _ => false }) || p.closes(p.at + 1) || p.tokens[p.at + 1] != Token.Sign("(") { return .Star(of.clone()) }
-    if match p.tokens[p.at + 2] { .Word(w) => (w.upper() == "SELECT" || w.upper() == "WITH") && !p.closes(p.at + 3), .Sign(s) => s == "(", _ => false } { return .Star(of.clone()) }
+    if !(match p.tokens[p.at] { .Word(w) => is_word(w, "EXCEPT"), _ => false }) || p.closes(p.at + 1) || p.tokens[p.at + 1] != Token.Sign("(") { return .Star(of.clone()) }
+    if match p.tokens[p.at + 2] { .Word(w) => (is_word(w, "SELECT") || is_word(w, "WITH")) && !p.closes(p.at + 3), .Sign(s) => s == "(", _ => false } { return .Star(of.clone()) }
     p.at += 2
     let out = of.clone()
     let seen: Vec<str> = []
@@ -311,7 +341,7 @@ fn Parser.alias(mut p: Parser) -> Option<str> fails { SqlError } {
 fn Parser.select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlError } {
     let with: Vec<With> = []
     if p.word("WITH") {
-        if match p.tokens[p.at] { .Word(w) => w.upper() == "RECURSIVE" && !(p.tokens[p.at + 1] is .Sign(_)), _ => false } { if !(match p.tokens[p.at + 1] { .Word(w) => w.upper() == "AS", _ => false }) { fail unsupported("WITH RECURSIVE") } }
+        if match p.tokens[p.at] { .Word(w) => is_word(w, "RECURSIVE") && !(p.tokens[p.at + 1] is .Sign(_)), _ => false } { if !(match p.tokens[p.at + 1] { .Word(w) => is_word(w, "AS"), _ => false }) { fail unsupported("WITH RECURSIVE") } }
         loop {
             let name = p.name()?
             let names: Vec<str> = []
@@ -327,9 +357,10 @@ fn Parser.select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlE
         }
     }
     let q = p.one_select()?
-    q.with = with
     loop {
+        if p.sign("|>") { q = p.piped(q)?; continue }
         let how: Setting = if p.word("UNION") { .Add } else if p.word("EXCEPT") || p.word("MINUS") { .Without } else if p.word("INTERSECT") { .Both } else { break }
+        if q.order.len() > 0 || !(q.limit is .None) || q.skip > 0 { q = all_of(.Query { of: Box.new(q), alias: SAME }) }
         let all = p.word("ALL")
         if !all { let _ = p.word("DISTINCT") }
         let of = p.one_select()?
@@ -345,6 +376,26 @@ fn Parser.select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlE
         }
         q.more.push(Union { all, of, how })
     }
+    q.with = with
+    if q.with.len() > 0 { q.words = p.all_words() }
+    let _ = p.organized(mut q)?
+    q
+}
+
+/// Nothing when a name may be put together from parts.
+priv fn Parser.all_words(p: Parser) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in p.tokens {
+        let w = match t { .Word(w) | .Name(w) => w.lower(), _ => continue }
+        if w == "identifier" { return [] }
+        if !out.contains(w) { out.push(w) }
+    }
+    out
+}
+
+/// ORDER BY, LIMIT and OFFSET. False when there is none of them.
+priv fn Parser.organized(mut p: Parser, mut q: Select) -> bool needs { std.tasks.Tasks } fails { SqlError } {
+    let start_of_it = p.at
     for w in ["SORT", "CLUSTER", "DISTRIBUTE"] { if p.word(w) { fail unsupported("$w BY") } }
     if p.word("ORDER") {
         let start = p.at
@@ -360,6 +411,134 @@ fn Parser.select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlE
         if !p.word("ALL") { q.limit = .Some(row_count(p.expr()?, "limit")?) }
     }
     if p.word("OFFSET") { q.skip = row_count(p.expr()?, "offset")? }
+    p.at > start_of_it
+}
+
+/// The alias of a query whose columns keep the tables they are from.
+pub const SAME: str = "\0same"
+
+/// What `|>` takes from the left, as something to select from.
+priv fn piped_source(move q: Select) -> Source {
+    let bare = q.items.len() == 1 && q.items[0].what == Expr.Star("") && !q.distinct && q.filter is .None && q.group.len() == 0 && q.sets.len() == 0 && q.having is .None && q.qualify is .None && q.more.len() == 0 && q.order.len() == 0 && q.limit is .None && q.skip == 0
+    if bare && !(q.source is .Nothing) { q.source } else { .Query { of: Box.new(q), alias: SAME } }
+}
+
+/// One step of a pipe, after `|>`. Each step is a query around what is on its left.
+priv fn Parser.piped(mut p: Parser, move left: Select) -> Select needs { std.tasks.Tasks } fails { SqlError } {
+    // Nothing between two of them does nothing.
+    if p.peek() is .End || p.is_sign("|>") || p.is_sign(")") || p.is_sign(";") { return left }
+    let of = piped_source(left)
+    if match p.tokens[p.at] { .Word(w) => is_word(w, "SELECT"), _ => false } {
+        let q = p.one_select(of)?
+        if match p.tokens[p.at] { .Word(w) => ["FROM", "WHERE", "GROUP", "HAVING", "QUALIFY"].to_vec().contains(w.upper()), _ => false } { fail p.wrong() }
+        for i in q.items { no_sums(i.what, "SELECT")? }
+        return q
+    }
+    if p.word("EXTEND") {
+        let q = all_of(of)
+        loop {
+            let what = p.expr()?
+            no_sums(what, "EXTEND")?
+            q.items.push(Item { what, name: p.alias()? })
+            if !p.sign(",") { return q }
+        }
+    }
+    if p.word("SET") {
+        loop {
+            let name = p.name()?
+            if p.is_sign(".") { fail SqlError { class: "_LEGACY_ERROR_TEMP_0035", message: "Operation not allowed: SQL pipe syntax |> SET operator with multi-part assignment key (only single-part keys are allowed)." } }
+            p.need_sign("=")?
+            let what = p.expr()?
+            no_sums(what, "SET")?
+            let q = all_of(of)
+            q.items = [Item { what: .Call { name: PUT, args: [.Literal { value: .Text(name), kind: .Text }, what], distinct: false }, name: .None }]
+            if !p.sign(",") { return q }
+            of = .Query { of: Box.new(q), alias: SAME }
+        }
+    }
+    if p.word("DROP") {
+        let out = ""
+        let seen: Vec<str> = []
+        loop {
+            let name = p.name()?
+            if seen.contains(name.lower()) { fail SqlError { class: "EXCEPT_OVERLAPPING_COLUMNS", message: "Columns in an EXCEPT list must be distinct and non-overlapping, but got (${std.text.join(seen, ", ")}, $name)." } }
+            seen.push(name.lower())
+            out = "$out\0$name"
+            if !p.sign(",") { break }
+        }
+        let q = all_of(of)
+        q.items = [Item { what: .Star(out), name: .None }]
+        return q
+    }
+    if p.word("AS") { return all_of(.Query { of: Box.new(all_of(of)), alias: p.name()? }) }
+    if p.word("WHERE") {
+        let q = all_of(of)
+        q.filter = .Some(p.expr()?)
+        if match p.tokens[p.at] { .Word(w) => is_word(w, "WINDOW"), _ => false } { fail SqlError { class: "NOT_ALLOWED_IN_PIPE_OPERATOR_WHERE.WINDOW_CLAUSE", message: "Not allowed in the pipe WHERE clause: WINDOW clause." } }
+        return q
+    }
+    if p.word("PIVOT") { let out = p.pivot(of)?; if p.word("UNPIVOT") { fail both_pivots() }; return all_of(out) }
+    if p.word("UNPIVOT") { let out = p.unpivot(of)?; if p.word("PIVOT") { fail both_pivots() }; return all_of(out) }
+    if p.word("AGGREGATE") { return p.piped_sums(of)? }
+    for w in ["UNION", "EXCEPT", "MINUS", "INTERSECT"] {
+        if !p.word(w) { continue }
+        let all = p.word("ALL")
+        if !all { let _ = p.word("DISTINCT") }
+        let q = all_of(of)
+        q.more.push(Union { all, of: p.one_select()?, how: if w == "UNION" { .Add } else if w == "INTERSECT" { .Both } else { .Without } })
+        return q
+    }
+    let q = all_of(of.clone())
+    if p.organized(mut q)? {
+        if q.order.len() > 0 && (!(q.limit is .None) || q.skip > 0) { fail SqlError { class: "MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS", message: "ORDER BY and LIMIT cannot coexist in the same SQL pipe operator using '|>'. Please separate the multiple result clauses into separate pipe operators and then retry the query again." } }
+        return q
+    }
+    if p.word("TABLESAMPLE") { fail unsupported("TABLESAMPLE after FROM") }
+    if p.joined(of)? is .Some(out) { return all_of(out) }
+    fail p.wrong()
+}
+
+/// `SET` in a pipe: every column, with another value for one.
+pub const PUT: str = "\0put"
+
+priv fn both_pivots() -> SqlError { SqlError { class: "NOT_ALLOWED_IN_FROM.UNPIVOT_WITH_PIVOT", message: "Not allowed in the FROM clause: UNPIVOT clause together with PIVOT clause." } }
+
+priv fn no_sums(e: Expr, clause: str) fails { SqlError } {
+    if aggregates_in(e) { fail SqlError { class: "PIPE_OPERATOR_CONTAINS_AGGREGATE_FUNCTION", message: "Non-grouping expression is provided as an argument to the |> $clause pipe operator but contains an aggregate function; please update it to include only non-aggregate expressions." } }
+}
+
+priv fn no_such_sums(s: str) -> SqlError { SqlError { class: "UNSUPPORTED_FEATURE.PIPE_OPERATOR_AGGREGATE_UNSUPPORTED_CASE", message: "The SQL pipe operator syntax with aggregation (using |> AGGREGATE) does not support $s." } }
+
+/// `AGGREGATE a, b GROUP BY c`: the keys come first in what it gives.
+priv fn Parser.piped_sums(mut p: Parser, move of: Source) -> Select needs { std.tasks.Tasks } fails { SqlError } {
+    let sums: Vec<Item> = []
+    if p.peek() is .End || p.is_sign("|>") { fail SqlError { class: "_LEGACY_ERROR_TEMP_0035", message: "Operation not allowed: The AGGREGATE clause requires a list of aggregate expressions or a list of grouping expressions, or both." } }
+    let grouped = match p.tokens[p.at] { .Word(w) => is_word(w, "GROUP"), _ => false }
+    if !grouped {
+        loop {
+            let what = p.expr()?
+            if !aggregates_in(what) { fail SqlError { class: "PIPE_OPERATOR_AGGREGATE_EXPRESSION_CONTAINS_NO_AGGREGATE_FUNCTION", message: "Non-grouping expression is provided as an argument to the |> AGGREGATE pipe operator but does not contain any aggregate function; please update it to include an aggregate function." } }
+            sums.push(Item { what, name: p.alias()? })
+            if !p.sign(",") { break }
+        }
+    }
+    let q = all_of(of)
+    q.items = []
+    if p.word("GROUP") {
+        p.need_word("BY")?
+        if p.word("ALL") { fail no_such_sums("GROUP BY ALL") }
+        loop {
+            let some: Vec<Expr> = []
+            if p.special_group(mut some)? is .Some(_) { fail no_such_sums("GROUPING SETS") }
+            let what = p.expr()?
+            if what is .Literal { value: .Whole(_), .. } { fail unsupported("a number in the GROUP BY of a pipe") }
+            if !q.group.contains(what) { q.group.push(what.clone()) }
+            q.items.push(Item { what, name: p.alias()? })
+            if !p.sign(",") { break }
+        }
+        if p.word("WITH") { fail no_such_sums("GROUP BY ... WITH") }
+    }
+    for s in sums { q.items.push(s.clone()) }
     q
 }
 
@@ -389,8 +568,9 @@ priv fn Parser.starts_query(p: Parser, from: u64) -> bool {
     match p.tokens[at] { .Word(w) => ["SELECT", "WITH", "VALUES", "FROM", "TABLE"].to_vec().contains(w.upper()) && !(p.tokens[at + 1] == Token.Sign(".")), _ => false }
 }
 
-/// Without what comes after a UNION.
-priv fn Parser.one_select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlError } {
+/// Without what comes after a UNION. `piped`: what a pipe selects from, and then nothing else is named.
+priv fn Parser.one_select(mut p: Parser, piped: Source = .Nothing) -> Select needs { std.tasks.Tasks } fails { SqlError } {
+    let in_pipe = !(piped is .Nothing)
     if p.sign("(") {
         let q = p.select()?
         p.need_sign(")")?
@@ -399,12 +579,12 @@ priv fn Parser.one_select(mut p: Parser) -> Select needs { std.tasks.Tasks } fai
     }
     if p.word("TABLE") { let of = p.source()?; if !(of is .Named { .. }) { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '('" } }; return all_of(of) }
     // FROM may come first, and then be all of the query.
-    let source: Source = .Nothing
-    if p.word("FROM") {
+    let source: Source = piped.clone()
+    if !in_pipe && p.word("FROM") {
         source = p.sources()?
-        if !(match p.tokens[p.at] { .Word(w) => w.upper() == "SELECT", _ => false }) { return all_of(source) }
+        if !(match p.tokens[p.at] { .Word(w) => is_word(w, "SELECT"), _ => false }) { return all_of(source) }
     }
-    if p.word("VALUES") { return Select { with: [], distinct: false, items: [Item { what: .Star(""), name: .None }], source: .Values { rows: p.values()?, alias: "" }, filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None } }
+    if p.word("VALUES") { return Select { with: [], distinct: false, items: [Item { what: .Star(""), name: .None }], source: p.renamed(.Values { rows: p.values()?, alias: p.table_alias()? ?? "" })?, filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None } }
     p.need_word("SELECT")?
     let distinct = p.infix("DISTINCT")
     if !distinct { let _ = p.opens("ALL") }
@@ -413,25 +593,15 @@ priv fn Parser.one_select(mut p: Parser) -> Select needs { std.tasks.Tasks } fai
         if p.sign("*") { items.push(Item { what: p.star("")?, name: .None }) }
         else {
             let what = p.expr()?
-            if p.tokens[p.at] is .Word(w) { if w.upper() == "AS" && p.tokens[p.at + 1] == Token.Sign("(") {
-                p.at += 2
-                let names: Vec<str> = []
-                loop { names.push(p.name()?); if !p.sign(",") { break } }
-                p.need_sign(")")?
-                items.push(Item { what, name: .Some(names[0].clone()), more: names[1..names.len()].to_vec() })
-                if !p.sign(",") { break }
-                continue
-            } }
-            let name = p.alias()?
-            items.push(Item { what, name })
+            items.push(p.named(what)?)
         }
         if !p.sign(",") { break }
     }
     if source is .Nothing { if p.word("FROM") { source = p.sources()? } }
-    let filter: Option<Expr> = if p.word("WHERE") { .Some(p.expr()?) } else { .None }
+    let filter: Option<Expr> = if !in_pipe && p.word("WHERE") { .Some(p.expr()?) } else { .None }
     let group: Vec<Expr> = []
     let sets: Vec<Vec<u64>> = []
-    if p.word("GROUP") {
+    if !in_pipe && p.word("GROUP") {
         p.need_word("BY")?
         if p.word("ALL") { group.push(.Star("\0all")) } else {
             let special = false
@@ -452,10 +622,10 @@ priv fn Parser.one_select(mut p: Parser) -> Select needs { std.tasks.Tasks } fai
             }
         }
     }
-    let having: Option<Expr> = if p.word("HAVING") { .Some(p.expr()?) } else { .None }
-    let qualify: Option<Expr> = if p.word("QUALIFY") { .Some(p.expr()?) } else { .None }
+    let having: Option<Expr> = if !in_pipe && p.word("HAVING") { .Some(p.expr()?) } else { .None }
+    let qualify: Option<Expr> = if !in_pipe && p.word("QUALIFY") { .Some(p.expr()?) } else { .None }
     let windows: Vec<(str, Expr)> = []
-    if match p.peek() { .Word(w) => w.upper() == "WINDOW" && p.reserved(w), _ => false } {
+    if match p.peek() { .Word(w) => is_word(w, "WINDOW") && p.reserved(w), _ => false } {
         p.at += 1
         loop {
             let name = p.name()?
@@ -499,18 +669,24 @@ priv fn Parser.relation(mut p: Parser) -> Source needs { std.tasks.Tasks } fails
     loop {
         if p.word("PIVOT") { source = p.pivot(source)?; continue }
         if p.word("UNPIVOT") { source = p.unpivot(source)?; continue }
-        let natural = p.word("NATURAL")
-        let .Some(kind) = p.joining()? else { if natural { fail p.wrong() }; return source }
-        let right = p.source()?
-        let using: Vec<str> = if natural { [NATURAL] } else { [] }
-        let on: Option<Expr> = if !natural && p.word("ON") { .Some(p.expr()?) } else { .None }
-        if on is .None && !natural && p.word("USING") {
-            p.need_sign("(")?
-            loop { using.push(p.name()?); if !p.sign(",") { break } }
-            p.need_sign(")")?
-        }
-        source = .Join { left: Box.new(source), right: Box.new(right), kind, on, using }
+        let .Some(more) = p.joined(source.clone())? else { return source }
+        source = more
     }
+}
+
+/// The next table that is joined to this one, if there is one.
+priv fn Parser.joined(mut p: Parser, move source: Source) -> Option<Source> needs { std.tasks.Tasks } fails { SqlError } {
+    let natural = p.word("NATURAL")
+    let .Some(kind) = p.joining()? else { if natural { fail p.wrong() }; return .None }
+    let right = p.source()?
+    let using: Vec<str> = if natural { [NATURAL] } else { [] }
+    let on: Option<Expr> = if !natural && p.word("ON") { .Some(p.expr()?) } else { .None }
+    if on is .None && !natural && p.word("USING") {
+        p.need_sign("(")?
+        loop { using.push(p.name()?); if !p.sign(",") { break } }
+        p.need_sign(")")?
+    }
+    .Some(.Join { left: Box.new(source), right: Box.new(right), kind, on, using })
 }
 
 /// In place of the names after USING: all that both sides have.
@@ -535,7 +711,7 @@ priv fn Parser.values(mut p: Parser) -> Vec<Vec<Expr>> needs { std.tasks.Tasks }
             loop { row.push(p.expr()?); if !p.sign(",") { break } }
             p.need_sign(")")?
             // `(1) + 2` is one value, although it starts like a row.
-            let ends = match p.tokens[p.at] { .Sign(s) => s == "," || s == ")" || s == ";", .End => true, .Name(_) => true, .Word(w) => !is_reserved(w) || w.upper() == "AS" || w.upper() == "JOIN" || w.upper() == "WHERE" || w.upper() == "ORDER" || w.upper() == "GROUP" || w.upper() == "LEFT" || w.upper() == "UNION" || w.upper() == "LIMIT", _ => false }
+            let ends = match p.tokens[p.at] { .Sign(s) => s == "," || s == ")" || s == ";", .End => true, .Name(_) => true, .Word(w) => !is_reserved(w) || is_word(w, "AS") || is_word(w, "JOIN") || is_word(w, "WHERE") || is_word(w, "ORDER") || is_word(w, "GROUP") || is_word(w, "LEFT") || is_word(w, "UNION") || is_word(w, "LIMIT"), _ => false }
             if !ends { p.at = start; row = [p.expr()?] }
         } else { row.push(p.expr()?) }
         rows.push(row)
@@ -559,7 +735,7 @@ fn Parser.source(mut p: Parser) -> Source needs { std.tasks.Tasks } fails { SqlE
             let rows = p.values()?
             // It may be the first of several queries.
             if p.sign(")") { let alias = p.table_alias()? ?? ""; return p.renamed(.Values { rows, alias })? }
-            while p.at > 0 && !(match p.tokens[p.at] { .Word(w) => w.upper() == "VALUES", _ => false }) { p.at -= 1 }
+            while p.at > 0 && !(match p.tokens[p.at] { .Word(w) => is_word(w, "VALUES"), _ => false }) { p.at -= 1 }
         }
         let start = p.at
         if !p.starts_query(start) { let inner = p.sources()?; p.need_sign(")")?; return inner }
@@ -907,7 +1083,7 @@ priv fn Parser.pivot(mut p: Parser, move of: Source) -> Source needs { std.tasks
     let sums: Vec<Item> = []
     loop {
         let what = p.expr()?
-        let name: Option<str> = if p.word("AS") { .Some(p.name()?) } else { match p.peek() { .Word(w) if w.upper() != "FOR" && !is_reserved(w) => .Some(p.name()?), .Name(_) => .Some(p.name()?), _ => .None } }
+        let name: Option<str> = if p.word("AS") { .Some(p.name()?) } else { match p.peek() { .Word(w) if !is_word(w, "FOR") && !is_reserved(w) => .Some(p.name()?), .Name(_) => .Some(p.name()?), _ => .None } }
         sums.push(Item { what, name })
         if !p.sign(",") { break }
     }
@@ -1274,7 +1450,9 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
         loop {
             p.argument_name(name, args.len())?
             if p.lambda() is .Some(names) { args.push(lambda_of(names, p.expr()?)?) } else if p.sign("*") { args.push(p.star("")?) } else { args.push(p.expr()?) }
-            if p.word("AS") {
+            // A name may also follow without AS.
+            let bare = name == "struct" && match p.peek() { .Name(_) => true, .Word(w) => !["ORDER", "IGNORE", "RESPECT", "FROM", "AS"].to_vec().contains(w.upper()) && !is_reserved(w), _ => false }
+            if bare || p.word("AS") {
                 if name != "struct" { fail unsupported("names for arguments") }
                 let label = p.name()?
                 let last = args.len() - 1
@@ -1300,7 +1478,7 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
         p.need_word("WHERE")?
         let on = p.expr()?
         p.need_sign(")")?
-        if match p.peek() { .Word(w) => w.upper() == "OVER", _ => false } { fail unsupported("FILTER with OVER") }
+        if match p.peek() { .Word(w) => is_word(w, "OVER"), _ => false } { fail unsupported("FILTER with OVER") }
         return .Call { name: "\0filter", args: [.Call { name: name.clone(), args, distinct }, on], distinct: false }
     }
     for w in ["FILTER"] { if p.word(w) { fail unsupported("$w after a function") } }

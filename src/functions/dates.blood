@@ -129,7 +129,8 @@ fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
     let s = text.trim()
     let at: u64 = 0
     let .Some(d) = read_date(s, mut at) else { return .None }
-    let out = d * DAY
+    // Years go further than what a time can hold.
+    let out = d.checked_mul(DAY) catch { std.Overflow => return .None }
     if at == s.len() { return .Some((out, .None)) }
     if s.byte(at) != ' ' && s.byte(at) != 'T' { return .None }
     at += 1
@@ -162,7 +163,7 @@ fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
         own = .Some(if z.steps.len() == 0 { 0 } else { z.steps[0] })
     }
     if h > 23 || m > 59 || sec > 59 { return .None }
-    .Some((out + ((h * 60 + m) * 60 + sec) * 1000000 + part, own))
+    .Some((out.checked_add(((h * 60 + m) * 60 + sec) * 1000000 + part) catch { std.Overflow => return .None }, own))
 }
 
 /// The start of the year, quarter, month, week, day, hour, minute or second.
@@ -185,34 +186,190 @@ pub fn truncated(micros: i64, unit: str) -> Option<i64> {
     })
 }
 
-/// The patterns of `date_format` that mean the same in every language and place.
-pub fn formatted(micros: i64, pattern: str) -> str fails { SqlError } {
-    let d = day_of(floor_div(micros, DAY))
-    let seconds = floor_mod(micros, DAY) / 1000000
-    let out = ""
+priv const MONTH_NAMES: str = "January February March April May June July August September October November December"
+priv const DAY_NAMES: str = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday"
+
+/// The parts of a date pattern: letters of one kind, or text that stands for itself, which starts with a quote here.
+pub fn runs_of(pattern: str) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = []
     let i: u64 = 0
     while i < pattern.len() {
         let c = pattern.byte(i)
+        if c > 127 || c == '[' || c == ']' || c == '#' || c == '{' || c == '}' { fail unsupported("the date pattern $pattern") }
         let to = i + 1
-        while to < pattern.len() && pattern.byte(to) == c { to += 1 }
-        let run = pattern[i..to].clone()
         if c == '\'' {
-            let end = i + 1
-            while end < pattern.len() && pattern.byte(end) != '\'' { end += 1 }
-            if end == i + 1 || end == pattern.len() { fail unsupported("the date pattern $pattern") }
-            out.push(pattern[i + 1..end])
-            i = end + 1
+            if to < pattern.len() && pattern.byte(to) == '\'' { out.push("''"); i += 2; continue }
+            let text = "'"
+            loop {
+                if to >= pattern.len() || pattern.byte(to) > 127 { fail unsupported("the date pattern $pattern") }
+                if pattern.byte(to) != '\'' { text.push(pattern[to..to + 1]); to += 1; continue }
+                if to + 1 < pattern.len() && pattern.byte(to + 1) == '\'' { text.push("'"); to += 2; continue }
+                break
+            }
+            out.push(text)
+            i = to + 1
             continue
         }
-        out.push(match run {
-            "yyyy" => padded(d.year, 4), "y" => "${d.year}", "yy" => padded(d.year % 100, 2), "MM" => padded(d.month, 2), "M" => "${d.month}", "dd" => padded(d.day, 2), "d" => "${d.day}",
-            "HH" => padded(seconds / 3600, 2), "H" => "${seconds / 3600}", "mm" => padded(seconds / 60 % 60, 2), "ss" => padded(seconds % 60, 2), "SSS" => padded(floor_mod(micros, 1000000) / 1000, 3),
-            "SSSSSS" => padded(floor_mod(micros, 1000000), 6),
-            _ => if is_letter(c) { fail unsupported("the date pattern $pattern") } else { run.clone() },
-        })
+        while to < pattern.len() && pattern.byte(to) == c { to += 1 }
+        out.push(if is_letter(c) { pattern[i..to].clone() } else { "'${pattern[i..to]}" })
         i = to
     }
     out
+}
+
+/// `+09:00` for this many microseconds. `minutes`: also when there are none.
+priv fn offset_text(offset: i64, between: str, minutes: bool) -> str {
+    let all = (if offset < 0 { -offset } else { offset }) / 60000000
+    let out = "${if offset < 0 && all > 0 { "-" } else { "+" }}${padded(all / 60, 2)}"
+    if minutes || all % 60 != 0 { out.push(between); out.push(padded(all % 60, 2)) }
+    out
+}
+
+/// A moment as `date_format` shows it. `micros` is what the clock on the wall shows, `offset` how far that is from UTC.
+pub fn formatted(micros: i64, pattern: str, offset: i64 = 0) -> str fails { SqlError } {
+    let days = floor_div(micros, DAY)
+    let d = day_of(days)
+    let seconds = floor_mod(micros, DAY) / 1000000
+    let hour = seconds / 3600
+    let out = ""
+    for run in runs_of(pattern)? {
+        if run.byte(0) == '\'' { out.push(run[1..run.len()]); continue }
+        let n = run.len()
+        let zero = offset / 60000000 == 0
+        out.push(match run {
+            "yy" => padded(floor_mod(if d.year < 0 { -d.year } else { d.year }, 100), 2),
+            "y" | "yyy" => padded(d.year, n),
+            "yyyy" | "yyyyy" | "yyyyyy" => { let s = padded(d.year, n); if d.year > 0 && s.len() > n { "+$s" } else { s } },
+            "M" | "MM" | "L" | "LL" => padded(d.month, n),
+            "MMM" | "LLL" => MONTH_NAMES.split(" ")[(d.month - 1).to_u64()][0..3].clone(),
+            "MMMM" | "LLLL" => MONTH_NAMES.split(" ")[(d.month - 1).to_u64()].clone(),
+            "d" | "dd" => padded(d.day, n),
+            "D" | "DD" | "DDD" => padded(days - days_of(d.year, 1, 1) + 1, n),
+            "E" | "EE" | "EEE" => DAY_NAMES.split(" ")[weekday(days).to_u64()][0..3].clone(),
+            "EEEE" => DAY_NAMES.split(" ")[weekday(days).to_u64()].clone(),
+            "Q" | "QQ" | "q" | "qq" => padded((d.month - 1) / 3 + 1, n),
+            "QQQ" | "qqq" => "Q${(d.month - 1) / 3 + 1}",
+            "a" => if hour < 12 { "AM" } else { "PM" },
+            "H" | "HH" => padded(hour, n),
+            "h" | "hh" => padded((hour + 11) % 12 + 1, n),
+            "K" | "KK" => padded(hour % 12, n),
+            "k" | "kk" => padded((hour + 23) % 24 + 1, n),
+            "m" | "mm" => padded(seconds / 60 % 60, n),
+            "s" | "ss" => padded(seconds % 60, n),
+            "X" => if zero { "Z" } else { offset_text(offset, "", false) },
+            "XX" => if zero { "Z" } else { offset_text(offset, "", true) },
+            "XXX" => if zero { "Z" } else { offset_text(offset, ":", true) },
+            "x" => offset_text(offset, "", false),
+            "xx" | "Z" | "ZZ" | "ZZZ" => offset_text(offset, "", true),
+            "xxx" => offset_text(offset, ":", true),
+            _ => if run.byte(0) == 'S' && n <= 9 { "${padded(floor_mod(micros, 1000000), 6)}000"[0..n].clone() } else { fail unsupported("the date pattern $pattern") },
+        })
+    }
+    out
+}
+
+/// Whether a pattern can be read by `read_as`. Fields of any width stand only where a text or the end follows.
+pub fn check_pattern(form: str) fails { SqlError } {
+    let before = ""
+    let (halves, whole) = (false, false)
+    for run in runs_of(form)? {
+        if run.byte(0) == '\'' { before = ""; continue }
+        let known: Vec<str> = ["y", "yy", "yyyy", "M", "MM", "MMM", "MMMM", "d", "dd", "H", "HH", "h", "hh", "a", "m", "mm", "s", "ss", "X", "XX", "XXX", "x", "xx", "xxx", "Z", "ZZ", "ZZZ"]
+        let c = run.byte(0)
+        if !known.contains(run) && !(c == 'S' && run.len() <= 9) { fail unsupported("the date pattern $form") }
+        if c == 'h' || c == 'a' { halves = true }
+        if c == 'H' { whole = true }
+        let words = c == 'a' || c == 'X' || c == 'x' || c == 'Z' || run.len() == 3 || run == "MMMM"
+        if before != "" && !words && !(before.len() == 2 || (before == "yyyy" && run.len() == 2)) { fail unsupported("the date pattern $form") }
+        if before != "" && !words && run.len() == 1 && c != 'S' { fail unsupported("the date pattern $form") }
+        before = if words && c != 'S' { "" } else if c == 'S' { "S" } else { run.clone() }
+        for other in runs_of(form)? { if other.byte(0) == c && other != run { fail unsupported("the date pattern $form") } }
+    }
+    if halves && whole { fail unsupported("the date pattern $form") }
+}
+
+/// What a text says in this pattern: what the clock on the wall shows, and how far that is from UTC when the text says so.
+pub fn read_as(text: str, form: str) -> (i64, Option<i64>) fails { SqlError } {
+    check_pattern(form)?
+    let bad = SqlError { class: "CANNOT_PARSE_TIMESTAMP", message: "Text '$text' could not be parsed" }
+    let (year, month, day, hour, minute, second, fraction) = (1970i64, 1i64, 1i64, 0i64, 0i64, 0i64, 0i64)
+    let late = false
+    let offset: Option<i64> = .None
+    let i: u64 = 0
+    let low = text.lower()
+    if low.len() != text.len() { fail bad }
+    for run in runs_of(form)? {
+        let c = run.byte(0)
+        if c == '\'' {
+            let want = run[1..run.len()].lower()
+            for k in 0..want.len() { if i + k >= low.len() || low.byte(i + k) != want.byte(k) { fail bad } }
+            i += want.len()
+            continue
+        }
+        if c == 'a' {
+            if i + 2 > low.len() || low.byte(i + 1) != 'm' || !(low.byte(i) == 'a' || low.byte(i) == 'p') { fail bad }
+            late = low.byte(i) == 'p'
+            i += 2
+            continue
+        }
+        if c == 'M' && run.len() > 2 {
+            let found = false
+            let n: i64 = 0
+            for m in MONTH_NAMES.lower().split(" ") {
+                n += 1
+                let want = if run.len() == 3 { m[0..3].clone() } else { m.clone() }
+                let same = i + want.len() <= low.len()
+                if same { for k in 0..want.len() { if low.byte(i + k) != want.byte(k) { same = false } } }
+                if same { found = true; month = n; i += want.len(); break }
+            }
+            if !found { fail bad }
+            continue
+        }
+        if c == 'X' || c == 'x' || c == 'Z' {
+            if i >= low.len() { fail bad }
+            if c == 'X' && low.byte(i) == 'z' { offset = .Some(0); i += 1; continue }
+            let down = low.byte(i) == '-'
+            if !down && low.byte(i) != '+' { fail bad }
+            i += 1
+            let (hours, minutes) = (0i64, 0i64)
+            if i + 2 > low.len() || !is_digit(low.byte(i)) || !is_digit(low.byte(i + 1)) { fail bad }
+            hours = (low.byte(i) - '0').to_i64() * 10 + (low.byte(i + 1) - '0').to_i64()
+            i += 2
+            let may_miss = c != 'Z' && run.len() == 1
+            if c != 'Z' && run.len() == 3 { if i >= low.len() || low.byte(i) != ':' { fail bad }; i += 1 }
+            if i + 2 <= low.len() && is_digit(low.byte(i)) && is_digit(low.byte(i + 1)) {
+                minutes = (low.byte(i) - '0').to_i64() * 10 + (low.byte(i + 1) - '0').to_i64()
+                i += 2
+            } else if !may_miss { fail bad }
+            if minutes > 59 || hours * 60 + minutes > 18 * 60 { fail bad }
+            offset = .Some((hours * 60 + minutes) * (if down { -60000000 } else { 60000000 }))
+            continue
+        }
+        // A number. A single letter takes all digits there are.
+        let from = i
+        let n: i64 = 0
+        let most: u64 = if c == 'S' { run.len() } else if run.len() == 1 { 19 } else { run.len() }
+        if i < low.len() && c == 'y' && (low.byte(i) == '-' || low.byte(i) == '+') { fail unsupported("a year with a sign in a date pattern") }
+        while i < low.len() && i - from < most && is_digit(low.byte(i)) {
+            if c == 'S' { if i - from < 6 { n = n * 10 + (low.byte(i) - '0').to_i64() } } else if n < 1000000 { n = n * 10 + (low.byte(i) - '0').to_i64() }
+            i += 1
+        }
+        if i == from || (c != 'S' && run.len() > 1 && i - from != run.len()) { fail bad }
+        match c {
+            'y' => { if n > 9999 { fail unsupported("a year of more than four digits in a date pattern") }; year = if run == "yy" { 2000 + n } else { n } },
+            'M' => month = n,
+            'd' => day = n,
+            'H' => { if n > 23 { fail bad }; hour = n },
+            'h' => { if n < 1 || n > 12 { fail bad }; hour = n % 12 },
+            'm' => minute = n,
+            's' => second = n,
+            _ => { fraction = n; for _ in (i - from)..6 { fraction = fraction * 10 } },
+        }
+    }
+    if i != low.len() { fail bad }
+    if late { hour += 12 }
+    let .Some(.Moment(at)) = moment_of(year, month, day, hour, minute, second) else { fail bad }
+    (at + fraction, offset)
 }
 
 test "days and dates" {

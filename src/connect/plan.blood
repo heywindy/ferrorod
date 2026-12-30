@@ -25,9 +25,15 @@ pub fn table_of(r: spark.connect.Relation, views: Vec<View>) -> Table needs { st
 }
 
 /// The views, for finding out what columns something has: no rows are read. `asking`: but fail with the first view that waits.
-fn without_rows(views: Vec<View>, asking: bool) -> Vec<View> {
+/// `text`: of the question, when only those are wanted that it may name. A session can have hundreds.
+fn without_rows(views: Vec<View>, asking: bool, text: str = "") -> Vec<View> {
     let out: Vec<View> = []
-    for v in views { out.push(v.again()) }
+    let all = text == "" || is_built(text)
+    for v in views {
+        if v.home.starts_with("\0") || v.name.starts_with("\0") { if v.home != HIDDEN_VIEW { out.push(v.again()) }; continue }
+        if !all && !v.name.contains("`") && !mentions(text, v.name.lower()) { continue }
+        out.push(v.as_columns())
+    }
     out.push(View { name: DRY, table: Table.of([], [], false), home: DRY })
     if asking { out.push(View { name: ASKING, table: Table.of([], [], false), home: DRY }) }
     out
@@ -38,7 +44,7 @@ fn check_views(r: spark.connect.Relation, views: Vec<View>) needs { std.tasks.Ta
     let any = false
     for v in views { if v.waits { any = true } }
     if !any { return }
-    let first: Option<SqlError> = try { let _ = table_of(r, without_rows(views, true))?; .None } catch { e => .Some(e) }
+    let first: Option<SqlError> = try { let _ = table_of(r, without_rows(views, true, if views.len() > 8 { lower_text(r.encode().view_of()) } else { "" }))?; .None } catch { e => .Some(e) }
     if first is .Some(e) { if e.class == NEEDS_VIEW || e.class == NEEDS_FILE { fail e.clone() } }
 }
 
@@ -75,14 +81,14 @@ priv fn views_then(r: spark.connect.Relation, views: Vec<View>) -> Option<Vec<Vi
     for v in views {
         if v.home != PAST || !v.asked.contains(id) { continue }
         let first = true
-        for o in old { if o.name.lower() == v.name.lower() { first = false } }
+        for o in old { if same_name(o.name, v.name) { first = false } }
         if first { let x = v.again(); x.home = ""; old.push(x) }
     }
     if old.len() == 0 { return .None }
     let out: Vec<View> = []
     for v in views {
         let hidden = v.home == PAST
-        for o in old { if v.home == "" && o.name.lower() == v.name.lower() { hidden = true } }
+        for o in old { if v.home == "" && same_name(o.name, v.name) { hidden = true } }
         if !hidden { out.push(v.again()) }
     }
     for o in old { out.push(o.again()) }
@@ -128,7 +134,7 @@ fn some_rows(t: Table, skip: u64, take: u64) -> Table needs { std.tasks.Tasks } 
 priv fn place_of(t: Table, name: str) -> Option<u64> fails { SqlError } {
     let found: Option<u64> = .None
     for i in 0..t.columns.len() {
-        if t.columns[i].name.lower() != name.lower() { continue }
+        if !same_name(t.columns[i].name, name) { continue }
         if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference `$name` is ambiguous" } }
         found = .Some(i)
     }
@@ -137,15 +143,26 @@ priv fn place_of(t: Table, name: str) -> Option<u64> fails { SqlError } {
 
 priv fn unknown_column(name: str) -> SqlError { SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name `$name` cannot be resolved" } }
 
+/// What stands for the parameters of a text.
+priv fn Planner.given_in(mut p: Planner, q: spark.connect.SQL) -> Vec<(str, Expr)> needs { std.tasks.Tasks } fails { SqlError } {
+    let given: Vec<(str, Expr)> = []
+    for a in q.args { if a.value is .Some(v) { given.push((a.key.clone(), literal(v)?)) } }
+    for a in q.named_arguments { if a.value is .Some(v) { given.push((a.key.clone(), p.expr(v)?)) } }
+    for i in 0..q.pos_args.len() { given.push(("$i", literal(q.pos_args[i])?)) }
+    for i in 0..q.pos_arguments.len() { given.push(("$i", p.expr(q.pos_arguments[i])?)) }
+    given
+}
+
+pub fn given_to(q: spark.connect.SQL, zone: Zone) -> Vec<(str, Expr)> needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { known: Map.new(), twice: [], next: 1, zone: zone.clone() }
+    p.given_in(q)?
+}
+
 priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let .Some(kind) = r.rel_type else { fail unsupported("an empty relation") }
     match kind {
         .Sql(q) => {
-            let given: Vec<(str, Expr)> = []
-            for a in q.args { if a.value is .Some(v) { given.push((a.key.clone(), literal(v)?)) } }
-            for a in q.named_arguments { if a.value is .Some(v) { given.push((a.key.clone(), p.expr(v)?)) } }
-            for i in 0..q.pos_args.len() { given.push(("$i", literal(q.pos_args[i])?)) }
-            for i in 0..q.pos_arguments.len() { given.push(("$i", p.expr(q.pos_arguments[i])?)) }
+            let given = p.given_in(q)?
             run(parse(q.query, p.zone.steps.len() > 0, given)?, views)?
         },
         .LocalRelation(l) => { let t = local(l)?; t.parts = .Local; unless_dry(t, views) },
@@ -333,13 +350,13 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             let pairs: Vec<(str, str)> = []
             for e in x.view().rename_columns_map { pairs.push((e.key.clone(), e.value.clone())) }
             for e in x.view().renames { pairs.push((e.col_name.clone(), e.new_col_name.clone())) }
-            for (old, new) in pairs { for c in mut t.columns { if c.name.lower() == old.lower() { c.name = new.clone(); c.id = 0; c.of = "" } } }
+            for (old, new) in pairs { for c in mut t.columns { if same_name(c.name, old) { c.name = new.clone(); c.id = 0; c.of = "" } } }
             t
         },
         .Drop(x) => {
             let t = p.input(x.view().input, views)?
             let gone: Vec<u64> = []
-            for n in x.view().column_names { for i in 0..t.columns.len() { if t.columns[i].name.lower() == n.lower() { gone.push(i) } } }
+            for n in x.view().column_names { for i in 0..t.columns.len() { if same_name(t.columns[i].name, n) { gone.push(i) } } }
             for e in x.view().columns {
                 let what = p.expr(e)?
                 if what is .Call { name: "\0field", .. } { continue }
@@ -397,7 +414,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             for i in 0..t.columns.len() {
                 let c = t.columns[i]
                 let at: Option<u64> = if cols.len() == 0 { .Some(0) } else { .None }
-                for k in 0..cols.len() { if cols[k].lower() == c.name.lower() { at = .Some(if values.len() == 1 { 0 } else { k }) } }
+                for k in 0..cols.len() { if same_name(cols[k], c.name) { at = .Some(if values.len() == 1 { 0 } else { k }) } }
                 let what: Expr = .At(i)
                 let name: Option<str> = .None
                 if at is .Some(k) {
@@ -445,6 +462,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             for e in x.view().metrics { items.push(p.item(e)?) }
             let q = query(items, t.clone())
             let seen = run_one(q, views, [], .None)?
+            if is_dry(views) { return t }
             if seen.count != 1 { fail unsupported("observing what is no aggregate") }
             p.noted.push(Noted { name: x.view().name.clone(), row: seen.row(0), columns: seen.columns.clone() })
             t
@@ -463,7 +481,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
                     let name = a.view().alias.clone()
                     if !(x.view().root is .Some(root) && root.view().rel_type is .Some(.Sql(_))) { continue }
                     let t = p.table(r, views)?
-                    seen.retain { v => !(v.home == "" && v.name.lower() == name.lower()) }
+                    seen.retain { v => !(v.home == "" && same_name(v.name, name)) }
                     seen.push(View { name, table: t })
                 } else if r.common is .Some(c) { if c.plan_id is .Some(id) { p.apart.push((id, r.clone())) } }
             }
@@ -541,7 +559,7 @@ priv fn Planner.fitting(p: Planner, t: Table, form: str) -> Vec<u64> fails { Sql
 priv fn nan() -> f64 { let zero = 0.0f64; zero / zero }
 
 priv fn place_of_any(t: Table, name: str) -> Option<u64> {
-    for i in 0..t.columns.len() { if t.columns[i].name.lower() == name.lower() { return .Some(i) } }
+    for i in 0..t.columns.len() { if same_name(t.columns[i].name, name) { return .Some(i) } }
     .None
 }
 
@@ -575,7 +593,7 @@ priv fn Planner.set_operation(mut p: Planner, x: spark.connect.SetOperation, vie
         }
         b = run_one(query(items, b), views, [], .None)?
     }
-    if x.set_op_type is .Union { return stacked(a, b, all)? }
+    if x.set_op_type is .Union { return stacked(a, b, all, Memory.of(views).zone)? }
     if !(x.set_op_type is .Except || x.set_op_type is .Intersect) { fail unsupported("this set operation") }
     sifted(a, b, x.set_op_type is .Except, all)?
 }
@@ -687,7 +705,7 @@ priv fn Planner.expr(p: Planner, e: spark.connect.Expression) -> Expr needs { st
             let .Some(columns) = p.known.get_view(plan) else { fail SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column `$name`" } }
             let found: Option<u64> = .None
             for c in columns {
-                if c.name.lower() != name.lower() || (parts.len() == 2 && c.of.lower() != parts[0].lower()) { continue }
+                if !same_name(c.name, name) || (parts.len() == 2 && !same_name(c.of, parts[0])) { continue }
                 if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference `$name` is ambiguous" } }
                 found = .Some(c.id)
             }
