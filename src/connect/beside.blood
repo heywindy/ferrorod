@@ -136,6 +136,25 @@ def plan_module(m):
         kind.__reduce_ex__ = reduce
         kind.__del__ = gone
 
+    # A message that is given to the constructor of another one is written as bytes and read again, and then only 100 levels may be
+    # nested, which a DataFrame of 50 steps has. Copied, they may be as many as the server takes.
+    def command(self, session):
+        cmd = m.proto.Command()
+        at = cmd.checkpoint_command
+        at.relation.CopyFrom(self._child.plan(session))
+        at.local, at.eager = self._local, self._eager
+        if getattr(self, '_storage_level', None) is not None: at.storage_level.CopyFrom(m.storage_level_to_proto(self._storage_level))
+        return cmd
+    m.Checkpoint.command = command
+    def with_relations(self, root, session):
+        if not self._references: return root
+        plan = m.proto.Relation()
+        plan.common.plan_id = self._plan_id_with_rel
+        plan.with_relations.root.CopyFrom(root)
+        for r in self._references: plan.with_relations.references.add().CopyFrom(r.plan(session))
+        return plan
+    if hasattr(m.LogicalPlan, '_with_relations'): m.LogicalPlan._with_relations = with_relations
+
 def client_module(m):
     # The name of the client is text that every request has.
     def telling(before):

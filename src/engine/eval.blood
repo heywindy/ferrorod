@@ -3,7 +3,7 @@ namespace ferrorod
 
 /// Keeps the last pattern, because a query uses one for all its rows.
 /// `zone`: of the session. `now`: when the question came.
-pub struct Memory { priv pattern: str, priv matcher: Option<regex.PcreMatcher>, pub zone: Zone = Zone {}, pub zones: Vec<Zone> = [], pub now: Option<i64> = .None, pub last_wins: bool = false, pub cores: Option<u64> = .None }
+pub struct Memory { priv pattern: str, priv matcher: Option<regex.PcreMatcher>, pub zone: Zone = Zone {}, pub zones: Vec<Zone> = [], pub no_zones: Vec<str> = [], pub now: Option<i64> = .None, pub last_wins: bool = false, pub cores: Option<u64> = .None }
 
 pub fn Memory.new() -> Memory { Memory { pattern: "", matcher: .None } }
 
@@ -12,6 +12,8 @@ fn Memory.twin(m: Memory) -> Memory { let t = Memory.new(); t.zone = m.zone.clon
 
 /// The names of what only the session can find out: a time zone, and what time it is.
 pub const NEEDS_ZONE: str = "\0zone"
+/// The same for a name that a text has, which need not be one.
+pub const NEEDS_ZONE_IF: str = "\0zone?"
 pub const NEEDS_NOW: str = "\0now"
 pub const NEEDS_CORES: str = "\0cores"
 /// The view that tells it.
@@ -27,6 +29,7 @@ pub fn Memory.of(views: Vec<View>) -> Memory {
             match text_of(r[0]) {
                 "now" => m.now = .Some(whole_of(r[2])),
                 "last" => m.last_wins = true,
+                "no zone" => m.no_zones.push(text_of(r[1])),
                 "cores" => m.cores = .Some(whole_of(r[2]).to_u64()),
                 what => {
                     let steps: Vec<i64> = []
@@ -54,6 +57,26 @@ fn Memory.is_utc(m: Memory) -> bool { m.zone.steps.len() == 0 }
 fn Memory.find_zone(m: Memory, name: str) -> u64 fails { SqlError } {
     for i in 0..m.zones.len() { if m.zones[i].name == name { return i } }
     fail SqlError { class: NEEDS_ZONE, message: name.clone() }
+}
+
+/// The value with every text in it that names a zone as the same moment in UTC, if it will be a moment.
+priv fn Memory.without_zones(m: Memory, v: Value, to: Type) -> Value fails { SqlError } {
+    match to {
+        .Moment | .Local => {
+            let .Text(t) = v else { return v.clone() }
+            let .Some((clock, name)) = named_zone(t) else { return v.clone() }
+            let known: Option<u64> = .None
+            for i in 0..m.zones.len() { if m.zones[i].name == name { known = .Some(i) } }
+            if known is .None && !m.no_zones.contains(name) { fail SqlError { class: NEEDS_ZONE_IF, message: name } }
+            let .Some(z) = known else { return .Text("$t$NO_ZONE") }
+            let .Some((shown, _)) = read_moment("$clock Z")? else { return .Text("$t$NO_ZONE") }
+            // A TIMESTAMP_NTZ takes no notice of the zone.
+            .Text(if to is .Local { clock } else { "${moment_text(m.zones[z].to_utc(shown))} Z" })
+        },
+        .List { of, .. } => if v is .List(x) { let out: Vec<Value> = []; for i in x { out.push(m.without_zones(i, of.view())?) }; .List(out) } else { v.clone() },
+        .Record(fields) => if v is .Record(x) { let out: Vec<Value> = []; for i in 0..x.len() { out.push(if i < fields.len() { m.without_zones(x[i], fields[i].kind)? } else { x[i].clone() }) }; .Record(out) } else { v.clone() },
+        _ => v.clone(),
+    }
 }
 
 fn Memory.time(m: Memory) -> i64 fails { SqlError } { m.now ?? (fail SqlError { class: NEEDS_NOW, message: "" }) }
@@ -247,6 +270,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
         },
         .Cast { of, to, lenient } => {
             let v = eval(of.view(), row, mut m)?
+            if has_time(to) { v = m.without_zones(v, to)? }
             if !m.is_utc() { return cast_there(v, to, m.zone) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } } }
             cast(v, to) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } }
         },

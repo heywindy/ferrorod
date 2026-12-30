@@ -1,5 +1,12 @@
 # Changes
 
+## Next
+
+- Views in a database: `CREATE VIEW`, `CREATE GLOBAL TEMPORARY VIEW`, `ALTER VIEW`, `SHOW VIEWS`. `DESCRIBE QUERY`.
+- `localCheckpoint()`, `sql("… {df}", df=df)` and subqueries of DataFrames with more than 48 steps, which PySpark could not send.
+- Names of zones in a text that becomes a time: `CAST('2026-01-02 00:00:00 Asia/Tokyo' AS TIMESTAMP)`.
+- The name of a zone counts with its capitals, also on a Mac.
+
 ## 0.0.4
 
 - A server that ran under a long suite got slower and bigger all the time: `ferrorod run` kept every view that a test had replaced, with its rows, and copied them for each question. 300 rounds of views on views went from 14 to 98 ms a round and now stay at 9. All versions before this one have it.

@@ -1292,7 +1292,8 @@ priv fn Parser.primary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
             let bad = SqlError { class: "INVALID_TYPED_LITERAL", message: "The value of the typed literal \"$w\" is invalid: '$t'" }
             let (clock, zone) = apart(t)
             if zone != "" && w != "DATE" {
-                let .Some((at, _)) = read_moment(clock)? else { fail bad }
+                // Only a clock with seconds may have a zone.
+                let .Some((at, _)) = read_moment("$clock Z")? else { fail bad }
                 // A TIMESTAMP_NTZ takes no notice of the zone.
                 if w == "TIMESTAMP_NTZ" { return .Literal { value: .Moment(at), kind: .Local } }
                 return .Call { name: "\0at", args: [.Literal { value: .Moment(at), kind: .Moment }, .Literal { value: .Text(zone), kind: .Text }], distinct: false }

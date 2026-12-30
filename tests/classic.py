@@ -98,6 +98,14 @@ ask("numbers after a group", lambda: s.range(5).groupBy((F.col("id") % 3).alias(
 ask("equal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertDataFrameEqual(df, df))
 ask("unequal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertDataFrameEqual(df, df.limit(1)))
 ask("schema equal", lambda: __import__("pyspark.testing", fromlist=["x"]).assertSchemaEqual(df.schema, df.schema))
+# A plan with many steps is nested deeper than protobuf reads.
+def deep():
+    d = s.range(3)
+    for _ in range(70): d = d.selectExpr("id")
+    return d
+ask("deep checkpoint", lambda: (deep().localCheckpoint().count(), deep().localCheckpoint(False).count()))
+ask("deep sql", lambda: s.sql("select max(id) as m from {d}", d=deep()).collect())
+ask("deep subquery", lambda: s.range(3).where(F.col("id") == deep().where("id = 1").scalar()).collect())
 # A DataFrame has the views of the time when it was made, for as long as the program has the DataFrame.
 import gc
 def lives():

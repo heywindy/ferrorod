@@ -170,7 +170,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 let given: Vec<(str, Expr)> = if relation.rel_type is .Some(.Sql(x)) { given_to(x, Memory.of(s.views).zone)? } else { [] }
                 if text != "" { if statement_of(text, s.zone != "UTC", given)? is .Some(what) {
                     // A view keeps its text, and the values would be lost.
-                    if given.len() > 0 && what is .MakeView { .. } { fail unsupported("a view with parameters") }
+                    if given.len() > 0 && (what is .MakeView { .. } || what is .KeepView { .. } || what is .ChangeView { .. }) { fail unsupported("a view with parameters") }
                     let t = s.obey(what)?
                     return [answer_with(t, s.zone)?]
                 } }
@@ -178,6 +178,8 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 let files = false
                 for v in s.views { if v.home == NEEDS_FILE && v.name.starts_with("$NEEDS_FILE\0") { files = true } }
                 s.settle(relation, files)?
+                // A client that gave DataFrames with the text still has them. It cannot read plans that are nested 100 deep, but writes them.
+                if relation.rel_type is .Some(.WithRelations(_)) { return [] }
                 a.response_type = .Some(.SqlCommandResult(spark.connect.ExecutePlanResponse_SqlCommandResult { relation: .Some(relation) }))
             },
             .Some(.CreateDataframeView(v)) => {

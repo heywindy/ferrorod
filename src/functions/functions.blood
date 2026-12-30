@@ -336,7 +336,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             }
             Bound { what: call_of(name, whats), kind: wider(b[0].kind, b[1].kind)?, nullable: true }
         },
-        "typeof" => Bound { what: .Literal { value: .Text(sql_name(b[0].kind).lower().replace(": ", ":").replace(", ", ",")), kind: .Text }, kind: .Text, nullable: false },
+        "typeof" => Bound { what: .Literal { value: .Text(simple_name(b[0].kind)), kind: .Text }, kind: .Text, nullable: false },
         "isnan" => { if n != 1 || !(b[0].kind is .Double) { fail bare }; Bound { what: call_of(name, whats), kind: .Bool, nullable: false } },
         "nanvl" => {
             if n != 2 || !(b[0].kind.is_number() || b[0].kind is .Null) || !(b[1].kind.is_number() || b[1].kind is .Null) { fail bare }
@@ -808,7 +808,7 @@ fn cast_more(v: Value, to: Type) -> Value fails { SqlError } {
     if v is .Span { .. } || to is .Span { .. } { if cast_span(v, to)? is .Some(x) { return x.clone() } }
     let no = unsupported("a cast to ${sql_name(to)}")
     if v is .Text(t) {
-        let bad = SqlError { class: "CAST_INVALID_INPUT", message: "The value '$t' of the type \"STRING\" cannot be cast to \"${sql_name(to).replace(", ", ",")}\" because it is malformed" }
+        let bad = SqlError { class: "CAST_INVALID_INPUT", message: "The value '${t.replace(NO_ZONE, "")}' of the type \"STRING\" cannot be cast to \"${sql_name(to).replace(", ", ",")}\" because it is malformed" }
         match to {
             .Binary => return .Bytes(std.bytes.of_str(t)),
             .Local => return .Moment(parse_moment(t)? ?? (fail bad)),

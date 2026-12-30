@@ -124,8 +124,25 @@ fn apart(text: str) -> (str, str) {
     if i == 0 || !last.contains("/") { (s.clone(), "") } else { (s[0..i].trim().clone(), last) }
 }
 
+/// A clock and the name of a zone right after it, with or without a space: `12:30:00Asia/Tokyo`. `None` when no zone is named,
+/// or one that is a number of hours.
+fn named_zone(text: str) -> Option<(str, str)> {
+    let s = text.trim()
+    if s.len() < 12 || !s.is_ascii() { return .None }
+    let i: u64 = 11
+    while i < s.len() && !is_letter(s.byte(i)) { i += 1 }
+    if i == s.len() { return .None }
+    let zone = s[i..s.len()].clone()
+    if !(fixed_zone(zone) is .None) { return .None }
+    .Some((s[0..i].trim().clone(), zone))
+}
+
+/// How a text ends that names a zone which there is not. It is no time.
+const NO_ZONE: str = "\0no zone"
+
 /// What the clock shows, and how far it is from UTC if the text says so.
 fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
+    if text.ends_with(NO_ZONE) { return .None }
     let s = text.trim()
     let at: u64 = 0
     let .Some(d) = read_date(s, mut at) else { return .None }
@@ -138,6 +155,7 @@ fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
     let m: i64 = 0
     let sec: i64 = 0
     let part: i64 = 0
+    let whole = false
     if at < s.len() && s.byte(at) == ':' {
         at += 1
         let .Some(x) = digits(s, mut at, 1, 2) else { return .None }
@@ -146,6 +164,7 @@ fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
             at += 1
             let .Some(y) = digits(s, mut at, 1, 2) else { return .None }
             sec = y
+            whole = true
             if at < s.len() && s.byte(at) == '.' {
                 at += 1
                 let from = at
@@ -158,6 +177,8 @@ fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
     }
     let own: Option<i64> = .None
     if at < s.len() {
+        // Only a clock with seconds may have a zone.
+        if !whole { return .None }
         let name = s[at..s.len()].trim()
         let .Some(z) = fixed_zone(name) else { fail unsupported("the time in '$text'") }
         own = .Some(if z.steps.len() == 0 { 0 } else { z.steps[0] })
