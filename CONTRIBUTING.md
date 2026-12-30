@@ -29,7 +29,16 @@ All files are one namespace, so a name exists once.
 
 - Inner loop: `blood check` and `blood test`
 - `tools/check.sh python` runs every check that needs no JVM; CI runs the same.
-- With a real Spark at hand, before a commit: `./test.sh python servers.json questions.json book-folder`. `servers.json` says how to start `ours`, `spark` and `delta` (a Spark with Delta), each listening on `$PORT`.
+- With a real Spark at hand, before a pull request: `./test.sh python servers.json questions.json book-folder`. `servers.json` says how to start `ours`, `spark` and `delta` (a Spark with Delta), each listening on `$PORT`.
 - A new behaviour gets a line in the file of `tests/` it belongs to. The first run asks a real Spark and keeps the answer in `tests/spark_answers.json`.
 - Where Spark itself is wrong, the right answer and the reason go into `tests/meant.json`.
 - After editing a file in `python/` run it from this folder.
+
+## Branches and releases
+
+- `main` is the only branch that stays. It always passes the checks, and nobody pushes to it directly.
+- One short branch for one change, named after the change in a few words: `cores-of-the-master`, `fix/late-client`, `docs/install`.
+- One pull request for one change. Its title is a plain sentence that says what is different afterwards, because it becomes the commit on `main`: "The master says into how many parts rows are divided, not the computer".
+- Pull requests are squashed, and the branch is deleted. Both `check (macos)` and `check (linux)` must pass first.
+- A release is a tag `vX.Y.Z` on a commit of `main`, with the same version in `package.blood` and `src/main.blood`. A published tag never moves; a mistake gets a new version. Write the version's part of `CHANGELOG.md` first: pushing the tag runs the checks, builds both binaries and publishes them with that text.
+- There is no `dev` branch and no release branch. We add one when an old version needs fixes while `main` moves on.
