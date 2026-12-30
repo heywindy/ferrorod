@@ -84,7 +84,7 @@ priv fn Parser.sets(mut p: Parser, alias: str) -> Vec<(str, Expr)> needs { std.t
     let out: Vec<(str, Expr)> = []
     loop {
         let parts = p.whole_name()?.split("\0")
-        if parts.len() > 2 || (parts.len() == 2 && parts[0].lower() != alias.lower()) { fail unsupported("SET of ${std.text.join(parts, ".")}") }
+        if parts.len() > 2 || (parts.len() == 2 && !same_name(parts[0], alias)) { fail unsupported("SET of ${std.text.join(parts, ".")}") }
         p.need_sign("=")?
         out.push((parts[parts.len() - 1].clone(), p.expr()?))
         if !p.sign(",") { return out }
@@ -105,7 +105,7 @@ priv fn Parser.clause(mut p: Parser, alias: str) -> Clause needs { std.tasks.Tas
         p.need_sign("(")?
         loop {
             let parts = p.whole_name()?.split("\0")
-            if parts.len() > 2 || (parts.len() == 2 && parts[0].lower() != alias.lower()) { fail unsupported("INSERT of ${std.text.join(parts, ".")}") }
+            if parts.len() > 2 || (parts.len() == 2 && !same_name(parts[0], alias)) { fail unsupported("INSERT of ${std.text.join(parts, ".")}") }
             names.push(parts[parts.len() - 1].clone())
             if !p.sign(",") { break }
         }
@@ -237,7 +237,7 @@ priv fn settings(sets: Vec<(str, Expr)>, own: Vec<Column>, first: u64) -> Vec<Ex
     let seen: Vec<str> = []
     for (name, e) in sets {
         let at: Option<u64> = .None
-        for i in 0..own.len() { if own[i].name.lower() == name.lower() { at = .Some(i) } }
+        for i in 0..own.len() { if same_name(own[i].name, name) { at = .Some(i) } }
         let .Some(i) = at else { fail SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name `$name` cannot be resolved." } }
         if seen.contains(name.lower()) { fail SqlError { class: "DELTA_CONFLICT_SET_COLUMN", message: "There is a conflict from these SET columns: [`$name`, `$name`]." } }
         seen.push(name.lower())
@@ -251,7 +251,7 @@ priv fn affected(n: u64) -> Table { answer_of([("num_affected_rows", .Long, true
 /// The Delta table that a command changes.
 priv fn Service.delta_at(s: Service, name: str, what: str) -> u64 fails { SqlError } {
     let never = SqlError { class: "_LEGACY_ERROR_TEMP_2096", message: "$what TABLE is not supported temporarily." }
-    if !name.contains("\0") { for v in s.views { if v.home == "" && v.name.lower() == name.lower() { if what == "DELETE" { fail unsupported("DELETE from a view") }; fail never } } }
+    if !name.contains("\0") { for v in s.views { if v.home == "" && same_name(v.name, name) { if what == "DELETE" { fail unsupported("DELETE from a view") }; fail never } } }
     let at = s.table_at(name)?
     if s.views[at].versions.len() > 0 { return at }
     if what == "DELETE" { fail SqlError { class: "UNSUPPORTED_FEATURE.TABLE_OPERATION", message: "The feature is not supported: Table `spark_catalog`.`${s.views[at].home}`.`${s.views[at].name}` does not support DELETE. Please check the current catalog and namespace to make sure the qualified table name is expected." } }
@@ -365,7 +365,7 @@ priv fn after_merge(target: Table, alias: str, source: Table, on: Expr, whens: V
                 let each: Vec<Expr> = []
                 for c in own {
                     let found: Option<u64> = .None
-                    for i in 0..source.columns.len() { if source.columns[i].name.lower() == c.name.lower() { found = .Some(first + i) } }
+                    for i in 0..source.columns.len() { if same_name(source.columns[i].name, c.name) { found = .Some(first + i) } }
                     let .Some(i) = found else { fail SqlError { class: "DELTA_MERGE_UNRESOLVED_EXPRESSION", message: "Cannot resolve ${c.name} in ${if w.of == Of.Source { "INSERT" } else { "UPDATE" }} clause." } }
                     each.push(.At(i))
                 }
@@ -417,11 +417,11 @@ fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how:
     if t.columns.len() == 0 { fail unsupported("a table without columns") }
     for i in 0..t.columns.len() {
         let c = t.columns[i]
-        for j in 0..i { if t.columns[j].name.lower() == c.name.lower() { fail SqlError { class: "COLUMN_ALREADY_EXISTS", message: "The column `${c.name.lower()}` already exists. Choose another name or rename the existing column." } } }
+        for j in 0..i { if same_name(t.columns[j].name, c.name) { fail SqlError { class: "COLUMN_ALREADY_EXISTS", message: "The column `${c.name.lower()}` already exists. Choose another name or rename the existing column." } } }
         if c.kind is .Null { fail unsupported("a table with a column of type VOID") }
         for k in 0..c.name.len() { let x = c.name.byte(k); if x == ' ' || x == ',' || x == ';' || x == '{' || x == '}' || x == '(' || x == ')' || x == 10 || x == 9 || x == '=' { fail SqlError { class: "DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES", message: "Found invalid character(s) among ' ,;{}()\\n\\t=' in the column names of your schema." } } }
     }
-    for p in parts { let found = false; for c in t.columns { if c.name.lower() == p.lower() { found = true } }; if !found { fail unsupported("PARTITIONED BY a column that is not there") } }
+    for p in parts { let found = false; for c in t.columns { if same_name(c.name, p) { found = true } }; if !found { fail unsupported("PARTITIONED BY a column that is not there") } }
     let table = Table { columns: t.columns.clone(), cols: t.cols.clone(), count: t.count, loose: t.loose || t.count > 1 }
     for c in mut table.columns { c.of = ""; c.kind = opened(c.kind) }
     if there {
@@ -446,7 +446,7 @@ fn Service.insert_delta(mut s: Service, at: u64, rows: Table, columns: Vec<str>,
         let given: Vec<bool> = Vec.filled(own.len(), false)
         for i in 0..columns.len() {
             let found = false
-            for j in 0..own.len() { if own[j].name.lower() == columns[i].lower() {
+            for j in 0..own.len() { if same_name(own[j].name, columns[i]) {
                 if given[j] { fail SqlError { class: "COLUMN_ALREADY_EXISTS", message: "The column `${columns[i].lower()}` already exists. Choose another name or rename the existing column." } }
                 given[j] = true
                 found = true
@@ -495,7 +495,7 @@ fn Service.save_delta(mut s: Service, at: u64, rows: Table, over: bool, options:
     let more: Vec<u64> = []
     for i in 0..rows.columns.len() {
         let found: Option<u64> = .None
-        for j in 0..own.len() { if own[j].name.lower() == rows.columns[i].name.lower() { found = .Some(j) } }
+        for j in 0..own.len() { if same_name(own[j].name, rows.columns[i].name) { found = .Some(j) } }
         let .Some(j) = found else { more.push(i); continue }
         let (a, b) = (rows.columns[i].kind.clone(), own[j].kind.clone())
         if !shaped(a, b) {

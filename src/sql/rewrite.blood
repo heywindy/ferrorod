@@ -69,21 +69,21 @@ priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tas
     match c {
         .Earlier { names, items, known } => {
             let .Name { of: "", name } = e else { return .None }
-            for k in known { if k.name.lower() == name.lower() { return .None } }
+            for k in known { if same_name(k.name, name) { return .None } }
             let found: Option<Expr> = .None
-            for i in 0..items.len() { if names[i].lower() == name.lower() { if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_LATERAL_COLUMN_ALIAS", message: "Lateral column alias `$name` is ambiguous" } }; found = .Some(items[i].clone()) } }
+            for i in 0..items.len() { if same_name(names[i], name) { if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_LATERAL_COLUMN_ALIAS", message: "Lateral column alias `$name` is ambiguous" } }; found = .Some(items[i].clone()) } }
             found
         },
         .Inside(names) => {
             let .Name { of, name } = e else { return .None }
-            if of == "" { for n in names { if n.lower() == name.lower() { return .Some(.Name { of: LAMBDA, name: n.clone() }) } } }
-            for n in names { if n.lower() == of.lower() { return .Some(call_of(FIELD, [.Name { of: LAMBDA, name: n.clone() }, .Literal { value: .Text(name.clone()), kind: .Text }])) } }
+            if of == "" { for n in names { if same_name(n, name) { return .Some(.Name { of: LAMBDA, name: n.clone() }) } } }
+            for n in names { if same_name(n, of) { return .Some(call_of(FIELD, [.Name { of: LAMBDA, name: n.clone() }, .Literal { value: .Text(name.clone()), kind: .Text }])) } }
             .None
         },
         .Naming { names, known } => {
             let .Name { of: "", name } = e else { return .None }
-            for k in known { if k.name.lower() == name.lower() { return .None } }
-            for n in names { if n.lower() == name.lower() { return .Some(.Name { of: "", name: "lateralAliasReference($name)" }) } }
+            for k in known { if same_name(k.name, name) { return .None } }
+            for n in names { if same_name(n, name) { return .Some(.Name { of: "", name: "lateralAliasReference($name)" }) } }
             .None
         },
         .Windows(known) => {

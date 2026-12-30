@@ -65,7 +65,7 @@ priv fn refused(e: SqlError) -> grpc.Status {
         "\0plan" => "org.apache.spark.sql.connect.common.InvalidPlanInput",
         "INVALID_FORMAT" if e.class.ends_with("MISMATCH_INPUT") => "java.lang.IllegalArgumentException",
         "INVALID_INTERVAL_FORMAT" if !e.class.ends_with("NOTICE") => "org.apache.spark.sql.catalyst.parser.ParseException",
-        "_LEGACY_ERROR_TEMP_0029" => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "_LEGACY_ERROR_TEMP_0029" | "_LEGACY_ERROR_TEMP_0035" | "MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_INTERVAL_FORMAT" | "INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION" => "java.lang.IllegalArgumentException",
         "INTERVAL_DIVIDED_BY_ZERO" | "INTERVAL_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
         "SQL_CONF_NOT_FOUND" => "org.apache.spark.SparkNoSuchElementException",
@@ -358,7 +358,7 @@ priv fn Session.set(mut s: Session, name: str, value: Option<str>) {
     for (k, v) in s.confs { if k != name { kept.push((k.clone(), v.clone())) } }
     if value is .Some(v) {
         // Naming what holds anyway asks no other question.
-        let same = if setting(name) is .Some(usual) { usual == v } else if known_setting(name) is .Some(k) { k.value is .Some(usual) && usual.lower() == v.lower() } else { false }
+        let same = if setting(name) is .Some(usual) { usual == v } else if known_setting(name) is .Some(k) { k.value is .Some(usual) && same_name(usual, v) } else { false }
         if !same { kept.push((name.clone(), v.clone())) }
     }
     kept.sort_by(|a, b| { if a.0 < b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater } })
@@ -431,7 +431,7 @@ priv fn Session.world_now(mut s: Session) -> Vec<Vec<Value>> needs { std.sys.Fs 
     let rows: Vec<Vec<Value>> = []
     s.engine.zone = "UTC"
     for (k, v) in s.confs {
-        if k == "spark.sql.mapKeyDedupPolicy" && v.upper() == "LAST_WIN" { rows.push(world_row("last", "", 0, [])) }
+        if k == "spark.sql.mapKeyDedupPolicy" && is_word(v, "LAST_WIN") { rows.push(world_row("last", "", 0, [])) }
         if k != "spark.sql.session.timeZone" { continue }
         let z = zone_on_disk(v)?
         rows.push(world_row("session", v, if z.again { 1 } else { 0 }, z.steps))
@@ -443,6 +443,7 @@ priv fn Session.world_now(mut s: Session) -> Vec<Vec<Value>> needs { std.sys.Fs 
 /// Finds what the engine misses. A question that needs nothing more fails for good.
 priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, only_types: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     if e.class == NEEDS_PYTHON { s.engine.lay(python_result(e.message), if only_types { python_guess() } else { s.python_rows(e.message)? }); return }
+    if e.class == NEEDS_FRESH { s.engine.renew(e.message); return }
     if e.class == NEEDS_VIEW {
         loop {
             s.engine.fill(e.message) catch { x => {

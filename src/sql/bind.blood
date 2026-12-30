@@ -13,7 +13,7 @@ fn Scope.find(s: Scope, of: str, name: str) -> u64 fails { SqlError } {
         let to = if part == 0 { s.split } else { s.columns.len() }
         let found: Option<u64> = .None
         for i in from..to {
-            if s.columns[i].name.lower() != name.lower() || (of != "" && s.columns[i].of.lower() != of.lower()) { continue }
+            if !same_name(s.columns[i].name, name) || (of != "" && !same_name(s.columns[i].of, of)) { continue }
             if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference $shown is ambiguous" } }
             found = .Some(i)
         }
@@ -331,7 +331,7 @@ fn starred(star: str, columns: Vec<Column>) -> Vec<u64> fails { SqlError } {
         gone.push(i)
     }
     let out: Vec<u64> = []
-    for i in 0..columns.len() { if (of == "" || columns[i].of.lower() == of.lower()) && !gone.contains(i) { out.push(i) } }
+    for i in 0..columns.len() { if (of == "" || same_name(columns[i].of, of)) && !gone.contains(i) { out.push(i) } }
     out
 }
 
@@ -341,7 +341,7 @@ fn without_stars(args: Vec<Expr>, s: Scope) -> Vec<Expr> fails { SqlError } {
     for a in args {
         let .Star(of) = a else { out.push(a.clone()); continue }
         for i in starred(of, s.columns[0..s.split].to_vec())? {
-            for j in 0..s.split { if i != j && s.columns[i].name.lower() == s.columns[j].name.lower() { fail unsupported("* in a function where two columns have one name") } }
+            for j in 0..s.split { if i != j && same_name(s.columns[i].name, s.columns[j].name) { fail unsupported("* in a function where two columns have one name") } }
             out.push(.Name { of: s.columns[i].of.clone(), name: s.columns[i].name.clone() })
         }
     }

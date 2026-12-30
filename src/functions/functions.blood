@@ -69,7 +69,7 @@ priv fn with_field(what: Expr, kind: Type, path: Vec<str>, new: Option<Bound>) -
     let all: Vec<Field> = []
     for f in fields { all.push(Field { name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable }) }
     let found: Vec<u64> = []
-    for i in 0..all.len() { if all[i].name.lower() == path[0].lower() { found.push(i) } }
+    for i in 0..all.len() { if same_name(all[i].name, path[0]) { found.push(i) } }
     if path.len() > 1 {
         if found.len() == 0 { fail SqlError { class: "FIELD_NOT_FOUND", message: "No such struct field `${path[0]}`" } }
         if found.len() > 1 { fail SqlError { class: "AMBIGUOUS_REFERENCE_TO_FIELDS", message: "Ambiguous reference to the field `${path[0]}`" } }
@@ -290,8 +290,8 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
                 if !(b[0].kind is .Text) { fail bare }
                 if !(b[1].kind is .Text) { fail bare }
                 let form = is_text(args[1]) ?? ""
-                if form != "" && form != "yyyy-MM-dd" { check_pattern(form)? }
-                if form != "yyyy-MM-dd" { return .Some(Bound { what: call_of("\0plain", [.Cast { of: Box.new(call_of("\0readplain", whats)), to: .Date, lenient: false }]), kind: .Date, nullable: any }) }
+                if form != "" { check_pattern(form)? }
+                return .Some(Bound { what: call_of("\0plain", [.Cast { of: Box.new(call_of("\0readday", whats)), to: .Date, lenient: false }]), kind: .Date, nullable: any })
             } else if n != 1 { fail bare }
             Bound { what: given(b[0], .Date, name)?, kind: .Date, nullable: any || (n == 1 && may_lose(b[0].kind, .Date)) }
         },
@@ -327,8 +327,13 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             Bound { what: call_of(if name == "floor" { "\0floor" } else { "\0ceil" }, [whats[0].clone(), .Literal { value: .Whole(if digits > d.1 { d.1 } else { digits }), kind: .Int }]), kind: scaled(d.0, d.1, digits), nullable: true }
         },
         "pmod" => {
-            if n != 2 || !b[0].kind.is_number() || !b[1].kind.is_number() || b[0].kind is .Decimal { .. } || b[1].kind is .Decimal { .. } { fail bare }
+            if n != 2 || !b[0].kind.is_number() || !b[1].kind.is_number() { fail bare }
             if b[0].kind.is_float() || b[1].kind.is_float() { let kind = wider(b[0].kind, b[1].kind)?; return .Some(Bound { what: call_of(name, [widened(b[0], kind), widened(b[1], kind)]), kind, nullable: true }) }
+            if b[0].kind is .Decimal { .. } || b[1].kind is .Decimal { .. } {
+                let (x, y) = (digits_of(b[0].kind), digits_of(b[1].kind))
+                let kind = decimal_result("%", x.0, x.1, y.0, y.1)
+                return .Some(Bound { what: .Cast { of: Box.new(call_of("\0pmod", [whats[0].clone(), whats[1].clone(), .Literal { value: .Null, kind: kind.clone() }])), to: kind.clone(), lenient: false }, kind, nullable: true })
+            }
             Bound { what: call_of(name, whats), kind: wider(b[0].kind, b[1].kind)?, nullable: true }
         },
         "typeof" => Bound { what: .Literal { value: .Text(sql_name(b[0].kind).lower().replace(": ", ":").replace(", ", ",")), kind: .Text }, kind: .Text, nullable: false },
@@ -345,12 +350,13 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             if n == 2 { if args[1] is .Literal { value: .Whole(d), .. } { digits = d + 0 } else if args[1] is .Unary { op: "-", of: inner } { if inner.view() is .Literal { value: .Whole(d), .. } { digits = -d } else { fail bare } } else { fail bare } }
             let kind = b[0].kind.clone()
             if b[0].kind is .Decimal { precision, scale } {
-                if digits < 0 { fail bare }
+                if digits < 0 { return .Some(Bound { what: call_of("\0round", [whats[0].clone(), .Literal { value: .Whole(digits), kind: .Int }]), kind: scaled(precision, scale, digits), nullable: true }) }
                 let s = if digits < scale { digits } else { scale }
                 kind = .Decimal { precision: if precision - scale + s + 1 > 38 { 38 } else { precision - scale + s + 1 }, scale: s }
                 digits = s
             }
-            Bound { what: call_of("\0round", [whats[0].clone(), .Literal { value: .Whole(digits), kind: .Int }]), kind, nullable: true }
+            let most: i64 = match kind { .Tiny => 127, .Small => 32767, .Int => 2147483647, _ => 9223372036854775807 }
+            Bound { what: call_of("\0round", [whats[0].clone(), .Literal { value: .Whole(digits), kind: .Int }, .Literal { value: .Whole(most), kind: .Long }]), kind, nullable: true }
         },
         _ => return .None,
     }
@@ -392,38 +398,6 @@ fn over_items(name: str, list: Value, names: u64, body: Expr, row: Vec<Value>, m
     if unknown { .Null } else { .Bool(name != "exists") }
 }
 
-/// Patterns with a fixed width, so that there is one way to read them.
-priv fn check_pattern(form: str) fails { SqlError } {
-    for i in 0..form.len() { if form.byte(i) > 127 { fail unsupported("the date pattern $form") } }
-    let i: u64 = 0
-    while i < form.len() {
-        let c = form.byte(i)
-        let to = i + 1
-        while to < form.len() && form.byte(to) == c { to += 1 }
-        if is_letter(c) { let run = form[i..to].clone(); if !(run == "yyyy" || run == "MM" || run == "dd" || run == "HH" || run == "mm" || run == "ss") { fail unsupported("the date pattern $form") } }
-        else if c == '\'' || c == '[' || c == ']' || c == '#' || c == '{' || c == '}' { fail unsupported("the date pattern $form") }
-        i = to
-    }
-}
-
-priv fn read_by(text: str, form: str) -> Value fails { SqlError } {
-    check_pattern(form)?
-    let bad = SqlError { class: "CANNOT_PARSE_TIMESTAMP", message: "Text '$text' could not be parsed" }
-    if text.len() != form.len() { fail bad }
-    let part = [1970i64, 1, 1, 0, 0, 0]
-    let i: u64 = 0
-    while i < form.len() {
-        let c = form.byte(i)
-        if !is_letter(c) { if text.byte(i) != c { fail bad }; i += 1; continue }
-        let n: i64 = 0
-        let to = i
-        while to < form.len() && form.byte(to) == c { if !is_digit(text.byte(to)) { fail bad }; n = n * 10 + (text.byte(to) - '0').to_i64(); to += 1 }
-        part[match c { 'y' => 0, 'M' => 1, 'd' => 2, 'H' => 3, 'm' => 4, _ => 5 }] = n
-        i = to
-    }
-    moment_of(part[0], part[1], part[2], part[3], part[4], part[5]) ?? (fail bad)
-}
-
 fn moment_of(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<Value> {
     if mo < 1 || mo > 12 || d < 1 || d > month_length(y, mo) || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59 { return .None }
     .Some(.Moment(days_of(y, mo, d) * DAY + ((h * 60 + mi) * 60 + s) * 1000000))
@@ -460,14 +434,14 @@ fn item_may_miss(args: Vec<Expr>, first: i64, s: Scope) -> bool fails { SqlError
 }
 
 /// `date(x)` and its like are casts.
-fn is_cast(name: str) -> bool { let n: Vec<str> = ["date", "timestamp", "int", "bigint", "double", "string", "boolean", "decimal", "float"]; n.contains(name) }
+fn is_cast(name: str) -> bool { let n: Vec<str> = ["date", "timestamp", "int", "bigint", "double", "string", "boolean", "decimal", "float", "tinyint", "smallint", "binary"]; n.contains(name) }
 
 /// A field of a struct by its name.
 fn field_of(b: Bound, label: str) -> Bound fails { SqlError } {
     if b.kind is .Map { key, value, .. } { if key.view() is .Text { return Bound { what: call_of("\0key", [b.what.clone(), .Literal { value: .Text(label.clone()), kind: .Text }]), kind: value.view().to_owned(), nullable: true } } }
     let .Record(fields) = b.kind else { fail SqlError { class: "INVALID_EXTRACT_BASE_FIELD_TYPE", message: "Can't extract a value. Need a complex type [STRUCT, ARRAY, MAP] but got ${sql_name(b.kind)}" } }
     let found: Option<u64> = .None
-    for i in 0..fields.len() { if fields[i].name.lower() == label.lower() { if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE_TO_FIELDS", message: "Ambiguous reference to the field `$label`" } }; found = .Some(i) } }
+    for i in 0..fields.len() { if same_name(fields[i].name, label) { if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE_TO_FIELDS", message: "Ambiguous reference to the field `$label`" } }; found = .Some(i) } }
     let .Some(i) = found else { fail SqlError { class: "FIELD_NOT_FOUND", message: "No such struct field `$label`" } }
     Bound { what: call_of(FIELD, [b.what.clone(), .Literal { value: .Whole(i.to_i64()), kind: .Int }]), kind: fields[i].kind.clone(), nullable: b.nullable || fields[i].nullable }
 }
@@ -537,7 +511,8 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
         "\0+shift" | "\0-shift" => {
             shifted(name, a, Zone {})?
         },
-        "\0read" | "\0readplain" => read_by(text_of(a[0]), text_of(a[1]))?,
+        "\0read" | "\0readday" => { let (shown, own) = read_as(text_of(a[0]), text_of(a[1]))?; .Moment(shown - (own ?? 0)) },
+        "\0readplain" => .Moment(read_as(text_of(a[0]), text_of(a[1]))?.0),
         "try_divide" => if as_double(a[1]) == 0.0 { .Null } else { .Double(as_double(a[0]) / as_double(a[1])) },
         "get_json_object" => json_at(text_of(a[0]), text_of(a[1]))?,
         "json_array_length" => json_length(text_of(a[0])),
@@ -671,9 +646,13 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
                     let r = as_double(.Decimal { units: rescaled(units, scale, digits)?, scale: digits })
                     .Double(if r == 0.0 { 0.0 } else { r })
                 },
-                .Decimal { units, scale } => .Decimal { units: rescaled(units, scale, digits)?, scale: digits },
+                .Decimal { units, scale } => if digits < 0 { .Decimal { units: rescaled(rescaled(units, scale - digits, 0)?, 0, -digits)?, scale: 0 } } else { .Decimal { units: rescaled(units, scale, digits)?, scale: digits } },
                 .Big { .. } => moved_value(a[0], digits)?,
-                .Whole(n) => if digits >= 0 { .Whole(n) } else { fail unsupported("round of whole numbers to tens") },
+                .Whole(n) => if digits >= 0 { .Whole(n) } else if digits < -18 { .Whole(0) } else {
+                    let r = scaled_up(divided(n, power(-digits)?), -digits)?
+                    if r > whole_of(a[2]) || r < -whole_of(a[2]) - 1 { fail SqlError { class: "ARITHMETIC_OVERFLOW", message: "[ARITHMETIC_OVERFLOW] Overflow." } }
+                    .Whole(r)
+                },
                 _ => .Null,
             }
         },
@@ -944,7 +923,7 @@ priv fn as_inline(call: Expr) -> Expr fails { SqlError } {
         if args.len() < 2 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `stack` requires > 1 parameters" } }
         let .Literal { value: .Whole(rows), .. } = args[0] else { fail unsupported("stack with this number of rows") }
         if rows < 1 { fail SqlError { class: "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE", message: "The number of rows must be between (0, 2147483647]" } }
-        if rows > 100000 { fail unsupported("stack with so many rows") }
+        if rows > 10000 { fail unsupported("stack with so many rows") }
         let n = rows.to_u64()
         let wide = (args.len() - 1 + n - 1) / n
         let list: Vec<Expr> = []

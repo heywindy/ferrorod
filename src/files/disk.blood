@@ -118,7 +118,7 @@ fn table_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails
         let rest: Vec<Column> = []
         for x in c {
             let at: Option<u64> = .None
-            for i in 0..names.len() { if names[i].lower() == x.name.lower() { at = .Some(i) } }
+            for i in 0..names.len() { if same_name(names[i], x.name) { at = .Some(i) } }
             if at is .Some(i) { if kinds[i] != x.kind && !(kinds[i] is .Null) { fail unsupported("another type for a column that folders make") }; kinds[i] = x.kind.clone() } else { rest.push(x.clone()) }
         }
         if rest.len() == 0 { fail unsupported("a schema with nothing but folders") }
@@ -160,7 +160,7 @@ fn table_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails
     }
     for i in 0..names.len() {
         let kind: Type = if kinds[i] is .Null { .Text } else { kinds[i].clone() }
-        for c in all.columns { if c.name.lower() == names[i].lower() { fail unsupported("a column in the files with the name of a folder") } }
+        for c in all.columns { if same_name(c.name, names[i]) { fail unsupported("a column in the files with the name of a folder") } }
         let cells: Vec<Value> = []
         for f in 0..files.len() {
             // A number among texts is a text again, as it was written.
@@ -204,12 +204,12 @@ fn put_on_disk(x: Writing, zone: Zone) needs { std.tasks.Tasks, std.sys.Fs, std.
         let rest: Vec<u64> = []
         for i in 0..x.table.columns.len() {
             let part = false
-            for p in x.parts { if p.lower() == x.table.columns[i].name.lower() { part = true } }
+            for p in x.parts { if same_name(p, x.table.columns[i].name) { part = true } }
             if part { () } else { rest.push(i) }
         }
         for p in x.parts {
             let at: Option<u64> = .None
-            for i in 0..x.table.columns.len() { if p.lower() == x.table.columns[i].name.lower() { at = .Some(i) } }
+            for i in 0..x.table.columns.len() { if same_name(p, x.table.columns[i].name) { at = .Some(i) } }
             by.push(at ?? (fail SqlError { class: "COLUMN_NOT_FOUND", message: "The column `$p` cannot be found." }))
         }
         if rest.len() == 0 { fail SqlError { class: "ALL_PARTITION_COLUMNS_NOT_ALLOWED", message: "Cannot use all columns for partition columns." } }

@@ -134,7 +134,7 @@ fn put_delta(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, st
     for c in mut rows.columns { c.of = ""; c.kind = opened(c.kind); c.nullable = true; c.notes = "" }
     let columns = rows.columns.clone()
     let by: Vec<str> = []
-    for p in x.parts { for c in columns { if c.name.lower() == p.lower() { by.push(c.name.clone()) } } }
+    for p in x.parts { for c in columns { if same_name(c.name, p) { by.push(c.name.clone()) } } }
     if by.len() != x.parts.len() || by.len() >= columns.len() { fail unsupported("these partitions of Delta") }
     let id = ""
     if old is .Some(log) {
@@ -149,7 +149,7 @@ fn put_delta(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, st
             for c in log.columns {
                 if !c.nullable { fail unsupported("writing to a folder of Delta with NOT NULL") }
                 let found: Option<u64> = .None
-                for i in 0..columns.len() { if columns[i].name.lower() == c.name.lower() { found = .Some(i) } }
+                for i in 0..columns.len() { if same_name(columns[i].name, c.name) { found = .Some(i) } }
                 let .Some(i) = found else { cols.push(Col.of(Vec.filled(rows.count, .Null))); continue }
                 if !shaped(columns[i].kind, c.kind) {
                     if columns[i].kind.is_number() && c.kind.is_number() { fail unsupported("adding ${sql_name(columns[i].kind)} to a column of ${sql_name(c.kind)}") }
