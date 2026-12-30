@@ -253,6 +253,14 @@ fn zone_on_disk(name: str) -> Zone needs { std.sys.Fs } fails { SqlError } {
     if short_zone(name) is .Some(long) { let z = zone_on_disk(long)?; z.name = name.clone(); return z }
     if name == "" || name.contains("..") || name.starts_with("/") { fail no }
     for i in 0..name.len() { let c = name.byte(i); if !(is_letter(c) || is_digit(c) || c == '/' || c == '-' || c == '+') { fail no } }
+    // Capitals count, also where they do not in the names of files.
+    let folder = "/usr/share/zoneinfo"
+    for part in name.split("/") {
+        let found = false
+        for f in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => fail no } { if f.name == part { found = true } }
+        if !found { fail no }
+        folder = "$folder/$part"
+    }
     let data = std.sys.Fs.read("/usr/share/zoneinfo/$name") catch { std.sys.IoError { .. } => fail no }
     zone_from(name, data.view_of()) ?? (fail unsupported("the time zone $name"))
 }

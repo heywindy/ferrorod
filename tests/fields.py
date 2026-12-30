@@ -8,7 +8,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "src")
 
 # Text of the program without comments.
-code = "\n".join(re.sub(r"//.*", "", open(f).read()) for f in glob.glob(ROOT + "/**/*.blood", recursive=True) if "/generated/" not in f)
+# Two of them hold Python for the other side, which is no reading.
+code = "\n".join(re.sub(r"//.*", "", open(f).read()) for f in glob.glob(ROOT + "/**/*.blood", recursive=True) if "/generated/" not in f and not f.endswith(("beside.blood", "worker.blood")))
 used_messages = set(re.findall(r"spark\.connect\.(\w+)", code))
 explained = {}
 for line in open(os.path.join(HERE, "fields.txt")):

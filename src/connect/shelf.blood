@@ -15,7 +15,7 @@ fn View.again(v: View) -> View { v.with(copy_of(v.table)) }
 fn View.as_columns(v: View) -> View { v.with(Table.of(v.table.columns.clone(), [], false)) }
 
 priv fn View.with(v: View, move table: Table) -> View {
-    View { name: v.name.clone(), form: v.form.clone(), stale: v.stale, exact: v.exact, reads: v.reads.clone(), table, home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, id: v.id, waits: v.waits, sees: v.sees.clone(), olds: v.olds.clone(), text: v.text, names: v.names.clone(), broken: v.broken.clone(), was: v.was.clone(), base: v.base.clone(), world: v.world.clone(), cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, table: copy_of(x.table) }) }; all } }
+    View { name: v.name.clone(), form: v.form.clone(), stale: v.stale, exact: v.exact, reads: v.reads.clone(), query: v.query.clone(), first: v.first.clone(), table, home: v.home.clone(), asked: v.asked.clone(), here: v.here, made: v.made.clone(), lost: v.lost, wrong: v.wrong.clone(), own: v.own, id: v.id, waits: v.waits, sees: v.sees.clone(), olds: v.olds.clone(), text: v.text, names: v.names.clone(), broken: v.broken.clone(), was: v.was.clone(), base: v.base.clone(), world: v.world.clone(), cached: v.cached, parts: v.parts.clone(), buckets: v.buckets.clone(), versions: { let all: Vec<Version> = []; for x in v.versions { all.push(Version { at: x.at, table: copy_of(x.table) }) }; all } }
 }
 
 pub fn Shelf.apply(mut s: Shelf, changes: Vec<Deed>) {
@@ -54,6 +54,13 @@ enum Statement {
     Merge { name: str, alias: str, from: Source, on: Expr, whens: Vec<Clause> },
     MakeTable { name: str, columns: Vec<Column>, of: Option<Select>, if_new: bool, parts: Vec<str>, form: str },
     MakeView { name: str, replace: bool, names: Vec<str>, text: str },
+    /// A view in a database, or a global one.
+    KeepView { name: str, how: Making, columns: Vec<Column>, text: str },
+    ChangeView { name: str, text: str },
+    RenameView { name: str, to: str },
+    Views { home: str, like: str },
+    /// The columns of a query.
+    Result(Select),
     Drop { name: str, view: bool, if_there: bool },
     DropFunction { name: str, if_there: bool },
     /// `text`: from the parameters on.
@@ -141,7 +148,9 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
     if p.word("TRUNCATE") { p.need_word("TABLE")?; return .Some(.Empty(p.whole_name()?)) }
     if p.word("DESCRIBE") || p.word("DESC") {
         let _ = p.word("TABLE")
-        for w in ["EXTENDED", "FORMATTED", "QUERY", "SELECT", "WITH", "FUNCTION", "DATABASE", "SCHEMA", "NAMESPACE", "VALUES"] { if p.word(w) { fail bare } }
+        let start = p.at
+        if p.word("QUERY") || p.word("SELECT") || p.word("WITH") || p.word("VALUES") { if !(p.tokens[start] is .Word(w) && is_word(w, "QUERY")) { p.at = start }; return .Some(.Result(p.select()?)) }
+        for w in ["EXTENDED", "FORMATTED", "FUNCTION", "DATABASE", "SCHEMA", "NAMESPACE"] { if p.word(w) { fail bare } }
         return .Some(.Describe(p.whole_name()?))
     }
     if p.word("SHOW") {
@@ -149,6 +158,11 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             let home = if p.word("IN") || p.word("FROM") { p.name()? } else { "" }
             let like = if p.word("LIKE") || p.peek() is .Text(_) { p.text()? } else { "*" }
             return .Some(.Tables { home, like })
+        }
+        if p.word("VIEWS") {
+            let home = if p.word("IN") || p.word("FROM") { p.name()? } else { "" }
+            let like = if p.word("LIKE") || p.peek() is .Text(_) { p.text()? } else { "*" }
+            return .Some(.Views { home, like })
         }
         if p.word("DATABASES") || p.word("SCHEMAS") || p.word("NAMESPACES") { return .Some(.Folders(if p.word("LIKE") || p.peek() is .Text(_) { p.text()? } else { "*" })) }
         if p.word("COLUMNS") { if !p.word("IN") && !p.word("FROM") { fail p.wrong() }; return .Some(.Columns(p.whole_name()?)) }
@@ -229,6 +243,29 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             let _ = p.select()?
             return .Some(.MakeView { name, replace, names, text: after_as(sql) ?? (fail bare) })
         }
+        let global = p.word("GLOBAL")
+        if global && !p.word("TEMPORARY") { p.need_word("TEMP")? }
+        if global || p.peek() is .Word(w) && is_word(w, "VIEW") {
+            p.need_word("VIEW")?
+            let if_new = p.if_word(true)?
+            if if_new && (replace || global) { fail bare }
+            let name = p.whole_name()?
+            if global && !name.contains("\0") { name = "global_temp\0$name" }
+            let columns: Vec<Column> = []
+            if p.sign("(") {
+                loop {
+                    let own = p.name()?
+                    columns.push(Column { of: "", name: own, kind: .Null, nullable: true, notes: if p.word("COMMENT") { "{\"comment\":${quoted(p.text()?)}}" } else { "" } })
+                    if !p.sign(",") { break }
+                }
+                p.need_sign(")")?
+            }
+            loop { if p.word("COMMENT") { let _ = p.text()? } else if p.word("TBLPROPERTIES") { p.properties()? } else { break } }
+            if !p.word("AS") { fail bare }
+            let text = p.rest_of(sql)?
+            let _ = p.select()?
+            return .Some(.KeepView { name, how: if replace { .OrReplace } else if if_new { .IfNew } else { .New }, columns, text })
+        }
         if !p.word("TABLE") { fail bare }
         let if_new = p.if_word(true)?
         let name = p.whole_name()?
@@ -256,6 +293,15 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         return .Some(.MakeTable { name, columns, of, if_new, parts, form })
     }
     if p.word("ALTER") {
+        if p.word("VIEW") {
+            let name = p.whole_name()?
+            if p.word("RENAME") { p.need_word("TO")?; return .Some(.RenameView { name, to: p.whole_name()? }) }
+            let _ = p.word("AS")
+            let text = p.rest_of(sql)?
+            if !(p.peek() is .Word(w) && (is_word(w, "SELECT") || is_word(w, "WITH") || is_word(w, "VALUES") || is_word(w, "TABLE"))) { fail bare }
+            let _ = p.select()?
+            return .Some(.ChangeView { name, text })
+        }
         p.need_word("TABLE")?
         let name = p.whole_name()?
         if p.word("SET") { p.need_word("TBLPROPERTIES")?; p.properties()?; return .Some(.Note(name)) }
@@ -303,6 +349,23 @@ priv fn after_name(sql: str, name: str) -> Option<str> {
         i += 1
     }
     .None
+}
+
+/// What stands in the text from the next word on: the shortest end of it with these words.
+priv fn Parser.rest_of(p: Parser, sql: str) -> str fails { SqlError } {
+    let left = p.tokens.len() - p.at
+    let from: u64 = 0
+    let to = sql.len()
+    // A later start never has more words. Inside of a word or a text the count means nothing, but the words before it are whole.
+    for i in 0..sql.len() {
+        if !sql.is_char_boundary(i) || (i > 0 && sql.byte(i - 1) > ' ' && sql.byte(i - 1) != ')' && sql.byte(i - 1) != '/') || sql.byte(i) <= ' ' { continue }
+        let words = lex(sql[i..to].clone()) catch { SqlError { .. } => continue }
+        if words.len() != left { continue }
+        let same = true
+        for k in 0..left { if words[k] != p.tokens[p.at + k] { same = false } }
+        if same { from = i; return sql[from..to].clone() }
+    }
+    fail unsupported("this command")
 }
 
 priv fn after_as(sql: str) -> Option<str> {
@@ -420,7 +483,10 @@ fn Service.need_folder(s: Service, name: str) fails { SqlError } { if !s.folders
 /// The table itself, never a temporary view.
 fn Service.table_at(s: Service, name: str) -> u64 fails { SqlError } {
     let (home, last) = s.address(name)?
-    for i in 0..s.views.len() { if s.views[i].home == home && s.views[i].name == last { return i } }
+    for i in 0..s.views.len() { if s.views[i].home == home && s.views[i].name == last {
+        if s.views[i].query != "" { fail unsupported("this command about a view in a database") }
+        return i
+    } }
     fail not_found(name)
 }
 
@@ -443,11 +509,12 @@ priv fn View.reads_from(v: View, name: str) -> bool {
 priv fn View.wait_again(mut v: View) { v.waits = true; v.wrong = .None; v.table = Table.of(v.table.columns.clone(), [], false) }
 
 /// The tables that a plan with this text reads, itself or through the views that it sees.
-priv fn Service.tables_below(s: Service, text: str) -> Vec<str> {
+priv fn Service.tables_below(s: Service, own: str) -> Vec<str> {
+    let text = with_kept_views(own, s.views)
     if is_built(text) { return ["*"] }
     let out: Vec<str> = []
     if text.contains("/") { out.push("/") }
-    let seen = s.seen_by(text)
+    let seen = s.seen_by(own)
     for v in s.views {
         if v.home != "" && !v.home.starts_with("\0") { let n = v.name.lower(); if !out.contains(n) && mentions(text, n) { out.push(n) } }
         if v.id > 0 && seen.contains(v.id) { for n in v.reads { if !out.contains(n) { out.push(n.clone()) } } }
@@ -470,7 +537,7 @@ fn Service.changed(mut s: Service, name: str) needs { std.tasks.Tasks } {
             continue
         }
         if kind != "" { continue }
-        if s.views[i].text { if mentions(lower_text(s.views[i].made.view_of()), name) { others.push(s.views[i].name.clone()) }; continue }
+        if s.views[i].text { if mentions(with_kept_views(lower_text(s.views[i].made.view_of()), s.views), name) { others.push(s.views[i].name.clone()) }; continue }
         if !s.views[i].reads_from(name) { continue }
         let r = spark.connect.Relation.decode(s.views[i].made.view_of(), DEEP) catch { proto.Error { .. } => { s.views[i].lost = true; continue } }
         let text = lower_text(s.views[i].made.view_of())
@@ -575,12 +642,15 @@ priv fn Service.read_again(mut s: Service, name: str) needs { std.tasks.Tasks } 
 }
 
 /// The columns that a view had when it was made, from what it reads now.
-priv fn as_first(t: Table, first: Vec<Column>) -> Table fails { SqlError } {
+fn as_first(t: Table, first: Vec<Column>) -> Table fails { SqlError } {
     let columns: Vec<Column> = []
     let cols: Vec<Col> = []
-    for c in first {
-        let at: Option<u64> = .None
-        for i in 0..t.columns.len() { if same_name(t.columns[i].name, c.name) { if at is .Some(_) { fail unsupported("a view of columns with one name that has changed since") }; at = .Some(i) } }
+    let same = t.columns.len() == first.len()
+    for i in 0..first.len() { if same { same = same_name(t.columns[i].name, first[i].name) } }
+    for k in 0..first.len() {
+        let c = first[k].clone()
+        let at: Option<u64> = if same { .Some(k) } else { .None }
+        if !same { for i in 0..t.columns.len() { if same_name(t.columns[i].name, c.name) { if at is .Some(_) { fail unsupported("a view of columns with one name that has changed since") }; at = .Some(i) } } }
         let .Some(i) = at else { fail SqlError { class: "INCOMPATIBLE_VIEW_SCHEMA_CHANGE", message: "The SQL query of the view has an incompatible schema change and column `${c.name}` cannot be resolved." } }
         let kind = t.columns[i].kind.clone()
         if !same_shape(kind, c.kind) {
@@ -666,7 +736,7 @@ priv fn Service.views_of(s: Service, of: View) -> Vec<View> {
     let out: Vec<View> = []
     let done: Vec<u64> = []
     let rest: Option<Table> = .None
-    let text = lower_text(of.made.view_of())
+    let text = with_kept_views(lower_text(of.made.view_of()), s.views)
     let all = is_built(text) || text.contains("`")
     for v in s.views {
         if of.sees.contains(v.id) && v.id > 0 {
@@ -775,6 +845,7 @@ priv fn Service.write(mut s: Service, at: u64, given: Table, over: bool) needs {
 priv fn Service.make(mut s: Service, name: str, t: Table, parts: Vec<str>, buckets: Vec<str>, form: str = "") needs { std.tasks.Tasks } fails { SqlError } {
     let (home, last) = s.address(name)?
     s.need_folder(home)?
+    if s.kept_view_at(home, last) is .Some(_) { fail unsupported("a table in the place of a view") }
     let first: Vec<u64> = []
     let end: Vec<u64> = []
     for i in 0..t.columns.len() {
@@ -801,6 +872,43 @@ fn exists_already(home: str, name: str) -> SqlError { SqlError { class: "TABLE_O
 
 /// A view that every session sees.
 fn Service.keep_global(mut s: Service, name: str, move table: Table) needs { std.tasks.Tasks } { s.put(View { name: name.clone(), table, home: "global_temp" }) }
+
+fn Service.kept_view_at(s: Service, home: str, name: str) -> Option<u64> { for i in 0..s.views.len() { if s.views[i].home == home && s.views[i].name == name && s.views[i].query != "" { return .Some(i) } }; .None }
+
+/// Makes a view in a database, or changes one. `names`: how its columns are called, and what is said about them.
+priv fn Service.keep_view(mut s: Service, home: str, last: str, text: str, names: Vec<Column>, how: Making) needs { std.tasks.Tasks } fails { SqlError } {
+    let global = home == "global_temp"
+    if !global { s.need_folder(home)? }
+    if s.there(home, last) {
+        if how == Making.IfNew { return }
+        if s.kept_view_at(home, last) is .None && !global { if how == Making.New { fail exists_already("spark_catalog`.`$home", last) }; fail SqlError { class: "EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE", message: "The table `spark_catalog`.`$home`.`$last` does not support CREATE OR REPLACE VIEW." } }
+        if how == Making.New { fail if global { SqlError { class: "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create the temporary view `$last` because it already exists." } } else { exists_already("spark_catalog`.`$home", last) } }
+    }
+    let r = spark.connect.Relation { rel_type: .Some(.Sql(spark.connect.SQL { query: text.clone() })) }
+    let query = text.lower()
+    for v in s.read_by(r, query) {
+        if global { fail unsupported("a global view of what only this session has") }
+        fail SqlError { class: "INVALID_TEMP_OBJ_REFERENCE", message: "Cannot create the persistent object `spark_catalog`.`$home`.`$last` of the type VIEW because it references to the temporary object `$v`. Please make the temporary object `$v` persistent, or make the persistent object temporary." }
+    }
+    let views = without_rows(s.views, false, query)
+    for v in mut views { if v.home == home && v.name == last { v.broken = .Some(("\0itself", "")) } }
+    let t = table_of(r, views) catch { e => {
+        if e.class == "\0itself" { fail SqlError { class: "RECURSIVE_VIEW", message: "Recursive view `spark_catalog`.`$home`.`$last` detected (cycle: `spark_catalog`.`$home`.`$last` -> `spark_catalog`.`$home`.`$last`)" } }
+        fail e
+    } }
+    if names.len() > 0 && names.len() != t.columns.len() {
+        let which = if names.len() > t.columns.len() { "NOT_ENOUGH" } else { "TOO_MANY" }
+        fail SqlError { class: "CREATE_VIEW_COLUMN_ARITY_MISMATCH.${which}_DATA_COLUMNS", message: "Cannot create view `spark_catalog`.`$home`.`$last`, the reason is ${which.lower().replace("_", " ")} data columns." }
+    }
+    let columns: Vec<Column> = []
+    for i in 0..t.columns.len() {
+        let c = t.columns[i].clone()
+        if names.len() > 0 { c.name = names[i].name.clone(); c.notes = names[i].notes.clone() }
+        for o in columns { if same_name(o.name, c.name) { fail SqlError { class: "COLUMN_ALREADY_EXISTS", message: "The column `${c.name.lower()}` already exists. Choose another name or rename the existing column." } } }
+        columns.push(c)
+    }
+    s.put(View { name: last.clone(), table: Table.of(columns, [], false), home: home.clone(), here: home == s.here, made: r.encode(), base: s.here.clone(), query, first: t.columns.clone() })
+}
 
 fn Service.there(s: Service, home: str, name: str) -> bool { for v in s.views { if v.home == home && v.name == name { return true } }; false }
 
@@ -859,6 +967,42 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             if names.len() > 0 { r = spark.connect.Relation { rel_type: .Some(.ToDf(Box.new(spark.connect.ToDF { input: .Some(Box.new(r)), column_names: names.clone() }))) } }
             s.name_view(name, r, replace, true)?
         },
+        .KeepView { name, how, columns, text } => {
+            let (home, last) = s.address(name)?
+            s.keep_view(home, last, text, columns, how)?
+        },
+        .ChangeView { name, text } => {
+            for v in s.views { if v.home == "" && same_name(v.name, name) { fail unsupported("ALTER VIEW of a temporary view") } }
+            let (home, last) = s.address(name)?
+            if s.kept_view_at(home, last) is .None { if s.there(home, last) { fail SqlError { class: "EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE", message: "The table `spark_catalog`.`$home`.`$last` does not support ALTER VIEW ... AS. Please use ALTER TABLE instead." } }; fail not_found(name) }
+            s.keep_view(home, last, text, [], .OrReplace)?
+        },
+        .RenameView { name, to } => {
+            for v in s.views { if v.home == "" && same_name(v.name, name) { fail unsupported("a new name for a temporary view") } }
+            let (home, last) = s.address(name)?
+            let .Some(at) = s.kept_view_at(home, last) else { if s.there(home, last) { fail unsupported("ALTER VIEW of a table") }; fail not_found(name) }
+            let (there, new) = s.address(to)?
+            if there != home { fail unsupported("moving a view to another database") }
+            if s.there(home, new) { fail exists_already("spark_catalog`.`$home", new) }
+            let v = s.views[at].again()
+            s.views.retain { x => !(x.home == home && x.name == last) }
+            s.changes.push(.Gone { home, name: last.clone() })
+            s.changed(last)
+            v.name = new
+            s.put(v)
+        },
+        .Views { home, like } => {
+            let of = if home == "" { s.here.clone() } else { home.lower() }
+            s.need_folder(of)?
+            let rows: Vec<Vec<Value>> = []
+            for (h, n) in s.listed(of, like) { if h == "" || !(s.kept_view_at(h, n) is .None) { rows.push([.Text(h.clone()), .Text(n.clone()), .Bool(h == "")]) } }
+            return answer_of([("namespace", .Text, false), ("viewName", .Text, false), ("isTemporary", .Bool, false)], rows)
+        },
+        .Result(q) => {
+            let rows: Vec<Vec<Value>> = []
+            for c in run(q, without_rows(s.views, false))?.columns { rows.push([.Text(c.name.clone()), .Text(simple_name(c.kind)), comment_of(c)?]) }
+            return answer_of([("col_name", .Text, false), ("data_type", .Text, false), ("comment", .Text, true)], rows)
+        },
         .MakeFunction { name, replace, routine, text } => {
             let old = s.has_function(name)
             if (old || is_function(name)) && !replace { fail already_there(name) }
@@ -884,7 +1028,9 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             if !name.contains("\0") { for i in 0..s.views.len() { if s.views[i].home == "" && same_name(s.views[i].name, name) { s.forget(name); s.follow(name); return nothing() } } }
             let (home, last) = s.address(name)?
             if !s.there(home, last) { if if_there { return nothing() }; fail not_found(name) }
-            if view { fail SqlError { class: "WRONG_COMMAND_FOR_OBJECT_TYPE", message: "The operation DROP VIEW requires a VIEW. But `$home`.`$last` is a TABLE. Use DROP TABLE instead." } }
+            let kept = !(s.kept_view_at(home, last) is .None)
+            if !view && kept { fail SqlError { class: "WRONG_COMMAND_FOR_OBJECT_TYPE", message: "The operation DROP TABLE requires a EXTERNAL or MANAGED. But spark_catalog.$home.$last is a VIEW. Use DROP VIEW instead." } }
+            if view && !kept && home != "global_temp" { fail SqlError { class: "WRONG_COMMAND_FOR_OBJECT_TYPE", message: "The operation DROP VIEW requires a VIEW. But `$home`.`$last` is a TABLE. Use DROP TABLE instead." } }
             s.views.retain { v => !(v.home == home && v.name == last) }
             s.changes.push(.Gone { home, name: last.clone() })
             s.changed(last)
@@ -1050,7 +1196,7 @@ fn Service.planned(s: Service, r: spark.connect.Relation) -> (Table, Option<(str
 
 priv fn row_of(v: View) -> Vec<Value> {
     if v.home == "" { [.Text(v.name.clone()), .Null, .List([]), .Null, .Text("TEMPORARY"), .Bool(true)] }
-    else { [.Text(v.name.clone()), .Text("spark_catalog"), .List([.Text(v.home.clone())]), .Null, .Text("MANAGED"), .Bool(false)] }
+    else { [.Text(v.name.clone()), .Text("spark_catalog"), .List([.Text(v.home.clone())]), .Null, .Text(if v.query != "" { "VIEW" } else { "MANAGED" }), .Bool(false)] }
 }
 
 priv fn about_tables(rows: Vec<Vec<Value>>) -> Table { answer_of([("name", .Text, false), ("catalog", .Text, true), ("namespace", list_of(.Text, true), true), ("description", .Text, true), ("tableType", .Text, false), ("isTemporary", .Bool, false)], rows) }
@@ -1093,7 +1239,7 @@ fn Service.catalog(mut s: Service, c: spark.connect.Catalog) -> Table needs { st
             let home = if x.db_name is .Some(d) { d.lower() } else { s.here.clone() }
             s.need_folder(home)?
             let rows: Vec<Vec<Value>> = []
-            for (h, n) in s.listed(home, x.pattern ?? "*") { rows.push(row_of(View { name: n.clone(), table: nothing(), home: h.clone() })) }
+            for (h, n) in s.listed(home, x.pattern ?? "*") { rows.push(row_of(View { name: n.clone(), table: nothing(), home: h.clone(), query: if s.kept_view_at(h, n) is .None { "" } else { "view" } })) }
             about_tables(rows)
         },
         .GetTable(x) => {
