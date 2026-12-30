@@ -1165,7 +1165,9 @@ priv fn join_all(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec
         let _ = wider_or(all[l].kind, all[r].kind, true, SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "The left and right operands of the binary operator have incompatible types (\"${sql_name(all[l].kind)}\" and \"${sql_name(all[r].kind)}\")." })?
         keys.push(l)
         hidden.push(r)
-        let same: Expr = .Binary { op: "=", left: Box.new(.At(l)), right: Box.new(.At(r)) }
+        let plain: Expr = .Binary { op: "=", left: Box.new(.At(l)), right: Box.new(.At(r)) }
+        // Keys of two types meet as they do in a condition that is written out.
+        let same: Expr = if same_shape(all[l].kind, all[r].kind) || (all[l].kind.is_whole() && all[r].kind.is_whole()) { plain } else { bind(plain, scope)?.what }
         check = .Some(match check { .Some(t) => .Binary { op: "AND", left: Box.new(t.clone()), right: Box.new(same) }, .None => same })
     }
     let only_left = kind is .Semi || kind is .Anti
