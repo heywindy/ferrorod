@@ -6,6 +6,12 @@ pub struct Scope { pub columns: Vec<Column>, pub split: u64 }
 
 pub fn Scope.of(columns: Vec<Column>) -> Scope { Scope { split: columns.len(), columns: columns.clone() } }
 
+/// Whether a name with `of` in front, or nothing, can mean this column.
+fn Column.is_of(c: Column, of: str) -> bool {
+    if c.of.starts_with(BEHIND) { return of != "" && same_name(c.of[BEHIND.len()..c.of.len()], of) }
+    of == "" || same_name(c.of, of)
+}
+
 fn Scope.find(s: Scope, of: str, name: str) -> u64 fails { SqlError } {
     let shown = if of == "" { "`$name`" } else { "`$of`.`$name`" }
     for part in 0u64..2 {
@@ -13,7 +19,7 @@ fn Scope.find(s: Scope, of: str, name: str) -> u64 fails { SqlError } {
         let to = if part == 0 { s.split } else { s.columns.len() }
         let found: Option<u64> = .None
         for i in from..to {
-            if !same_name(s.columns[i].name, name) || (of != "" && !same_name(s.columns[i].of, of)) { continue }
+            if !same_name(s.columns[i].name, name) || !s.columns[i].is_of(of) { continue }
             if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference $shown is ambiguous" } }
             found = .Some(i)
         }
@@ -31,6 +37,8 @@ priv fn Scope.find_id(s: Scope, id: u64, name: str) -> u64 fails { SqlError } {
         let found: Option<u64> = .None
         for i in (if part == 0 { 0 } else { s.split })..(if part == 0 { s.split } else { s.columns.len() }) {
             if s.columns[i].id != id { continue }
+            // Spark with a server and without one do not agree about the key that USING hides.
+            if s.columns[i].of.starts_with(BEHIND) { continue }
             if found is .Some(_) { fail unsupported("`$name` of a DataFrame that is joined with itself") }
             found = .Some(i)
         }
@@ -54,8 +62,8 @@ fn may_lose(from: Type, to: Type) -> bool {
     (from is .Text && !(to is .Binary)) || ((from.is_float() || from is .Decimal { .. }) && to.is_whole())
 }
 
-/// A DATE that has to become a TIMESTAMP_NTZ beside one.
-fn time_lost(a: Type, b: Type) -> bool { (a is .Date && b is .Local) || (a is .Local && b is .Date) }
+/// A DATE that has to become a TIMESTAMP_NTZ beside one, or a STRING a VARIANT. Spark thinks that it can be NULL then.
+fn time_lost(a: Type, b: Type) -> bool { (a is .Text && b is .Variant) || (a is .Variant && b is .Text) || (a is .Date && b is .Local) || (a is .Local && b is .Date) }
 
 /// True when no value is lost on the way from one type to the other.
 priv fn always_fits(from: Type, to: Type) -> bool { from == to || from is .Null || to is .Text || (from.is_whole() && to.is_whole() && digits_of(from).0 < digits_of(to).0) || (from.is_whole() && to is .Double) || (to.is_float() && from.is_whole()) || (from is .Float && to is .Double) }
@@ -218,7 +226,8 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
                 if w.on is .Literal { value: .Bool(true), .. } { if style is .Else || style is .Bare { open = false } }
                 thens.push(t)
             }
-            if open && last.nullable { nullable = true }
+            if open && (last.nullable || time_lost(last.kind, kind)) { nullable = true }
+            for t in thens { if time_lost(t.kind, kind) { nullable = true } }
             let out: Vec<When> = []
             for i in 0..whens.len() {
                 let on = bind(whens[i].on, s)?
@@ -285,6 +294,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             // These skip NULL, so one argument that is never NULL is enough.
             let skips = name == "coalesce" || name == "greatest" || name == "least"
             let nullable = skips
+            let sure: Vec<Type> = []
             let any_bytes = false
             if name == "concat" && args.len() > 0 {
                 let all: Vec<Bound> = []
@@ -296,10 +306,12 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             for a in args {
                 let b = bind(a, s)?
                 nullable = if skips { nullable && b.nullable } else { nullable || b.nullable }
+                if !b.nullable { sure.push(b.kind.clone()) }
                 if b.kind is .Binary && (name == "length" || name == "substring" || name == "substr" || name == "contains" || name == "startswith" || name == "endswith") { any_bytes = true; bound.push(b.what); kinds.push(b.kind); continue }
                 if name == "concat" || (takes_text(name) && (kinds.len() == 0 || !name.starts_with("subst")) && kinds.len() < 2 && !(b.kind is .List { .. } || b.kind is .Record(_))) { bound.push(to_text(b)?); kinds.push(if b.kind is .Null { .Null } else { .Text }) } else { kinds.push(b.kind); bound.push(b.what) }
             }
             let kind = type_of_call(name, kinds)?
+            if skips && sure.len() > 0 { nullable = true; for k in sure { if !time_lost(k, kind) { nullable = false } } }
             if skips { for i in 0..bound.len() { bound[i] = widened(Bound { what: bound[i].clone(), kind: kinds[i].clone(), nullable }, kind) } }
             let what: Expr = .Call { name: name.clone(), args: bound, distinct: false }
             if any_bytes && name != "length" && !name.starts_with("subst") { nullable = true }
@@ -331,7 +343,8 @@ fn starred(star: str, columns: Vec<Column>) -> Vec<u64> fails { SqlError } {
         gone.push(i)
     }
     let out: Vec<u64> = []
-    for i in 0..columns.len() { if (of == "" || same_name(columns[i].of, of)) && !gone.contains(i) { out.push(i) } }
+    // Spark puts the hidden keys first.
+    for hidden in [true, false] { for i in 0..columns.len() { if columns[i].of.starts_with(BEHIND) == hidden && columns[i].is_of(of) && !gone.contains(i) { out.push(i) } } }
     out
 }
 
@@ -341,8 +354,9 @@ fn without_stars(args: Vec<Expr>, s: Scope) -> Vec<Expr> fails { SqlError } {
     for a in args {
         let .Star(of) = a else { out.push(a.clone()); continue }
         for i in starred(of, s.columns[0..s.split].to_vec())? {
-            for j in 0..s.split { if i != j && same_name(s.columns[i].name, s.columns[j].name) { fail unsupported("* in a function where two columns have one name") } }
-            out.push(.Name { of: s.columns[i].of.clone(), name: s.columns[i].name.clone() })
+            let from = if s.columns[i].of.starts_with(BEHIND) { s.columns[i].of[BEHIND.len()..s.columns[i].of.len()].clone() } else { s.columns[i].of.clone() }
+            for j in 0..s.split { if i != j && same_name(s.columns[i].name, s.columns[j].name) && s.columns[j].is_of(from) { fail unsupported("* in a function where two columns have one name") } }
+            out.push(.Name { of: from, name: s.columns[i].name.clone() })
         }
     }
     out
@@ -382,6 +396,8 @@ priv fn has_float(t: Type) -> bool {
 }
 
 fn widened(b: Bound, kind: Type) -> Expr {
+    if kind is .Variant && !(b.kind is .Variant || b.kind is .Null) { return to_variant(b.what, b.kind) }
+    if has_variant(kind) && !(b.kind is .Null) && !same_shape(b.kind, kind) { return deep_variant(b.what, b.kind, kind, false) catch { SqlError { .. } => .Cast { of: Box.new(b.what.clone()), to: kind.clone(), lenient: false } } }
     if b.kind is .Null || same_shape(b.kind, kind) || (b.kind.is_whole() && kind.is_whole()) { b.what.clone() } else { .Cast { of: Box.new(b.what.clone()), to: kind.clone(), lenient: false } }
 }
 
@@ -485,6 +501,9 @@ priv fn type_of_call(name: str, kinds: Vec<Type>) -> Type fails { SqlError } {
             if n < 2 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "`$name` needs more than one argument" } }
             let kind: Type = .Null
             for k in kinds { let w = wider(kind, k)?; kind = w }
+            let same = true
+            for k in kinds { if k != kind { same = false } }
+            if has_variant(kind) { fail SqlError { class: "DATATYPE_MISMATCH.${if same { "INVALID_ORDERING_TYPE" } else { "DATA_DIFF_TYPES" }}", message: "The `$name` does not support ordering on type \"${sql_name(kind)}\"." } }
             kind
         },
         "coalesce" => {

@@ -558,8 +558,32 @@ priv const AT_END: str = "(?=(?:\\r\\n|[\\r\\x{85}\\x{2028}\\x{2029}]|(?<!\\r)\\
 priv const AT_LINE_END: str = "(?=\\r\\n|[\\r\\x{85}\\x{2028}\\x{2029}]|(?<!\\r)\\n|\\z)"
 priv const AT_LINE: str = "(?:\\A|(?<=[\\n\\x{85}\\x{2028}\\x{2029}])(?!\\z)|(?<=\\r)(?!\\n|\\z))"
 
+/// The pattern with a backslash in front of each sign between `\Q` and `\E`, as Java itself rewrites it first.
+priv fn unquoted(pattern: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() * 2)
+    let inside = false
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        let next = if i + 1 < pattern.len() { pattern.byte(i + 1) } else { 0 }
+        if c == '\\' && next == (if inside { 'E' } else { 'Q' }) { inside = !inside; i += 2; continue }
+        if inside {
+            // A digit could become part of what stands before it, such as `\1`.
+            if is_digit(c) { out.push_str("\\x3") } else if c < 128 && !is_letter(c) { out.push_byte('\\') }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        if c == '\\' && i + 1 < pattern.len() { out.push_byte(next); i += 1 }
+        i += 1
+    }
+    out.to_str() ?? pattern.clone()
+}
+
 /// The pattern of Java as PCRE reads it, or a refusal where they differ: that is better than another result.
-fn from_java(pattern: str) -> str fails { SqlError } {
+fn from_java(given: str) -> str fails { SqlError } {
+    let pattern = if given.contains("\\Q") { unquoted(given) } else { given.clone() }
     let out = std.bytes.Bytes.with_capacity(pattern.len() + 16)
     let folds = pattern.contains("(?i")
     let in_class = false
@@ -606,7 +630,7 @@ fn from_java(pattern: str) -> str fails { SqlError } {
                 i += 6
                 continue
             }
-            if next == 'R' || next == 'X' || next == 'Q' || next == 'N' || next == 'K' || next == 'g' || next == 'o' || next == 'v' || next == 'h' || next >= 128 { fail no_pattern("\\${pattern[i + 1..next_letter(pattern, i + 1)]}") }
+            if next == 'R' || next == 'X' || next == 'E' || next == 'N' || next == 'K' || next == 'g' || next == 'o' || next == 'v' || next == 'h' || next >= 128 { fail no_pattern("\\${pattern[i + 1..next_letter(pattern, i + 1)]}") }
             // After these a minus is only a minus, and not what is between two letters.
             if in_class && !(short_of(next) is .None) && i + 3 < pattern.len() && pattern.byte(i + 2) == '-' && pattern.byte(i + 3) != ']' { fail no_pattern("a - after \\${pattern[i + 1..i + 2]} in a class") }
             // These know ASCII only in Java.

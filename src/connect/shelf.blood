@@ -61,7 +61,7 @@ enum Statement {
     /// A view in a database, or a global one.
     KeepView { name: str, how: Making, columns: Vec<Column>, text: str },
     ChangeView { name: str, text: str },
-    RenameView { name: str, to: str },
+    RenameView { name: str, to: str, view: bool },
     Views { home: str, like: str },
     /// The columns of a query.
     Result(Select),
@@ -315,7 +315,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
     if p.word("ALTER") {
         if p.word("VIEW") {
             let name = p.whole_name()?
-            if p.word("RENAME") { p.need_word("TO")?; return .Some(.RenameView { name, to: p.whole_name()? }) }
+            if p.word("RENAME") { p.need_word("TO")?; return .Some(.RenameView { name, to: p.whole_name()?, view: true }) }
             let _ = p.word("AS")
             let text = p.rest_of(sql)?
             if !(p.peek() is .Word(w) && (is_word(w, "SELECT") || is_word(w, "WITH") || is_word(w, "VALUES") || is_word(w, "TABLE"))) { fail bare }
@@ -326,6 +326,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         let name = p.whole_name()?
         if p.word("SET") { p.need_word("TBLPROPERTIES")?; p.properties()?; return .Some(if p.mapping == "name" { .Mapped(name) } else if p.mapping == "" { .Note(name) } else { fail unsupported("column mapping that ends") }) }
         if p.word("RENAME") {
+            if p.word("TO") { return .Some(.RenameView { name, to: p.whole_name()?, view: false }) }
             p.need_word("COLUMN")?
             let from = p.whole_name()?
             p.need_word("TO")?
@@ -529,7 +530,7 @@ fn Service.table_at(s: Service, name: str) -> u64 fails { SqlError } {
 
 /// Puts a table on the shelf and works out again what was made from its old rows.
 fn Service.put(mut s: Service, move v: View) needs { std.tasks.Tasks } {
-    if v.home != "" && v.home != "global_temp" { for c in mut v.table.columns { if c.notes == MADE_UP { c.notes = "" } } }
+    if v.home != "" && v.home != "global_temp" { for c in mut v.table.columns { c.notes = kept_notes(c.notes) } }
     s.changes.push(.Put(v.again()))
     s.views.retain { x => !(x.home == v.home && x.name == v.name) }
     let name = v.name.clone()
@@ -1081,13 +1082,28 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             if s.kept_view_at(home, last) is .None { if s.there(home, last) { fail SqlError { class: "EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE", message: "The table `spark_catalog`.`$home`.`$last` does not support ALTER VIEW ... AS. Please use ALTER TABLE instead." } }; fail not_found(name) }
             s.keep_view(home, last, text, [], .OrReplace)?
         },
-        .RenameView { name, to } => {
-            for v in s.views { if v.home == "" && same_name(v.name, name) { fail unsupported("a new name for a temporary view") } }
+        .RenameView { name, to, view } => {
+            for i in 0..s.views.len() { if !name.contains("\0") && s.views[i].home == "" && same_name(s.views[i].name, name) {
+                if to.contains("\0") { fail SqlError { class: "_LEGACY_ERROR_TEMP_1074", message: "RENAME TEMPORARY VIEW from '`$name`' to '`${to.replace("\0", "`.`")}`': cannot specify database name '${to.split("\0")[0]}' in the destination table." } }
+                for v in s.views { if v.home == "" && same_name(v.name, to) { fail SqlError { class: "_LEGACY_ERROR_TEMP_1075", message: "RENAME TEMPORARY VIEW from '`$name`' to '`$to`': destination table already exists." } } }
+                let v = s.views[i].again()
+                s.forget(name)
+                v.name = to.clone()
+                s.views.push(v)
+                s.follow(name)
+                s.follow(to)
+                return nothing()
+            } }
             let (home, last) = s.address(name)?
-            let .Some(at) = s.kept_view_at(home, last) else { if s.there(home, last) { fail unsupported("ALTER VIEW of a table") }; fail not_found(name) }
+            if !s.there(home, last) { fail not_found(name) }
+            let is_view = !(s.kept_view_at(home, last) is .None)
+            if view && !is_view { fail SqlError { class: "EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE", message: "The table `spark_catalog`.`$home`.`$last` does not support ALTER VIEW ... RENAME TO. Please use ALTER TABLE instead." } }
+            if !view && is_view { fail SqlError { class: "EXPECT_TABLE_NOT_VIEW.USE_ALTER_VIEW", message: "The view `spark_catalog`.`$home`.`$last` does not support ALTER TABLE ... RENAME TO. Please use ALTER VIEW instead." } }
             let (there, new) = s.address(to)?
-            if there != home { fail unsupported("moving a view to another database") }
-            if s.there(home, new) { fail exists_already("spark_catalog`.`$home", new) }
+            if to.contains("\0") && there != home { fail SqlError { class: "_LEGACY_ERROR_TEMP_1073", message: "RENAME TABLE source and destination databases do not match: '$home' != '$there'." } }
+            if s.there(home, new) { fail exists_already(home, new) }
+            let at: u64 = 0
+            while !(s.views[at].home == home && s.views[at].name == last) { at += 1 }
             let v = s.views[at].again()
             s.views.retain { x => !(x.home == home && x.name == last) }
             s.changes.push(.Gone { home, name: last.clone() })

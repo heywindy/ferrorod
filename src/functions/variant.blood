@@ -30,6 +30,7 @@ fn bind_variant(name: str, args: Vec<Expr>, b: Vec<Bound>) -> Bound fails { SqlE
         "schema_of_variant" => Bound { what: call_of("\0variantschema", one), kind: .Text, nullable: first.nullable },
         "to_variant_object" => {
             if !(first.kind is .Record(_) || first.kind is .List { .. } || first.kind is .Map { .. }) { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", message: "Cannot cast \"${sql_name(first.kind)}\" to \"VARIANT\"" } }
+            if has_void(first.kind) { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", message: "Cannot cast \"${sql_name(first.kind)}\" to \"VARIANT\"" } }
             can_be_variant(first.kind)?
             Bound { what: to_variant(first.what, first.kind), kind: .Variant, nullable: first.nullable }
         },
@@ -73,10 +74,10 @@ priv fn can_recast(from: Type, to: Type, lenient: bool) fails { SqlError } {
     }
 }
 
-priv fn recast(v: Value, from: Type, to: Type, z: Zone) -> Value fails { SqlError } {
+fn recast(v: Value, from: Type, to: Type, z: Zone) -> Value fails { SqlError } {
     if v is .Null || from == to { return v.clone() }
     if to is .Variant { return .Variant(kept(from_value(v, from)?, false)) }
-    if from is .Variant { return tree_as(inside_of(v), to, false, z)? }
+    if from is .Variant { return tree_as(inside_of(v)?, to, false, z)? }
     match to {
         .List { of, .. } => { let out: Vec<Value> = []; if from is .List { of: own, .. } { for x in items_of(v) { out.push(recast(x, own.view(), of.view(), z)?) } }; .List(out) },
         .Record(fields) => { let out: Vec<Value> = []; if from is .Record(own) { if v is .Record(x) { for i in 0..x.len() { out.push(recast(x[i], own[i].kind, fields[i].kind, z)?) } } }; .Record(out) },
@@ -95,6 +96,8 @@ fn can_be_variant(t: Type) fails { SqlError } {
     }
 }
 
+priv fn has_void(t: Type) -> bool { match t { .Null => true, .List { of, .. } => has_void(of.view()), .Record(f) => { for x in f { if has_void(x.kind) { return true } }; false }, .Map { key, value, .. } => has_void(key.view()) || has_void(value.view()), _ => false } }
+
 fn from_variant_to(t: Type) fails { SqlError } {
     match t {
         .List { of, .. } => from_variant_to(of.view())?,
@@ -111,7 +114,7 @@ fn has_variant(t: Type) -> bool { match t { .Variant => true, .List { of, .. } =
 fn no_variant(t: Type, op: str) fails { SqlError } { if has_variant(t) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "The `$op` does not support ordering on type \"${sql_name(t)}\"." } } }
 
 fn call_variant(name: str, a: Vec<Value>, kind: Type, z: Zone) -> Value fails { SqlError } {
-    if name == "\0variantnull" { return .Bool(a[0] is .Variant(_) && inside_of(a[0]) is .Null) }
+    if name == "\0variantnull" { return .Bool(a[0] is .Variant(_) && inside_of(a[0])? is .Null) }
     if a[0] is .Null { return .Null }
     match name {
         "\0parsed" | "\0tryparsed" => {
@@ -124,7 +127,7 @@ fn call_variant(name: str, a: Vec<Value>, kind: Type, z: Zone) -> Value fails { 
         "\0variantdeep" => { let .Record(ends) = kind else { fail unsupported("$name") }; recast(a[0], ends[0].kind, ends[1].kind, z)? },
         "\0variantitems" => {
             let rows: Vec<Value> = []
-            let whole = inside_of(a[0])
+            let whole = inside_of(a[0])?
             // Every part keeps the names of all, as in Spark.
             let names: Vec<str> = []
             put_tree(whole, mut names, mut std.bytes.Bytes.new())
@@ -138,35 +141,36 @@ fn call_variant(name: str, a: Vec<Value>, kind: Type, z: Zone) -> Value fails { 
             }
             .List(rows)
         },
-        "\0variantschema" => .Text(form_text(mould_of(inside_of(a[0]))?)),
+        "\0variantschema" => .Text(form_text(mould_of(inside_of(a[0])?)?)),
         "\0variantget" => {
             if a[1] is .Null { return .Null }
             let soft = a[2] is .Bool(_)
-            let .Some(at) = tree_at(inside_of(a[0]), text_of(a[1]))? else { return .Null }
+            let .Some(at) = tree_at(inside_of(a[0])?, text_of(a[1]))? else { return .Null }
             tree_as(at, kind, soft, z)?
         },
         _ => fail unsupported("$name"),
     }
 }
 
-priv fn inside_of(v: Value) -> Tree { if v is .Variant(t) { names_and_part(t).1 } else { .Null } }
+priv fn inside_of(v: Value) -> Tree fails { SqlError } { if v is .Variant(t) { names_and_part(t)?.1 } else { .Null } }
 
 /// The names that were put in front of a part, and the part.
-priv fn names_and_part(t: str) -> (Vec<str>, Tree) {
+priv fn names_and_part(t: str) -> (Vec<str>, Tree) fails { SqlError } {
     let names: Vec<str> = []
     let at: u64 = 0
     if t.starts_with("#") {
         at = 1
-        if next_tree(t, mut at) is .List(x) { for i in x { if i is .Text(n) { names.push(n.clone()) } } }
+        if next_tree(t, mut at)? is .List(x) { for i in x { if i is .Text(n) { names.push(n.clone()) } } }
     }
-    let part = next_tree(t, mut at)
+    let part = next_tree(t, mut at)?
     (names, part)
 }
 
-priv fn next_tree(t: str, mut at: u64) -> Tree { (try { read_tree(t, mut at, 0, true)? } catch { SqlError { .. } => .None }) ?? .Null }
+/// What cannot be read here is a fault of ours. It must never look like NULL.
+priv fn next_tree(t: str, mut at: u64) -> Tree fails { SqlError } { read_tree(t, mut at, 0, true)? ?? (fail unsupported("this VARIANT")) }
 
 /// What a VARIANT looks like as JSON.
-fn variant_text(t: str) -> str { shown_tree(inside_of(.Variant(t.clone()))) }
+fn variant_text(t: str) -> str { try { shown_tree(names_and_part(t)?.1) } catch { SqlError { .. } => t.clone() } }
 
 // Reading
 
@@ -226,7 +230,7 @@ priv fn read_tree(s: str, mut at: u64, deep: u64, own: bool) -> Option<Tree> fai
     let word = s[from..at].clone()
     if own && word.starts_with("@") { return .Some(.Other { mark: word[1..2].clone(), of: word[2..word.len()].clone() }) }
     match word { "null" => return .Some(.Null), "true" => return .Some(.Bool(true)), "false" => return .Some(.Bool(false)), _ => () }
-    let .Some(n) = number_kept(word) else { return .None }
+    let .Some(n) = (if own { Option.Some(word.clone()) } else { number_kept(word) }) else { return .None }
     .Some(.Number(n))
 }
 
@@ -260,7 +264,6 @@ priv fn read_word(s: str, mut at: u64) -> Option<str> fails { SqlError } {
 priv fn number_kept(word: str) -> Option<str> {
     let i: u64 = 0
     if word.starts_with("-") { i = 1 }
-    if word[i..word.len()] == "Infinity" { return .Some(word.clone()) }
     let from = i
     while i < word.len() && is_digit(word.byte(i)) { i += 1 }
     let whole = i - from
@@ -276,8 +279,7 @@ priv fn number_kept(word: str) -> Option<str> {
         let start = i
         while i < word.len() && is_digit(word.byte(i)) { i += 1 }
         behind = i - start
-        // Only our own form has nothing behind the point.
-        if behind == 0 { return if i == word.len() && whole > 18 { .Some(word.clone()) } else { .None } }
+        if behind == 0 { return .None }
         if i == word.len() {
             // The digits that count, without the zeros in front.
             let digits = word[from..word.len()].clone().replace(".", "")
@@ -492,7 +494,7 @@ priv fn from_value(v: Value, kind: Type) -> Tree fails { SqlError } {
         .Text(t) => .Text(t.clone()),
         .Decimal { units, scale } => .Number(if scale == 0 { "$units." } else { decimal_text(units, scale) }),
         .Big { units, scale } => .Number(if scale == 0 { "${units.to_str()}." } else { big_text(units, scale) }),
-        .Variant(_) => inside_of(v),
+        .Variant(_) => inside_of(v)?,
         .List(x) => { let .List { of, .. } = kind else { fail unsupported("this as a VARIANT") }; let out: Vec<Tree> = []; for i in x { out.push(from_value(i, of.view())?) }; .List(out) },
         .Record(x) => { let .Record(f) = kind else { fail unsupported("this as a VARIANT") }; let out: Vec<Member> = []; for i in 0..x.len() { out.push(Member { name: f[i].name.clone(), of: from_value(x[i], f[i].kind)? }) }; .Object(out) },
         .Map(x) => { let .Map { value, .. } = kind else { fail unsupported("this as a VARIANT") }; let out: Vec<Member> = []; for i in x { if i is .Record(p) { out.push(Member { name: text_of(p[0]), of: from_value(p[1], value.view())? }) } }; .Object(out) },
@@ -530,7 +532,7 @@ priv fn mould_of(t: Tree) -> Mould fails { SqlError } {
 /// The form that holds all of them.
 fn form_of_all(list: Vec<Value>) -> str fails { SqlError } {
     let all: Mould = .Void
-    for v in list { all = joined_forms(all, mould_of(inside_of(v))?)? }
+    for v in list { all = joined_forms(all, mould_of(inside_of(v)?)?)? }
     form_text(all)
 }
 
@@ -578,8 +580,8 @@ priv fn is_plain_name(n: str) -> bool { for i in 0..n.len() { if !(is_letter(n.b
 // Bytes, as PySpark gets them
 
 /// The value and the names of a VARIANT in the form of Spark.
-fn variant_bytes(t: str) -> (Vec<u8>, Vec<u8>) {
-    let (names, part) = names_and_part(t)
+fn variant_bytes(t: str) -> (Vec<u8>, Vec<u8>) fails { SqlError } {
+    let (names, part) = names_and_part(t)?
     let out = std.bytes.Bytes.new()
     put_tree(part, mut names, mut out)
     let size: u64 = 0
@@ -677,6 +679,153 @@ priv fn put_figure(n: str, mut out: std.bytes.Bytes) {
     out.push_byte(match wide { 4 => 32, 8 => 36, _ => 40 })
     out.push_byte(scale.to_u8())
     out.push_bytes(bytes[0..wide])
+}
+
+/// Whether one type is the other but for its VARIANTs, which PySpark sends as a struct of bytes.
+fn fits_variant(from: Type, to: Type) -> bool {
+    if to is .Variant { return from is .Record(f) && f.len() == 2 && f[0].name == "value" && f[0].kind is .Binary && f[1].name == "metadata" && f[1].kind is .Binary }
+    match from {
+        .List { of, .. } => if to is .List { of: other, .. } { fits_variant(of.view(), other.view()) } else { false },
+        .Map { key, value, .. } => if to is .Map { key: k, value: v, .. } { fits_variant(key.view(), k.view()) && fits_variant(value.view(), v.view()) } else { false },
+        .Record(x) => if to is .Record(y) { if x.len() != y.len() { return false }; for i in 0..x.len() { if x[i].name != y[i].name || !fits_variant(x[i].kind, y[i].kind) { return false } }; true } else { false },
+        _ => same_shape(from, to),
+    }
+}
+
+fn with_variants(v: Value, from: Type, to: Type) -> Value fails { SqlError } {
+    match v {
+        .Record(x) => {
+            if to is .Variant { return .Variant(from_bytes(bytes_in(x[0]), bytes_in(x[1]))?) }
+            let .Record(own) = from else { return v.clone() }
+            let .Record(want) = to else { return v.clone() }
+            let out: Vec<Value> = []
+            for i in 0..x.len() { out.push(with_variants(x[i], own[i].kind, want[i].kind)?) }
+            .Record(out)
+        },
+        .List(x) => {
+            let .List { of, .. } = from else { return v.clone() }
+            let .List { of: want, .. } = to else { return v.clone() }
+            let out: Vec<Value> = []
+            for i in x { out.push(with_variants(i, of.view(), want.view())?) }
+            .List(out)
+        },
+        .Map(x) => {
+            let .Map { value: own, .. } = from else { return v.clone() }
+            let .Map { value: want, .. } = to else { return v.clone() }
+            let out: Vec<Value> = []
+            for p in x { if p is .Record(q) { out.push(.Record([q[0].clone(), with_variants(q[1], own.view(), want.view())?])) } }
+            .Map(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn broken_variant() -> SqlError { SqlError { class: "MALFORMED_VARIANT", message: "Variant binary is malformed. Please check the data source is valid." } }
+
+/// The number of `wide` bytes at a place, from the lowest on.
+priv fn number_at(b: [u8], at: u64, wide: u64) -> u64 fails { SqlError } {
+    if at + wide > b.len() { fail broken_variant() }
+    let n: u64 = 0
+    let k = wide
+    while k > 0 { k -= 1; n = (n << 8) | b[at + k].to_u64() }
+    n
+}
+
+/// The same with a sign.
+priv fn signed_at(b: [u8], at: u64, wide: u64) -> i64 fails { SqlError } {
+    let n = number_at(b, at, wide)?
+    let half = 1u64 << (wide * 8 - 1)
+    if n < half { return n.to_i64() }
+    // What is missing to the end of the numbers of this size.
+    let rest = (half - 1) + half - n
+    -rest.to_i64() - 1
+}
+
+priv fn name_at(b: [u8], at: u64, size: u64) -> str fails { SqlError } {
+    if at + size > b.len() { fail broken_variant() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(b[at..at + size])
+    out.to_str() ?? (fail broken_variant())
+}
+
+/// A VARIANT from the bytes of Spark.
+priv fn from_bytes(value: Vec<u8>, meta: Vec<u8>) -> str fails { SqlError } {
+    let m = meta.view_of()
+    let wide = number_at(m, 0, 1)? / 64 + 1
+    let many = number_at(m, 1, wide)?
+    let start = 1 + wide * (many + 2)
+    let names: Vec<str> = []
+    let all: Vec<str> = []
+    if many > m.len() { fail broken_variant() }
+    for i in 0..many {
+        let from = number_at(m, 1 + wide * (i + 1), wide)?
+        let to = number_at(m, 1 + wide * (i + 2), wide)?
+        if to < from { fail broken_variant() }
+        let n = name_at(m, start + from, to - from)?
+        all.push(quoted(n))
+        names.push(n)
+    }
+    let tree = tree_at_bytes(value.view_of(), 0, names, 0)?
+    "${if all.len() == 0 { "" } else { "#[${std.text.join(all, ",")}]" }}${kept(tree, false)}"
+}
+
+priv fn tree_at_bytes(b: [u8], at: u64, names: Vec<str>, deep: u64) -> Tree fails { SqlError } {
+    if deep > 200 { fail unsupported("a VARIANT as deep as this") }
+    let head = number_at(b, at, 1)?
+    let more = head >> 2
+    let from = at + 1
+    match head & 3 {
+        1 => .Text(name_at(b, from, more)?),
+        2 => {
+            let (wide, id_wide, size) = ((more & 3) + 1, ((more >> 2) & 3) + 1, if (more & 16) != 0 { 4u64 } else { 1u64 })
+            let n = number_at(b, from, size)?
+            if n > b.len() { fail broken_variant() }
+            let ids = from + size
+            let starts = ids + n * id_wide
+            let data = starts + (n + 1) * wide
+            // In the order in which the names were first met, so that they get the same numbers again.
+            let order: Vec<(u64, u64)> = []
+            for i in 0..n { order.push((number_at(b, ids + i * id_wide, id_wide)?, i)) }
+            order.sort_by(|x, y| { if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } })
+            let out: Vec<Member> = []
+            for (id, i) in order {
+                if id >= names.len() { fail broken_variant() }
+                out.push(Member { name: names[id].clone(), of: tree_at_bytes(b, data + number_at(b, starts + i * wide, wide)?, names, deep + 1)? })
+            }
+            .Object(out)
+        },
+        3 => {
+            let (wide, size) = ((more & 3) + 1, if (more & 4) != 0 { 4u64 } else { 1u64 })
+            let n = number_at(b, from, size)?
+            if n > b.len() { fail broken_variant() }
+            let starts = from + size
+            let data = starts + (n + 1) * wide
+            let out: Vec<Tree> = []
+            for i in 0..n { out.push(tree_at_bytes(b, data + number_at(b, starts + i * wide, wide)?, names, deep + 1)?) }
+            .List(out)
+        },
+        _ => match more {
+            0 => .Null,
+            1 => .Bool(true),
+            2 => .Bool(false),
+            3 => from_value(.Whole(signed_at(b, from, 1)?), .Long)?,
+            4 => from_value(.Whole(signed_at(b, from, 2)?), .Long)?,
+            5 => from_value(.Whole(signed_at(b, from, 4)?), .Long)?,
+            6 => from_value(.Whole(signed_at(b, from, 8)?), .Long)?,
+            7 => from_value(.Double(f64.from_bits(number_at(b, from, 8)?)), .Double)?,
+            8 | 9 | 10 => {
+                let scale = number_at(b, from, 1)?.to_i64()
+                let v: Value = if more == 10 { decimal_of(wide_units(signed_at(b, from + 9, 8)?, number_at(b, from + 1, 8)?), scale) } else { .Decimal { units: signed_at(b, from + 1, if more == 8 { 4 } else { 8 })?, scale } }
+                from_value(v, .Decimal { precision: 38, scale })?
+            },
+            11 => from_value(.Date(signed_at(b, from, 4)?), .Date)?,
+            13 => from_value(.Moment(signed_at(b, from, 8)?), .Local)?,
+            14 => from_value(.Double(f32.from_bits(number_at(b, from, 4)?.to_u32()).to_f64()), .Float)?,
+            15 => { let n = number_at(b, from, 4)?; if from + 4 + n > b.len() { fail broken_variant() }; .Other { mark: "b", of: std.enc.hex_str(b[from + 4..from + 4 + n]) } },
+            16 => .Text(name_at(b, from + 4, number_at(b, from, 4)?)?),
+            _ => fail unsupported("this kind of value in a VARIANT"),
+        },
+    }
 }
 
 test "a VARIANT keeps what its numbers are" {
