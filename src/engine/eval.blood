@@ -191,6 +191,7 @@ priv fn overflow(kind: Type) -> SqlError { SqlError { class: "ARITHMETIC_OVERFLO
 
 pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
     match e {
+        .Ready { what, .. } => eval(what.view(), row, mut m)?,
         .Literal { value, kind: _ } => value.clone(),
         .At(i) => row[i].clone(),
         .IsNull { of, negated } => { let v = eval(of.view(), row, mut m)?; .Bool((v is .Null) != negated) },
@@ -238,6 +239,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
             cast(v, to) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } }
         },
         .In { of, list } => {
+            if list.len() == 0 { return .Bool(false) }
             let v = eval(of.view(), row, mut m)?
             if v is .Null { return .Null }
             let unknown = false
@@ -248,6 +250,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
             if unknown { .Null } else { .Bool(false) }
         },
         .Call { name, args, distinct: _ } => {
+            if name == FOUND || name == MAYBE { let v = eval(args[0], row, mut m)?; return if v is .Null { .Bool(name == MAYBE) } else { v } }
             if (name == "from_json" || name == "from_csv") && args.len() == 3 { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, .. } { return read_text(name, text_of(v), kind, eval(args[2], row, mut m)?)? } }
             if name == "greatest" || name == "least" {
                 let best: Value = .Null

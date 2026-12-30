@@ -6,6 +6,9 @@ Found by running a large suite of PySpark tests that was not written for ferroro
 
 - Plans of hundreds of levels, such as two hundred `withColumn` or `union`, no longer end the server.
 - A mistake in the rows shows when they are read, as in Spark. Before, `createOrReplaceTempView` and `spark.sql()` already failed, for example with `MALFORMED_RECORD_IN_PARSING`.
+- Functions inside functions take no longer than they should. The time doubled with every level of `nvl`, `if` or `try_add`: 16 levels of `try_add` took 51 s.
+- Joins on `<=>` or on expressions such as `lower(a.t) = lower(b.t)` look rows up instead of comparing every pair: 1.3 ms and not 3.9 s for 8,000 rows on each side. Other conditions no longer keep every pair in memory. Queries that are asked for every row, and `IN` with a long list, are faster too.
+- `IN (SELECT …)` is never NULL, as in Spark. `NULL NOT IN` a query without rows is true; before, the row was lost.
 - SQL: `::`, `* EXCEPT`, `IS [NOT] DISTINCT FROM`, `IS TRUE`, `IS UNKNOWN`, `WITHIN GROUP`, `name => value`, `(a, b) IN (SELECT …)`, comments in comments, words such as `version` as names, `CREATE DATABASE … LOCATION`.
 - VARIANT inside JSON in both directions, `CAST(… AS VARIANT)` of dates and binary, lambdas in lambdas, `TIMESTAMP` literals with a region.
 - `collect_set` has the order Spark gives, also with `OVER`.

@@ -35,6 +35,8 @@ pub enum Expr {
     Query { of: Box<Select>, one: bool },
     /// A value whose type may be NULL although it is not.
     Known { value: Value, kind: Type, nullable: bool },
+    /// What `bind` has made of an expression already, inside of one that it has not seen. See `readied`.
+    Ready { what: Box<Expr>, kind: Type, nullable: bool },
     /// `*`, or `t.*` with the name of the table. After it what EXCEPT leaves out, as `star_of` writes it.
     Star(str),
 }
@@ -625,8 +627,40 @@ priv fn Parser.both(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { Sql
     left
 }
 
+/// `a IN (SELECT …)` is never NULL in Spark, because it becomes a join: what is unknown counts as not found.
+/// Behind NOT it counts as found, so that both are false.
+pub const FOUND: str = "\0found"
+pub const MAYBE: str = "\0maybe"
+/// Around what was rewritten in a way that shows in a name.
+const REWRITTEN: str = "\0rewritten"
+
+priv fn asks_in(e: Expr) -> bool {
+    match e {
+        .Call { name, .. } => name == FOUND || name == MAYBE || name == REWRITTEN,
+        .Unary { op: "NOT", of } => asks_in(of.view()),
+        .Binary { op, left, right } => (op == "AND" || op == "OR") && (asks_in(left.view()) || asks_in(right.view())),
+        _ => false,
+    }
+}
+
+/// `NOT e`. It goes down to the queries of IN, as Spark does it.
+fn turned_over(e: Expr) -> Expr {
+    if asks_in(e) {
+        match e {
+            .Call { name, args, .. } => {
+                if name == FOUND { return .Unary { op: "NOT", of: Box.new(call_of(MAYBE, args)) } }
+                if name == REWRITTEN { return turned_over(args[0]) }
+            },
+            .Unary { of, .. } => return if of.view() is .Call { name: "\0maybe", args, .. } { call_of(REWRITTEN, [call_of(FOUND, args)]) } else { call_of(REWRITTEN, [of.view().to_owned()]) },
+            .Binary { op, left, right } => return call_of(REWRITTEN, [binary(if op == "AND" { "OR" } else { "AND" }, turned_over(left.view()), turned_over(right.view()))]),
+            _ => (),
+        }
+    }
+    .Unary { op: "NOT", of: Box.new(e.clone()) }
+}
+
 priv fn Parser.negation(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
-    if p.sign("!") || p.opens("NOT") { return .Unary { op: "NOT", of: Box.new(p.negation()?) } }
+    if p.sign("!") || p.opens("NOT") { return turned_over(p.negation()?) }
     let left = p.bits(0)?
     loop {
         if p.infix("IS") {
@@ -648,7 +682,7 @@ priv fn Parser.negation(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails {
             check = .Some(.Call { name: "between", args: [left.clone(), low, p.bits(0)?], distinct: false })
         } else if p.infix("IN") {
             p.need_sign("(")?
-            if p.starts_query(p.at) { let q = p.select()?; p.need_sign(")")?; let t: Expr = .In { of: Box.new(left.clone()), list: [.Query { of: Box.new(q), one: false }] }; left = if not { .Unary { op: "NOT", of: Box.new(t) } } else { t }; continue }
+            if p.starts_query(p.at) { let q = p.select()?; p.need_sign(")")?; let t = call_of(FOUND, [.In { of: Box.new(left.clone()), list: [.Query { of: Box.new(q), one: false }] }]); left = if not { turned_over(t) } else { t }; continue }
             let list: Vec<Expr> = []
             loop { list.push(p.expr()?); if !p.sign(",") { break } }
             p.need_sign(")")?

@@ -407,6 +407,7 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
     // A field of a struct that makes the groups.
     if e is .Name { name: field, .. } { if bound is .Some(b) { if b is .Call { args, .. } { if args.len() == 2 { for i in 0..g.keys.len() { if g.keys[i] == args[0] { return call_of(FIELD, [.Name { of: GROUPS, name: "$i" }, .Literal { value: .Text(field.clone()), kind: .Text }]) } } } } } }
     match e {
+        .Ready { .. } => e.clone(),
         .Name { name, .. } | .Attr { name, .. } => {
             if bound is .None { let _ = bind(e, g.scope)? }
             fail SqlError { class: if g.keys.len() == 0 { "MISSING_GROUP_BY" } else { "MISSING_AGGREGATION" }, message: "The non-aggregating expression `$name` is based on columns which are not participating in the GROUP BY clause" }
@@ -910,17 +911,48 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
     }
 }
 
-/// The parts of a condition that say `something of the left = something of the right`, both of one type.
-priv fn equal_sides(e: Expr, columns: Vec<Column>, split: u64, mut out: Vec<(Expr, Expr)>) {
-    let .Binary { op, left, right } = e else { return }
-    if op == "AND" { equal_sides(left.view(), columns, split, mut out); equal_sides(right.view(), columns, split, mut out); return }
-    if op != "=" { return }
-    let .At(i) = left.view() else { return }
-    let .At(j) = right.view() else { return }
-    if columns[i].kind != columns[j].kind && !(columns[i].kind.is_whole() && columns[j].kind.is_whole()) { return }
-    if i < split && j >= split { out.push((.At(i), .At(j))) }
-    if j < split && i >= split { out.push((.At(j), .At(i))) }
+/// One part of a condition that says `something of the left = something of the right`. `nulls`: NULL is equal to NULL, as `<=>` has it.
+priv struct Matched { left: Col, right: Col, nulls: bool }
+
+/// True when `e` reads something, and only of the columns from `from` to `to`.
+priv fn is_within(e: Expr, from: u64, to: u64) -> bool {
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    for u in used { if u < from || u >= to { return false } }
+    used.len() > 0
 }
+
+/// The values of one side of a condition, for every row of its table. `before` and `after`: how many columns the other table has around it.
+priv fn matched_of(e: Expr, t: Table, before: u64, after: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    if e is .At(i) { return .Some(t.cols[i - before].clone()) }
+    let cols: Vec<Col> = []
+    for _ in 0..before { cols.push(Col { cells: .Unread(t.count), holes: [] }) }
+    for c in t.cols { cols.push(c.clone()) }
+    for _ in 0..after { cols.push(Col { cells: .Unread(t.count), holes: [] }) }
+    // Where it fails, it may be for a row that never meets another: then each pair is asked.
+    try { .Some(column(e, cols, t.count, mut m)?) } catch { SqlError { .. } => .None }
+}
+
+/// The equal sides in a condition. What cannot be one is left out, and asked for each pair.
+priv fn equal_sides(e: Expr, a: Table, b: Table, mut out: Vec<Matched>, mut m: Memory) needs { std.tasks.Tasks } {
+    let .Binary { op, left, right } = e else { return }
+    if op == "AND" { equal_sides(left.view(), a, b, mut out, mut m); equal_sides(right.view(), a, b, mut out, mut m); return }
+    if op != "=" && op != "<=>" { return }
+    let split = a.columns.len()
+    let all = split + b.columns.len()
+    let turned = is_within(right.view(), 0, split) && is_within(left.view(), split, all)
+    if !turned && !(is_within(left.view(), 0, split) && is_within(right.view(), split, all)) { return }
+    let l = if turned { right.view() } else { left.view() }
+    let r = if turned { left.view() } else { right.view() }
+    if has_chance(l) || has_chance(r) { return }
+    let .Some(x) = matched_of(l, a, 0, b.columns.len(), mut m) else { return }
+    let .Some(y) = matched_of(r, b, split, 0, mut m) else { return }
+    let known = if l is .At(i) { if r is .At(j) { a.columns[i].kind == b.columns[j - split].kind } else { false } } else { false }
+    if known || can_meet(x, y) { out.push(Matched { left: x, right: y, nulls: op == "<=>" }) }
+}
+
+/// So many pairs are asked at a time when every row meets every other.
+const PAIRS: u64 = 262144
 
 fn join(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let all = a.columns.clone()
@@ -929,6 +961,7 @@ fn join(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r:
     let check: Option<Expr> = .None
     if on is .Some(e) {
         let x = bind(e, scope)?
+        if x.kind is .Null { fail SqlError { class: "JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE", message: "The join condition has the invalid type \"VOID\", expected \"BOOLEAN\"." } }
         must_be_bool(x, "ON")?
         check = .Some(x.what)
     }
@@ -945,21 +978,35 @@ fn join(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r:
         check = .Some(match check { .Some(t) => .Binary { op: "AND", left: Box.new(t.clone()), right: Box.new(same) }, .None => same })
     }
     let only_left = kind is .Semi || kind is .Anti
-    let sides: Vec<(Expr, Expr)> = []
-    if check is .Some(t) { equal_sides(t, all, a.columns.len(), mut sides) }
+    let sides: Vec<Matched> = []
+    if check is .Some(t) { equal_sides(t, a, b, mut sides, mut m) }
     // Rows that have the same key are candidates; what else the condition says is asked for each pair.
     let lefts: Vec<u64> = []
     let rights: Vec<u64> = []
-    if sides.len() == 0 { for l in 0..a.count { for r in 0..b.count { lefts.push(l); rights.push(r) } } } else if direct(a, b, sides, mut lefts, mut rights) {
+    let asked = false
+    if sides.len() == 0 {
+        // Only what is good is kept of each lot, so that the memory does not grow with the pairs.
+        let near: Vec<u64> = []
+        let far: Vec<u64> = []
+        for l in 0..a.count {
+            for r in 0..b.count { near.push(l); far.push(r) }
+            if near.len() < PAIRS && l + 1 < a.count { continue }
+            if check is .Some(t) {
+                for i in kept_by(t, pairs_for(t, a.cols, near, b.cols, far), near.len(), mut m)? { lefts.push(near[i]); rights.push(far[i]) }
+            } else { lefts.append_copy(near); rights.append_copy(far) }
+            near.clear()
+            far.clear()
+        }
+        asked = true
+    } else if direct(a, b, sides, mut lefts, mut rights) {
     } else {
         let both: Vec<Col> = []
         let holes_left: Vec<bool> = Vec.filled(a.count, false)
         let holes_right: Vec<bool> = Vec.filled(b.count, false)
         for s in sides {
-            let .At(i) = s.0 else { continue }
-            let .At(j) = s.1 else { continue }
-            let x = a.cols[i]
-            let y = b.cols[j - a.columns.len()]
+            let x = s.left
+            let y = s.right
+            if s.nulls { both.push(x.followed_by(y)); continue }
             if x.can_be_hole() { for k in 0..a.count { if x.is_hole(k) { holes_left[k] = true } } }
             if y.can_be_hole() { for k in 0..b.count { if y.is_hole(k) { holes_right[k] = true } } }
             both.push(x.followed_by(y))
@@ -972,7 +1019,7 @@ fn join(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r:
         while r > 0 { r -= 1; if !holes_right[r] { let k = g.of[a.count + r]; next[r] = head[k]; head[k] = r } }
         for l in 0..a.count { if holes_left[l] { continue }; let at = head[g.of[l]]; while at != NOBODY { lefts.push(l); rights.push(at); at = next[at] } }
     }
-    let enough = sides.len() > 0 && (match check { .Some(t) => conditions_in(t) == sides.len(), .None => false })
+    let enough = asked || (match check { .Some(t) => conditions_in(t) == sides.len(), .None => false })
     if check is .Some(t) { if !enough {
         let good = kept_by(t, pairs_for(t, a.cols, lefts, b.cols, rights), lefts.len(), mut m)?
         let l: Vec<u64> = Vec.with_capacity(good.len())
@@ -1045,12 +1092,10 @@ fn join(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r:
 }
 
 /// The pairs for one key of whole numbers that lie close together: they are the places in a table. False when it is not like that.
-priv fn direct(a: Table, b: Table, sides: Vec<(Expr, Expr)>, mut lefts: Vec<u64>, mut rights: Vec<u64>) -> bool needs { std.tasks.Tasks } {
+priv fn direct(a: Table, b: Table, sides: Vec<Matched>, mut lefts: Vec<u64>, mut rights: Vec<u64>) -> bool needs { std.tasks.Tasks } {
     if sides.len() != 1 { return false }
-    let .At(i) = sides[0].0 else { return false }
-    let .At(j) = sides[0].1 else { return false }
-    let x = a.cols[i]
-    let y = b.cols[j - a.columns.len()]
+    let x = sides[0].left
+    let y = sides[0].right
     if x.can_be_hole() || y.can_be_hole() { return false }
     let .Whole { of: p, tag } = x.cells else { return false }
     let .Whole { of: q, tag: other } = y.cells else { return false }

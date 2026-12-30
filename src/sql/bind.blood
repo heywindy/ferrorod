@@ -120,8 +120,43 @@ priv fn operation(op: str, a: Bound, b: Bound) -> Bound fails { SqlError } {
     if kind.is_whole() && !(kind is .Long) { Bound { what: .Unary { op: sql_name(kind), of: Box.new(what) }, kind, nullable } } else { Bound { what, kind, nullable } }
 }
 
+/// True for an expression of at least `levels` levels.
+priv fn is_tall(e: Expr, levels: u64) -> bool {
+    if levels == 0 { return true }
+    let below = levels - 1
+    match e {
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => is_tall(of.view(), below),
+        .Binary { left, right, .. } => is_tall(left.view(), below) || is_tall(right.view(), below),
+        .Call { args, .. } => { for a in args { if is_tall(a, below) { return true } }; false },
+        .Case { whens, other, .. } => { for w in whens { if is_tall(w.on, below) || is_tall(w.then, below) { return true } }; is_tall(other.view(), below) },
+        .In { of, list } => { if is_tall(of.view(), below) { return true }; for a in list { if is_tall(a, below) { return true } }; false },
+        _ => false,
+    }
+}
+
+/// An argument that is bound once and for all. Many functions are written as others and bind what they are given again;
+/// if each level did that, the time would double with every level. Flat arguments stay as they are, because
+/// functions look at them: for a fixed text, or for the items of an array.
+fn readied(e: Expr, s: Scope) -> Expr fails { SqlError } {
+    if !is_tall(e, 3) { return e.clone() }
+    match e {
+        .Call { name, args, distinct } if name == "array" || name == "map" || name == "struct" || name == "named_struct" || name.starts_with("\0") || is_generator(name) => {
+            if name == PYTHON { return e.clone() }
+            let own: Vec<Expr> = []
+            for a in args { own.push(readied(a, s)?) }
+            .Call { name: name.clone(), args: own, distinct }
+        },
+        .Call { .. } | .Case { .. } | .Cast { .. } | .Binary { .. } | .Unary { .. } | .IsNull { .. } | .In { .. } => {
+            let b = bind(e, s)?
+            .Ready { what: Box.new(b.what), kind: b.kind, nullable: b.nullable }
+        },
+        _ => e.clone(),
+    }
+}
+
 pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
     match e {
+        .Ready { what, kind, nullable } => Bound { what: what.view().to_owned(), kind: kind.clone(), nullable },
         .Literal { value, kind } => Bound { what: .Literal { value: value.clone(), kind: kind.clone() }, kind: kind.clone(), nullable: value is .Null },
         .Name { of, name } => {
             let i = s.find(of, name) catch { e => {
@@ -147,7 +182,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
         .Unary { op, of } => {
             let b = bind(of.view(), s)?
             // A text becomes a number for a minus.
-            if op == "-" && b.kind is .Text { return bind(.Unary { op: "-", of: Box.new(.Cast { of: Box.new(of.view().to_owned()), to: .Double, lenient: false }) }, s)? }
+            if op == "-" && b.kind is .Text { return bind(.Unary { op: "-", of: Box.new(.Cast { of: Box.new(.Ready { what: Box.new(b.what.clone()), kind: b.kind.clone(), nullable: b.nullable }), to: .Double, lenient: false }) }, s)? }
             if b.kind is .Span { .. } && op != "NOT" { return Bound { what: call_of("\0spannegative", [b.what.clone()]), kind: b.kind.clone(), nullable: b.nullable } }
             let ok = b.kind is .Null || (if op == "NOT" { b.kind is .Bool } else { b.kind.is_number() })
             if !ok { fail mismatch(op, b.kind) }
@@ -175,18 +210,20 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let nullable = false
             // What comes after WHEN true is never reached, and Spark knows it.
             let open = true
+            let thens: Vec<Bound> = []
             for w in whens {
                 let t = bind(w.then, s)?
                 kind = wider(kind, t.kind)?
                 if open && t.nullable { nullable = true }
                 if w.on is .Literal { value: .Bool(true), .. } { if style is .Else || style is .Bare { open = false } }
+                thens.push(t)
             }
             if open && last.nullable { nullable = true }
             let out: Vec<When> = []
-            for w in whens {
-                let on = bind(w.on, s)?
+            for i in 0..whens.len() {
+                let on = bind(whens[i].on, s)?
                 if !(on.kind is .Bool || on.kind is .Null) { fail mismatch("CASE", on.kind) }
-                out.push(When { on: on.what, then: widened(bind(w.then, s)?, kind) })
+                out.push(When { on: on.what, then: widened(thens[i], kind) })
             }
             Bound { what: .Case { whens: out, other: Box.new(widened(last, kind)), style }, kind, nullable }
         },
@@ -203,8 +240,9 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let nullable = b.nullable
             let kind = b.kind.clone()
             no_variant(kind, "in")?
-            for e in list { kind = wider(kind, named_like(bind(e, s)?.kind, b.kind))? }
-            for e in list { let x = bind(e, s)?; x.kind = named_like(x.kind, b.kind); if x.nullable || time_lost(x.kind, kind) { nullable = true }; out.push(widened(x, kind)) }
+            let all: Vec<Bound> = []
+            for e in list { let x = bind(e, s)?; x.kind = named_like(x.kind, b.kind); kind = wider(kind, x.kind)?; all.push(x) }
+            for x in all { if x.nullable || time_lost(x.kind, kind) { nullable = true }; out.push(widened(x, kind)) }
             if time_lost(b.kind, kind) { nullable = true }
             Bound { what: .In { of: Box.new(widened(b, kind)), list: out }, kind: .Bool, nullable }
         },
@@ -213,6 +251,15 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             if name == PYTHON { if args[1] is .Literal { kind, .. } { for i in 4..args.len() { let _ = bind(args[i], s)? }; return Bound { what: e.clone(), kind: kind.clone(), nullable: true } } }
             if aggregates().contains(name) { fail SqlError { class: "INVALID_AGGREGATE", message: "$name is not allowed here" } }
             if distinct { fail unsupported("DISTINCT in $name") }
+            if name == FOUND || name == MAYBE {
+                let b = bind(args[0], s)?
+                if args[0] is .In { of, .. } { if of.view() is .Literal { value: .Null, .. } { return b } }
+                return Bound { what: call_of(name, [b.what]), kind: .Bool, nullable: b.nullable }
+            }
+            if name == "\0rewritten" { return bind(args[0], s)? }
+            let given = args
+            let args: Vec<Expr> = []
+            for a in given { args.push(readied(a, s)?) }
             if name.ends_with("likeany") || name.ends_with("likeall") {
                 let out: Option<Expr> = .None
                 for i in 1..args.len() {
@@ -481,6 +528,7 @@ priv fn is_there(s: Scope, of: str, name: str) -> bool { try { let _ = s.find(of
 /// An expression as Spark writes it in names and messages.
 priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
     match e {
+        .Ready { .. } => fail unsupported("this item without an alias"),
         .Name { of: "\0lambda", .. } => "namedlambdavariable()",
         .Lambda { names, body } => { let n: Vec<str> = []; for _ in names { n.push("namedlambdavariable()") }; "lambdafunction(${shown(body.view(), s)?}, ${std.text.join(n, ", ")})" },
         .Query { one, .. } => if one { "scalarsubquery()" } else { "listquery()" },
@@ -537,6 +585,8 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
             if name == "\0at" { fail unsupported("this item without an alias") }
             // Spark keeps the word where the answer is known before it looks.
             if name == "\0known" || name == "\0unknown" { return "(${parts[0]} IS ${if name == "\0known" { "NOT " } else { "" }}${if args[0] is .Literal { value: .Bool(_), .. } { "UNKNOWN" } else { "NULL" }})" }
+            if name == FOUND || name == MAYBE { return parts[0].clone() }
+            if name == "\0rewritten" { fail unsupported("this item without an alias") }
             if name == "\0here" { return shown(args[0], s)?.replace("TIMESTAMP_NTZ '", "TIMESTAMP '") }
             if name.ends_with("likeany") || name.ends_with("likeall") { return "$name(${parts[0]})" }
             if name == "\0exists" { return "exists()" }

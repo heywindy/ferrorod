@@ -72,6 +72,63 @@ priv fn queries_in(e: Expr, mut out: Vec<Expr>) {
 
 priv fn is_missing(e: SqlError) -> bool { e.class.starts_with("UNRESOLVED_COLUMN") || e.class == "MISSING_AGGREGATION" }
 
+/// `WHERE own = around` in a query that is asked for every row around it: the table that it reads, and for each row around it
+/// the rows of that table which can be good. The condition is still asked, so this only leaves out what it would.
+priv fn shared_out(q: Select, t: Table, columns: Vec<Column>, views: Vec<View>, mut m: Memory) -> Option<(Table, Vec<Vec<u64>>)> needs { std.tasks.Tasks } {
+    let .Some(filter) = q.filter else { return .None }
+    if q.with.len() > 0 || t.count < 8 || has_chance(filter) { return .None }
+    // The order in a set depends on how many rows there were.
+    for i in q.items { if tells_parts(i.what) { return .None } }
+    let own = try { load(q.source, views, Reads.everything())? } catch { SqlError { .. } => return .None }
+    let pairs: Vec<(Expr, Expr)> = []
+    equal_parts(filter, mut pairs)
+    for p in pairs {
+        for turn in 0u64..2 {
+            let near = if turn == 0 { p.0.clone() } else { p.1.clone() }
+            let far = if turn == 0 { p.1.clone() } else { p.0.clone() }
+            let a_there: Option<Bound> = try { .Some(bind(near, Scope.of(own.columns))?) } catch { SqlError { .. } => .None }
+            let .Some(a) = a_there else { continue }
+            // A name that the query itself has means its own.
+            let hidden = try { let _ = bind(far, Scope.of(own.columns))?; true } catch { e => !is_missing(e) }
+            if hidden { continue }
+            let b_there: Option<Bound> = try { .Some(bind(far, Scope.of(columns))?) } catch { SqlError { .. } => .None }
+            let .Some(b) = b_there else { continue }
+            if a.kind != b.kind { continue }
+            let x_there: Option<Col> = try { .Some(column(a.what, own.cols, own.count, mut m)?) } catch { SqlError { .. } => .None }
+            let .Some(x) = x_there else { continue }
+            let y_there: Option<Col> = try { .Some(column(b.what, t.cols, t.count, mut m)?) } catch { SqlError { .. } => .None }
+            let .Some(y) = y_there else { continue }
+            if !can_meet(x, y) { continue }
+            let g = groups_of([x.followed_by(y)], own.count + t.count)
+            let lists: Vec<Vec<u64>> = []
+            for _ in g.first { lists.push([]) }
+            for i in 0..own.count { if !x.is_hole(i) { lists[g.of[i]].push(i) } }
+            let out: Vec<Vec<u64>> = []
+            for i in 0..t.count { out.push(if y.is_hole(i) { [] } else { lists[g.of[own.count + i]].clone() }) }
+            return .Some((own, out))
+        }
+    }
+    .None
+}
+
+priv fn equal_parts(e: Expr, mut out: Vec<(Expr, Expr)>) {
+    let .Binary { op, left, right } = e else { return }
+    if op == "AND" { equal_parts(left.view(), mut out); equal_parts(right.view(), mut out) }
+    if op == "=" { out.push((left.view().to_owned(), right.view().to_owned())) }
+}
+
+priv fn tells_parts(e: Expr) -> bool {
+    match e {
+        .Call { name, args, .. } => { if name.starts_with("collect_set") { return true }; for a in args { if tells_parts(a) { return true } }; false },
+        .Window { .. } | .Query { .. } => true,
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => tells_parts(of.view()),
+        .Binary { left, right, .. } => tells_parts(left.view()) || tells_parts(right.view()),
+        .Case { whens, other, .. } => { for w in whens { if tells_parts(w.on) || tells_parts(w.then) { return true } }; tells_parts(other.view()) },
+        .In { of, list } => { for a in list { if tells_parts(a) { return true } }; tells_parts(of.view()) },
+        _ => false,
+    }
+}
+
 /// The expression with a column in place of every query that uses the row around it. The new columns are added to the table.
 fn answered(e: Expr, mut t: Table, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
     let found: Vec<Expr> = []
@@ -101,9 +158,12 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>) -> Expr needs { std.tasks.T
         } else if q is .In { .. } { nullable = shape.columns[0].nullable }
         let values: Vec<Value> = []
         let m = Memory.of(views)
+        let shares = shared_out(of, t, columns, views, mut m)
+        let one = own_select(of)
         for i in 0..count {
             let row = t.row(i)[0..columns.len()].to_vec()
-            let got = run(of, around(views, columns, row))?
+            if shares is .Some(x) { one.source = .Given(x.0.pick(x.1[i], x.0.loose)) }
+            let got = run(if shares is .Some(_) { one } else { of }, around(views, columns, row))?
             match q {
                 .Query { .. } => {
                     if got.count > 1 { fail SqlError { class: "SCALAR_SUBQUERY_TOO_MANY_ROWS", message: "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned by a subquery used as an expression." } }

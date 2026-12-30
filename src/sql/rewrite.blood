@@ -47,7 +47,12 @@ fn in_rows(of: Expr, rows: Vec<Expr>) -> Expr fails { SqlError } {
         while i < tests.len() { next.push(if i + 1 < tests.len() { binary("OR", tests[i].clone(), tests[i + 1].clone()) } else { tests[i].clone() }); i += 2 }
         tests = next
     }
-    if tests.len() == 0 { .Literal { value: .Bool(false), kind: .Bool } } else { tests[0].clone() }
+    if tests.len() == 0 {
+        // False, but of a type that may be NULL when a side may.
+        let none: Expr = .Literal { value: .Bool(false), kind: .Bool }
+        for s in sides { none = binary("AND", none.clone(), binary("=", s.clone(), s.clone())) }
+        none
+    } else { tests[0].clone() }
 }
 
 /// The namespace of the arguments of a lambda.

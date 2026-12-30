@@ -143,6 +143,7 @@ fn Reads.everything() -> Reads { Reads { all: true } }
 
 fn Reads.add(mut r: Reads, e: Expr) {
     match e {
+        .Ready { .. } => (),
         // `a.b` may be a column of a table, and also a field of a column.
         .Name { of, name } => { r.names.push(name.lower()); if of != "" { r.names.push(of.lower()) } },
         .Star(_) | .Attr { .. } | .At(_) => { r.all = true },
@@ -180,6 +181,7 @@ fn columns_in(e: Expr, mut out: Vec<u64>) {
         .Case { whens, other, .. } => { for w in whens { columns_in(w.on, mut out); columns_in(w.then, mut out) }; columns_in(other.view(), mut out) },
         .In { of, list } => { columns_in(of.view(), mut out); for a in list { columns_in(a, mut out) } },
         .Lambda { body, .. } => columns_in(body.view(), mut out),
+        .Ready { what, .. } => columns_in(what.view(), mut out),
         _ => (),
     }
 }
@@ -298,6 +300,38 @@ fn Col.followed_by(c: Col, d: Col) -> Col {
     let all = c.values()
     for v in d.values() { all.push(v.clone()) }
     Col.of(all)
+}
+
+/// True when equal values of the two stand in groups of their own for `groups_of`, so that they need not be compared one by one.
+fn can_meet(a: Col, b: Col) -> bool {
+    match a.cells {
+        .Whole { tag, .. } => if b.cells is .Whole { tag: other, .. } { tag == other } else { false },
+        .Double(_) => b.cells is .Double(_),
+        .Text { .. } => b.cells is .Text { .. },
+        .Flag(_) => b.cells is .Flag(_),
+        _ => false,
+    }
+}
+
+/// `IN` with a long list of fixed values.
+priv fn among(a: Col, list: Vec<Expr>, n: u64) -> Option<Col> needs { std.tasks.Tasks } {
+    let want: Vec<Value> = []
+    let unknown = false
+    for x in list { if x is .Literal { value, .. } { if value is .Null { unknown = true } else { want.push(value.clone()) } } else { return .None } }
+    let k = want.len()
+    let c = Col.of(want)
+    if !can_meet(c, a) { return .None }
+    let g = groups_of([c.followed_by(a)], k + n)
+    let good: Vec<bool> = Vec.filled(g.first.len(), false)
+    for i in 0..k { good[g.of[i]] = true }
+    let out: Vec<bool> = Vec.with_capacity(n)
+    let holes: Vec<bool> = []
+    for i in 0..n {
+        let hit = !a.is_hole(i) && good[g.of[k + i]]
+        out.push(hit)
+        holes.push(a.is_hole(i) || (unknown && !hit))
+    }
+    .Some(Col { cells: .Flag(out), holes })
 }
 
 /// The rows of a join, but only the columns that `e` reads.
@@ -432,15 +466,22 @@ priv fn fast(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> need
         },
         .In { of, list } => {
             let .Some(a) = operand(of.view(), cols, n, mut m) else { return .None }
+            if list.len() > 16 { return among(a, list, n) }
             let .Whole { of: v, tag: .Whole } = a.cells else { return .None }
             let want: Vec<i64> = []
             for x in list { if x is .Literal { value: .Whole(k), .. } { want.push(k + 0) } else { return .None } }
-            if want.len() > 16 { return .None }
             let out: Vec<bool> = Vec.with_capacity(n)
             for x in v { let hit = false; for k in want { hit = hit || k == x }; out.push(hit) }
-            .Some(Col { cells: .Flag(out), holes: a.holes.clone() })
+            .Some(Col { cells: .Flag(out), holes: if want.len() == 0 { [] } else { a.holes.clone() } })
         },
         .Call { name, args, .. } => {
+            if name == FOUND || name == MAYBE {
+                let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
+                let .Flag(v) = c.cells else { return .None }
+                let out = v.clone()
+                if c.can_be_hole() { for i in 0..n { if c.is_hole(i) { out[i] = name == MAYBE } } }
+                return .Some(Col { cells: .Flag(out), holes: [] })
+            }
             if name == "concat" {
                 let parts: Vec<Piece> = []
                 let holes: Vec<bool> = []
