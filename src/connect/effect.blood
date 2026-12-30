@@ -156,6 +156,34 @@ fn mentions(text: str, name: str) -> bool {
     text.contains(name)
 }
 
+/// Which three letters stand next to each other in a text. A session can have hundreds of views, and a search for each
+/// name in every question would take longer than the answer. Most names fail here, and the rest is searched for.
+struct Sieve { seen: Vec<bool> }
+
+fn Sieve.of(text: str) -> Sieve {
+    let size: u64 = 1024
+    while size < 65536 && size < text.len() * 8 { size *= 2 }
+    let seen: Vec<bool> = Vec.with_capacity(size)
+    for _ in 0..size { seen.push(false) }
+    let at: u64 = 2
+    while at < text.len() { seen[three_letters(text, at) % size] = true; at += 1 }
+    Sieve { seen }
+}
+
+/// A number for the letters that end at `at`, the same for large and small ones.
+priv fn three_letters(s: str, at: u64) -> u64 { small_letter(s.byte(at - 2)) * 961 + small_letter(s.byte(at - 1)) * 31 + small_letter(s.byte(at)) }
+
+priv fn small_letter(b: u8) -> u64 { let n = b.to_u64(); if n >= 65 && n <= 90 { n + 32 } else { n } }
+
+/// What `mentions` says of the small letters of `name`, for the text that this was made of.
+fn Sieve.mentions(s: Sieve, text: str, name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) >= 127 { return true } }
+    // The end of a name is what differs most often.
+    let at = name.len()
+    while at > 2 { if !s.seen[three_letters(name, at - 1) % s.seen.len()] { return false }; at -= 1 }
+    mentions(text, name.lower())
+}
+
 priv fn told(sql: str) -> str {
     match effect_of_sql(sql) {
         .None => "none",

@@ -89,10 +89,103 @@ fn named_python(e: Expr, views: Vec<View>) -> Option<Expr> fails { SqlError } {
     .None
 }
 
+/// The names of all that is called in an expression. Every kind of expression is here, so that a new one cannot be forgotten.
+priv fn called_in(e: Expr, mut out: Vec<str>) {
+    match e {
+        .Call { name, args, .. } => { out.push(last_called(name)); for a in args { called_in(a, mut out) } },
+        .Window { name, args, partition, order, .. } => {
+            out.push(last_called(name))
+            for a in args { called_in(a, mut out) }
+            for a in partition { called_in(a, mut out) }
+            for o in order { called_in(o.by, mut out) }
+        },
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => called_in(of.view(), mut out),
+        .Binary { left, right, .. } => { called_in(left.view(), mut out); called_in(right.view(), mut out) },
+        .Case { whens, other, .. } => { for w in whens { called_in(w.on, mut out); called_in(w.then, mut out) }; called_in(other.view(), mut out) },
+        .In { of, list } => { called_in(of.view(), mut out); for a in list { called_in(a, mut out) } },
+        .Lambda { body, .. } => called_in(body.view(), mut out),
+        .Ready { what, .. } => called_in(what.view(), mut out),
+        // A query in an expression is run on its own, with all views.
+        .Query { .. } | .Literal { .. } | .Name { .. } | .At(_) | .Attr { .. } | .Known { .. } | .Star(_) => (),
+    }
+}
+
+/// `f` of `database.f`.
+priv fn last_called(name: str) -> str {
+    let bare = if name.starts_with(NO_ROUTINE) { name[NO_ROUTINE.len()..name.len()].clone() } else { name.clone() }
+    let parts = bare.lower().split("\0")
+    parts[parts.len() - 1].clone()
+}
+
+/// The functions of the user that these expressions call, and those that they call in turn. A session can have hundreds,
+/// and every step of a query takes along what it is given.
+fn functions_called(all: Vec<Expr>, views: Vec<View>) -> Vec<View> {
+    let out: Vec<View> = []
+    let any = false
+    for v in views { if v.home == FUNCTION { any = true } }
+    if !any { return out }
+    let names: Vec<str> = []
+    for e in all { called_in(e, mut names) }
+    let below = ""
+    let taken: Vec<str> = []
+    loop {
+        let more = false
+        for v in views {
+            if v.home != FUNCTION || taken.contains(v.name) { continue }
+            let last = last_called(v.name)
+            if !names.contains(last) && !(below != "" && (last.contains("`") || mentions(below, last))) { continue }
+            taken.push(v.name.clone())
+            below = "$below\n${sql_body(v)}"
+            more = true
+            out.push(v.again())
+        }
+        if !more { return out }
+    }
+}
+
+/// The text of a function of SQL, in small letters. Nothing for one in Python.
+fn sql_body(v: View) -> str {
+    let row = v.table.row(0)
+    let how = text_of(row[3])
+    if how != SQL_TEXT && how != SQL_TEXT_IN_ZONE { return "" }
+    let .Bytes(b) = row[0] else { return "" }
+    lower_text(b.view_of())
+}
+
+/// Whether a question with this text may call the function `v`. This is asked for every function of a session.
+fn may_call(text: str, sieve: Sieve, v: View) -> bool {
+    let at = v.name.len()
+    while at > FUNCTION.len() && v.name.byte(at - 1) != 0 { at -= 1 }
+    let last = v.name[at..v.name.len()]
+    last.contains("`") || sieve.mentions(text, last)
+}
+
+/// A text, and those of the functions of SQL that it may call, which can call others.
+fn with_bodies(text: str, views: Vec<View>) -> str {
+    let out = text.clone()
+    let done: Vec<u64> = []
+    loop {
+        let more = ""
+        let sieve = Sieve.of(out)
+        for i in 0..views.len() {
+            if views[i].home != FUNCTION || done.contains(i) || !may_call(out, sieve, views[i]) { continue }
+            done.push(i)
+            let body = sql_body(views[i])
+            if body != "" { more = "$more\n$body" }
+        }
+        if more == "" { return out }
+        out = "$out$more"
+    }
+}
+
 /// The query with the functions that have a name put in, or `None` when it has none.
 fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec<Column>) -> Option<(Select, Vec<Order>)> needs { std.tasks.Tasks } fails { SqlError } {
-    let known: Vec<View> = []
-    for v in views { if v.home == FUNCTION { known.push(v.again()) } }
+    let all: Vec<Expr> = []
+    for i in q.items { all.push(i.what.clone()) }
+    for f in [q.filter.clone(), q.having.clone(), q.qualify.clone()] { if f is .Some(e) { all.push(e.clone()) } }
+    for e in q.group { all.push(e.clone()) }
+    for o in sorting { all.push(o.by.clone()) }
+    let known = functions_called(all, views)
     if known.len() == 0 { return .None }
     for v in views { if v.name == OUTER { known.push(v.again()) } }
     let c: Change = .Functions(copies(known))
@@ -574,8 +667,9 @@ priv fn over_windows(q: Select, input: Table, windows: Vec<Expr>, views: Vec<Vie
 
 /// A join whose condition may ask Python functions, each of one side.
 fn join_with_python(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, views: Vec<View>, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    let known: Vec<View> = []
-    for v in views { if v.home == FUNCTION { known.push(v.again()) } }
+    let asked: Vec<Expr> = []
+    if on is .Some(e) { asked.push(e.clone()) }
+    let known = functions_called(asked, views)
     let check: Option<Expr> = match on { .Some(e) => .Some(if known.len() > 0 { changed(e, .Functions(known))? } else { e.clone() }), .None => .None }
     let .Some(e) = check else { return join(a, b, kind, on, using, r, mut m)? }
     if !has_python(e) { return join(a, b, kind, .Some(e.clone()), using, r, mut m)? }

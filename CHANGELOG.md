@@ -1,5 +1,9 @@
 # Changes
 
+## Next
+
+- A long session stays fast. A question takes along only the functions that it calls, and no longer searches its text once for every view. With 300 functions and 300 views left behind, the same questions cost the server 1.6 ms instead of 9.3.
+
 ## 0.0.8
 
 - Functions of SQL that stay: `CREATE FUNCTION`, `DROP FUNCTION`, with a schema in the name, defaults and arguments by name.

@@ -4,6 +4,9 @@ usage: ferrorod run python tests/long.py [rounds]
 
 Each round does what a test does: it makes tables of its own, puts views on views over them, replaces those of the round before,
 writes a table and reads it. The last rounds may cost the server at most twice what the first ones did.
+
+Then the same questions are asked before and after the session has kept 300 functions and 300 views that they do not use, as the
+files of a suite leave them behind. That may cost the server at most twice as much, too.
 """
 import os, subprocess, sys
 from pyspark.sql import SparkSession, functions as F
@@ -44,7 +47,24 @@ first, last = marks[1][0] - marks[0][0], marks[4][0] - marks[3][0]
 grown = marks[4][1] - marks[1][1]
 print("long: %d rounds, server %.1f ms a round at first and %.1f at the end, %d MB and %d MB" % (ROUNDS, first / part, last / part, marks[1][1], marks[4][1]))
 s.sql("drop table long_out")
+
+def questions():
+    before = server()[0]
+    for i in range(150):
+        s.createDataFrame([(1, "a")], "id int, t string").createOrReplaceTempView("small")
+        s.sql("create or replace temp view over_it as select id, own(t) as t from small where id > 0")
+        if s.sql("select count(t) from over_it").first()[0] != 1: sys.exit("WRONG beside what is left behind")
+        s.range(3).select("id").collect()
+    return (server()[0] - before) / 150
+
+s.sql("create or replace temporary function own(t string) returns string return upper(t)")
+alone = questions()
+for i in range(300):
+    s.udf.register("left_function_%d" % i, lambda x: x, "string")
+    s.sql("create or replace temp view left_view_%d as select id from range(3) where id > %d" % (i, i))
+beside = questions()
+print("long: %.1f ms a round alone, and %.1f beside 300 functions and 300 views" % (alone, beside))
 # ps counts CPU in steps of 10 ms, and Linux in seconds.
-bad = last > 2 * first + 1000 or grown > 40
+bad = last > 2 * first + 1000 or grown > 40 or beside > 2 * alone + 7
 sys.stdout.flush(); s.stop()
 sys.exit(1 if bad else 0)

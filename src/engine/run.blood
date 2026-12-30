@@ -1343,9 +1343,10 @@ pub fn run(q: Select, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails
     let seen: Vec<View> = []
     // What the views in databases read has other names.
     let own = std.text.join(q.words, " ")
-    let all = with_kept_views(own, views)
+    let all = with_bodies(with_kept_views(own, views), views)
     let below = all[own.len()..all.len()].clone()
-    for v in views { if q.words.len() == 0 || (below != "" && mentions(below, v.name.lower())) || v.name.starts_with("\0") || v.home.starts_with("\0") || q.words.contains(v.name.lower()) { seen.push(v.again()) } }
+    let sieve = Sieve.of(all)
+    for v in views { if v.home == FUNCTION && q.words.len() > 0 && !may_call(all, sieve, v) { continue }; if q.words.len() == 0 || (below != "" && mentions(below, v.name.lower())) || v.name.starts_with("\0") || v.home.starts_with("\0") || q.words.contains(v.name.lower()) { seen.push(v.again()) } }
     for w in q.with {
         let table = run(w.of, seen)?
         let name = w.name.lower()
@@ -1372,7 +1373,10 @@ priv fn run_limited(q: Select, views: Vec<View>, limit: Option<u64>) -> Table ne
     if q.order.len() == 0 && limit is .None { return t }
     let whole = Select { with: [], distinct: false, items: [Item { what: .Star(""), name: .None }], source: .Named { name: "\0union", alias: "" }, filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None }
     let seen: Vec<View> = [View { name: "\0union", table: t }]
-    for v in views { if v.name == WORLD || v.name == OUTER || v.home == FUNCTION || v.home == NEEDS_FILE { seen.push(v.again()) } }
+    let sorts: Vec<Expr> = []
+    for o in q.order { sorts.push(o.by.clone()) }
+    for v in functions_called(sorts, views) { seen.push(v.again()) }
+    for v in views { if v.name == WORLD || v.name == OUTER || v.home == NEEDS_FILE { seen.push(v.again()) } }
     run_one(whole, seen, q.order, limit)?
 }
 
