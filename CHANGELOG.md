@@ -1,5 +1,12 @@
 # Changes
 
+## 0.0.11
+
+- **Wrong before:** an empty text in a column that a table is partitioned by stayed an empty text. In Spark it is NULL when it comes back.
+- Tables at a place of their own: `CREATE TABLE … LOCATION '…'`, `CREATE EXTERNAL TABLE`, `OPTIONS (path '…')`, `CREATE TABLE … LIKE … LOCATION` and `df.write.option("path", …).saveAsTable`. The rows are files there, so whatever else reads or writes these files sees the same. `DROP TABLE` leaves them.
+- `INSERT INTO … PARTITION (p = 3)` and `MSCK REPAIR TABLE`.
+- Columns of Parquet read as a wider type, such as INT as BIGINT. A type that Spark does not read is its error, once somebody reads the column.
+
 ## 0.0.10
 
 - **Wrong before:** a column that fails, and that nobody reads, made the whole question fail. Spark works out a cell when it is read. So does ferrorod now: `SELECT k FROM t` answers although another column of `t` has a text that is no number, and so do `drop`, `filter`, `limit`, joins, groups and windows that do not need the bad cell. Rows that a program gives with `createDataFrame` over Spark Connect are still worked out at once, as Spark does.

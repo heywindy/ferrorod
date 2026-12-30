@@ -6,6 +6,8 @@ pub struct Wanted { pub format: str, pub columns: Option<Vec<Column>>, pub optio
 
 /// The class of the error with which a query asks for a file. The message is the message of the reader in hexadecimal.
 pub const NEEDS_FILE: str = "\0file"
+/// The option of a reader that reads a table: its place may be empty or not there, and stars in it are only stars.
+pub const OF_TABLE: str = "\0table"
 
 fn Wanted.option(w: Wanted, name: str) -> Option<str> {
     let last: Option<str> = .None
@@ -491,11 +493,24 @@ pub fn folder_type(a: Type, b: Type) -> Type fails { SqlError } {
     .Text
 }
 
+/// The rows as they come back from folders with these names: an empty text is NULL there.
+fn in_folders(t: Table, parts: Vec<str>) -> Table {
+    let out = copy_of(t)
+    for i in 0..t.columns.len() {
+        let part = false
+        for p in parts { if same_name(p, t.columns[i].name) { part = true } }
+        if !part || !(t.columns[i].kind is .Text) { continue }
+        let cells: Vec<Value> = Vec.with_capacity(t.count)
+        for r in 0..t.count { let v = t.cols[i].at(r); cells.push(if v is .Text("") { .Null } else { v }) }
+        out.cols[i] = Col.of(cells)
+    }
+    out
+}
+
 pub fn folder_text(v: Value) -> str fails { SqlError } {
-    if v is .Null { return "__HIVE_DEFAULT_PARTITION__" }
+    if v is .Null || v is .Text("") { return "__HIVE_DEFAULT_PARTITION__" }
     let t = written(v, "")
     for i in 0..t.len() { let c = t.byte(i); if !(is_letter(c) || is_digit(c) || c == '-' || c == '.' || c == ' ' || c == ',' || c == '+' || c == '@') { fail unsupported("the value $t in the name of a folder") } }
-    if t == "" { fail unsupported("an empty text in the name of a folder") }
     t
 }
 

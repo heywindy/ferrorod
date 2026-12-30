@@ -496,7 +496,7 @@ fn from_parquet(data: Vec<u8>, wanted: Option<Vec<Column>>) -> Table fails { Sql
         let found: Option<u64> = .None
         for i in 0..columns.len() { if same_name(columns[i].name, w.name) { found = .Some(i) } }
         match found {
-            .Some(i) => { if columns[i].kind != w.kind { fail unsupported("reading Parquet with another type than it has") }; out.push(cols[i].clone()) },
+            .Some(i) => out.push(if columns[i].kind == w.kind { cols[i].clone() } else { column_as(cols[i], count, columns[i], w.kind)? }),
             .None => out.push(Col.of(Vec.filled(count, .Null))),
         }
     }
@@ -721,4 +721,36 @@ fn to_parquet(t: Table) -> Vec<u8> fails { SqlError } {
     put_little(mut out, w.out.len().to_i64(), 4)
     out.push_str("PAR1")
     out.into_vec()
+}
+
+/// Whether a reader takes the values of a column as those of a wider type.
+priv fn widens(from: Type, to: Type) -> bool {
+    match from {
+        .Tiny => to is .Small || to is .Int || to is .Long || to is .Double || holds_whole(to, 10),
+        .Small => to is .Int || to is .Long || to is .Double || holds_whole(to, 10),
+        .Int => to is .Long || to is .Double || holds_whole(to, 10),
+        .Long => holds_whole(to, 20),
+        .Float => to is .Double,
+        .Date => to is .Local,
+        .Decimal { precision, scale } => if to is .Decimal { precision: p, scale: s } { s >= scale && p - precision >= s - scale } else { false },
+        _ => false,
+    }
+}
+
+priv fn holds_whole(t: Type, digits: i64) -> bool { if t is .Decimal { precision, scale } { precision - scale >= digits } else { false } }
+
+/// A column of a file as another type. Where Spark does not read it, every row says so once somebody asks for it.
+priv fn column_as(c: Col, n: u64, own: Column, to: Type) -> Col fails { SqlError } {
+    if widens(own.kind, to) {
+        let cells: Vec<Value> = Vec.with_capacity(n)
+        for i in 0..n { cells.push(cast(c.at(i), to)?) }
+        return Col.of(cells)
+    }
+    let whole = own.kind is .Int || own.kind is .Long
+    let clear = (whole && (to is .Text || to is .Bool)) || (own.kind is .Long && to is .Int) || (own.kind is .Text && (to is .Int || to is .Long || to is .Double || to is .Date || to is .Moment || to is .Bool)) || (own.kind is .Double && (to is .Int || to is .Long || to is .Text))
+    if !clear { fail unsupported("reading Parquet with another type than it has") }
+    let out = Col.of(Vec.filled(n, .Null))
+    let message = "Encountered error while reading file. Data type mismatches when reading Parquet column `${own.name}`. Expected Spark type ${simple_name(to)}, actual Parquet type ${simple_name(own.kind)}."
+    for i in 0..n { out.wrong.push(Wrong { row: i, class: "FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH", message: message.clone() }) }
+    out
 }

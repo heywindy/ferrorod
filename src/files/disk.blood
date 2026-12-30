@@ -76,13 +76,18 @@ priv fn expand(path: str) -> Vec<str> needs { std.sys.Fs } fails { SqlError } {
 }
 
 /// The rows of all files that a reader wants.
-fn table_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
+fn table_on_disk(mut w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
     if w.format == "delta" { return delta_on_disk(w)? }
+    let of_table = !(w.option(OF_TABLE) is .None)
+    w.options.retain { o => o.0 != OF_TABLE }
     w.check()?
     let files: Vec<Found> = []
     if w.paths.len() == 0 { fail unsupported("reading without a path") }
     for p in w.paths {
-        for each in expand(bare_path(p)?)? {
+        if of_table && !(std.sys.Fs.exists(bare_path(p)?) ?? false) { continue }
+        let found: Vec<str> = [bare_path(p)?]
+        if !of_table { found = expand(found[0])? }
+        for each in found {
             let path = each.clone()
             let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail no_path(path) }
             if stat.kind is .Dir { walk(path, [], mut files)? } else { files.push(Found { path, folders: [], size: stat.len }) }
@@ -119,7 +124,7 @@ fn table_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails
         for x in c {
             let at: Option<u64> = .None
             for i in 0..names.len() { if same_name(names[i], x.name) { at = .Some(i) } }
-            if at is .Some(i) { if kinds[i] != x.kind && !(kinds[i] is .Null) { fail unsupported("another type for a column that folders make") }; kinds[i] = x.kind.clone() } else { rest.push(x.clone()) }
+            if at is .Some(i) { if kinds[i] != x.kind && !(kinds[i] is .Null) && !(x.kind is .Text) { fail unsupported("another type for a column that folders make") }; kinds[i] = x.kind.clone() } else { rest.push(x.clone()) }
         }
         if rest.len() == 0 { fail unsupported("a schema with nothing but folders") }
         inner.columns = .Some(rest)
@@ -184,6 +189,8 @@ pub const ADD: u64 = 1
 pub const REPLACE: u64 = 2
 pub const NEW: u64 = 3
 pub const SKIP: u64 = 4
+/// For a new table: whatever is there already is a mistake.
+pub const FRESH: u64 = 5
 
 fn put_on_disk(x: Writing, zone: Zone) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
     if x.what.format == "delta" { return put_delta(x)? }
@@ -193,6 +200,7 @@ fn put_on_disk(x: Writing, zone: Zone) needs { std.tasks.Tasks, std.sys.Fs, std.
     if there {
         if x.how == NEW { fail SqlError { class: "PATH_ALREADY_EXISTS", message: "Path file:$path already exists. Set mode as \"overwrite\" to overwrite the existing path." } }
         if x.how == SKIP { return }
+        if x.how == FRESH { if (std.sys.Fs.list(path) catch { std.sys.IoError { .. } => [] }).len() > 0 { fail SqlError { class: "_LEGACY_ERROR_TEMP_1241", message: "CREATE-TABLE-AS-SELECT cannot create table with location to a non-empty directory file:$path. To allow overwriting the existing non-empty directory, set 'spark.sql.legacy.allowNonEmptyLocationInCTAS' to true." } } }
     }
     // All texts first: a mistake must not leave half of it behind.
     let files: Vec<(str, Vec<u8>)> = []

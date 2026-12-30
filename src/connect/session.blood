@@ -467,7 +467,7 @@ priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, 
     if e.class == NEEDS_FILE {
         let w = wanted_of(e.message)?
         w.zone = s.zone_now()?
-        let t = table_on_disk(w)?
+        let t = table_on_disk(mut w)?
         s.engine.lay(e.message, t)
         return
     }
@@ -489,19 +489,21 @@ priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest
     defer { s.engine.lift() }
     s.engine.let_go(req.client_type ?? "")
     s.engine.writing = .None
+    s.engine.then = .None
     // Spark runs no function before somebody wants the rows.
     let only_types = !(sql_in(req) is .None) && effect_of(req) is .None
     let rows = s.world_now()?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     s.engine.lay_variables()
     loop {
+        s.engine.then = .None
         let a = s.engine.execute(req) catch { e => {
             s.provide(e, mut rows, only_types)?
             continue
         } }
         let place = ""
         if s.engine.writing is .Some(x) { put_on_disk(x, s.zone_now()?)?; place = x.to.lower() }
-        if place != "" { s.engine.writing = .None; s.engine.changed(place) }
+        if place != "" { s.engine.writing = .None; s.engine.changed(place); s.engine.wrote(place) }
         return a
     }
 }

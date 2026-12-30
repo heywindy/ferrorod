@@ -18,6 +18,12 @@ pub struct View { pub name: str, pub table: Table, pub home: str = "", pub here:
 /// `query`: a view in a database is this text and no rows, and `made` its plan. `first` are the columns that the text had when it was made.
 /// Where the comment of a table stands among its properties.
 pub const REMARK: str = "\0remark"
+/// Where the files of a table are that has a place of its own. Such a table has no rows here: they are read whenever somebody asks.
+pub const PLACE: str = "\0place"
+/// There are folders at that place that the table does not know of before MSCK REPAIR TABLE.
+pub const UNSURE: str = "\0unsure"
+
+fn View.said(v: View, key: str) -> Option<str> { for (k, x) in v.about { if k == key { return .Some(x.clone()) } }; .None }
 pub const NEEDS_VIEW: str = "\0view"
 /// This view has to be read again first.
 pub const NEEDS_FRESH: str = "\0stale"
@@ -1005,6 +1011,10 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
             for c in v.table.columns { columns.push(Column { of: alias.clone(), name: c.name.clone(), kind: c.kind.clone(), nullable: c.nullable, notes: c.notes.clone() }) }
             if v.waits && (!is_dry(views) || is_asking(views)) { fail SqlError { class: NEEDS_VIEW, message: "${v.id}" } }
             if is_dry(views) { return unless_dry(v.table.only(columns, r), views) }
+            if v.said(PLACE) is .Some(place) {
+                if v.said(UNSURE) is .Some(_) { fail unsupported("reading a table before MSCK REPAIR TABLE, when somebody else wrote to its place") }
+                return load(placed(v, place), views, Reads.everything())?.only(columns, r)
+            }
             // What was wrong with its rows shows when somebody reads them.
             if v.wrong is .Some((class, message)) { fail SqlError { class: class.clone(), message: message.clone() } }
             v.table.only(columns, r)
