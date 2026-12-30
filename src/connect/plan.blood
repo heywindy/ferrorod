@@ -24,6 +24,26 @@ pub fn table_of(r: spark.connect.Relation, views: Vec<View>) -> Table needs { st
     p.table(r, views)?
 }
 
+/// The same, and what goes wrong when somebody reads the rows. A mistake in the question itself fails at once.
+fn tried_out(r: spark.connect.Relation, views: Vec<View>) -> (Table, Vec<Noted>, Option<(str, str)>) needs { std.tasks.Tasks } fails { SqlError } {
+    let done: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, views)?) } catch { e => .Err(e) }
+    match done {
+        .Ok(x) => (x.0, x.1, .None),
+        .Err(e) => {
+            // What is missing here is said at once, and so is what the session has to find out first.
+            if e.class.starts_with("\0") || e.class.starts_with("UNSUPPORTED_FEATURE") { fail e }
+            let empty: Vec<View> = []
+            for v in views { empty.push(v.again()) }
+            empty.push(View { name: DRY, table: Table { columns: [], cols: [], count: 0 }, home: DRY })
+            let dry: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, empty)?) } catch { x => .Err(x) }
+            match dry {
+                .Ok(x) => (x.0, x.1, .Some((e.class.clone(), e.message.clone()))),
+                .Err(x) => if x.class.starts_with("UNSUPPORTED_FEATURE") { fail e } else { fail x },
+            }
+        },
+    }
+}
+
 /// The home of views that others have replaced since.
 const PAST: str = "\0past"
 
@@ -113,7 +133,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             for i in 0..q.pos_arguments.len() { given.push(("$i", p.expr(q.pos_arguments[i])?)) }
             run(parse(q.query, p.zone.steps.len() > 0, given)?, views)?
         },
-        .LocalRelation(l) => { let t = local(l)?; t.parts = .Local; t },
+        .LocalRelation(l) => { let t = local(l)?; t.parts = .Local; unless_dry(t, views) },
         .Read(x) => {
             if x.read_type is .Some(.DataSource(f)) { if x.is_streaming || f.predicates.len() > 0 { fail unsupported("reading such a source") }; return load(file_source(f), views, Reads.everything())? }
             let .Some(.NamedTable(n)) = x.read_type else { fail unsupported("reading such a source") }
@@ -129,7 +149,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
         .Range(x) => {
             let t = range_of(x.start ?? 0, x.end, x.step, "")?
             if x.num_partitions is .Some(n) { t.parts = .Known(split_evenly(t.count, n.to_i64().to_u64())) }
-            t
+            unless_dry(t, views)
         },
         .SubqueryAlias(x) => {
             let t = p.input(x.view().input, views)?
@@ -138,7 +158,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
         },
         .Hint(x) => p.input(x.view().input, views)?,
         .Project(x) => {
-            let t = if x.view().input is .None { Table { columns: [], cols: [], count: 1, parts: .Known([1]) } } else { p.input(x.view().input, views)? }
+            let t = if x.view().input is .None { Table { columns: [], cols: [], count: if is_dry(views) { 0 } else { 1 }, parts: .Known([1]) } } else { p.input(x.view().input, views)? }
             let items: Vec<Item> = []
             let notes: Vec<(u64, str)> = []
             for e in x.view().expressions {

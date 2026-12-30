@@ -631,7 +631,8 @@ priv fn Parser.negation(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails {
     loop {
         if p.infix("IS") {
             let negated = p.word("NOT")
-            if p.word("NULL") || p.word("UNKNOWN") { left = .IsNull { of: Box.new(left), negated }; continue }
+            if p.word("NULL") { left = .IsNull { of: Box.new(left), negated }; continue }
+            if p.word("UNKNOWN") { left = .Call { name: if negated { "\0known" } else { "\0unknown" }, args: [left], distinct: false }; continue }
             // These two know an answer for NULL.
             if p.word("DISTINCT") { p.need_word("FROM")?; negated = !negated; left = binary("<=>", left, p.bits(0)?) }
             else if p.word("TRUE") { left = binary("<=>", left, .Literal { value: .Bool(true), kind: .Bool }) }

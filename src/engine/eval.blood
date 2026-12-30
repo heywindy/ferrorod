@@ -461,7 +461,7 @@ priv fn call_plain(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { 
         },
         "substring" | "substr" => .Text(part(text_of(args[0]), whole_of(args[1]), if args.len() == 3 { whole_of(args[2]) } else { 2147483647 })),
         "like" if args.len() == 3 => .Bool(like(text_of(args[0]), 0, escaped_by(text_of(args[1]), text_of(args[2]))?, 0)),
-        "like" => .Bool(like(text_of(args[0]), 0, text_of(args[1]), 0)),
+        "like" => { let p = text_of(args[1]); .Bool(like(text_of(args[0]), 0, if p.contains("\\") { escaped_by(p, "\\")? } else { p }, 0)) },
         "btrim" if args.len() == 2 => call("trim", [args[1].clone(), args[0].clone()], mut m)?,
         "contains" => .Bool(text_of(args[0]).contains(text_of(args[1]))),
         "startswith" => .Bool(text_of(args[0]).starts_with(text_of(args[1]))),

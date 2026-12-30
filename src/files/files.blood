@@ -136,6 +136,7 @@ priv fn settled(t: Type) -> Option<Type> {
 /// A value of JSON as a value of this type. `bad` becomes true when it is none, and then it is NULL.
 fn from_json_text(s: str, kind: Type, mut bad: bool) -> Value fails { SqlError } {
     let c = s.byte(0)
+    if kind is .Variant { return call_variant("\0parsed", [.Text(s.clone())], .Variant, Zone {})? }
     if c == 'n' { return .Null }
     let text = c == '"' || c == '\''
     match kind {
@@ -370,7 +371,7 @@ priv fn from_csv_text(t: str, kind: Type, mut bad: bool) -> Value fails { SqlErr
         .Bool => { let l = t.lower(); if l == "true" || l == "false" { return .Bool(l == "true") } },
         .Date => if parse_date(t) is .Some(d) { return .Date(d) },
         .Moment => if parse_moment(t)? is .Some(d) { return .Moment(d) },
-        .Decimal { precision, scale } => if read_decimal(t)? is .Some(d) { let u: Option<Value> = try { .Some(fitted_value(d, precision, scale)?) } catch { SqlError { .. } => .None }; if u is .Some(x) { return x.clone() } },
+        .Decimal { precision, scale } => if t.trim() == t { if read_decimal(t.replace(",", ""))? is .Some(d) { let u: Option<Value> = try { .Some(fitted_value(d, precision, scale)?) } catch { SqlError { .. } => .None }; if u is .Some(x) { return x.clone() } } },
         _ => fail SqlError { class: "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE", message: "The CSV datasource doesn't support a column of the type \"${sql_name(kind)}\"." },
     }
     bad = true

@@ -19,7 +19,7 @@ fn shape_extra(name: str) -> Option<Shape> {
         "find_in_set" => shape([.Text, .Text], .Int),
         "levenshtein" => loosely([.Text, .Text, .Int], 2, .Int, false),
         "overlay" => loosely([.Text, .Text, .Int, .Int], 3, .Text, false),
-        "split_part" => shape([.Text, .Text, .Int], .Text),
+        "split_part" => loosely([.Text, .Text, .Int], 3, .Text, true),
         "mask" => loosely([.Text, .Text, .Text, .Text, .Text], 1, .Text, true),
         "regexp_count" => shape([.Text, .Text], .Int),
         "regexp_instr" => loosely([.Text, .Text, .Int], 2, .Int, false),
@@ -183,7 +183,7 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
         "try_element_at" => {
             if own { if args.len() == 2 { if args[1] is .Literal { value: .Whole(0), .. } { fail SqlError { class: "INVALID_INDEX_OF_ZERO", message: "The index 0 is invalid" } } } }
             let x = bind(call_of("element_at", args), s)?
-            Bound { what: call_of("\0try", [x.what]), kind: x.kind, nullable: true }
+            Bound { what: call_of("\0try", [x.what]), kind: x.kind, nullable: args.len() != 2 || item_may_miss(args, 1, s)? }
         },
         "str_to_map" => {
             if n > 3 { fail bare }

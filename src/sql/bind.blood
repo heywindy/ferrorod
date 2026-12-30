@@ -535,6 +535,8 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
             for a in args { if a is .Star(_) { for x in without_stars([a.clone()], s)? { if x is .Name { name: own, .. } { parts.push(own.clone()) } } } else { parts.push(shown(a, s)?) } }
             // It is written in the zone of the session, which nobody knows here.
             if name == "\0at" { fail unsupported("this item without an alias") }
+            // Spark keeps the word where the answer is known before it looks.
+            if name == "\0known" || name == "\0unknown" { return "(${parts[0]} IS ${if name == "\0known" { "NOT " } else { "" }}${if args[0] is .Literal { value: .Bool(_), .. } { "UNKNOWN" } else { "NULL" }})" }
             if name == "\0here" { return shown(args[0], s)?.replace("TIMESTAMP_NTZ '", "TIMESTAMP '") }
             if name.ends_with("likeany") || name.ends_with("likeall") { return "$name(${parts[0]})" }
             if name == "\0exists" { return "exists()" }

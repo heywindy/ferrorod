@@ -38,10 +38,10 @@ priv const SERVICE: str = "/spark.connect.SparkConnectService/"
 
 priv fn refused(e: SqlError) -> grpc.Status {
     let class = match e.class.split(".")[0] {
-        "PARSE_SYNTAX_ERROR" | "MERGE_WITHOUT_WHEN" | "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION" => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "PARSE_SYNTAX_ERROR" | "UNCLOSED_BRACKETED_COMMENT" | "MERGE_WITHOUT_WHEN" | "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "DIVIDE_BY_ZERO" | "ARITHMETIC_OVERFLOW" | "CAST_OVERFLOW" | "CAST_OVERFLOW_IN_TABLE_INSERT" | "NUMERIC_VALUE_OUT_OF_RANGE" | "REMAINDER_BY_ZERO" | "BINARY_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
         "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => "java.lang.ArrayIndexOutOfBoundsException",
-        "STRUCT_ARRAY_LENGTH_MISMATCH" => "java.lang.IllegalArgumentException",
+        "STRUCT_ARRAY_LENGTH_MISMATCH" | "INVALID_UTF8_STRING" | "INVALID_EMPTY_LOCATION" => "java.lang.IllegalArgumentException",
         "INVALID_TIMEZONE" | "DATETIME_FIELD_OUT_OF_BOUNDS" | "CANNOT_PARSE_TIMESTAMP" => "java.time.DateTimeException",
         "CAST_INVALID_INPUT" if e.message.contains("to \"DATE\"") || e.message.contains("to \"TIMESTAMP\"") => "java.time.DateTimeException",
         "CAST_INVALID_INPUT" => "java.lang.NumberFormatException",

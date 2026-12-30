@@ -10,6 +10,7 @@ src/
 ├── functions/      # what SQL calls: text, dates, DECIMAL, JSON, VARIANT, XML, sketches ...
 ├── files/          # CSV, JSON, text and Parquet, and the disk
 ├── connect/        # Spark Connect: plans of DataFrames, sessions, recordings, the Python worker
+├── c/              # the one thing Blood has no setting for: threads with a stack for deep plans
 ├── generated/      # made from the protocol by tools/, not edited
 └── timing/         # the engine alone, for measuring
 tests/              # comparisons with a real Spark, and the answers it gave
@@ -31,6 +32,7 @@ All files are one namespace, so a name exists once.
 - `tools/check.sh python` runs every check that needs no JVM; CI runs the same.
 - With a real Spark at hand, before a pull request: `./test.sh python servers.json questions.json book-folder`. `servers.json` says how to start `ours`, `spark` and `delta` (a Spark with Delta), each listening on `$PORT`.
 - A new behaviour gets a line in the file of `tests/` it belongs to. The first run asks a real Spark and keeps the answer in `tests/spark_answers.json`.
+- `tests/manual.txt` has the examples of Spark's own manual. `tests/gaps.py` asks for them anew, and lists by kind what is missing.
 - Where Spark itself is wrong, the right answer and the reason go into `tests/meant.json`.
 - After editing a file in `python/` run it from this folder.
 

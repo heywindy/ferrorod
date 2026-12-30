@@ -3,7 +3,7 @@ namespace ferrorod
 
 fn is_clock(name: str) -> bool {
     let n: Vec<str> = ["current_timestamp", "now", "current_date", "curdate", "localtimestamp", "current_timezone", "from_utc_timestamp", "to_utc_timestamp", "convert_timezone", "make_timestamp", "make_timestamp_ltz", "make_timestamp_ntz",
-        "try_make_timestamp", "try_make_timestamp_ltz", "try_make_timestamp_ntz", "to_timestamp_ntz", "to_timestamp_ltz", "try_to_timestamp", "try_to_date", "unix_timestamp", "to_unix_timestamp", "window_time", "\0at", "grouping", "grouping_id", "\0here"]
+        "try_make_timestamp", "try_make_timestamp_ltz", "try_make_timestamp_ntz", "to_timestamp_ntz", "to_timestamp_ltz", "try_to_timestamp", "try_to_date", "unix_timestamp", "to_unix_timestamp", "window_time", "\0at", "\0known", "\0unknown", "grouping", "grouping_id", "\0here"]
     n.contains(name)
 }
 
@@ -29,6 +29,10 @@ fn bind_clock(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
         "current_timezone" => { if n > 0 { fail wrong }; Bound { what: call_of(name, []), kind: .Text, nullable: false } },
         // A moment that was written out, as the clock on the wall shows it.
         "\0at" => if n == 1 { b[0].clone() } else { Bound { what: call_of("to_utc_timestamp", whats), kind: .Moment, nullable: false } },
+        "\0known" | "\0unknown" => {
+            if !(b[0].kind is .Bool | .Null) { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve \"IS UNKNOWN\" due to data type mismatch: The first parameter requires the \"BOOLEAN\" type, however it has the type \"${sql_name(b[0].kind)}\"." } }
+            Bound { what: .IsNull { of: Box.new(whats[0].clone()), negated: name == "\0known" }, kind: .Bool, nullable: false }
+        },
         "\0here" => Bound { what: .Cast { of: Box.new(whats[0].clone()), to: .Moment, lenient: false }, kind: .Moment, nullable: false },
         "from_utc_timestamp" | "to_utc_timestamp" => {
             if n != 2 { fail wrong }

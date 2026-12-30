@@ -7,7 +7,7 @@ import collections, json, re, sys, threading
 from pyspark.sql import SparkSession
 
 # Another answer each time, or one that depends on the computer.
-OPEN = re.compile(r"\b(rand|randn|random|uuid|shuffle|now|curdate|current_\w+|localtimestamp|input_file\w*|version|spark_partition_id|monotonically_increasing_id|java_method|reflect|try_reflect|unix_timestamp\(\)|session_user|user|randstr|uniform|try_aes_encrypt|aes_encrypt)\b", re.I)
+OPEN = re.compile(r"\b(rand|randn|random|uuid|shuffle|now|curdate|current_\w+|localtimestamp|input_file\w*|version|spark_partition_id|monotonically_increasing_id|java_method|reflect|try_reflect|session_user|user|randstr|uniform|try_aes_encrypt|aes_encrypt)\b|unix_timestamp\(\)", re.I)
 
 
 def connect(url):

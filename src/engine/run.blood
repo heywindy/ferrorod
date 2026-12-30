@@ -5,7 +5,7 @@ namespace ferrorod
 @derive(Eq)
 /// `home` is the database of a table, and empty for a temporary view. `here` says that this database is the current one.
 /// `made` is what a view was made from, `own` says that its own name is in there, and `lost` that its rows are no longer known.
-pub struct View { pub name: str, pub table: Table, pub home: str = "", pub here: bool = false, pub made: Vec<u8> = [], pub lost: bool = false, pub own: bool = false, pub cached: bool = false, pub parts: Vec<str> = [], pub buckets: Vec<str> = [], pub versions: Vec<Version> = [], pub asked: Vec<i64> = [] }
+pub struct View { pub name: str, pub table: Table, pub home: str = "", pub here: bool = false, pub made: Vec<u8> = [], pub lost: bool = false, pub wrong: Option<(str, str)> = .None, pub own: bool = false, pub cached: bool = false, pub parts: Vec<str> = [], pub buckets: Vec<str> = [], pub versions: Vec<Version> = [], pub asked: Vec<i64> = [] }
 
 /// What a table of Delta held from the time `at` on, in microseconds. The last version is what it holds now.
 @derive(Eq)
@@ -826,12 +826,20 @@ priv fn values_of(rows: Vec<Vec<Expr>>, alias: str, mut m: Memory) -> Table fail
     t
 }
 
+/// A view of this name says that nobody wants rows, only what a query would give. Then every table is empty.
+const DRY: str = "\0dry"
+
+fn is_dry(views: Vec<View>) -> bool { for v in views { if v.name == DRY { return true } }; false }
+
+/// `t`, or its columns alone when that is all somebody wants.
+fn unless_dry(move t: Table, views: Vec<View>) -> Table { if is_dry(views) { let columns = t.columns.clone(); Table.of(columns, [], false) } else { t } }
+
 /// `r`: what will be read of it.
 fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     match source {
-        .Nothing => Table { columns: [], cols: [], count: 1, parts: .Known([1]) },
+        .Nothing => Table { columns: [], cols: [], count: if is_dry(views) { 0 } else { 1 }, parts: .Known([1]) },
         .Given(t) => t.only(t.columns, r),
-        .Values { rows, alias } => { let m = Memory.of(views); values_of(rows, alias, mut m)? },
+        .Values { rows, alias } => { let m = Memory.of(views); unless_dry(values_of(rows, alias, mut m)?, views) },
         .Range { args, alias } => {
             let n: Vec<i64> = []
             for a in args {
@@ -842,7 +850,7 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
             if n.len() == 0 || n.len() > 4 { fail unsupported("range() with ${n.len()} arguments") }
             let t = range_of(if n.len() == 1 { 0 } else { n[0] }, if n.len() == 1 { n[0] } else { n[1] }, if n.len() > 2 { n[2] } else { 1 }, alias)?
             if n.len() == 4 { t.parts = .Known(split_evenly(t.count, if n[3] > 0 { n[3].to_u64() } else { fail unsupported("range() with ${n[3]} partitions") })) }
-            t
+            unless_dry(t, views)
         },
         .Renamed { of, names } => {
             let t = load(of.view(), views, Reads.everything())?
@@ -867,6 +875,9 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
             if v.lost { fail unsupported("a view of a table that has changed since") }
             let columns: Vec<Column> = []
             for c in v.table.columns { columns.push(Column { of: alias.clone(), name: c.name.clone(), kind: c.kind.clone(), nullable: c.nullable, notes: c.notes.clone() }) }
+            if is_dry(views) { return unless_dry(v.table.only(columns, r), views) }
+            // What was wrong with its rows shows when somebody reads them.
+            if v.wrong is .Some((class, message)) { fail SqlError { class: class.clone(), message: message.clone() } }
             v.table.only(columns, r)
         },
         .Function { name, args, alias } => if name == TRAVEL { rows_then(args, alias, views)? } else { table_function(name, args, alias, views)? },

@@ -296,7 +296,7 @@ fn table_function(name: str, args: Vec<Expr>, alias: str, views: Vec<View>) -> T
         if n.len() == 0 || n.len() > 4 { fail unsupported("range() with these arguments") }
         return range_of(if n.len() == 1 { 0 } else { n[0] }, if n.len() == 1 { n[0] } else { n[1] }, if n.len() > 2 { n[2] } else { 1 }, alias)?
     }
-    if !is_generator(name) { fail if is_function(name) { SqlError { class: "UNRESOLVABLE_TABLE_VALUED_FUNCTION", message: "Could not resolve `$name` to a table-valued function." } } else { SqlError { class: "UNRESOLVABLE_TABLE_VALUED_FUNCTION", message: "Could not resolve `$name` to a table-valued function." } } }
+    if !is_generator(name) { fail if name == "collations" || name == "sql_keywords" || name == "python_worker_logs" { unsupported("$name()") } else if is_function(name) { SqlError { class: "UNRESOLVABLE_TABLE_VALUED_FUNCTION", message: "Could not resolve `$name` to a table-valued function." } } else { SqlError { class: "UNRESOLVABLE_TABLE_VALUED_FUNCTION", message: "Could not resolve `$name` to a table-valued function." } } }
     let one = Table { columns: [], cols: [], count: 1 }
     expanded(one, .Call { name: name.clone(), args: own, distinct: false }, false, alias, [], mut m)?
 }

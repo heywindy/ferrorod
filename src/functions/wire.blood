@@ -141,7 +141,7 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
             if n < 2 || n > 3 { fail wrong }
             let kind = shape_in(args[1])?
             if name == "from_csv" && !(kind is .Record(_)) { fail bare }
-            if !(kind is .Record(_) || kind is .List { .. } || kind is .Map { .. }) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA", message: "Input schema \"${sql_name(kind)}\" must be a struct, an array, a map or a variant." } }
+            if !(kind is .Record(_) || kind is .List { .. } || kind is .Map { .. } || kind is .Variant) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA", message: "Input schema \"${sql_name(kind)}\" must be a struct, an array, a map or a variant." } }
             Bound { what: call_of(name, [given(b[0], .Text, name)?, .Literal { value: .Null, kind: opened(kind) }, options_of(args, 2, name)?]), kind: opened(kind), nullable: any || name == "from_json" }
         },
         "schema_of_json" | "schema_of_csv" => {
@@ -200,7 +200,7 @@ fn shape_in(e: Expr) -> Type fails { SqlError } {
     let t = is_text(e) ?? (fail SqlError { class: "INVALID_SCHEMA.NON_STRING_LITERAL", message: "The input expression must be string literal and not null." })
     if t.trim().starts_with("{") { return type_of_json_text(t)? }
     let low = t.trim().lower()
-    if low.starts_with("struct<") || low.starts_with("array<") || low.starts_with("map<") || is_type_word(low) { return parse_kind(t)? }
+    if low.starts_with("struct<") || low.starts_with("array<") || low.starts_with("map<") || is_type_word(low) || low == "variant" { return parse_kind(t)? }
     let fields: Vec<Field> = []
     for c in columns_of(t)? { fields.push(Field { name: c.name.clone(), kind: c.kind.clone(), nullable: true }) }
     .Record(fields)
@@ -351,6 +351,13 @@ priv fn mended(b: Vec<u8>) -> str {
 /// from_json and from_csv need the type, which stands in the place of the second argument.
 fn read_text(name: str, text: str, kind: Type, options: Value) -> Value fails { SqlError } {
     let w = wanted_with(if name == "from_json" { "json" } else { "csv" }, options)
+    if kind is .Variant {
+        return call_variant("\0parsed", [.Text(text.clone())], .Variant, Zone {}) catch { SqlError { .. } => {
+            // Only the mode FAILFAST says what is wrong.
+            if text.trim() != "" { let _ = from_json(text, .Record([]), w)? }
+            return .Null
+        } }
+    }
     if name == "from_json" { from_json(text, kind, w)? } else { from_csv(text, kind, w)? }
 }
 

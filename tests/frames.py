@@ -1,11 +1,14 @@
 """DataFrame programs, answered by the engine alone and by real Spark. The engine may refuse, but never differ.
 usage: frames.py servers.json"""
-import math, datetime, decimal, json, os, signal, sys, traceback
+import math, datetime, decimal, functools, json, os, signal, sys, traceback
 from concurrent.futures import ThreadPoolExecutor
 from pyspark.sql import Row, Window, functions as F, types as Y
 from against_spark import FROM_SQL, SCHEMA, T, plain, schema, serve
 
 PROGRAMS = """
+DEEP(90, lambda d, i: d.withColumn("id", F.col("id") + 1) if i % 2 else d.select("*").alias(f"d{i}"))
+DEEP(90, lambda d, i: d.select("*") if i % 2 else d.filter("id < 100"))
+DEEP(200, lambda d, i: d.union(t.limit(1)))
 t.select("id")
 t.select("ID", t.grp)
 t.select("*")
@@ -175,7 +178,7 @@ t.select("score", "note")._show_string(20, 4, False)
 [r.id for r in t.orderBy("id").toLocalIterator()]
 """.strip().split("\n")
 # Programs that belong together. `issues` are the reports of users of Spark on GitHub.
-for name in ("types", "thousands", "functions", "large", "japanese", "variant", "decimals", "python", "issues"): PROGRAMS += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".txt")).read().strip().split("\n")
+for name in ("types", "thousands", "functions", "large", "japanese", "variant", "decimals", "python", "issues", "grammar", "manual"): PROGRAMS += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".txt")).read().strip().split("\n")
 
 TYPED = """SELECT * FROM VALUES
  (1, DATE '2024-01-31', TIMESTAMP '2024-01-31 10:20:30.5', cast(1.10 AS decimal(10,2)), array('b', 'a'), named_struct('x', 'p', 'y', 1), 'hello world'),
@@ -208,7 +211,8 @@ def differences(spark, ours):
 
 
 def run(s, program, frame):
-    names = dict(frame, s=s, F=F, Window=Window, Row=Row, Y=Y, datetime=datetime, decimal=decimal, strict=Y.StructType([Y.StructField("x", Y.IntegerType(), False), Y.StructField("y", Y.StringType(), False)]))
+    deep = lambda n, step: functools.reduce(step, range(n), frame["t"])
+    names = dict(frame, DEEP=deep, s=s, F=F, Window=Window, Row=Row, Y=Y, datetime=datetime, decimal=decimal, strict=Y.StructType([Y.StructField("x", Y.IntegerType(), False), Y.StructField("y", Y.StringType(), False)]))
     try:
         v = eval(program, names)
         if not hasattr(v, "schema"): return ["value", plain(v) if isinstance(v, (list, tuple)) else repr(v)]

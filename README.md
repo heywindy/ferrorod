@@ -34,7 +34,7 @@ It answers as Spark 4.0 does or says that it cannot; it does not guess. What it 
 
 Tables of Delta work in memory: `USING delta`, `MERGE INTO`, `UPDATE`, `DELETE`, `VERSION AS OF` and `TIMESTAMP AS OF`. Folders of Delta (`format("delta").save(path)` and `load(path)`) are on the disk, and Spark with Delta reads what ferrorod wrote and the other way round.
 
-On one Mac, a suite of 29 small tests takes 0.8 s here and 20.9 s with Spark and its JVM. The server needs 2 MB of memory where Spark needs 1,000 MB, and gives its first answer after 15 ms and not 3.5 s.
+On one Mac, a suite of 29 small tests takes 0.8 s here and 20.9 s with Spark and its JVM. The server needs 3 MB of memory where Spark needs 1,000 MB, and gives its first answer after 15 ms and not 3.5 s.
 
 Not there yet: changing a folder of Delta in SQL, `DESCRIBE HISTORY`, deletion vectors, streaming, Python table functions, ORC, `sparkContext` beyond its settings. Numbers and what they are measured with are in [STRATEGY.md](STRATEGY.md), the layout of the code in [CONTRIBUTING.md](CONTRIBUTING.md).
 
