@@ -22,11 +22,11 @@ For a Mac with Apple silicon and macOS 15 or later. On Linux (x86-64, Ubuntu 24.
 
 ```sh
 mkdir -p ~/.local/bin && cd ~/.local/bin
-curl -fL -o ferrorod.new https://github.com/windyboy03/ferrorod/releases/latest/download/ferrorod-macos-arm64
+curl -fL -o ferrorod.new https://github.com/heywindy/ferrorod/releases/latest/download/ferrorod-macos-arm64
 chmod +x ferrorod.new && mv -f ferrorod.new ferrorod
 ```
 
-The same lines update it. Each [release](https://github.com/windyboy03/ferrorod/releases) has a `SHA256SUMS.txt`. With Blood 0.0.27, `blood build ferrorod.main --release -o build/ferrorod` builds it.
+The same lines update it. Each [release](https://github.com/heywindy/ferrorod/releases) has a `SHA256SUMS.txt`. With Blood 0.0.27, `blood build ferrorod.main --release -o build/ferrorod` builds it.
 
 ## What it does
 
