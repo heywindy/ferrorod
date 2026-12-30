@@ -1,0 +1,258 @@
+/// Expressions made ready for many rows: what is the same for every row is worked out once, and what a lambda does with the
+/// items of a list is worked out for whole columns of items.
+namespace ferrorod
+
+/// What `woven` does to an expression.
+priv enum Weave {
+    /// What needs no row becomes its value.
+    Settle,
+    /// An item of a list takes the place of the argument of a lambda, and its number that of the second one.
+    Put { at: u64, by: Expr, number: i64 },
+    /// Lambdas over lists become columns behind the others.
+    Lift,
+}
+
+/// Lists up to this length whose items are written down are gone through item by item, and not row by row.
+priv const WRITTEN: u64 = 64
+/// So many items are looked at together.
+priv const TOGETHER: u64 = 65536
+
+priv fn is_lambda_call(name: str) -> bool { name == "transform" || name == "filter" || name == "exists" || name == "forall" }
+
+priv fn has_lambda(e: Expr) -> bool {
+    match e {
+        .Lambda { .. } => true,
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => has_lambda(of.view()),
+        .Binary { left, right, .. } => has_lambda(left.view()) || has_lambda(right.view()),
+        .Call { args, .. } => { for a in args { if has_lambda(a) { return true } }; false },
+        .Case { whens, other, .. } => { for w in whens { if has_lambda(w.on) || has_lambda(w.then) { return true } }; has_lambda(other.view()) },
+        .In { of, list } => { for a in list { if has_lambda(a) { return true } }; has_lambda(of.view()) },
+        .Ready { what, .. } => has_lambda(what.view()),
+        _ => false,
+    }
+}
+
+/// True when every row gives the same.
+fn needs_no_row(e: Expr) -> bool {
+    match e {
+        .Literal { .. } => true,
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => needs_no_row(of.view()),
+        .Binary { left, right, .. } => needs_no_row(left.view()) && needs_no_row(right.view()),
+        .Call { name, args, .. } => {
+            if is_chance(name) || name == PYTHON || name == "uuid" || name == "shuffle" || name == "monotonically_increasing_id" || name == "spark_partition_id" { return false }
+            for a in args { if !needs_no_row(a) { return false } }
+            true
+        },
+        .Case { whens, other, .. } => { for w in whens { if !needs_no_row(w.on) || !needs_no_row(w.then) { return false } }; needs_no_row(other.view()) },
+        .In { of, list } => { for a in list { if !needs_no_row(a) { return false } }; needs_no_row(of.view()) },
+        .Ready { what, .. } => needs_no_row(what.view()),
+        _ => false,
+    }
+}
+
+priv struct Loom { cols: Vec<Col>, n: u64, extra: Vec<Lists> = [], failed: bool = false }
+
+/// What a lambda made. With `of` the column has only the values that differ, and `of` says which one each row has.
+priv struct Lists { col: Col, of: Option<Vec<u64>> }
+
+/// An expression without its lambdas, and the columns that it needs then. `Few`: it is the same for many rows, so it is
+/// worked out for `count` of them, and `of` says which one each row has.
+enum Lifted { None, All { what: Expr, cols: Vec<Col> }, Few { what: Expr, cols: Vec<Col>, count: u64, of: Vec<u64> } }
+
+priv fn Loom.all(mut l: Loom, list: Vec<Expr>, w: Weave, mut m: Memory) -> Vec<Expr> needs { std.tasks.Tasks } {
+    let out: Vec<Expr> = []
+    for a in list { out.push(l.woven(a, w, mut m)) }
+    out
+}
+
+priv fn Loom.woven(mut l: Loom, e: Expr, w: Weave, mut m: Memory) -> Expr needs { std.tasks.Tasks } {
+    match w {
+        .Put { at, by, number } => if e is .At(i) {
+            if i == at { return by.clone() }
+            if i == at + 1 { return .Literal { value: .Whole(number), kind: .Int } }
+        },
+        .Settle => {
+            if e is .Literal { .. } | .At(_) | .Ready { .. } { return e.clone() }
+            if needs_no_row(e) {
+                // What fails may never be asked for, so it stays as it is.
+                let v: Option<Value> = try { .Some(eval(e, [], mut m)?) } catch { SqlError { .. } => .None }
+                return if v is .Some(x) { ready_value(x) } else { e.clone() }
+            }
+            // What is inside is meant for another time zone.
+            if e is .Call { name: "\0plain", .. } { return e.clone() }
+        },
+        .Lift => {
+            if e is .Lambda { .. } { l.failed = true }
+            if l.failed { return e.clone() }
+            if e is .Call { name, args, .. } { if is_lambda_call(name) && args.len() == 2 { if args[1] is .Lambda { names, body } {
+                let c: Option<Lists> = try { over_column(name, args[0], names.len(), body.view(), l.cols, l.n, mut m)? } catch { SqlError { .. } => .None }
+                match c { .Some(x) => { l.extra.push(Lists { col: x.col.clone(), of: x.of.clone() }); return .At(l.cols.len() + l.extra.len() - 1) }, .None => { l.failed = true; return e.clone() } }
+            } } }
+        },
+    }
+    match e {
+        .Unary { op, of } => .Unary { op: op.clone(), of: Box.new(l.woven(of.view(), w, mut m)) },
+        .IsNull { of, negated } => .IsNull { of: Box.new(l.woven(of.view(), w, mut m)), negated },
+        .Cast { of, to, lenient } => .Cast { of: Box.new(l.woven(of.view(), w, mut m)), to: to.clone(), lenient },
+        .Binary { op, left, right } => .Binary { op: op.clone(), left: Box.new(l.woven(left.view(), w, mut m)), right: Box.new(l.woven(right.view(), w, mut m)) },
+        .In { of, list } => .In { of: Box.new(l.woven(of.view(), w, mut m)), list: l.all(list, w, mut m) },
+        .Case { whens, other, style } => {
+            let out: Vec<When> = []
+            for x in whens { out.push(When { on: l.woven(x.on, w, mut m), then: l.woven(x.then, w, mut m) }) }
+            .Case { whens: out, other: Box.new(l.woven(other.view(), w, mut m)), style }
+        },
+        .Call { name, args, distinct } => {
+            let out = l.all(args, w, mut m)
+            // A field of a struct that was just made is what it was made from.
+            if name == "\0getfield" && out.len() == 2 { if out[0] is .Call { name: "struct", args: fields, .. } { if out[1] is .Literal { value: .Whole(k), .. } {
+                if k >= 0 && k.to_u64() < fields.len() { return fields[k.to_u64()].clone() }
+            } } }
+            .Call { name: name.clone(), args: out, distinct }
+        },
+        .Lambda { names, body } => .Lambda { names: names.clone(), body: Box.new(l.woven(body.view(), w, mut m)) },
+        .Ready { what, kind, nullable } => .Ready { what: Box.new(l.woven(what.view(), w, mut m)), kind: kind.clone(), nullable },
+        _ => e.clone(),
+    }
+}
+
+/// Not a literal, because some functions look for those that the user wrote.
+priv fn ready_value(v: Value) -> Expr { .Ready { what: Box.new(.Literal { value: v.clone(), kind: .Null }), kind: .Null, nullable: true } }
+
+/// The same expression with everything worked out that is the same in every row.
+fn once_for_all(e: Expr, mut m: Memory) -> Expr needs { std.tasks.Tasks } {
+    let l = Loom { cols: [], n: 0 }
+    l.woven(e, .Settle, mut m)
+}
+
+/// The same with columns in place of the lambdas, or `None` when it has none or they have to be done row by row.
+fn lifted(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Lifted needs { std.tasks.Tasks } {
+    if !has_lambda(e) { return .None }
+    let l = Loom { cols: cols.clone(), n }
+    let out = l.woven(e, .Lift, mut m)
+    if l.failed || l.extra.len() == 0 { return .None }
+    let used: Vec<u64> = []
+    columns_in(out, mut used)
+    if used.len() == 1 && used[0] >= cols.len() && !(out is .At(_)) { if l.extra[used[0] - cols.len()].of is .Some(of) {
+        let c = l.extra[used[0] - cols.len()].col.clone()
+        let count = c.len()
+        let few: Vec<Col> = []
+        for i in 0..cols.len() + l.extra.len() { few.push(if i == used[0] { c.clone() } else { Col { cells: .Unread(count), holes: [] } }) }
+        return .Few { what: out, cols: few, count, of: of.clone() }
+    } }
+    let all = cols.clone()
+    for x in l.extra { all.push(if x.of is .Some(of) { x.col.pick(of) } else { x.col.clone() }) }
+    .All { what: out, cols: all }
+}
+
+priv fn is_true(c: Col, i: u64) -> bool { if c.is_hole(i) { return false }; match c.cells { .Flag(v) => v[i], _ => c.at(i) == Value.Bool(true) } }
+
+/// What `exists` and `forall` make of the answers for the items `from` to `to`, which `at` finds.
+priv struct Verdict { ends: bool, unknown: bool = false, over: bool = false }
+
+priv fn Verdict.sees(mut v: Verdict, c: Col, i: u64) {
+    if v.over { return }
+    if c.is_hole(i) { v.unknown = true } else if is_true(c, i) == v.ends { v.over = true }
+}
+priv fn Verdict.value(v: Verdict) -> Value { if v.over { .Bool(v.ends) } else if v.unknown { .Null } else { .Bool(!v.ends) } }
+
+/// What a lambda makes of the lists of all rows.
+priv fn over_column(name: str, list: Expr, names: u64, body: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Lists> needs { std.tasks.Tasks } fails { SqlError } {
+    let items: Vec<Expr> = []
+    match list {
+        .Call { name: "array", args, .. } => for a in args { items.push(a.clone()) },
+        .Ready { what, .. } => if what.view() is .Literal { value: .List(all), .. } { for v in all { items.push(ready_value(v)) } },
+        _ => (),
+    }
+    let written = items.len() > 0 && items.len() <= WRITTEN && !has_lambda(body) && !has_lambda(list)
+    if written { return .Some(over_written(name, items, body, cols, n, mut m)?) }
+    let lists = column(list, cols, n, mut m)?
+    let used: Vec<u64> = []
+    columns_in(body, mut used)
+    let out: Vec<Value> = Vec.with_capacity(n)
+    let row: u64 = 0
+    while row < n {
+        let from: Vec<u64> = []
+        let values: Vec<Value> = []
+        let numbers: Vec<i64> = []
+        let sizes: Vec<Option<u64>> = []
+        while row + sizes.len() < n && values.len() < TOGETHER {
+            let r = row + sizes.len()
+            if lists.at(r) is .List(all) {
+                for i in 0..all.len() { from.push(r); values.push(all[i].clone()); numbers.push(i.to_i64()) }
+                sizes.push(.Some(all.len()))
+            } else { sizes.push(.None) }
+        }
+        let count = values.len()
+        let own = Col.of(values)
+        let c: Col = if count == 0 { Col.of([]) } else {
+            let wide: Vec<Col> = []
+            for i in 0..cols.len() { wide.push(if used.contains(i) { cols[i].pick(from) } else { Col { cells: .Unread(count), holes: [] } }) }
+            wide.push(own.clone())
+            if names == 2 { wide.push(Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }) }
+            column(body, wide, count, mut m)?
+        }
+        let at: u64 = 0
+        for s in sizes {
+            let .Some(size) = s else { out.push(.Null); continue }
+            match name {
+                "transform" => { let made: Vec<Value> = Vec.with_capacity(size); for i in at..at + size { made.push(c.at(i)) }; out.push(.List(made)) },
+                "filter" => { let made: Vec<Value> = []; for i in at..at + size { if is_true(c, i) { made.push(own.at(i)) } }; out.push(.List(made)) },
+                _ => { let v = Verdict { ends: name == "exists" }; for i in at..at + size { v.sees(c, i) }; out.push(v.value()) },
+            }
+            at += size
+        }
+        row += sizes.len()
+    }
+    .Some(Lists { col: Col.of(out), of: .None })
+}
+
+/// The same for lists whose items are written down: `array(a, b, 'c')`. Each item is a column, or the same for all rows.
+priv fn over_written(name: str, items: Vec<Expr>, body: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Lists needs { std.tasks.Tasks } fails { SqlError } {
+    let fixed: Vec<Value> = []
+    for x in items { if written_value(once_for_all(x, mut m)) is .Some(v) { fixed.push(v.clone()) } }
+    let same = name == "filter" && fixed.len() == items.len()
+    let answers: Vec<Col> = []
+    let own: Vec<Col> = []
+    for j in 0..items.len() {
+        let l = Loom { cols: [], n: 0 }
+        let put = l.woven(body, .Put { at: cols.len(), by: items[j].clone(), number: j.to_i64() }, mut m)
+        answers.push(column(once_for_all(put, mut m), cols, n, mut m)?)
+        if name == "filter" && !same { own.push(column(items[j], cols, n, mut m)?) }
+    }
+    if same {
+        // Rows that keep the same items have the same list.
+        let kept: Vec<u64> = Vec.filled(n, 0)
+        for j in 0..answers.len() { let bit = 1u64 << j; for i in 0..n { if is_true(answers[j], i) { kept[i] = kept[i] | bit } } }
+        let places: Map<u64, u64> = Map.new()
+        let lists: Vec<Value> = []
+        let of: Vec<u64> = Vec.with_capacity(n)
+        let last: u64 = 0
+        let place: u64 = 0
+        for k in kept {
+            if lists.len() == 0 || k != last {
+                last = k + 0
+                match places.get_view(k) {
+                    .Some(p) => { place = p + 0 },
+                    .None => {
+                        place = lists.len()
+                        places.insert(k + 0, place + 0)
+                        let made: Vec<Value> = []
+                        for j in 0..fixed.len() { if (k >> j) & 1 == 1 { made.push(fixed[j].clone()) } }
+                        lists.push(.List(made))
+                    },
+                }
+            }
+            of.push(place + 0)
+        }
+        return Lists { col: Col.of(lists), of: .Some(of) }
+    }
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n {
+        match name {
+            "transform" => { let made: Vec<Value> = Vec.with_capacity(items.len()); for c in answers { made.push(c.at(i)) }; out.push(.List(made)) },
+            "filter" => { let made: Vec<Value> = []; for j in 0..answers.len() { if is_true(answers[j], i) { made.push(own[j].at(i)) } }; out.push(.List(made)) },
+            _ => { let v = Verdict { ends: name == "exists" }; for c in answers { v.sees(c, i) }; out.push(v.value()) },
+        }
+    }
+    Lists { col: Col.of(out), of: .None }
+}

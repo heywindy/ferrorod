@@ -151,6 +151,7 @@ priv fn python_column(call: Expr, t: Table, views: Vec<View>, mut m: Memory) -> 
 
 /// The results as they come back, or a failure that asks for them.
 priv fn python_answer(how: str, places: str, command: Vec<u8>, given: Table, views: Vec<View>) -> Table fails { SqlError } {
+    if is_dry(views) { return Table.of([Column { of: "", name: GUESS, kind: .Null, nullable: true }], [], false) }
     let data = to_arrow(given, "UTC")?
     let message = "{$how, \"places\": [$places]}\n${base64_text(command.view_of())}\n${base64_text(data.view_of())}"
     let name = python_result(message)
@@ -219,7 +220,7 @@ priv fn grouped_rows(keys: Vec<Col>, n: u64) -> (Vec<u64>, Vec<str>, Vec<u64>) n
 /// Aggregates in Python: every row gets the value of its group, and any aggregate then finds it.
 priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     if q.sets.len() > 0 { fail unsupported("a Python aggregate with more than one grouping") }
-    if input.count == 0 && q.group.len() == 0 { fail unsupported("a Python aggregate of no rows") }
+    if input.count == 0 && q.group.len() == 0 && !is_dry(views) { fail unsupported("a Python aggregate of no rows") }
     let s = Snakes { table: input.clone() }
     let less = own_select(q)
     less.group = []

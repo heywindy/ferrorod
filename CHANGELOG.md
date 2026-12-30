@@ -6,6 +6,10 @@ Found by running a large suite of PySpark tests that was not written for ferroro
 
 - Plans of hundreds of levels, such as two hundred `withColumn` or `union`, no longer end the server.
 - A mistake in the rows shows when they are read, as in Spark. Before, `createOrReplaceTempView` and `spark.sql()` already failed, for example with `MALFORMED_RECORD_IN_PARSING`.
+- Rows are worked out when somebody reads them. Making a DataFrame or a view only finds out its columns, as in Spark; before, every step worked out all of its rows again. A view that nobody reads costs nothing.
+- A view made by a command in SQL is read again when a view, table or function that it names has changed, and one that would read itself fails with `RECURSIVE_VIEW`. Before, it kept the old rows, which was wrong.
+- `transform`, `filter`, `exists` and `forall` work on whole columns, and what is the same for every row is worked out once. `array_max(filter(array(…), …))` of 40,000 rows takes 8 ms and not 265 ms.
+- `sequence` takes whole numbers of different types.
 - Functions inside functions take no longer than they should. The time doubled with every level of `nvl`, `if` or `try_add`: 16 levels of `try_add` took 51 s.
 - Joins on `<=>` or on expressions such as `lower(a.t) = lower(b.t)` look rows up instead of comparing every pair: 1.3 ms and not 3.9 s for 8,000 rows on each side. Other conditions no longer keep every pair in memory. Queries that are asked for every row, and `IN` with a long list, are faster too.
 - `IN (SELECT …)` is never NULL, as in Spark. `NULL NOT IN` a query without rows is true; before, the row was lost.

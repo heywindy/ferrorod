@@ -28,6 +28,13 @@ fn known_row(t: Table, i: u64) -> Expr {
     call_of("struct", cells)
 }
 
+/// The same without a row, for the types.
+priv fn known_none(t: Table) -> Expr {
+    let cells: Vec<Expr> = []
+    for c in t.columns { cells.push(.Known { value: .Null, kind: c.kind.clone(), nullable: c.nullable }) }
+    call_of("struct", cells)
+}
+
 /// `(a, b) IN` with rows of as many columns. Each pair is compared as `=` does, so that a NULL leaves it open.
 fn in_rows(of: Expr, rows: Vec<Expr>) -> Expr fails { SqlError } {
     let sides: Vec<Expr> = []
@@ -113,6 +120,7 @@ priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tas
             if !one && t.columns.len() > 1 {
                 let rows: Vec<Expr> = []
                 for i in 0..t.count { rows.push(known_row(t, i)) }
+                if is_dry(views) { rows.push(known_none(t)) }
                 return .Some(call_of("\0manyrows", rows))
             }
             if t.columns.len() != 1 { fail SqlError { class: "INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN", message: "A subquery here must return one column, not ${t.columns.len()}" } }
@@ -124,10 +132,14 @@ priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tas
             }
             let list: Vec<Expr> = []
             for v in t.cols[0].values() { list.push(.Known { value: v.clone(), kind: kind.clone(), nullable: t.columns[0].nullable }) }
+            // Whether the answer can be NULL depends on the column and not on its rows.
+            if is_dry(views) { list.push(.Known { value: .Null, kind: kind.clone(), nullable: t.columns[0].nullable }) }
             .Some(call_of("\0rows", list))
         },
     }
 }
+
+priv fn asks_inside(e: Expr) -> bool { let any: Vec<Expr> = []; queries_in(e, mut any); any.len() > 0 }
 
 /// The expression with every replacement made. What a replacement brings in is not looked at again.
 pub fn changed(e: Expr, c: Change) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
@@ -158,6 +170,7 @@ pub fn changed(e: Expr, c: Change) -> Expr needs { std.tasks.Tasks } fails { Sql
             for o in order { sorts.push(Order { by: changed(o.by, c)?, down: o.down, nulls_first: o.nulls_first }) }
             .Window { name: name.clone(), args: changed_all(args, c)?, partition: changed_all(partition, c)?, order: sorts, frame: same_frame(frame) }
         },
+        .Lambda { body, .. } if c is .Queries(_) && asks_inside(body.view()) => fail SqlError { class: "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.HIGHER_ORDER_FUNCTION", message: "Unsupported subquery expression: Subquery expressions are not supported within higher-order functions. Please remove all subquery expressions from higher-order functions and then try the query again." },
         .Lambda { names, body } => .Lambda { names: names.clone(), body: Box.new(changed(body.view(), c)?) },
         _ => e.clone(),
     }

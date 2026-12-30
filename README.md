@@ -30,7 +30,7 @@ The same lines update it. Each [release](https://github.com/heywindy/ferrorod/re
 
 ## What it does
 
-It answers as Spark 4.0 does or says that it cannot; it does not guess. What it cannot do can be asked of a real Spark once and is then replayed from a recording: see `ferrorod --help`.
+It answers as Spark 4.0 does or says that it cannot; it does not guess. What it cannot do can be asked of a real Spark once and is then replayed from a recording: see `ferrorod --help`. One known difference: a column that fails, such as `1 / 0`, fails the question even when a later step drops it.
 
 Tables of Delta work in memory: `USING delta`, `MERGE INTO`, `UPDATE`, `DELETE`, `VERSION AS OF` and `TIMESTAMP AS OF`. Folders of Delta (`format("delta").save(path)` and `load(path)`) are on the disk, and Spark with Delta reads what ferrorod wrote and the other way round.
 

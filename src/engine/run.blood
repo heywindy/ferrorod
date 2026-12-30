@@ -5,7 +5,15 @@ namespace ferrorod
 @derive(Eq)
 /// `home` is the database of a table, and empty for a temporary view. `here` says that this database is the current one.
 /// `made` is what a view was made from, `own` says that its own name is in there, and `lost` that its rows are no longer known.
-pub struct View { pub name: str, pub table: Table, pub home: str = "", pub here: bool = false, pub made: Vec<u8> = [], pub lost: bool = false, pub wrong: Option<(str, str)> = .None, pub own: bool = false, pub cached: bool = false, pub parts: Vec<str> = [], pub buckets: Vec<str> = [], pub versions: Vec<Version> = [], pub asked: Vec<i64> = [] }
+pub struct View { pub name: str, pub table: Table, pub home: str = "", pub here: bool = false, pub made: Vec<u8> = [], pub lost: bool = false, pub wrong: Option<(str, str)> = .None, pub own: bool = false, pub cached: bool = false, pub parts: Vec<str> = [], pub buckets: Vec<str> = [], pub versions: Vec<Version> = [], pub asked: Vec<i64> = [], pub id: u64 = 0, pub waits: bool = false, pub sees: Vec<u64> = [], pub olds: Vec<u64> = [], pub text: bool = false, pub names: Vec<str> = [], pub broken: Option<(str, str)> = .None, pub was: str = "", pub base: str = "", pub world: Vec<Vec<Value>> = [] }
+
+/// A view whose rows nobody has read yet has only columns, and `made` says how to get the rows. `id` is the number of a view,
+/// `sees` the numbers of those that it may read, which are the ones of the time when it was made, and `olds` those that were past by then. `base` was the current database
+/// then, and `world` the settings. `text`: it was made by a command in SQL, which is read again whenever one of the views `names`
+/// becomes another one; `broken` is what went wrong with that.
+pub const NEEDS_VIEW: str = "\0view"
+/// The columns of this depend on the rows, so it cannot be had without them.
+pub const NEEDS_ROWS: str = "\0rows needed"
 
 /// What a table of Delta held from the time `at` on, in microseconds. The last version is what it holds now.
 @derive(Eq)
@@ -830,10 +838,15 @@ priv fn values_of(rows: Vec<Vec<Expr>>, alias: str, mut m: Memory) -> Table fail
 /// A view of this name says that nobody wants rows, only what a query would give. Then every table is empty.
 const DRY: str = "\0dry"
 
+/// With this one, too, a view that waits for somebody to read it is asked for.
+const ASKING: str = "\0asking"
+
+fn is_asking(views: Vec<View>) -> bool { for v in views { if v.name == ASKING { return true } }; false }
+
 fn is_dry(views: Vec<View>) -> bool { for v in views { if v.name == DRY { return true } }; false }
 
 /// `t`, or its columns alone when that is all somebody wants.
-fn unless_dry(move t: Table, views: Vec<View>) -> Table { if is_dry(views) { let columns = t.columns.clone(); Table.of(columns, [], false) } else { t } }
+fn unless_dry(move t: Table, views: Vec<View>) -> Table { if is_dry(views) { let columns = t.columns.clone(); let none = Table.of(columns, [], false); none.parts = .Known([0]); none } else { t } }
 
 /// `r`: what will be read of it.
 fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.Tasks } fails { SqlError } {
@@ -873,9 +886,11 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
                 fail not_found(name)
             }
             let v = views[at]
+            if v.broken is .Some((class, message)) { fail SqlError { class: class.clone(), message: message.clone() } }
             if v.lost { fail unsupported("a view of a table that has changed since") }
             let columns: Vec<Column> = []
             for c in v.table.columns { columns.push(Column { of: alias.clone(), name: c.name.clone(), kind: c.kind.clone(), nullable: c.nullable, notes: c.notes.clone() }) }
+            if v.waits && (!is_dry(views) || is_asking(views)) { fail SqlError { class: NEEDS_VIEW, message: "${v.id}" } }
             if is_dry(views) { return unless_dry(v.table.only(columns, r), views) }
             // What was wrong with its rows shows when somebody reads them.
             if v.wrong is .Some((class, message)) { fail SqlError { class: class.clone(), message: message.clone() } }
