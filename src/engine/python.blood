@@ -345,6 +345,7 @@ priv struct Snakes { table: Table, seen: Vec<(Expr, Expr)> = [] }
 /// The expression with a column in place of every Python function that the rows of the table are enough for.
 priv fn Snakes.put(mut s: Snakes, given: Expr, views: Vec<View>, mut m: Memory) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
     let e = given.clone()
+    if asks(e) { e = changed(answered(e, mut s.table, views)?, .Queries(copies(views)))? }
     loop {
         for (what, by) in s.seen { e = changed(e, .Put { what: what.clone(), by: by.clone() })? }
         let next: Option<Expr> = .None
@@ -583,7 +584,7 @@ fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, l
         if snakes is .Some(e) {
             let s = Snakes { table: rest.clone() }
             let what = s.put(e, views, mut m)?
-            let b = bind(e, Scope.of(rest.columns, m.zone.old))?
+            let b = bind(what, Scope.of(s.table.columns, m.zone.old))?
             must_be_bool(b, "WHERE")?
             let wide = select_of([Item { what: .Star(""), name: .None }], s.table.clone(), [])
             wide.filter = .Some(what)
@@ -742,5 +743,5 @@ fn join_with_python(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: 
     let columns: Vec<Column> = []
     let cols: Vec<Col> = []
     for i in keep { columns.push(t.columns[i].clone()); cols.push(t.cols[i].clone()) }
-    Table { columns, cols, count: t.count, loose: t.loose, parts: t.parts }
+    Table { columns, cols, count: t.count, loose: t.loose, parts: t.parts, bytes: t.bytes }
 }

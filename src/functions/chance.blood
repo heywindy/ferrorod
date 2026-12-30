@@ -18,6 +18,271 @@ pub enum Parts {
     Known(Vec<u64>),
     /// The same, but which rows are where depends on more than we follow.
     Mixed(Vec<u64>),
+    /// The partition of each row. `ways`: Spark may take any of these. `dealt`: somebody asked for these partitions, so they may be good enough for what comes next.
+    Homes { ways: Vec<Vec<u64>>, dealt: bool },
+    /// Groups and windows bring rows together in one partition, unless Spark finds out that nobody needs them.
+    Gathered(Gathered),
+    /// An outer join, which Spark leaves out when only the side that keeps all its rows counts, and not how often.
+    Joined(Joined),
+}
+
+/// `hard`: the columns that only the groups or the windows can give. While nobody reads them, Spark leaves windows out, and groups
+/// as well when equal rows do not matter to the next ones. `sorted`: an ORDER BY did it, which only a join ignores. Then `below` counts: which row came from which partition.
+@derive(Eq)
+pub struct Gathered { pub hard: Vec<bool>, pub windows: bool, pub below: Option<Vec<(u64, u64)>>, pub sorted: bool = false }
+
+/// `ways`: as for `Homes`, with the join; none when nobody can say. `alone`: the same without it. `hard`: the columns that need the join.
+/// `firm`: the rows stay where they are also when a condition makes an inner join of it.
+@derive(Eq)
+pub struct Joined { pub ways: Vec<Vec<u64>>, pub alone: Vec<Parts>, pub hard: Vec<bool>, pub firm: bool }
+
+/// Above so many rows nobody writes down where each of them is.
+priv const FOLLOWED: u64 = 100000
+/// Spark sends a side of a join to every partition of the other when it takes it for no larger than this.
+priv const SENT: f64 = 10485760.0
+
+/// What Spark takes a row for.
+priv fn taken_for(t: Type) -> f64 {
+    match t {
+        .Text => 20.0,
+        .Long | .Double | .Moment | .Local => 8.0,
+        .Bool => 1.0,
+        .Decimal { precision, .. } => if precision <= 18 { 8.0 } else { 16.0 },
+        .Binary => 100.0,
+        .List { of, .. } => taken_for(of.view()),
+        .Map { key, value, .. } => taken_for(key.view()) + taken_for(value.view()),
+        .Record(fields) => { let sum = 0.0; for f in fields { sum += taken_for(f.kind) }; sum },
+        _ => 20.0,
+    }
+}
+fn row_width(columns: Vec<Column>) -> f64 { let sum = 8.0; for c in columns { sum += taken_for(c.kind) }; sum }
+
+/// Spark reckons with a number of rows and what their columns take. The number stays the same through all steps that only choose columns, so it is what a table remembers.
+fn weight_of(rows: f64) -> Weight { Weight { low: rows, high: rows } }
+/// Rows that a program handed over, which Spark takes for larger than anything.
+fn weight_of_handed() -> Weight { weight_of(1000000000000000000.0) }
+/// A table in files. How large these would be is known roughly.
+fn weight_of_files(t: Table) -> Weight { let w = row_width(t.columns); Weight { low: 100.0 / w, high: t.count.to_f64() * 4.0 + 50000.0 / w } }
+/// After explode the size is still that of the rows before.
+fn weight_after(b: Weight, from: Vec<Column>, to: Vec<Column>) -> Weight { Weight { low: b.low * 8.0 / row_width(to), high: b.high * row_width(from) / 8.0 } }
+
+/// The bytes of one side of a join. `needed`: the columns of its condition. `asked`: the names that count later, or `None` when nobody knows.
+/// `twice`: names that both sides have.
+fn side_bytes(t: Table, needed: Vec<u64>, asked: Option<Vec<str>>, twice: Vec<str>) -> (Weight, Weight) {
+    let (low, high): (f64, f64) = (8.0, 8.0)
+    for i in 0..t.columns.len() {
+        let w = taken_for(t.columns[i].kind)
+        let name = t.columns[i].name.lower()
+        if needed.contains(i) { low += w; high += w } else if asked is .Some(names) { if names.contains(name) { high += w; if !twice.contains(name) { low += w } } } else { high += w }
+    }
+    let n = if t.parts is .Local { weight_of(t.count.to_f64()) } else { t.bytes.clone() }
+    (Weight { low: n.low * low, high: n.high * high }, Weight { low, high })
+}
+
+fn weight_joined(a: (Weight, Weight), b: (Weight, Weight)) -> Weight {
+    let (x, y) = (a.0.low * b.0.low, a.0.low + b.0.low)
+    let (p, q) = (a.0.high * b.0.high, a.0.high + b.0.high)
+    Weight { low: (if x < y { x } else { y }) / (a.1.high + b.1.high), high: (if p > q { p } else { q }) / (a.1.low + b.1.low - 8.0) }
+}
+
+/// Where each row is, in every way that Spark may take. `None` when that is open.
+fn ways_of(t: Table, m: Memory) -> Option<Vec<Vec<u64>>> {
+    if t.count > FOLLOWED { return .None }
+    let one: Vec<u64> = Vec.filled(t.count, 0)
+    if t.count <= 1 { return .Some([one]) }
+    match t.parts {
+        .Unknown => return .None,
+        .Homes { ways, .. } => return .Some(ways.clone()),
+        .Joined(j) => return if j.ways.len() == 0 { .None } else { .Some(j.ways.clone()) },
+        .Gathered(g) => {
+            if !g.windows && !g.sorted { return .Some([one]) }
+            let .Some(below) = g.below else { return .None }
+            if below.len() != t.count { return .None }
+            let own: Vec<u64> = Vec.filled(t.count, 0)
+            for (r, p) in below { own[r] = p }
+            return .Some(if g.sorted { [own] } else { [one, own] })
+        },
+        .Mixed(p) => if p.len() > 1 { return .None },
+        _ => (),
+    }
+    let sizes = try { scanned(t, m)? } catch { SqlError { .. } => .None }
+    let .Some(parts) = sizes else { return .None }
+    let own: Vec<u64> = Vec.with_capacity(t.count)
+    for p in 0..parts.len() { for _ in 0..parts[p] { own.push(p) } }
+    if own.len() == t.count { .Some([own]) } else { .None }
+}
+
+priv fn is_dealt(t: Table) -> bool { if t.parts is .Homes { dealt, .. } { dealt } else { false } }
+
+/// The partitions of a table that was written down: each of them became a file, and is read as a partition of its own while there are cores for all.
+fn parts_in_files(t: Table, m: Memory) -> Parts {
+    let .Some(ways) = ways_of(t, m) else { return .Unknown }
+    files_read(ways, m)
+}
+
+/// With one core all files are read as one partition. With more files than cores they are packed by their sizes, which nobody knows here.
+priv fn files_read(ways: Vec<Vec<u64>>, m: Memory) -> Parts {
+    let out: Vec<Vec<u64>> = []
+    for w in ways {
+        if m.cores == .Some(1) { out.push(Vec.filled(w.len(), 0)); continue }
+        let seen: Map<u64, bool> = Map.new()
+        for p in w { seen.insert(p, true) }
+        if seen.len() > (m.cores ?? 0) { return .Unknown }
+        out.push(w.clone())
+    }
+    .Homes { ways: out, dealt: false }
+}
+
+/// The same after more rows were added: they are in files of their own.
+fn parts_with_more(old: Table, new: Table, m: Memory) -> Parts {
+    let .Some(x) = ways_of(old, m) else { return .Unknown }
+    let .Some(y) = ways_of(new, m) else { return .Unknown }
+    if x.len() * y.len() > 4 { return .Unknown }
+    let ways: Vec<Vec<u64>> = []
+    for p in x { for q in y {
+        let own = p.clone()
+        let far: u64 = 0
+        for h in p { if h >= far { far = h + 1 } }
+        for h in q { own.push(far + h) }
+        ways.push(own)
+    } }
+    files_read(ways, m)
+}
+
+/// The rows of a join stay where the larger side was, as long as Spark can send the other one around. `l` and `r`: from which rows they are.
+fn homes_joined(a: Table, b: Table, kind: Joining, l: Vec<u64>, r: Vec<u64>, left: Weight, right: Weight, equal: bool, m: Memory) -> Parts {
+    let with = homes_with(a, b, kind, l, r, left, right, equal, m)
+    if !(kind is .Left || kind is .Right) || l.len() > FOLLOWED { return with }
+    let ways: Vec<Vec<u64>> = if with is .Homes { ways: w, .. } { w.clone() } else { [] }
+    let alone: Vec<Parts> = if kind is .Left { parts_repeated(a, l, 0, m) } else { parts_repeated(b, r, a.columns.len(), m) }
+    // When each row has one match at most, the join can go in any case.
+    if (if kind is .Left { b.parts is .Gathered(_) || b.parts is .Known(_) } else { a.parts is .Gathered(_) || a.parts is .Known(_) }) && ways.len() > 0 {
+        let bare = if kind is .Left { ways_of(a, m) } else { ways_of(b, m) }
+        if bare is .Some(all) { for w in ways_at(all, if kind is .Left { l } else { r }) { if !ways.contains(w) { ways.push(w.clone()) } } } else { ways = [] }
+    }
+    let hard: Vec<bool> = []
+    for _ in a.columns { hard.push(kind is .Right) }
+    for _ in b.columns { hard.push(kind is .Left) }
+    let firm = left.high > 0.0 && right.high > 0.0 && (if kind is .Left { right.high <= left.low && right.high <= SENT } else { right.low > left.high && left.high <= SENT })
+    .Joined(Joined { ways, alone, hard, firm })
+}
+
+/// Where the rows of a table are after a join gave some of them out more than once. Its columns start at `first` now. Nothing when nobody can say.
+priv fn parts_repeated(t: Table, rows: Vec<u64>, first: u64, m: Memory) -> Vec<Parts> {
+    match t.parts {
+        .Gathered(g) => [.Gathered(Gathered { hard: hard_from(g.hard, first), windows: g.windows, below: if g.below is .Some(old) { .Some(pairs_again(old, t.count, rows)) } else { .None }, sorted: g.sorted })],
+        .Joined(j) => {
+            let alone: Vec<Parts> = []
+            for p in j.alone { for x in parts_repeated(Table { columns: [], cols: [], count: t.count, parts: p.clone() }, rows, first, m) { alone.push(x.clone()) } }
+            [.Joined(Joined { ways: ways_at(j.ways, rows), alone, hard: hard_from(j.hard, first), firm: j.firm })]
+        },
+        _ => if ways_of(t, m) is .Some(w) { [.Homes { ways: ways_at(w, rows), dealt: is_dealt(t) }] } else { [] },
+    }
+}
+
+priv fn hard_from(old: Vec<bool>, first: u64) -> Vec<bool> { let out: Vec<bool> = Vec.filled(first, true); for h in old { out.push(h) }; out }
+
+priv fn pairs_again(old: Vec<(u64, u64)>, count: u64, rows: Vec<u64>) -> Vec<(u64, u64)> {
+    let of: Vec<Vec<u64>> = []
+    for _ in 0..count { of.push([]) }
+    for (r, p) in old { of[r].push(p) }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..rows.len() { for p in of[rows[i]] { out.push((i, p)) } }
+    out
+}
+
+/// The same partitions once other columns are made of those that were there. `made`: for each of them what it reads, and whether it stands for itself only.
+fn parts_shown(p: Parts, made: Vec<(Vec<u64>, bool)>) -> Parts {
+    match p {
+        .Gathered(g) => .Gathered(Gathered { hard: hard_shown(g.hard, made), windows: g.windows, below: g.below.clone(), sorted: g.sorted }),
+        .Joined(j) => {
+            let alone: Vec<Parts> = []
+            for x in j.alone { alone.push(parts_shown(x, made)) }
+            .Joined(Joined { ways: j.ways.clone(), alone, hard: hard_shown(j.hard, made), firm: j.firm })
+        },
+        _ => p.clone(),
+    }
+}
+
+priv fn hard_shown(old: Vec<bool>, made: Vec<(Vec<u64>, bool)>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for (on, own) in made { let any = own; for i in on { any = any || i >= old.len() || old[i] }; out.push(any) }
+    out
+}
+
+/// After a condition that depends on more than it shows: what only groups or a join can give may be among it.
+fn parts_unsure(p: Parts) -> Parts {
+    let hard: Vec<bool> = match p { .Gathered(g) => g.hard.clone(), .Joined(j) => j.hard.clone(), _ => [] }
+    if hard.contains(true) { .Unknown } else { p.clone() }
+}
+
+priv fn homes_with(a: Table, b: Table, kind: Joining, l: Vec<u64>, r: Vec<u64>, left: Weight, right: Weight, equal: bool, m: Memory) -> Parts {
+    let few = right.high > 0.0 && right.high <= SENT
+    let few_left = left.high > 0.0 && left.high <= SENT
+    let ways: Vec<Vec<u64>> = []
+    let stay_left = !(kind is .Right || kind is .Full)
+    let stay_right = kind is .Right || kind is .Inner
+    if kind is .Inner && left.high > 0.0 && right.high > 0.0 { if right.high <= left.low { stay_right = false } else if right.low > left.high { stay_left = false } }
+    // Neither side can stay for a FULL JOIN. Both are sorted by the key, and so few rows end in one partition.
+    if kind is .Full && equal && few && few_left && l.len() <= FOLLOWED { return .Homes { ways: [Vec.filled(l.len(), 0)], dealt: false } }
+    // What Spark takes for too large to send is spread by the key first. Once it sees how little that is, it reads it all as one partition.
+    let little = (a.count + b.count).to_f64() * (row_width(a.columns) + row_width(b.columns)) < 500000.0
+    if equal && little && left.high > 0.0 && right.high > 0.0 && l.len() + r.len() <= FOLLOWED && (!stay_left || right.low > SENT) && (!stay_right || left.low > SENT) { return .Homes { ways: [Vec.filled(if l.len() > 0 { l.len() } else { r.len() }, 0)], dealt: false } }
+    if kind is .Full || (stay_left && !few) || (stay_right && !few_left) { return .Unknown }
+    if stay_left { let .Some(w) = ways_of(a, m) else { return .Unknown }; for x in w { let own: Vec<u64> = Vec.with_capacity(l.len()); for i in l { own.push(x[i]) }; ways.push(own) } }
+    if stay_right { let .Some(w) = ways_of(b, m) else { return .Unknown }; for x in w { let own: Vec<u64> = Vec.with_capacity(r.len()); for i in r { own.push(x[i]) }; ways.push(own) } }
+    .Homes { ways, dealt: stay_left && is_dealt(a) || stay_right && is_dealt(b) }
+}
+
+/// Which group has rows from which partition. `None` when that is open.
+fn below_groups(t: Table, of: Vec<u64>, m: Memory) -> Option<Vec<(u64, u64)>> {
+    if t.parts is .Gathered(_) || is_dealt(t) { return .None }
+    if t.parts is .Joined(_) { return .None }
+    let .Some(ways) = ways_of(t, m) else { return .None }
+    if ways.len() != 1 { return .None }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..of.len() { let p = (of[i], ways[0][i]); if out.len() == 0 || out[out.len() - 1] != p { out.push(p) } }
+    .Some(out)
+}
+/// The same for rows that stay what they are.
+/// `line`: in which order they stand now.
+fn rows_below(t: Table, line: Option<Vec<u64>>, m: Memory) -> Option<Vec<(u64, u64)>> {
+    let .Some(old) = below_groups(t, in_places(t.count), m) else { return .None }
+    let .Some(places) = line else { return .Some(old) }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..places.len() { out.push((i, old[places[i]].1)) }
+    .Some(out)
+}
+
+/// Aggregates that do not care about equal rows.
+fn no_matter_how_often(name: str) -> bool { let names: Vec<str> = ["max", "min", "bit_and", "bit_or", "collect_set", "first", "last", "first_value", "last_value", "any_value", "every", "bool_and", "some", "any", "bool_or"]; names.contains(name) }
+
+/// The partitions of what is grouped, as pairs of a row and its partition, in every way that Spark may take. `reads`: the columns that count.
+/// `plain`: equal rows do not matter. `apart`: a DISTINCT beside it brings the rows together first.
+fn grouped_from(t: Table, reads: Vec<u64>, plain: bool, apart: bool, m: Memory) -> Option<Vec<Vec<(u64, u64)>>> {
+    let one: Vec<(u64, u64)> = Vec.with_capacity(t.count)
+    for i in 0..t.count { one.push((i, 0)) }
+    let out: Vec<Vec<(u64, u64)>> = []
+    if t.parts is .Gathered(g) {
+        let hard = g.sorted
+        for i in reads { if i >= g.hard.len() || g.hard[i] { hard = true } }
+        if hard || apart || !g.windows && !plain { return .Some([one]) }
+        let .Some(below) = g.below else { return .None }
+        return .Some([below.clone()])
+    }
+    if apart && !is_dealt(t) { return .Some([one]) }
+    if t.parts is .Joined(j) {
+        let bare = plain
+        for i in reads { if i >= j.hard.len() || j.hard[i] { bare = false } }
+        if bare {
+            for p in j.alone { let .Some(more) = grouped_from(Table { columns: [], cols: [], count: t.count, parts: p.clone() }, reads, plain, apart, m) else { return .None }; for w in more { out.push(w.clone()) } }
+            return if out.len() == 0 { .None } else { .Some(out) }
+        }
+    }
+    let .Some(ways) = ways_of(t, m) else { return .None }
+    for w in ways { let own: Vec<(u64, u64)> = Vec.with_capacity(t.count); for i in 0..t.count { own.push((i, w[i])) }; out.push(own) }
+    if apart { out.push(one) }
+    .Some(out)
 }
 
 /// The size of `k` parts of `n` things.
@@ -49,7 +314,18 @@ fn partitions_of(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
         .Spread => .Some(split_evenly(t.count, cores_of(m)?)),
         .Thinned { of, kept } => .Some(counted(split_evenly(of, cores_of(m)?), kept)),
         .Known(p) | .Mixed(p) => .Some(p.clone()),
+        .Gathered(_) => .Some([t.count]),
+        .Joined(j) => sizes_in_line(j.ways),
+        .Homes { ways, .. } => sizes_in_line(ways),
     }
+}
+
+priv fn sizes_in_line(ways: Vec<Vec<u64>>) -> Option<Vec<u64>> {
+    // Only what lies in line can be told by sizes.
+    if ways.len() != 1 { return .None }
+    let sizes: Vec<u64> = []
+    for p in ways[0] { if p + 1 < sizes.len() { return .None }; while sizes.len() <= p { sizes.push(0) }; sizes[p] += 1 }
+    .Some(sizes)
 }
 
 /// The partitions when something has to read the table.
@@ -69,16 +345,47 @@ priv fn in_one(t: Table, m: Memory) -> bool {
     match t.parts {
         .Known(p) | .Mixed(p) => p.len() <= 1,
         .Local | .Handed | .Spread | .Thinned { .. } => t.count <= 1 || m.cores == .Some(1),
+        .Gathered(g) => !g.windows && !g.sorted || t.count <= 1,
+        .Homes { .. } | .Joined(_) => t.count <= 1,
         .Unknown => false,
     }
 }
 
-/// What is left of the partitions when only these rows stay, which keep their order.
-fn parts_left(t: Table, kept: [u64]) -> Parts {
+priv fn in_places(n: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..n { out.push(i) }; out }
+
+/// What is left of the partitions when only these rows stay, which keep their order. `asked`: the columns that decided it, or all.
+fn ways_at(ways: Vec<Vec<u64>>, rows: [u64]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for w in ways { let own: Vec<u64> = Vec.with_capacity(rows.len()); for k in rows { own.push(w[k]) }; out.push(own) }
+    out
+}
+
+fn parts_left(t: Table, kept: [u64], asked: Option<Vec<u64>> = .None) -> Parts {
     match t.parts {
         .Local => .Local,
         .Handed => .Handed,
         .Known(p) => .Known(counted(p, kept)),
+        .Homes { ways, dealt } => .Homes { ways: ways_at(ways, kept), dealt },
+        .Joined(j) => {
+            // A condition over the other side can make an inner join of it.
+            for i in asked ?? in_places(j.hard.len()) { if i >= j.hard.len() || j.hard[i] { return if j.firm && j.ways.len() > 0 { .Homes { ways: ways_at(j.ways, kept), dealt: false } } else { .Unknown } } }
+            let alone: Vec<Parts> = []
+            for p in j.alone { alone.push(parts_left(Table { columns: [], cols: [], count: t.count, parts: p.clone() }, kept, asked)) }
+            .Joined(Joined { ways: ways_at(j.ways, kept), alone, hard: j.hard.clone(), firm: j.firm })
+        },
+        .Gathered(g) => {
+            // Conditions over other columns are asked before the groups are made. Windows stay, and so do the others once somebody asks for what only they know.
+            if !g.sorted { for i in asked ?? in_places(g.hard.len()) { if i >= g.hard.len() || g.hard[i] { return .Known([kept.len()]) } } }
+            let below: Option<Vec<(u64, u64)>> = .None
+            if g.below is .Some(old) {
+                let now: Vec<Option<u64>> = Vec.filled(t.count, .None)
+                for i in 0..kept.len() { now[kept[i]] = .Some(i) }
+                let left: Vec<(u64, u64)> = []
+                for (r, p) in old { if now[r] is .Some(i) { left.push((i, p)) } }
+                below = .Some(left)
+            }
+            .Gathered(Gathered { hard: g.hard.clone(), windows: g.windows, below, sorted: g.sorted })
+        },
         // To remember more than this costs more than the question is likely to be worth.
         .Spread => if kept.len() > 100000 { .Unknown } else { .Thinned { of: t.count, kept: kept.to_vec() } },
         .Thinned { of, kept: old } => { let out: Vec<u64> = Vec.with_capacity(kept.len()); for k in kept { out.push(old[k]) }; .Thinned { of, kept: out } },
@@ -484,7 +791,8 @@ fn dealt_by(t: Table, n: Option<u64>, by: Vec<Expr>, order: Vec<Order>, views: V
         if n > 1 { loose = true }
     }
     out = t.pick(places, loose)
-    out.parts = .Known(sizes)
+    out.parts = .Known(sizes.clone())
+    if t.count <= FOLLOWED { let own: Vec<u64> = Vec.with_capacity(t.count); for p in 0..sizes.len() { for _ in 0..sizes[p] { own.push(p) } }; out.parts = .Homes { ways: [own], dealt: true } }
     out
 }
 

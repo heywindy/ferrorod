@@ -612,7 +612,7 @@ priv fn fit_for(from: Table, columns: Vec<Column>, places: Vec<Option<u64>>, mut
         } }
         cols.push(made)
     }
-    Table { columns: columns.clone(), cols, count: n, loose: from.loose || n > 1 }
+    Table { columns: columns.clone(), cols, count: n, loose: from.loose || n > 1, parts: from.parts.clone(), bytes: from.bytes.clone() }
 }
 
 /// Equal but for the names of fields and for what can be NULL: then the values stay as they are.
@@ -835,7 +835,7 @@ fn as_first(t: Table, first: Vec<Column>) -> Table fails { SqlError } {
         columns.push(t.columns[i].clone())
         cols.push(t.cols[i].clone())
     }
-    Table { columns, cols, count: t.count, loose: t.loose, parts: t.parts.clone() }
+    Table { columns, cols, count: t.count, loose: t.loose, parts: t.parts.clone(), bytes: t.bytes.clone() }
 }
 
 /// The temporary views and the functions of the user that a plan reads itself, out of those that its text may name.
@@ -1097,8 +1097,10 @@ priv fn Service.write(mut s: Service, at: u64, all: Table, over: bool) needs { s
         let cols: Vec<Col> = []
         for i in 0..rows.cols.len() { cols.push(v.table.cols[i].followed_by(rows.cols[i])) }
         let count = v.table.count + rows.count
-        v.table = Table { columns: v.table.columns.clone(), cols, count, loose: count > 1 }
-    } else { v.table = copy_of(rows) }
+        let parts: Parts = if v.parts.len() + v.buckets.len() == 0 { parts_with_more(v.table, all, Memory.of(s.views)) } else { .Unknown }
+        v.table = Table { columns: v.table.columns.clone(), cols, count, loose: count > 1, parts }
+    } else { v.table = copy_of(rows); v.table.parts = if v.parts.len() + v.buckets.len() == 0 { parts_in_files(all, Memory.of(s.views)) } else { .Unknown } }
+    v.table.bytes = weight_of_files(v.table)
     s.put(v)
 }
 
@@ -1123,6 +1125,8 @@ priv fn Service.make(mut s: Service, name: str, t: Table, parts: Vec<str>, bucke
     let cols: Vec<Col> = []
     for i in first { columns.push(Column { of: "", name: t.columns[i].name.clone(), kind: opened(t.columns[i].kind), nullable: true, notes: t.columns[i].notes.clone() }); cols.push(t.cols[i].clone()) }
     let table = in_folders(Table { columns, cols, count: t.count, loose: t.loose || t.count > 1 }, parts)
+    table.bytes = weight_of_files(table)
+    if parts.len() + buckets.len() == 0 { table.parts = parts_in_files(t, Memory.of(s.views)) }
     let v = View { name: last.clone(), table: Table.of(table.columns.clone(), [], false), home: home.clone(), here: home == s.here, parts: parts.clone(), buckets: buckets.clone(), form: form.clone(), about: about.clone() }
     if v.said(PLACE) is .Some(place) {
         if buckets.len() > 0 { fail unsupported("a table at a place of its own with buckets") }

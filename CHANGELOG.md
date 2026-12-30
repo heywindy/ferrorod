@@ -4,6 +4,9 @@
 
 - `DESCRIBE DETAIL t` for tables of Delta. The `id` is another one once the table is made again. What only files could tell is NULL: the place, the number of files, bytes and the versions of the protocol.
 - **Wrong before:** `overwriteSchema` lost the properties and the comment of a table, and kept its partitions. In Delta it is the other way round.
+- **Wrong before:** the order inside a `collect_set` of more than eleven values, after groups, windows, `repartition` or beside a `count(DISTINCT …)`. Spark's order tells how the rows were spread over partitions, and ferrorod now follows each row through filters, joins, groups, UNION, `explode` and saved tables. In 1,614 programs with one, two and four cores it is the same as in Spark; 116 of them are refused, and none is wrong.
+- A large `collect_set` after a JOIN, over a saved table and as the first question of a session, which were refused.
+- A query as the argument of a Python function: `my_udf((SELECT max(x) FROM t))`, also one that uses columns from around it.
 
 ## 0.0.12
 

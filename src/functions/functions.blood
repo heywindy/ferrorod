@@ -926,6 +926,7 @@ fn expanded(t: Table, call: Expr, outer: bool, alias: str, names: Vec<str>, mut 
     let out = t.pick(from, t.loose)
     for c in new { out.columns.push(c.clone()) }
     for c in made { out.cols.push(Col.of(c.clone())) }
+    out.bytes = weight_after(t.bytes, t.columns, out.columns)
     // The new rows stay in the partition of the old one.
     if scanned(t, m)? is .Some(parts) {
         let sizes: Vec<u64> = []
@@ -933,6 +934,10 @@ fn expanded(t: Table, call: Expr, outer: bool, alias: str, names: Vec<str>, mut 
         let before: u64 = 0
         for n in parts { at += n; let end = if at == 0 { 0 } else { ends[at - 1] }; sizes.push(end - before); before = end }
         out.parts = .Known(sizes)
+    } else if ways_of(t, m) is .Some(ways) {
+        let own: Vec<Vec<u64>> = []
+        for w in ways { let x: Vec<u64> = Vec.with_capacity(from.len()); for i in from { x.push(w[i]) }; own.push(x) }
+        out.parts = .Homes { ways: own, dealt: false }
     }
     out
 }

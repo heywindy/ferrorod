@@ -333,7 +333,7 @@ priv fn one_under(a: Table, b: Table) -> Table {
     Table { columns: a.columns.clone(), cols, count, loose: count > 1 }
 }
 
-priv fn asks(e: Expr) -> bool { let r = Reads {}; r.add(e); r.queries }
+fn asks(e: Expr) -> bool { let r = Reads {}; r.add(e); r.queries }
 
 /// What SET makes of each column: the new value, or the old one.
 priv fn settings(sets: Vec<(str, Expr)>, own: Vec<Column>, first: u64) -> Vec<Expr> fails { SqlError } {
@@ -625,6 +625,8 @@ fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how:
     let about = with_clusters(about, t.columns, parts)?
     for p in parts { let found = false; for c in t.columns { if same_name(c.name, p) { found = true } }; if !found { fail unsupported("PARTITIONED BY a column that is not there") } }
     let table = Table { columns: t.columns.clone(), cols: t.cols.clone(), count: t.count, loose: t.loose || t.count > 1 }
+    table.bytes = weight_of_files(table)
+    if parts.len() == 0 { table.parts = parts_in_files(t, Memory.of(s.views)) }
     for c in mut table.columns { c.of = ""; c.kind = opened(c.kind) }
     if there {
         let at = s.table_at(name)?
@@ -675,7 +677,19 @@ fn Service.insert_delta(mut s: Service, at: u64, rows: Table, columns: Vec<str>,
 priv fn Service.add_delta(mut s: Service, at: u64, now: i64, fresh: Table, over: bool, made: Option<str> = .None) needs { std.tasks.Tasks } {
     let deed = Doing { name: "WRITE", words: [("mode", .Some(if over { "Overwrite" } else { "Append" })), ("partitionBy", .Some("[]"))], counts: rows_written(fresh.count, if over { s.views[at].table.count } else { 0 }), blind: if over { .Some(false) } else { .None } }
     if over && !(made is .None) { deed = deed_of_making(made ?? "", fresh, [], [], s.views[at].table.count) }
-    if over { s.commit(at, now, fresh, deed) } else if fresh.count > 0 { let all = one_under(s.views[at].table, fresh); s.commit(at, now, all, deed) }
+    let m = Memory.of(s.views)
+    let split = s.views[at].parts.len() > 0
+    if over {
+        let all = copy_of(fresh)
+        all.parts = if split { .Unknown } else { parts_in_files(fresh, m) }
+        all.bytes = weight_of_files(all)
+        s.commit(at, now, all, deed)
+    } else if fresh.count > 0 {
+        let all = one_under(s.views[at].table, fresh)
+        if !split { all.parts = parts_with_more(s.views[at].table, fresh, m) }
+        all.bytes = weight_of_files(all)
+        s.commit(at, now, all, deed)
+    }
 }
 
 fn other_schema() -> SqlError { SqlError { class: "_LEGACY_ERROR_TEMP_DELTA_0007", message: "A schema mismatch detected when writing to the Delta table.\nTo enable schema migration using DataFrameWriter or DataStreamWriter, please set:\n'.option(\"mergeSchema\", \"true\")'." } }
