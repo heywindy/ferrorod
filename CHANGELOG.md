@@ -1,8 +1,12 @@
 # Changes
 
-## Next
+## 0.0.9
 
 - A long session stays fast. A question takes along only the functions that it calls, and no longer searches its text once for every view. With 300 functions and 300 views left behind, the same questions cost the server 1.6 ms instead of 9.3.
+- **Wrong before:** `spark.catalog` gave no description for tables, views and columns that have a comment, and `SHOW CREATE TABLE` left comments out and called every table parquet.
+- Comments and properties of tables and views: `COMMENT` and `TBLPROPERTIES` in `CREATE TABLE`, `COMMENT ON TABLE`, `ALTER TABLE … SET` and `UNSET TBLPROPERTIES`, `SHOW TBLPROPERTIES`, `ALTER COLUMN … COMMENT`.
+- `CREATE TABLE … LIKE`, `DESCRIBE` of one column, `DESCRIBE EXTENDED` of a temporary view, `SHOW CREATE TABLE` of a view, `SHOW COLUMNS … FROM`, `SHOW CATALOGS`, `ALTER VIEW … AS` of a temporary view.
+- `ANALYZE TABLE` and `REFRESH TABLE`, which change nothing here.
 
 ## 0.0.8
 

@@ -22,7 +22,7 @@ enum Act {
 /// What may stand behind the columns. Properties that begin with `delta.` can change what a table does.
 fn Parser.about_delta(mut p: Parser) needs { std.tasks.Tasks } fails { SqlError } {
     loop {
-        if p.word("COMMENT") { let _ = p.text()? } else if p.word("TBLPROPERTIES") { p.properties()? } else { return }
+        if p.word("COMMENT") { p.about.push((REMARK, p.text()?)) } else if p.word("TBLPROPERTIES") { p.properties()? } else { return }
     }
 }
 
@@ -33,6 +33,9 @@ fn Parser.properties(mut p: Parser) needs { std.tasks.Tasks } fails { SqlError }
         let _ = p.sign("=")
         let value = match p.peek() { .Text(t) | .Number(t) | .Word(t) => t.clone(), _ => fail p.wrong() }
         p.at += 1
+        for own in ["comment", "location", "provider", "owner", "external", "is_managed_location"] { if key.lower() == own { fail unsupported("the property $key") } }
+        p.about.retain { a => a.0 != key }
+        p.about.push((key.clone(), value.clone()))
         if key.lower() == "delta.columnmapping.mode" {
             p.mapping = value.lower()
             if p.mapping != "name" && p.mapping != "none" { fail unsupported("the property $key = $value") }
@@ -415,7 +418,7 @@ fn Service.commit(mut s: Service, at: u64, now: i64, table: Table) needs { std.t
 }
 
 /// Makes a table, or a new version with other columns.
-fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how: Making, mapped: bool = false) needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how: Making, mapped: bool = false, about: Vec<(str, str)> = []) needs { std.tasks.Tasks } fails { SqlError } {
     let (home, last) = s.address(name)?
     s.need_folder(home)?
     let there = s.there(home, last)
@@ -439,11 +442,12 @@ fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how:
             let now = s.commit_time(at)?
             s.views[at].parts = parts.clone()
             if mapped { s.views[at].mapped = true }
+            s.views[at].about = about.clone()
             return s.commit(at, now, table)
         }
     }
     let now = Memory.of(s.views).time()?.div_floor(1000) * 1000
-    s.put(View { name: last, table: copy_of(table), home: home.clone(), here: home == s.here, parts: parts.clone(), versions: [Version { at: now, table }], mapped })
+    s.put(View { name: last, table: copy_of(table), home: home.clone(), here: home == s.here, parts: parts.clone(), versions: [Version { at: now, table }], mapped, about: about.clone() })
 }
 
 /// INSERT for a table of Delta. `columns`: those that are named.
