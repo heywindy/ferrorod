@@ -171,7 +171,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
     let done: Bound = match name {
         "array" | "\0rows of stack" => {
             let kind: Type = .Null
-            for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(x.kind)}\"]." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } })? }
+            for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(x.kind)}\"]." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } }, s.old)? }
             let list: Vec<Expr> = []
             let open = any
             for x in b { if time_lost(x.kind, kind) { open = true }; list.push(widened(x, kind)) }
@@ -199,7 +199,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             let key: Type = .Null
             let value: Type = .Null
             let holes_in_values = false
-            for i in 0..n { if i % 2 == 0 { key = wider_or(key, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_KEY_DIFF_TYPES", message: "The given keys of function `map` should all be the same type, but they are [\"${sql_name(key)}\", \"${sql_name(b[i].kind)}\"]." })? } else { value = wider_or(value, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES", message: "The given values of function `map` should all be the same type, but they are [\"${sql_name(value)}\", \"${sql_name(b[i].kind)}\"]." })?; if b[i].nullable { holes_in_values = true } } }
+            for i in 0..n { if i % 2 == 0 { key = wider_or(key, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_KEY_DIFF_TYPES", message: "The given keys of function `map` should all be the same type, but they are [\"${sql_name(key)}\", \"${sql_name(b[i].kind)}\"]." }, s.old)? } else { value = wider_or(value, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES", message: "The given values of function `map` should all be the same type, but they are [\"${sql_name(value)}\", \"${sql_name(b[i].kind)}\"]." }, s.old)?; if b[i].nullable { holes_in_values = true } } }
             let list: Vec<Expr> = []
             for i in 0..n { if i % 2 == 1 && time_lost(b[i].kind, value) { holes_in_values = true }; list.push(widened(b[i], if i % 2 == 0 { key } else { value })) }
             Bound { what: call_of("map", list), kind: .Map { key: Box.new(key), value: Box.new(value), nulls: holes_in_values }, nullable: false }
@@ -278,7 +278,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             if n < 2 || n > 3 { fail bare }
             let kind = b[0].kind.clone()
             // A STRING beside whole numbers is read as BIGINT.
-            for x in b { kind = wider(kind, x.kind, true)? }
+            for x in b { kind = wider(kind, x.kind, true, s.old)? }
             if !kind.is_whole() { fail bare }
             let list: Vec<Expr> = []
             for x in b { if time_lost(x.kind, kind) { any = true }; list.push(widened(x, kind)) }
@@ -887,7 +887,7 @@ fn expanded(t: Table, call: Expr, outer: bool, alias: str, names: Vec<str>, mut 
     // Spark promises no value from stack().
     let stacked = if call is .Call { name: own, .. } { own == "stack" } else { false }
     if !is_generator(name) || args.len() != 1 { fail unsupported("the table function $name") }
-    let b = bind(args[0], Scope.of(t.columns))?
+    let b = bind(args[0], Scope.of(t.columns, m.zone.old))?
     let mapped = pairs && b.kind is .Map { .. }
     let (of, nulls): (Type, bool) = match b.kind {
         .List { of, nulls } => (of.view().to_owned(), nulls),

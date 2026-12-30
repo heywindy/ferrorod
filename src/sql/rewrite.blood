@@ -106,8 +106,8 @@ priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tas
             let name = if forced { if e is .Call { args, .. } { args[0].clone() } else { e.clone() } } else { e.clone() }
             if !(name is .Name { .. }) { return .None }
             if name is .Name { of, .. } { if of.starts_with("\0") { return .None } }
-            if !forced { let here = try { let _ = bind(name, Scope.of(known))?; true } catch { x => !x.class.starts_with("UNRESOLVED_COLUMN") }; if here { return .None } }
-            let b: Bound = try { bind(name, Scope.of(columns))? } catch { SqlError { .. } => return .None }
+            if !forced { let here = try { let _ = bind(name, Scope.of(known, false))?; true } catch { x => !x.class.starts_with("UNRESOLVED_COLUMN") }; if here { return .None } }
+            let b: Bound = try { bind(name, Scope.of(columns, false))? } catch { SqlError { .. } => return .None }
             let m = Memory.new()
             .Some(.Known { value: eval(b.what, row, mut m)?, kind: b.kind, nullable: b.nullable })
         },
@@ -115,7 +115,7 @@ priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tas
         .Written { known, all } => {
             let .Name { of, name } = e else { return .None }
             if of != "" && !same_name(of, VARIABLES) { return .None }
-            let here = try { let _ = bind(e, Scope.of(known))?; true } catch { x => !x.class.starts_with("UNRESOLVED_COLUMN") }
+            let here = try { let _ = bind(e, Scope.of(known, false))?; true } catch { x => !x.class.starts_with("UNRESOLVED_COLUMN") }
             if here { return .None }
             for c in all { if c.of == AS_VARIABLE && c.name.starts_with("variablereference(system.session.${name.lower()}=") { return .Some(.Name { of: AS_VARIABLE, name: c.name.clone() }) } }
             .None

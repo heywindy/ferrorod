@@ -127,10 +127,12 @@ priv fn Service.variables_changed(mut s: Service) {
     s.lay_variables()
 }
 
-priv fn Service.fit_variable(s: Service, v: Value, from: Type, to: Type) -> Value fails { SqlError } {
+priv fn Service.fit_variable(s: Service, v: Value, from: Type, to: Type, usual: bool = false) -> Value fails { SqlError } {
     if from == to || v is .Null { return v.clone() }
     let m = Memory.of(s.views)
-    let b = bind(.Cast { of: Box.new(.Known { value: v.clone(), kind: from.clone(), nullable: true }), to: to.clone(), lenient: false }, Scope.of([]))?
+    // A variable takes values as a table does, but for its default.
+    if !usual { m.zone.old = false }
+    let b = bind(.Cast { of: Box.new(.Known { value: v.clone(), kind: from.clone(), nullable: true }), to: to.clone(), lenient: false }, Scope.of([], m.zone.old))?
     eval(b.what, [], mut m)?
 }
 
@@ -152,7 +154,7 @@ fn Service.declare(mut s: Service, whole: str, replace: bool, kind: Option<Type>
     }
     let (value, own) = s.usual_value(usual)?
     let to: Type = if kind is .Some(k) { k.clone() } else { own.clone() }
-    let v = Variable { name: name.clone(), value: s.fit_variable(value, own, to)?, kind: to.clone(), usual: usual.clone() }
+    let v = Variable { name: name.clone(), value: s.fit_variable(value, own, to, true)?, kind: to.clone(), usual: usual.clone() }
     if s.has_variable(name) {
         if !replace { fail SqlError { class: "VARIABLE_ALREADY_EXISTS", message: "Cannot create the variable `system`.`session`.`$name` because it already exists. Choose a different name, or drop or replace the existing variable." } }
         s.variables.retain { x => x.name != name }

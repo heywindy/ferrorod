@@ -1,5 +1,9 @@
 # Changes
 
+## 0.0.12
+
+- `spark.sql.ansi.enabled = false`: what cannot be read is NULL, whole numbers go round instead of failing, a division by zero is NULL, and STRING meets other types by the old rules. Tables still take values by the rules of ANSI, as in Spark. What differs in this mode and is not done yet is refused, such as FLOAT beside whole numbers and casts of intervals and maps.
+
 ## 0.0.11
 
 - **Wrong before:** an empty text in a column that a table is partitioned by stayed an empty text. In Spark it is NULL when it comes back.

@@ -582,6 +582,8 @@ priv fn fit_for(from: Table, columns: Vec<Column>, places: Vec<Option<u64>>, mut
         items.push(Item { what, name: .Some(c.name.clone()) })
     }
     let cols: Vec<Col> = []
+    // A table takes values by the rules of ANSI in every mode.
+    m.zone.old = false
     for i in items {
         let made = column(i.what, from.cols, n, mut m) catch { e => {
             if e.class == "CAST_OVERFLOW" || e.class.starts_with("NUMERIC_VALUE_OUT_OF_RANGE") { fail SqlError { class: "CAST_OVERFLOW_IN_TABLE_INSERT", message: "Fail to assign a value to a column of the table due to an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead." } }
@@ -932,7 +934,19 @@ priv fn Service.views_of(s: Service, of: View) -> Vec<View> {
     out
 }
 
-priv fn is_setting(row: Vec<Value>) -> bool { let what = text_of(row[0]); what == "session" || what == "last" || what == "delta" }
+/// The same views in a session with ANSI.
+fn with_ansi(views: Vec<View>) -> Vec<View> {
+    let out: Vec<View> = []
+    for v in views {
+        if v.name != WORLD { out.push(v.again()); continue }
+        let rows: Vec<Vec<Value>> = []
+        for i in 0..v.table.count { let r = v.table.row(i); if text_of(r[0]) != "old" { rows.push(r) } }
+        if rows.len() > 0 { out.push(world_of(rows)) }
+    }
+    out
+}
+
+priv fn is_setting(row: Vec<Value>) -> bool { let what = text_of(row[0]); what == "session" || what == "last" || what == "delta" || what == "old" }
 
 /// Works out the rows of a view that waits.
 pub fn Service.fill(mut s: Service, id: str) needs { std.tasks.Tasks } fails { SqlError } {

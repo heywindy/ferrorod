@@ -297,7 +297,7 @@ priv fn Session.not_used(s: Session) -> SqlError {
 
 /// Settings that do not change what the engine answers.
 priv fn is_harmless(name: str, value: str) -> bool {
-    if name == "spark.sql.ansi.enabled" { return value.lower() == "true" }
+    if name == "spark.sql.ansi.enabled" { return value.lower() == "true" || value.lower() == "false" }
     if name == "spark.sql.sources.default" { return value.lower() == "parquet" || value.lower() == "delta" }
     if name == "spark.sql.session.timeZone" || name == "spark.sql.mapKeyDedupPolicy" { return true }
     if !name.starts_with("spark.") || name == "spark.sql.repl.eagerEval.enabled" { return true }
@@ -444,6 +444,7 @@ priv fn Session.world_now(mut s: Session) -> Vec<Vec<Value>> needs { std.sys.Fs 
     for (k, v) in s.confs {
         if k == "spark.sql.sources.default" && v.lower() == "delta" { rows.push(world_row("delta", "", 0, [])) }
         if k == "spark.sql.mapKeyDedupPolicy" && is_word(v, "LAST_WIN") { rows.push(world_row("last", "", 0, [])) }
+        if k == "spark.sql.ansi.enabled" && v.lower() == "false" { rows.push(world_row("old", "", 0, [])) }
         if k != "spark.sql.session.timeZone" { continue }
         let z = zone_on_disk(v)?
         rows.push(world_row("session", v, if z.again { 1 } else { 0 }, z.steps))

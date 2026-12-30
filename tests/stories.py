@@ -1,5 +1,5 @@
 """Stories: steps that build on each other in one session, such as making a table and reading it. The engine alone against real Spark.
-usage: stories.py servers.json [--fresh] [--show]   (servers.json names `ours`, `spark` and `delta`)"""
+usage: stories.py servers.json [--fresh] [--show] [--old]   (servers.json names `ours`, `spark` and `delta`)"""
 import datetime, decimal, glob, json, os, re, signal, sys, tempfile, traceback
 import pyarrow as pa, pyarrow.parquet as pq
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +9,7 @@ from frames import agree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STARTED, KEEP = [], []
+OLD = "--old" in sys.argv
 
 
 def clean(v):
@@ -47,6 +48,7 @@ def tell(command, port, stories):
         # Every story begins in a session of its own, with a folder of its own.
         mine = SparkSession.builder.remote(f"sc://localhost:{port}").create(); KEEP.append(mine)
         mine.conf.set("spark.sql.session.timeZone", "UTC")
+        if OLD: mine.conf.set("spark.sql.ansi.enabled", "false")
         names = {"s": mine, "F": F, "Y": Y, "Row": Row, "os": os, "datetime": datetime, "decimal": decimal, "d": tempfile.mkdtemp(), "s2": s, "put": put, "look": look, "pa": pa, "pq": pq}
         out.append([clean(step(mine, line, names)) for line in story])
     return out
@@ -59,13 +61,13 @@ def main():
     # The answers to those about Delta come from a Spark that has it: `delta` in servers.json.
     delta = read("delta.txt")
     stories = read("stories.txt") + delta
-    book = os.path.join(HERE, "spark_stories.json")
+    book = os.path.join(HERE, "spark_stories_old.json" if OLD else "spark_stories.json")
     known = json.load(open(book)) if os.path.exists(book) and "--fresh" not in sys.argv else {}
     missing = [x for x in stories if "\n".join(x) not in known]
     with ThreadPoolExecutor(3) as pool:
-        ours = pool.submit(tell, servers["ours"], 15160, stories)
+        ours = pool.submit(tell, servers["ours"], 15160 + 20 * OLD, stories)
         asked = [(name, [x for x in missing if (x in delta) == (name == "delta")]) for name in ("spark", "delta")]
-        asked = [(part, pool.submit(tell, servers[name], 15161 + i, part)) for i, (name, part) in enumerate(asked) if part]
+        asked = [(part, pool.submit(tell, servers[name], 15161 + 20 * OLD + i, part)) for i, (name, part) in enumerate(asked) if part]
         ours = ours.result()
         for part, answers in asked: known.update(("\n".join(k), v) for k, v in zip(part, answers.result()))
     json.dump({"\n".join(k): known["\n".join(k)] for k in stories}, open(book, "w"), indent=0)
@@ -79,7 +81,7 @@ def main():
             # What follows a refused step starts from something else.
             elif lost: after += 1
             else: wrong += 1; print("WRONG  ", line, "\n   spark", str(b)[:700], "\n   ours ", str(a)[:700])
-    print(f"stories: {len(stories)} with {same + refused + after + wrong} steps: {same} the same as Spark, {refused} refused, {after} after a refused one, {wrong} wrong")
+    print(f"stories{' without ANSI' if OLD else ''}: {len(stories)} with {same + refused + after + wrong} steps: {same} the same as Spark, {refused} refused, {after} after a refused one, {wrong} wrong")
     sys.stdout.flush()
     for p in STARTED: os.killpg(p, signal.SIGKILL)
     os._exit(wrong > 0)

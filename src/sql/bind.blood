@@ -2,9 +2,10 @@
 namespace ferrorod
 
 /// What an expression may name. A name is looked for before `split` first, and only then after it.
-pub struct Scope { pub columns: Vec<Column>, pub split: u64 }
+/// `old`: without ANSI, which has other rules for types.
+pub struct Scope { pub columns: Vec<Column>, pub split: u64, pub old: bool }
 
-pub fn Scope.of(columns: Vec<Column>) -> Scope { Scope { split: columns.len(), columns: columns.clone() } }
+pub fn Scope.of(columns: Vec<Column>, old: bool) -> Scope { Scope { split: columns.len(), columns: columns.clone(), old } }
 
 /// Whether a name with `of` in front, or nothing, can mean this column.
 fn Column.is_of(c: Column, of: str) -> bool {
@@ -84,7 +85,14 @@ priv fn named_like(kind: Type, like: Type) -> Type {
 priv fn mismatch(what: str, got: Type) -> SqlError { SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve $what: it does not take $got" } }
 
 /// The value as it takes part in an operation with a value of the type `other`.
-priv fn beside(b: Bound, e: Expr, other: Type) -> Bound fails { SqlError } {
+priv fn beside(b: Bound, e: Expr, other: Type, old: Option<bool>) -> Bound fails { SqlError } {
+    // Without ANSI a text is a DOUBLE in arithmetic, and what stands beside it in a comparison.
+    if old is .Some(counts) { if b.kind is .Text && !(other is .Null) && (counts || !(other is .Text)) {
+        let to: Type = if counts { if !(other is .Text || other.is_number()) { fail unsupported("STRING and ${sql_name(other)} in arithmetic without ANSI") }; .Double } else {
+            match other { .Decimal { .. } => .Double, .Int | .Long | .Small | .Tiny | .Double | .Bool | .Date | .Moment | .Local => other.clone(), _ => fail unsupported("comparing STRING and ${sql_name(other)} without ANSI") }
+        }
+        return Bound { what: .Cast { of: Box.new(b.what.clone()), to: to.clone(), lenient: false }, kind: to, nullable: true }
+    } }
     // A text beside another type becomes that type.
     if b.kind is .Text && !(other is .Text || other is .Null) {
         let to = beside_text(other)?
@@ -163,6 +171,12 @@ fn readied(e: Expr, s: Scope) -> Expr fails { SqlError } {
 }
 
 pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
+    let b = bound(e, s)?
+    if s.old { if e is .Call { name, args, .. } { if may_be_null(name) && !is_sure(name, args, s) { b.nullable = true } } }
+    b
+}
+
+priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
     match e {
         .Ready { what, kind, nullable } => Bound { what: what.view().to_owned(), kind: kind.clone(), nullable },
         .Literal { value, kind } => Bound { what: .Literal { value: value.clone(), kind: kind.clone() }, kind: kind.clone(), nullable: value is .Null },
@@ -201,12 +215,19 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let b = bind(right.view(), s)?
             if op == "||" && a.kind is .Binary && b.kind is .Binary { return bind(.Call { name: "concat", args: [left.view().to_owned(), right.view().to_owned()], distinct: false }, s)? }
             if op == "||" { return Bound { what: .Binary { op: op.clone(), left: Box.new(to_text(a)?), right: Box.new(to_text(b)?) }, kind: .Text, nullable: a.nullable || b.nullable } }
+            if s.old && (a.kind is .Calendar || b.kind is .Calendar) { fail unsupported("an INTERVAL of months and days without ANSI") }
             if bind_span_operation(op, a, b)? is .Some(x) { return x.clone() }
             // `date + 1` is a function of dates.
             if (op == "+" || op == "-") && a.kind is .Date && b.kind.is_whole() && !(b.kind is .Long) { return Bound { what: call_of(if op == "+" { "date_add" } else { "date_sub" }, [a.what.clone(), b.what.clone()]), kind: .Date, nullable: a.nullable || b.nullable } }
-            let first = beside(a, left.view(), b.kind)?
-            let second = beside(b, right.view(), first.kind)?
+            if s.old && (op == "AND" || op == "OR") && (a.kind is .Text || b.kind is .Text) { fail SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "The left and right operands of the binary operator have incompatible types (\"${sql_name(a.kind)}\" and \"${sql_name(b.kind)}\")." } }
+            let old: Option<bool> = if !s.old || op == "AND" || op == "OR" { .None } else { .Some(op == "+" || op == "-" || op == "*" || op == "/" || op == "%") }
+            if s.old { if (a.kind is .Float) != (b.kind is .Float) && a.kind.is_number() && b.kind.is_number() && !(a.kind is .Double || b.kind is .Double) { fail unsupported("FLOAT beside another number without ANSI") }; if (a.kind is .Bool) != (b.kind is .Bool) && (a.kind.is_number() || b.kind.is_number()) { fail unsupported("BOOLEAN beside a number without ANSI") } }
+            let first = beside(a, left.view(), b.kind, old)?
+            // In arithmetic both sides know what the other one was.
+            let second = beside(b, right.view(), if old == .Some(true) { a.kind.clone() } else { first.kind.clone() }, old)?
             let done = operation(op, first, second)?
+            // What does not fit in a DECIMAL is NULL without ANSI.
+            if s.old && done.kind is .Decimal { .. } { done.nullable = true }
             // Beside a DECIMAL that is written out nothing is cast, so nothing can get lost.
             let written = (left.view() is .Literal { kind: .Decimal { .. }, .. } && b.kind.is_whole()) || (right.view() is .Literal { kind: .Decimal { .. }, .. } && a.kind.is_whole())
             if written && (op == ">" || op == ">=" || op == "<" || op == "<=") { done.nullable = a.nullable || b.nullable }
@@ -221,7 +242,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let thens: Vec<Bound> = []
             for w in whens {
                 let t = bind(w.then, s)?
-                kind = wider(kind, t.kind, true)?
+                kind = wider(kind, t.kind, true, s.old)?
                 if open && t.nullable { nullable = true }
                 if w.on is .Literal { value: .Bool(true), .. } { if style is .Else || style is .Bare { open = false } }
                 thens.push(t)
@@ -239,6 +260,11 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
         .Cast { of, to, lenient } => {
             let b = bind(of.view(), s)?
             let nullable = b.nullable || (if lenient { !always_fits(b.kind, to) } else { may_lose(b.kind, to) })
+            if s.old {
+                // A DATE is no number, and Spark says so with NULL.
+                if b.kind is .Date && (to.is_number() || to is .Bool) { return Bound { what: .Cast { of: Box.new(b.what), to: to.clone(), lenient: false }, kind: to.clone(), nullable: true } }
+                if is_span(to) || is_span(b.kind) || b.kind is .Map { .. } || !may_cast(b.kind, to) { fail unsupported("a cast of ${sql_name(b.kind)} to ${sql_name(to)} without ANSI") }
+            }
             if !may_cast(b.kind, to) { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", message: "Cannot cast \"${sql_name(b.kind)}\" to \"${sql_name(to)}\"" } }
             if b.kind == to { return Bound { what: b.what, kind: to.clone(), nullable } }
             Bound { what: casting(b.what, b.kind, to, lenient)?, kind: to.clone(), nullable }
@@ -250,7 +276,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let kind = b.kind.clone()
             no_variant(kind, "in")?
             let all: Vec<Bound> = []
-            for e in list { let x = bind(e, s)?; x.kind = named_like(x.kind, b.kind); kind = wider(kind, x.kind, true)?; all.push(x) }
+            for e in list { let x = bind(e, s)?; x.kind = named_like(x.kind, b.kind); kind = wider(kind, x.kind, true, s.old)?; all.push(x) }
             for x in all { if x.nullable || time_lost(x.kind, kind) { nullable = true }; out.push(widened(x, kind)) }
             if time_lost(b.kind, kind) { nullable = true }
             Bound { what: .In { of: Box.new(widened(b, kind)), list: out }, kind: .Bool, nullable }
@@ -286,6 +312,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
                 return both
             }
             for a in args { if a is .Star(_) { return bind(.Call { name: name.clone(), args: without_stars(args, s)?, distinct }, s)? } }
+            if s.old { if bind_old(name, args, distinct, s)? is .Some(b) { return b } }
             if is_generator(name) { fail SqlError { class: "UNSUPPORTED_GENERATOR.NESTED_IN_EXPRESSIONS", message: "The generator $name is not supported here" } }
             if is_span_name(name) { if bind_span_call(name, args, s)? is .Some(b) { return b } }
             if bind_more(name, args, s)? is .Some(b) { return b }
@@ -310,7 +337,7 @@ pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
                 if b.kind is .Binary && (name == "length" || name == "substring" || name == "substr" || name == "contains" || name == "startswith" || name == "endswith") { any_bytes = true; bound.push(b.what); kinds.push(b.kind); continue }
                 if name == "concat" || (takes_text(name) && (kinds.len() == 0 || !name.starts_with("subst")) && kinds.len() < 2 && !(b.kind is .List { .. } || b.kind is .Record(_))) { bound.push(to_text(b)?); kinds.push(if b.kind is .Null { .Null } else { .Text }) } else { kinds.push(b.kind); bound.push(b.what) }
             }
-            let kind = type_of_call(name, kinds)?
+            let kind = type_of_call(name, kinds, s.old)?
             if skips && sure.len() > 0 { nullable = true; for k in sure { if !time_lost(k, kind) { nullable = false } } }
             if skips { for i in 0..bound.len() { bound[i] = widened(Bound { what: bound[i].clone(), kind: kinds[i].clone(), nullable }, kind) } }
             let what: Expr = .Call { name: name.clone(), args: bound, distinct: false }
@@ -330,7 +357,7 @@ fn star_of(star: str) -> (str, Vec<str>) { let parts = star.split("\0"); (parts[
 /// The places of the columns that a star stands for.
 fn starred(star: str, columns: Vec<Column>) -> Vec<u64> fails { SqlError } {
     let (of, less) = star_of(star)
-    let s = Scope.of(columns)
+    let s = Scope.of(columns, false)
     let gone: Vec<u64> = []
     for l in less {
         let parts = l.split("\u{1}")
@@ -398,6 +425,7 @@ priv fn has_float(t: Type) -> bool {
 fn widened(b: Bound, kind: Type) -> Expr {
     if kind is .Variant && !(b.kind is .Variant || b.kind is .Null) { return to_variant(b.what, b.kind) }
     if has_variant(kind) && !(b.kind is .Null) && !same_shape(b.kind, kind) { return deep_variant(b.what, b.kind, kind, false) catch { SqlError { .. } => .Cast { of: Box.new(b.what.clone()), to: kind.clone(), lenient: false } } }
+    if kind is .Text && b.kind is .Float { return call_of("\0float", [b.what.clone()]) }
     if b.kind is .Null || same_shape(b.kind, kind) || (b.kind.is_whole() && kind.is_whole()) { b.what.clone() } else { .Cast { of: Box.new(b.what.clone()), to: kind.clone(), lenient: false } }
 }
 
@@ -469,7 +497,7 @@ fn bound_only(e: Expr, s: Scope) -> Expr fails { SqlError } {
     b.what
 }
 
-priv fn type_of_call(name: str, kinds: Vec<Type>) -> Type fails { SqlError } {
+priv fn type_of_call(name: str, kinds: Vec<Type>, old: bool) -> Type fails { SqlError } {
     let n = kinds.len()
     let all_bytes = n > 0
     for k in kinds { if !(k is .Binary || k is .Null) { all_bytes = false } }
@@ -501,7 +529,7 @@ priv fn type_of_call(name: str, kinds: Vec<Type>) -> Type fails { SqlError } {
             if n < 2 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "`$name` needs more than one argument" } }
             let kind: Type = .Null
             for k in kinds {
-                let w = wider_or(kind, k, false, SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `$name` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(k)}\"]." })?
+                let w = wider_or(kind, k, false, SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `$name` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(k)}\"]." }, old)?
                 kind = w
             }
             let same = true
@@ -512,7 +540,7 @@ priv fn type_of_call(name: str, kinds: Vec<Type>) -> Type fails { SqlError } {
         "coalesce" => {
             if n == 0 { fail unsupported("coalesce without arguments") }
             let kind: Type = .Null
-            for k in kinds { let w = wider(kind, k, true)?; kind = w }
+            for k in kinds { let w = wider(kind, k, true, old)?; kind = w }
             kind
         },
         _ => fail no_function(name),

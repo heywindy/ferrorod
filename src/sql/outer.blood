@@ -70,7 +70,7 @@ priv fn with_variables(e: Expr, c: Change) -> Option<str> needs { std.tasks.Task
         let what = changed(e, .Written { known: known.clone(), all: all.clone() })?
         // What only the row around has is written in another way.
         if changed(what, .Outer { known: all.clone(), columns: others.clone(), row: cells.clone() })? != what { return .None }
-        .Some(title(what, Scope.of(all))?)
+        .Some(title(what, Scope.of(all, false))?)
     } catch { SqlError { .. } => .None }
 }
 
@@ -169,12 +169,12 @@ priv fn shared_out(q: Select, t: Table, columns: Vec<Column>, views: Vec<View>, 
         for turn in 0u64..2 {
             let near = if turn == 0 { p.0.clone() } else { p.1.clone() }
             let far = if turn == 0 { p.1.clone() } else { p.0.clone() }
-            let a_there: Option<Bound> = try { .Some(bind(near, Scope.of(own.columns))?) } catch { SqlError { .. } => .None }
+            let a_there: Option<Bound> = try { .Some(bind(near, Scope.of(own.columns, m.zone.old))?) } catch { SqlError { .. } => .None }
             let .Some(a) = a_there else { continue }
             // A name that the query itself has means its own.
-            let hidden = try { let _ = bind(far, Scope.of(own.columns))?; true } catch { e => !is_missing(e) }
+            let hidden = try { let _ = bind(far, Scope.of(own.columns, m.zone.old))?; true } catch { e => !is_missing(e) }
             if hidden { continue }
-            let b_there: Option<Bound> = try { .Some(bind(far, Scope.of(columns))?) } catch { SqlError { .. } => .None }
+            let b_there: Option<Bound> = try { .Some(bind(far, Scope.of(columns, m.zone.old))?) } catch { SqlError { .. } => .None }
             let .Some(b) = b_there else { continue }
             if a.kind != b.kind { continue }
             let x_there: Option<Col> = try { .Some(column(a.what, own.cols, own.count, mut m)?) } catch { SqlError { .. } => .None }
@@ -260,12 +260,12 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr nee
                     if got.columns.len() > 1 {
                         let lines: Vec<Expr> = []
                         for k in 0..got.count { lines.push(known_row(got, k)) }
-                        values.push(eval(bind(in_rows(what.view(), lines)?, Scope.of(columns))?.what, row, mut m)?)
+                        values.push(eval(bind(in_rows(what.view(), lines)?, Scope.of(columns, m.zone.old))?.what, row, mut m)?)
                         nullable = true
                         continue
                     }
-                    let b = bind(.In { of: Box.new(what.view().to_owned()), list }, Scope.of(columns))?
-                    if b.nullable { let own = bind(what.view(), Scope.of(columns))?; nullable = nullable || own.nullable }
+                    let b = bind(.In { of: Box.new(what.view().to_owned()), list }, Scope.of(columns, m.zone.old))?
+                    if b.nullable { let own = bind(what.view(), Scope.of(columns, m.zone.old))?; nullable = nullable || own.nullable }
                     values.push(eval(b.what, row, mut m)?)
                 },
                 _ => values.push(.Bool(got.count > 0)),

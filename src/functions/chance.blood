@@ -230,7 +230,7 @@ fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { 
         if args.len() < first || args.len() > first + (if place { 0 } else { 1 }) { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires $first parameters but the actual number is ${args.len()}." } }
         let seed: Option<i64> = .None
         if args.len() > first {
-            let b = bind(args[first], Scope.of([])) catch { SqlError { .. } => fail SqlError { class: "SEED_EXPRESSION_IS_UNFOLDABLE", message: "The seed expression of `$name` must be foldable" } }
+            let b = bind(args[first], Scope.of([], m.zone.old)) catch { SqlError { .. } => fail SqlError { class: "SEED_EXPRESSION_IS_UNFOLDABLE", message: "The seed expression of `$name` must be foldable" } }
             let v = eval(b.what, [], mut m)?
             if v is .Whole(n) { seed = .Some(n + 0) } else if v is .Null { seed = .Some(0) } else { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The seed of `$name` must be a whole number" } }
         }
@@ -245,7 +245,7 @@ fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { 
         let kind: Type = .Double
         let nullable = false
         let own: Vec<Bound> = []
-        for a in args[0..first] { own.push(bind(a, Scope.of(columns))?) }
+        for a in args[0..first] { own.push(bind(a, Scope.of(columns, m.zone.old))?) }
         let fixed: Vec<Value> = []
         if name == "uniform" || name == "randstr" { for b in own { if !needs_no_row(b.what) { fail unsupported("$name with arguments that are not fixed") }; fixed.push(eval(b.what, [], mut m) catch { SqlError { .. } => fail unsupported("$name with arguments that are not fixed") }) } }
         match name {
@@ -339,9 +339,9 @@ fn sampled_by(t: Table, by: Expr, shares: Vec<(Expr, f64)>, seed: i64, views: Ve
     let m = Memory.of(views)
     let .Some(parts) = partitions_of(t, m)? else { fail unknown_parts() }
     if t.loose && t.count > 1 { fail unsupported("a sample of rows without an order") }
-    let b = bind(by, Scope.of(t.columns))?
+    let b = bind(by, Scope.of(t.columns, m.zone.old))?
     let groups: Vec<Value> = []
-    for (e, _) in shares { groups.push(eval(bind(e, Scope.of([]))?.what, [], mut m)?) }
+    for (e, _) in shares { groups.push(eval(bind(e, Scope.of([], m.zone.old))?.what, [], mut m)?) }
     let kept: Vec<u64> = []
     let row: u64 = 0
     for p in 0..parts.len() {
@@ -424,7 +424,7 @@ fn dealt_by(t: Table, n: Option<u64>, by: Vec<Expr>, order: Vec<Order>, views: V
     let count = many
     if order.len() == 0 {
         let args: Vec<Expr> = by.clone()
-        let b = bind(call_of("hash", args), Scope.of(t.columns))?
+        let b = bind(call_of("hash", args), Scope.of(t.columns, m.zone.old))?
         for i in 0..t.count { homes[i] = whole_of(eval(b.what, t.row(i), mut m)?).rem_floor(many.to_i64()).to_u64() }
     } else {
         // All rows are in the sample that says where a range ends.
@@ -436,7 +436,7 @@ fn dealt_by(t: Table, n: Option<u64>, by: Vec<Expr>, order: Vec<Order>, views: V
         let given = Table { columns: found, cols, count: t.count }
         let names: Vec<Order> = []
         for o in order {
-            let b = bind(o.by, Scope.of(t.columns))?
+            let b = bind(o.by, Scope.of(t.columns, m.zone.old))?
             let at = given.columns.len()
             let values: Vec<Value> = []
             for i in 0..t.count { values.push(eval(b.what, t.row(i), mut m)?) }

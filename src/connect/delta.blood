@@ -235,6 +235,13 @@ priv fn sorted_out(t: Table, check: Option<Expr>, views: Vec<View>) -> (Vec<u64>
 
 /// Values for the columns of a table. `from`: the class of the error when one is too large.
 priv fn cast_for(t: Table, what: Vec<Expr>, own: Vec<Column>, from: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if Memory.of(views).zone.old {
+        // A table takes values by the rules of ANSI in every mode. What the values are is another matter.
+        let values = worked_out(t, what, views)?
+        let places: Vec<Expr> = []
+        for i in 0..own.len() { places.push(.At(i)) }
+        return cast_for(values, places, own, from, with_ansi(views))?
+    }
     let casts: Vec<Expr> = []
     for i in 0..own.len() { casts.push(.Cast { of: Box.new(what[i].clone()), to: own[i].kind.clone(), lenient: false }) }
     let got = worked_out(t, casts, views) catch { e => {

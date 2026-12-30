@@ -263,7 +263,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             let sets: Vec<Vec<Expr>> = []
             if x.view().values is .Some(v) { for e in v.values { sets.push([p.expr(e)?]) } } else {
                 let used: Vec<u64> = []
-                for i in ids { if bound_only(i.what, Scope.of(t.columns))? is .At(n) { used.push(n + 0) } }
+                for i in ids { if bound_only(i.what, Scope.of(t.columns, false))? is .At(n) { used.push(n + 0) } }
                 for i in 0..t.columns.len() { if !used.contains(i) { sets.push([.At(i)]) } }
             }
             let called: Vec<Option<str>> = []
@@ -394,7 +394,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
                 if what is .Call { name: "\0field", .. } { continue }
                 if !(what is .Attr { .. } || what is .Name { .. }) { fail unsupported("dropping what is no column") }
                 // Dropping a column that is not there is no mistake.
-                try { if bound_only(what, Scope.of(t.columns))? is .At(i) { gone.push(i + 0) } } catch { e => if e.class.starts_with("AMBIGUOUS") { fail e } }
+                try { if bound_only(what, Scope.of(t.columns, false))? is .At(i) { gone.push(i + 0) } } catch { e => if e.class.starts_with("AMBIGUOUS") { fail e } }
             }
             let items: Vec<Item> = []
             for i in 0..t.columns.len() { if !gone.contains(i) { items.push(Item { what: .At(i), name: .None }) } }
@@ -557,7 +557,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             if t.columns.len() == 0 { return t }
             let by: u64 = 0
             if x.view().index_columns.len() > 1 { fail SqlError { class: "TRANSPOSE_INVALID_INDEX_COLUMN", message: "Invalid index column for TRANSPOSE because: Only one index column can be provided" } }
-            for e in x.view().index_columns { if bound_only(p.expr(e)?, Scope.of(t.columns))? is .At(i) { by = i + 0 } else { fail SqlError { class: "TRANSPOSE_INVALID_INDEX_COLUMN", message: "Invalid index column for TRANSPOSE because: Index column must be an atomic attribute" } } }
+            for e in x.view().index_columns { if bound_only(p.expr(e)?, Scope.of(t.columns, false))? is .At(i) { by = i + 0 } else { fail SqlError { class: "TRANSPOSE_INVALID_INDEX_COLUMN", message: "Invalid index column for TRANSPOSE because: Index column must be an atomic attribute" } } }
             turned_around(t, by)?
         },
         .ToSchema(x) => {
@@ -583,7 +583,7 @@ priv fn Planner.fitting(p: Planner, t: Table, form: str) -> Vec<u64> fails { Sql
     let out: Vec<u64> = []
     let by: Expr = .Literal { value: .Text("^(?i:$form)$"), kind: .Text }
     for i in 0..t.columns.len() {
-        let b = bind(call_of("rlike", [.Literal { value: .Text(t.columns[i].name.clone()), kind: .Text }, by.clone()]), Scope.of([]))?
+        let b = bind(call_of("rlike", [.Literal { value: .Text(t.columns[i].name.clone()), kind: .Text }, by.clone()]), Scope.of([], m.zone.old))?
         if eval(b.what, [], mut m)? == Value.Bool(true) { out.push(i) }
     }
     out

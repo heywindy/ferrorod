@@ -110,7 +110,7 @@ fn called_routine(name: str, text: str, how: str, args: Vec<Expr>, views: Vec<Vi
     // Without RETURNS the type is that of the text, where a field has the name of its parameter.
     let own: Vec<Column> = []
     for x in r.parameters { own.push(Column { of: last_name(name), name: x.name.clone(), kind: x.kind.clone(), nullable: true }) }
-    let to = bind(inside, Scope.of(own))?.kind
+    let to = bind(inside, Scope.of(own, Memory.of(views).zone.old))?.kind
     if to is .Record(_) || to is .List { .. } || to is .Map { .. } { .Cast { of: Box.new(body), to, lenient: false } } else { body }
 }
 
@@ -133,7 +133,7 @@ fn check_routine(name: str, r: Routine, text: str, how: str, views: Vec<View>) n
         let asks: Vec<Expr> = []
         queries_in(e, mut asks)
         if asks.len() > 0 { fail SqlError { class: "USER_DEFINED_FUNCTIONS.NOT_A_VALID_DEFAULT_EXPRESSION", message: "User defined function is invalid: The DEFAULT expression of `${last_name(name)}`.`${x.name}` is not supported because it contains a subquery." } }
-        let _ = bind(.Cast { of: Box.new(e.clone()), to: x.kind.clone(), lenient: false }, Scope.of([]))?
+        let _ = bind(.Cast { of: Box.new(e.clone()), to: x.kind.clone(), lenient: false }, Scope.of([], Memory.of(views).zone.old))?
     } }
     let columns: Vec<Column> = []
     for x in r.parameters { columns.push(Column { of: "", name: x.name.clone(), kind: x.kind.clone(), nullable: true }) }
@@ -146,7 +146,7 @@ fn check_routine(name: str, r: Routine, text: str, how: str, views: Vec<View>) n
     let windows: Vec<Win> = []
     let _ = take_windows(what, mut windows)?
     if aggregates_in(what) || windows.len() > 0 { fail SqlError { class: "USER_DEFINED_FUNCTIONS.CANNOT_CONTAIN_COMPLEX_FUNCTIONS", message: "User defined function is invalid: SQL scalar function cannot contain aggregate/window/generate functions" } }
-    let _ = bind(what, Scope.of(columns))?
+    let _ = bind(what, Scope.of(columns, Memory.of(views).zone.old))?
 }
 
 fn already_there(name: str) -> SqlError { SqlError { class: "ROUTINE_ALREADY_EXISTS", message: "Cannot create the routine `$name` because a routine of that name already exists. Choose a different name, drop or replace the existing routine." } }
