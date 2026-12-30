@@ -84,10 +84,26 @@ fn named_python(e: Expr, views: Vec<View>) -> Option<Expr> fails { SqlError } {
         if distinct { fail unsupported("DISTINCT in a Python function") }
         let row = v.table.row(0)
         let .Bytes(command) = row[0] else { return .None }
+        let named: Vec<str> = []
+        for a in args {
+            if label_of(a) is .Some(label) {
+                if named.contains(label) { fail SqlError { class: "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE", message: "Call to routine `${text_of(row[2])}` is invalid because it includes multiple argument assignments to the same parameter name `$label`. More than one named argument referred to the same parameter. Please assign a value only once." } }
+                named.push(label.clone())
+            } else if named.len() > 0 { fail SqlError { class: "UNEXPECTED_POSITIONAL_ARGUMENT", message: "Cannot invoke routine `${text_of(row[2])}` because it contains positional argument(s) following the named argument assigned to `${named[named.len() - 1]}`; please rearrange them so the positional arguments come first and then retry the query again." } }
+        }
         return .Some(python_call(command.clone(), v.table.columns[1].kind, text_of(row[2]), text_of(row[3]), args))
     }
     .None
 }
+
+/// The name that an argument was given, as in `f(x => 1)`.
+fn label_of(e: Expr) -> Option<str> { if e is .Call { name, args, .. } { if name == LABELLED { return is_text(args[0]) } }; .None }
+
+/// The argument without it.
+fn unlabelled(e: Expr) -> Expr { if e is .Call { name, args, .. } { if name == LABELLED { return args[1].clone() } }; e.clone() }
+
+/// The place of an argument for the one who calls the function, with its name if it has one.
+priv fn place_of_argument(e: Expr, at: u64) -> str { match label_of(e) { .Some(name) => "[$at, ${quoted(name)}]", .None => "$at" } }
 
 /// The names of all that is called in an expression. Every kind of expression is here, so that a new one cannot be forgotten.
 priv fn called_in(e: Expr, mut out: Vec<str>) {
@@ -188,6 +204,15 @@ fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec
     let known = functions_called(all, views)
     if known.len() == 0 { return .None }
     for v in views { if v.name == OUTER { known.push(v.again()) } }
+    for e in all { for w in sought(e, .Windows) { if w is .Window { name, args, .. } {
+        if !name.starts_with(NO_ROUTINE) { continue }
+        let call: Expr = .Call { name: name.clone(), args: args.clone(), distinct: false }
+        if !(named_sql(call, known) is .None) { fail not_there(call, "Window", known) }
+        if named_python(call, known)? is .Some(p) {
+            if is_python_fold(p) { fail unsupported("a Python aggregate with OVER") }
+            fail SqlError { class: "UNSUPPORTED_EXPR_FOR_WINDOW", message: "Expression \"${last_called(name)}\" not supported within a window function." }
+        }
+    } } }
     let c: Change = .Functions(copies(known))
     let out = own_select(q)
     let same = true
@@ -229,6 +254,27 @@ priv fn sql_calls(e: Expr, views: Vec<View>, mut out: Vec<str>) {
     }
 }
 
+/// Whether a function of SQL gets one of these names, which are those of a lambda.
+fn gives_own(body: Expr, names: Vec<str>, views: Vec<View>) -> bool {
+    for e in sought(body, .Named) {
+        if named_sql(e, views) is .None { continue }
+        let r = Reads {}
+        r.add(e)
+        for n in names { if r.names.contains(n.lower()) { return true } }
+    }
+    false
+}
+
+/// Fails if these call a function of SQL, which Spark has no place for there.
+fn no_sql_call(all: Vec<Expr>, part: str, views: Vec<View>) fails { SqlError } {
+    let known = functions_called(all, views)
+    if known.len() == 0 { return }
+    for e in all { for c in sought(e, .Named) { if !(named_sql(c, known) is .None) {
+        if part != "" { fail not_there(c, part, known) }
+        fail SqlError { class: "INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE", message: "Invalid inline table. Cannot evaluate the expression \"${title(e, Scope.of([]))?.replace(NO_ROUTINE, "")}\" in inline table definition." }
+    } } }
+}
+
 fn has_sql_call(e: Expr, views: Vec<View>) -> bool {
     match e {
         .Call { args, .. } => { if !(named_sql(e, views) is .None) { return true }; for a in args { if has_sql_call(a, views) { return true } }; false },
@@ -241,13 +287,14 @@ fn has_sql_call(e: Expr, views: Vec<View>) -> bool {
 }
 
 /// What a walk through an expression collects.
-priv enum Sought { Python, Folds, Windows, Lambdas, Times }
+priv enum Sought { Python, Folds, Windows, Lambdas, Times, Named }
 
 priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
     match e {
         .Call { name, args, .. } => {
             if what is .Folds && (is_python_fold(e) || aggregates().contains(name) || name == "\0filter") { out.push(e.clone()); return }
             if what is .Times && name == "\0at" { out.push(e.clone()); return }
+            if what is .Named && name.starts_with(NO_ROUTINE) { out.push(e.clone()) }
             for a in args { seek(a, what, mut out) }
             // The inner ones come first.
             if what is .Python && name == PYTHON && !is_python_fold(e) { out.push(e.clone()) }
@@ -327,9 +374,9 @@ priv fn python_column(call: Expr, t: Table, views: Vec<View>, mut m: Memory) -> 
     let given = Table { columns: [], cols: [], count: t.count }
     let places: Vec<str> = []
     for i in FIRST..args.len() {
-        let b = bind(args[i], Scope.of(t.columns))?
+        let b = bind(unlabelled(args[i]), Scope.of(t.columns))?
         if has_variant(b.kind) { fail unsupported("a VARIANT for a Python function") }
-        places.push("${i - FIRST}")
+        places.push(place_of_argument(args[i], i - FIRST))
         given.columns.push(Column { of: "", name: "_${i - FIRST}", kind: b.kind, nullable: true })
         given.cols.push(column(b.what, t.cols, t.count, mut m)?)
     }
@@ -429,9 +476,9 @@ priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>
         let given = Table { columns: [], cols: [], count: input.count }
         let places: Vec<str> = []
         for i in FIRST..args.len() {
-            let e = s.put(args[i], views, mut m)?
+            let e = s.put(unlabelled(args[i]), views, mut m)?
             let b = bind(e, Scope.of(s.table.columns))?
-            places.push("${i - FIRST}")
+            places.push(place_of_argument(args[i], i - FIRST))
             given.columns.push(Column { of: "", name: "_${i - FIRST}", kind: b.kind, nullable: true })
             given.cols.push(column(b.what, s.table.cols, s.table.count, mut m)?.pick(rows))
         }

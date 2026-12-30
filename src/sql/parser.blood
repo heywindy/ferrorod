@@ -1535,12 +1535,13 @@ priv fn Parser.argument_name(mut p: Parser, name: str, at: u64) fails { SqlError
     let usual: Vec<str> = match name {
         "explode" | "explode_outer" | "posexplode" | "posexplode_outer" => ["collection"],
         "inline" | "inline_outer" | "variant_explode" | "variant_explode_outer" => ["input"],
-        "mask" => ["str", "upperchar", "lowerchar", "digitchar", "otherchar"],
+        "mask" => ["str", "upperChar", "lowerChar", "digitChar", "otherChar"],
         "count_min_sketch" => ["column", "epsilon", "confidence", "seed"],
-        _ => fail unsupported("names for the arguments of ${name.replace(NO_ROUTINE, "")}"),
+        _ if !is_function(name) => fail unsupported("names for the arguments of ${name.replace(NO_ROUTINE, "")}"),
+        _ => fail SqlError { class: "NAMED_PARAMETERS_NOT_SUPPORTED", message: "Named parameters are not supported for function `${name.replace(NO_ROUTINE, "")}`; please retry the query with positional arguments to the function call instead." },
     }
-    if at >= usual.len() || !usual.contains(given.lower()) { fail SqlError { class: "UNRECOGNIZED_PARAMETER_NAME", message: "Cannot invoke routine `$name` because the routine call included a named argument reference for the argument named `$given`, but this routine does not include any signature containing an argument with this name." } }
-    if usual[at] != given.lower() { fail unsupported("arguments of $name in another order") }
+    if at >= usual.len() || !usual.contains(given) { fail SqlError { class: "UNRECOGNIZED_PARAMETER_NAME", message: "Cannot invoke routine `$name` because the routine call included a named argument reference for the argument named `$given`, but this routine does not include any signature containing an argument with this name." } }
+    if usual[at] != given { fail unsupported("arguments of $name in another order") }
 }
 
 /// WITHIN GROUP (ORDER BY …): what sorts the values becomes arguments.

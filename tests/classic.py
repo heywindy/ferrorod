@@ -138,6 +138,19 @@ def written_below():
     s.sql("drop table below"); s.sql("drop table other")
     return seen
 ask("a table below views that were read", written_below)
+# A column that fails, and that nobody reads, fails nothing.
+def unread():
+    bad = s.createDataFrame([(1, "7"), (2, "z")], "k int, v string").withColumn("n", F.expr("cast(v as int)")).withColumn("p", F.expr("parse_json(v)"))
+    bad.createOrReplaceTempView("bad")
+    said = lambda f: sorted(map(repr, f().collect()))
+    seen = [said(lambda: bad.select("k")), said(lambda: bad.drop("n", "p")), said(lambda: bad.filter("k = 1").select("n")), said(lambda: s.sql("select k from bad")),
+        said(lambda: bad.groupBy("k").agg(F.max("v"))), said(lambda: bad.join(df, bad.k == df.id).select("k", "name")), bad.count(),
+        said(lambda: bad.withColumn("r", F.row_number().over(Window.partitionBy("k").orderBy("v"))).filter("r = 1").select("k", "v"))]
+    for f in (lambda: bad.select("n"), lambda: bad.select("p"), lambda: bad, lambda: bad.filter("n = 7").select("k"), lambda: bad.localCheckpoint()):
+        try: f().collect(); seen.append("fine")
+        except Exception: seen.append("fails")
+    return seen
+ask("columns that nobody reads", unread)
 s.stop()
 s = builder.getOrCreate()
 ask("after stop", lambda: s.range(2))

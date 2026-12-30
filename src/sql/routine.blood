@@ -68,9 +68,9 @@ fn called_routine(name: str, text: str, how: str, args: Vec<Expr>, views: Vec<Vi
         if a is .Call { name: "\0labelled", args: own, .. } {
             let label = is_text(own[0]) ?? ""
             let known = false
-            for x in r.parameters { if same_name(x.name, label) { known = true } }
+            for x in r.parameters { if x.name == label { known = true } }
             if !known { fail SqlError { class: "UNRECOGNIZED_PARAMETER_NAME", message: "Cannot invoke routine `$shown` because the routine call included a named argument reference for the argument named `$label`, but this routine does not include any signature containing an argument with this name." } }
-            for l in labels { if same_name(l, label) { fail SqlError { class: "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE", message: "Call to routine `$shown` is invalid because it includes multiple argument assignments to the same parameter name `$label`." } } }
+            for l in labels { if l == label { fail SqlError { class: "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE", message: "Call to routine `$shown` is invalid because it includes multiple argument assignments to the same parameter name `$label`." } } }
             labels.push(label)
             named.push(own[1].clone())
             continue
@@ -81,7 +81,7 @@ fn called_routine(name: str, text: str, how: str, args: Vec<Expr>, views: Vec<Vi
     for i in 0..r.parameters.len() {
         let x = Parameter { name: r.parameters[i].name.clone(), kind: r.parameters[i].kind.clone(), usual: r.parameters[i].usual.clone() }
         let value: Option<Expr> = if i < plain.len() { .Some(plain[i].clone()) } else { x.usual }
-        for k in 0..labels.len() { if same_name(labels[k], x.name) {
+        for k in 0..labels.len() { if labels[k] == x.name {
             if i < plain.len() { fail SqlError { class: "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.BOTH_POSITIONAL_AND_NAMED", message: "Call to routine `$shown` is invalid because it includes multiple argument assignments to the same parameter name `${x.name}`." } }
             value = .Some(named[k].clone())
         } }

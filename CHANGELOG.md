@@ -1,5 +1,14 @@
 # Changes
 
+## 0.0.10
+
+- **Wrong before:** a column that fails, and that nobody reads, made the whole question fail. Spark works out a cell when it is read. So does ferrorod now: `SELECT k FROM t` answers although another column of `t` has a text that is no number, and so do `drop`, `filter`, `limit`, joins, groups and windows that do not need the bad cell. Rows that a program gives with `createDataFrame` over Spark Connect are still worked out at once, as Spark does.
+- `collect_set` and DISTINCT over DECIMAL with more than 18 digits, also within structs and arrays with BOOLEAN, in the order of Spark.
+- TIMESTAMP in a VARIANT: `to_variant_object`, `CAST(… AS VARIANT)`, `variant_get`, `schema_of_variant` and `to_json`, in the zone of the session.
+- Names for the arguments of Python functions, in SQL as `f(v, c => true)` and in Python as `f(v, c=True)`.
+- **Wrong before:** the names of arguments took any case. Spark wants them as they were declared.
+- The errors of Spark for functions of SQL in LATERAL VIEW, in VALUES and with OVER.
+
 ## 0.0.9
 
 - A long session stays fast. A question takes along only the functions that it calls, and no longer searches its text once for every view. With 300 functions and 300 views left behind, the same questions cost the server 1.6 ms instead of 9.3.
