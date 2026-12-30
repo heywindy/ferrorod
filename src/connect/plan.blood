@@ -628,7 +628,7 @@ priv fn Planner.set_operation(mut p: Planner, x: spark.connect.SetOperation, vie
     }
     if x.set_op_type is .Union { return stacked(a, b, all, Memory.of(views).zone)? }
     if !(x.set_op_type is .Except || x.set_op_type is .Intersect) { fail unsupported("this set operation") }
-    sifted(a, b, x.set_op_type is .Except, all)?
+    sifted(a, b, x.set_op_type is .Except, all, Memory.of(views).zone)?
 }
 
 /// The parts of `a.b`, where backticks protect dots.
@@ -977,6 +977,14 @@ priv fn width_of(t: str) -> u64 {
 
 /// A file that is needed has the name of what reads it.
 fn file_source(f: spark.connect.Read_DataSource) -> Source { .Named { name: "$NEEDS_FILE\0${std.text.to_hex(f.encode())}", alias: "" } }
+
+/// The files of a table that has a place of its own.
+fn placed(v: View, place: str) -> Source {
+    let schema: Vec<str> = []
+    for c in v.table.columns { schema.push("`${c.name.replace("`", "``")}` ${sql_name(c.kind)}") }
+    let one = spark.connect.Read_DataSource_OptionsEntry { key: OF_TABLE, value: "" }
+    file_source(spark.connect.Read_DataSource { format: .Some(if v.form == "" { "parquet" } else { v.form.clone() }), schema: if schema.len() == 0 { .None } else { .Some(std.text.join(schema, ", ")) }, paths: [place.clone()], options: [one] })
+}
 
 /// What a reader asks for, from the name that `file_source` gave it.
 pub fn wanted_of(name: str) -> Wanted fails { SqlError } {

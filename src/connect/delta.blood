@@ -22,8 +22,26 @@ enum Act {
 /// What may stand behind the columns. Properties that begin with `delta.` can change what a table does.
 fn Parser.about_delta(mut p: Parser) needs { std.tasks.Tasks } fails { SqlError } {
     loop {
-        if p.word("COMMENT") { p.about.push((REMARK, p.text()?)) } else if p.word("TBLPROPERTIES") { p.properties()? } else { return }
+        if p.word("COMMENT") { p.about.push((REMARK, p.text()?)) } else if p.word("TBLPROPERTIES") { p.properties()? }
+        else if p.word("LOCATION") { p.about.push((PLACE, place_named(p.text()?)?)) }
+        else if p.word("OPTIONS") {
+            p.need_sign("(")?
+            let key = if p.peek() is .Text(_) { p.text()? } else { p.whole_name()? }
+            let _ = p.sign("=")
+            if !(p.peek() is .Text(_)) { fail unsupported("a table with options") }
+            let value = p.text()?
+            if key.lower() != "path" || !p.sign(")") { fail unsupported("a table with options") }
+            p.about.push((PLACE, place_named(value)?))
+        } else { return }
     }
+}
+
+/// The place of a table as a path from the root.
+fn place_named(given: str) -> str fails { SqlError } {
+    if given == "" { fail SqlError { class: "", message: "Can not create a Path from an empty string" } }
+    let path = bare_path(given)?
+    if !path.starts_with("/") || path == "/" { fail unsupported("a table at the relative place $given") }
+    path
 }
 
 fn Parser.properties(mut p: Parser) needs { std.tasks.Tasks } fails { SqlError } {

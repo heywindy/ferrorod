@@ -271,7 +271,7 @@ fn no_sql_call(all: Vec<Expr>, part: str, views: Vec<View>) fails { SqlError } {
     if known.len() == 0 { return }
     for e in all { for c in sought(e, .Named) { if !(named_sql(c, known) is .None) {
         if part != "" { fail not_there(c, part, known) }
-        fail SqlError { class: "INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE", message: "Invalid inline table. Cannot evaluate the expression \"${title(e, Scope.of([]))?.replace(NO_ROUTINE, "")}\" in inline table definition." }
+        fail SqlError { class: "INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE", message: "Cannot evaluate the expression \"${title(e, Scope.of([]))?.replace(NO_ROUTINE, "")}\" in inline table definition." }
     } } }
 }
 
@@ -287,7 +287,7 @@ fn has_sql_call(e: Expr, views: Vec<View>) -> bool {
 }
 
 /// What a walk through an expression collects.
-priv enum Sought { Python, Folds, Windows, Lambdas, Times, Named }
+enum Sought { Python, Folds, Windows, Lambdas, Times, Named, Calls }
 
 priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
     match e {
@@ -295,6 +295,7 @@ priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
             if what is .Folds && (is_python_fold(e) || aggregates().contains(name) || name == "\0filter") { out.push(e.clone()); return }
             if what is .Times && name == "\0at" { out.push(e.clone()); return }
             if what is .Named && name.starts_with(NO_ROUTINE) { out.push(e.clone()) }
+            if what is .Calls { out.push(e.clone()); return }
             for a in args { seek(a, what, mut out) }
             // The inner ones come first.
             if what is .Python && name == PYTHON && !is_python_fold(e) { out.push(e.clone()) }
@@ -315,7 +316,7 @@ priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
     }
 }
 
-priv fn sought(e: Expr, what: Sought) -> Vec<Expr> { let out: Vec<Expr> = []; seek(e, what, mut out); out }
+fn sought(e: Expr, what: Sought) -> Vec<Expr> { let out: Vec<Expr> = []; seek(e, what, mut out); out }
 
 /// Whether a TIMESTAMP is written with a zone. In names Spark shows it in the zone of the session.
 fn has_times(e: Expr) -> bool { sought(e, .Times).len() > 0 }

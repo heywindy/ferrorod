@@ -76,8 +76,10 @@ enum Statement {
     /// `kept`: it belongs to a database, and not to the session.
     MakeFunction { name: str, replace: bool, routine: Routine, text: str, kept: bool, if_new: bool },
     /// `itself`: it reads from the table that it writes over.
-    Insert { name: str, columns: Vec<str>, of: Select, over: bool, itself: bool },
+    Insert { name: str, columns: Vec<str>, of: Select, over: bool, itself: bool, into: Vec<(str, bool)> },
     Empty(str),
+    /// MSCK REPAIR TABLE: folders that somebody else made count too from now on.
+    Repair(str),
     /// `more`: EXTENDED or FORMATTED. `column`: only this one.
     Describe { name: str, more: bool, column: str },
     /// Properties of a table or a view: these get a value, and those go away.
@@ -221,7 +223,16 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         if p.word("DIRECTORY") || p.word("LOCAL") { fail bare }
         let _ = p.word("TABLE")
         let name = p.whole_name()?
-        if p.word("PARTITION") || p.word("BY") || p.word("REPLACE") { fail bare }
+        if p.word("BY") || p.word("REPLACE") { fail bare }
+        // `PARTITION (p = 3)`: every row gets this value. Without a value it comes from the last column.
+        let into: Vec<(str, bool)> = []
+        let fixed: Vec<Item> = []
+        if p.word("PARTITION") {
+            p.need_sign("(")?
+            loop { let key = p.name()?; let set = p.sign("="); into.push((key.clone(), set)); if set { fixed.push(Item { what: p.expr()?, name: .Some(key) }) }; if !p.sign(",") { break } }
+            p.need_sign(")")?
+        }
+        if into.len() > 1 { fail unsupported("INSERT into several partitions") }
         let columns: Vec<str> = []
         if p.peek() == Token.Sign("(") && !(p.tokens[p.at + 1] is .Word(w) && (is_word(w, "SELECT") || is_word(w, "VALUES") || is_word(w, "WITH"))) {
             p.at += 1
@@ -234,7 +245,14 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             let from = if i == 0 { "" } else { match p.tokens[i - 1] { .Word(w) => w.upper(), _ => "" } }
             if here == name.lower() && (from == "FROM" || from == "JOIN") { itself = true }
         } }
-        return .Some(.Insert { name, columns, of: p.select()?, over, itself })
+        let of = p.select()?
+        if fixed.len() > 0 {
+            if columns.len() > 0 { columns.push(into[0].0.clone()) }
+            let whole = select_of([Item { what: .Star(""), name: .None }, fixed[0].clone()], Table.of([], [], false), [])
+            whole.source = .Query { of: Box.new(of), alias: "" }
+            of = whole
+        }
+        return .Some(.Insert { name, columns, of, over, itself, into })
     }
     if p.word("CREATE") {
         let replace = p.word("OR")
@@ -302,11 +320,13 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             }
             p.about_delta()?
             let about = p.about.clone()
+            for (k, _) in about { if k == PLACE { fail bare } }
             if !p.word("AS") { fail bare }
             let text = p.rest_of(sql)?
             let _ = p.select()?
             return .Some(.KeepView { name, how: if replace { .OrReplace } else if if_new { .IfNew } else { .New }, columns, text, about })
         }
+        let outside = p.word("EXTERNAL")
         if !p.word("TABLE") { fail bare }
         let if_new = p.if_word(true)?
         let name = p.whole_name()?
@@ -324,6 +344,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         let delta = p.delta
         let form = ""
         if p.word("USING") { form = p.name()?.lower(); delta = form == "delta"; if !delta && form != "parquet" && form != "orc" && form != "csv" && form != "json" { fail unsupported("tables made with USING $form") } }
+        let orc = form == "orc"
         if form != "csv" && form != "json" { form = "" }
         let parts: Vec<str> = []
         if p.word("PARTITIONED") {
@@ -335,6 +356,10 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         p.about_delta()?
         let of: Option<Select> = .None
         if p.word("AS") || p.peek() is .Word(w) && is_word(w, "SELECT") { if columns.len() > 0 { fail bare }; of = .Some(p.select()?) }
+        let placed = false
+        for (k, _) in p.about { if k == PLACE { placed = true } }
+        if placed && (delta || orc) { fail unsupported("LOCATION of such a table") }
+        if outside && !placed { fail SqlError { class: "_LEGACY_ERROR_TEMP_1069", message: "CREATE EXTERNAL TABLE must be accompanied by LOCATION." } }
         if delta { return .Some(.MakeDelta { name, columns, of, parts, how, mapped: p.mapping == "name", about: p.about.clone() }) }
         for c in mut columns { c.nullable = true }
         return .Some(.MakeTable { name, columns, of, if_new, parts, form, about: p.about.clone() })
@@ -428,6 +453,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         let _ = p.word("NOSCAN")
         return .Some(.Known(name))
     }
+    if p.word("MSCK") { p.need_word("REPAIR")?; p.need_word("TABLE")?; return .Some(.Repair(p.whole_name()?)) }
     for w in ["RESTORE", "RESET", "CACHE", "UNCACHE", "CLEAR", "EXPLAIN", "MSCK", "GRANT", "REVOKE", "CALL", "OPTIMIZE", "VACUUM", "COPY", "LOAD", "ADD", "LIST"] { if p.word(w) { fail bare } }
     .None
 }
@@ -635,7 +661,7 @@ priv fn Service.tables_below(s: Service, own: str) -> Vec<str> {
     let seen = s.seen_by(own)
     let sieve = Sieve.of(text)
     for v in s.views {
-        if v.home != "" && !v.home.starts_with("\0") { if sieve.mentions(text, v.name) { let n = v.name.lower(); if !out.contains(n) { out.push(n) } } }
+        if v.home != "" && !v.home.starts_with("\0") { if sieve.mentions(text, v.name) { let n = v.name.lower(); if !out.contains(n) { out.push(n) }; if !(v.said(PLACE) is .None) && !out.contains("/") { out.push("/") } } }
         if v.id > 0 && seen.contains(v.id) { for n in v.reads { if !out.contains(n) { out.push(n.clone()) } } }
     }
     out
@@ -1008,8 +1034,29 @@ priv fn through_file(form: str, t: Table, zone: Zone) -> Table fails { SqlError 
     out
 }
 
-priv fn Service.write(mut s: Service, at: u64, given: Table, over: bool) needs { std.tasks.Tasks } fails { SqlError } {
+/// After somebody wrote files at `place`: tables that are there hold other rows now.
+pub fn Service.wrote(mut s: Service, place: str) needs { std.tasks.Tasks } {
+    let own = ""
+    if s.then is .Some(v) { own = "${v.home}\0${v.name}"; s.put(v.again()); s.then = .None }
+    let there: Vec<View> = []
+    for v in s.views { if v.said(PLACE) is .Some(p) { if v.home != "" && "${v.home}\0${v.name}" != own && (place.contains(p.lower()) || p.lower().starts_with(place)) { there.push(v.again()) } } }
+    for old in there {
+        let v = old.again()
+        if v.parts.len() > 0 && v.said(UNSURE) is .None { v.about.push((UNSURE, "")) }
+        s.put(v)
+    }
+}
+
+/// Lets the disk have rows for a table with a place of its own, and then the shelf the table.
+priv fn Service.write_at(mut s: Service, v: View, place: str, table: Table, how: u64) {
+    s.writing = .Some(Writing { to: place.clone(), what: Wanted { format: if v.form == "" { "parquet" } else { v.form.clone() }, columns: .None, options: [], paths: [] }, table: copy_of(table), parts: v.parts.clone(), how })
+    s.then = .Some(v.again())
+}
+
+priv fn Service.write(mut s: Service, at: u64, all: Table, over: bool) needs { std.tasks.Tasks } fails { SqlError } {
     let v = s.views[at].again()
+    let given = if v.parts.len() == 0 { copy_of(all) } else { in_folders(all, v.parts) }
+    if v.said(PLACE) is .Some(place) { s.write_at(v, place, given, if over { REPLACE } else { ADD }); return }
     let rows = if v.form == "" { copy_of(given) } else { through_file(v.form, given, Memory.of(s.views).zone)? }
     if !over {
         let cols: Vec<Col> = []
@@ -1021,7 +1068,7 @@ priv fn Service.write(mut s: Service, at: u64, given: Table, over: bool) needs {
 }
 
 /// A new table from rows. Columns it is partitioned by go to the end.
-priv fn Service.make(mut s: Service, name: str, t: Table, parts: Vec<str>, buckets: Vec<str>, form: str = "", about: Vec<(str, str)> = []) needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Service.make(mut s: Service, name: str, t: Table, parts: Vec<str>, buckets: Vec<str>, form: str = "", about: Vec<(str, str)> = [], how: u64 = 0) needs { std.tasks.Tasks } fails { SqlError } {
     let (home, last) = s.address(name)?
     s.need_folder(home)?
     if s.kept_view_at(home, last) is .Some(_) { fail unsupported("a table in the place of a view") }
@@ -1039,7 +1086,16 @@ priv fn Service.make(mut s: Service, name: str, t: Table, parts: Vec<str>, bucke
     let columns: Vec<Column> = []
     let cols: Vec<Col> = []
     for i in first { columns.push(Column { of: "", name: t.columns[i].name.clone(), kind: opened(t.columns[i].kind), nullable: true, notes: t.columns[i].notes.clone() }); cols.push(t.cols[i].clone()) }
-    let table = Table { columns, cols, count: t.count, loose: t.loose || t.count > 1 }
+    let table = in_folders(Table { columns, cols, count: t.count, loose: t.loose || t.count > 1 }, parts)
+    let v = View { name: last.clone(), table: Table.of(table.columns.clone(), [], false), home: home.clone(), here: home == s.here, parts: parts.clone(), buckets: buckets.clone(), form: form.clone(), about: about.clone() }
+    if v.said(PLACE) is .Some(place) {
+        if buckets.len() > 0 { fail unsupported("a table at a place of its own with buckets") }
+        if how > 0 { s.write_at(v, place, table, how); return }
+        // Spark knows only the folders that it made itself.
+        if parts.len() > 0 { if load(placed(v, place), s.views, Reads.everything())?.count > 0 { v.about.push((UNSURE, "")) } }
+        s.put(v)
+        return
+    }
     if form != "" {
         if parts.len() + buckets.len() > 0 { fail unsupported("a table of $form with partitions") }
         table = through_file(form, table, Memory.of(s.views).zone)?
@@ -1145,8 +1201,14 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             s.need_folder(home)?
             if s.there(home, last) { if if_new { return nothing() }; fail exists_already(home, last) }
             let t = match of { .Some(q) => run(q, s.views)?, .None => Table.of(columns, [], false) }
-            if t.columns.len() == 0 { fail unsupported("a table without columns") }
-            s.make(name, t, parts, [], form, about)?
+            if t.columns.len() == 0 {
+                // The files say what the columns are.
+                let v = View { name: last, table: Table.of([], [], false), form: form.clone(), about: about.clone() }
+                let .Some(place) = v.said(PLACE) else { fail unsupported("a table without columns") }
+                if parts.len() > 0 { fail unsupported("a table without columns") }
+                t = Table.of(load(placed(v, place), s.views, Reads.everything())?.columns, [], false)
+            }
+            s.make(name, t, parts, [], form, about, if of is .None { 0 } else { FRESH })?
         },
         .MakeView { name, replace, names, text } => {
             let r = spark.connect.Relation { rel_type: .Some(.Sql(spark.connect.SQL { query: text.clone() })) }
@@ -1244,14 +1306,27 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             s.changes.push(.Gone { home, name: last.clone() })
             s.changed(last)
         },
-        .Insert { name, columns, of, over, itself } => {
+        .Insert { name, columns, of, over, itself, into } => {
             if !name.contains("\0") { for v in s.views { if v.home == "" && same_name(v.name, name) { fail SqlError { class: "UNSUPPORTED_INSERT.RDD_BASED", message: "Can't insert into the target. An RDD-based table is not allowed." } } } }
             let at = s.table_at(name)?
+            for (i, _) in into {
+                let part = false
+                for x in s.views[at].parts { if same_name(x, i) { part = true } }
+                if !part { fail SqlError { class: "PARTITIONS_NOT_FOUND", message: "The partition(s) `$i` cannot be found in table `spark_catalog`.`${s.views[at].home}`.`${s.views[at].name}`." } }
+            }
             if s.views[at].versions.len() > 0 { let rows = run(of, s.views)?; s.insert_delta(at, rows, columns, over)?; return nothing() }
             if itself { fail SqlError { class: "UNSUPPORTED_OVERWRITE.TABLE", message: "Can't overwrite the target that is also being read from. The target table is `$name`." } }
             if s.views[at].parts.len() > 0 && over { fail unsupported("INSERT OVERWRITE of a table with partitions") }
             let rows = run(of, s.views)?
             let own = s.views[at].table.columns.clone()
+            // A value in PARTITION is cast, whatever its type is.
+            for (i, set) in into { if set { for c in own { if same_name(c.name, i) {
+                let last = rows.cols.len() - 1
+                let cells: Vec<Value> = []
+                for r in 0..rows.count { cells.push(cast(rows.cols[last].at(r), c.kind)?) }
+                rows.cols[last] = Col.of(cells)
+                rows.columns[last].kind = c.kind.clone()
+            } } } }
             let places = in_order(own.len())
             if columns.len() > 0 {
                 if columns.len() != rows.columns.len() { fail SqlError { class: "INSERT_COLUMN_ARITY_MISMATCH", message: "Cannot write to `$name`, the reason is not the same number of columns." } }
@@ -1264,7 +1339,15 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             } else if rows.columns.len() != own.len() { fail SqlError { class: "INSERT_COLUMN_ARITY_MISMATCH.${if rows.columns.len() < own.len() { "NOT_ENOUGH_DATA_COLUMNS" } else { "TOO_MANY_DATA_COLUMNS" }}", message: "Cannot write to `spark_catalog`.`${s.views[at].home}`.`${s.views[at].name}`, the reason is not the same number of columns." } }
             s.write(at, { let m = Memory.of(s.views); fit_for(rows, own, places, mut m)? }, over)?
         },
-        .Empty(name) => { let at = s.table_at(name)?; if s.views[at].versions.len() > 0 { fail SqlError { class: DELTA, message: "Table does not support truncates: spark_catalog.${s.views[at].home}.${s.views[at].name}." } }; let c = s.views[at].table.columns.clone(); s.write(at, Table.of(c, [], false), true)? },
+        .Repair(name) => {
+            let at = s.table_at(name)?
+            let v = s.views[at].again()
+            if v.versions.len() > 0 { fail unsupported("MSCK REPAIR TABLE of Delta") }
+            if v.parts.len() == 0 { fail SqlError { class: "NOT_A_PARTITIONED_TABLE", message: "Operation `MSCK REPAIR TABLE` is not allowed for `spark_catalog`.`${v.home}`.`${v.name}` because it is not a partitioned table." } }
+            v.about.retain { a => a.0 != UNSURE }
+            s.put(v)
+        },
+        .Empty(name) => { let at = s.table_at(name)?; if !(s.views[at].said(PLACE) is .None) { fail SqlError { class: "_LEGACY_ERROR_TEMP_1266", message: "Operation not allowed: TRUNCATE TABLE on external tables: `spark_catalog`.`${s.views[at].home}`.`${s.views[at].name}`." } }; if s.views[at].versions.len() > 0 { fail SqlError { class: DELTA, message: "Table does not support truncates: spark_catalog.${s.views[at].home}.${s.views[at].name}." } }; let c = s.views[at].table.columns.clone(); s.write(at, Table.of(c, [], false), true)? },
         .More { name, columns } => {
             let at = s.table_at(name)?
             let delta = s.views[at].versions.len() > 0
@@ -1398,6 +1481,7 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             }
             let rest = ""
             for (k, x) in v.about { if k == REMARK { rest = "COMMENT ${in_quotes(x)?}\n" } }
+            if v.said(PLACE) is .Some(place) { rest = "${rest}LOCATION ${in_quotes("file:$place")?}\n" }
             let own: Vec<str> = []
             for (k, x) in own_properties(v)? { own.push("  ${in_quotes(k)?} = ${in_quotes(x)?}") }
             if own.len() > 0 { rest = "${rest}TBLPROPERTIES (\n${std.text.join(own, ",\n")})\n" }
@@ -1492,7 +1576,7 @@ fn Service.planned(s: Service, r: spark.connect.Relation) -> (Table, Option<(str
 
 priv fn row_of(v: View) -> Vec<Value> {
     if v.home == "" { [.Text(v.name.clone()), .Null, .List([]), .Null, .Text("TEMPORARY"), .Bool(true)] }
-    else { [.Text(v.name.clone()), .Text("spark_catalog"), .List([.Text(v.home.clone())]), remark_of(v), .Text(if v.query != "" { "VIEW" } else { "MANAGED" }), .Bool(false)] }
+    else { [.Text(v.name.clone()), .Text("spark_catalog"), .List([.Text(v.home.clone())]), remark_of(v), .Text(if v.query != "" { "VIEW" } else if v.said(PLACE) is .None { "MANAGED" } else { "EXTERNAL" }), .Bool(false)] }
 }
 
 priv fn about_tables(rows: Vec<Vec<Value>>) -> Table { answer_of([("name", .Text, false), ("catalog", .Text, true), ("namespace", list_of(.Text, true), true), ("description", .Text, true), ("tableType", .Text, false), ("isTemporary", .Bool, false)], rows) }
@@ -1659,7 +1743,13 @@ fn Service.save(mut s: Service, o: spark.connect.WriteOperation) needs { std.tas
     let how = (o.source ?? s.usual_form()).lower()
     let delta = how == "delta"
     if how != "" && how != "parquet" && how != "orc" && how != "json" && how != "csv" && !delta { fail unsupported("tables of $how") }
-    if (o.options.len() > 0 && !delta) || o.clustering_columns.len() > 0 { fail unsupported("a table with options") }
+    let about: Vec<(str, str)> = []
+    if !delta { for x in o.options {
+        if x.key.lower() != "path" || how == "orc" || how == "" { fail unsupported("a table with options") }
+        about.push((PLACE, place_named(x.value)?))
+        if o.mode is .Overwrite && mentions(lower_text(input.encode().view_of()), x.value.lower()) { fail unsupported("overwriting files that may be read at the same time") }
+    } }
+    if o.clustering_columns.len() > 0 { fail unsupported("a table with options") }
     let name = full_name(t.table_name, .None)?
     check_views(input, s.views)?
     let rows = table_of(input, s.views)?
@@ -1689,9 +1779,10 @@ fn Service.save(mut s: Service, o: spark.connect.WriteOperation) needs { std.tas
         return s.save_delta(at, rows, o.mode is .Overwrite, options, o.partitioning_columns)?
     }
     if there && o.mode is .Append { if s.views[s.table_at(name)?].versions.len() > 0 { fail SqlError { class: "_LEGACY_ERROR_TEMP_1159", message: "The format of the existing table spark_catalog.$home.$last is `DeltaDataSource`. It doesn't match the specified format `ParquetDataSourceV2`." } } }
-    if !there { return s.make(name, rows, o.partitioning_columns, buckets, if how == "csv" || how == "json" { how.clone() } else { "" })? }
+    if there && about.len() > 0 && o.mode is .Append { if s.views[s.table_at(name)?].said(PLACE) != .Some(about[0].1.clone()) { fail unsupported("adding to a table at another place") } }
+    if !there { return s.make(name, rows, o.partitioning_columns, buckets, if how == "csv" || how == "json" { how.clone() } else { "" }, about, match o.mode { .Overwrite => REPLACE, .Append => ADD, _ => FRESH })? }
     match o.mode {
-        .Overwrite => s.make(name, rows, o.partitioning_columns, buckets, if how == "csv" || how == "json" { how.clone() } else { "" })?,
+        .Overwrite => s.make(name, rows, o.partitioning_columns, buckets, if how == "csv" || how == "json" { how.clone() } else { "" }, about, REPLACE)?,
         .Append => {
             let at = s.table_at(name)?
             if o.partitioning_columns.len() + buckets.len() > 0 { fail unsupported("adding to a table with partitions") }
