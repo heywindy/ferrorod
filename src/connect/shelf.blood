@@ -25,7 +25,7 @@ pub fn Shelf.apply(mut s: Shelf, changes: Vec<Deed>) {
         .Put(v) => { s.tables.retain { t => !(t.home == v.home && t.name == v.name) }; s.tables.push(v.again()) },
         .Gone { home, name } => s.tables.retain { t => !(t.home == home && t.name == name) },
         .Folder(f) => s.folders.push(f.clone()),
-        .NoFolder(f) => { s.folders.retain { x => x != f && !x.starts_with("$ABOUT$f\0") }; s.tables.retain { t => t.home != f } },
+        .NoFolder(f) => { s.folders.retain { x => x != f && !x.starts_with("$ABOUT$f\0") }; s.tables.retain { t => t.home != f && !t.name.starts_with("$FUNCTION$f\0") } },
     } }
 }
 
@@ -66,9 +66,15 @@ enum Statement {
     /// The columns of a query.
     Result(Select),
     Drop { name: str, view: bool, if_there: bool },
-    DropFunction { name: str, if_there: bool },
+    DropFunction { name: str, if_there: bool, kept: bool },
+    Declare { name: str, replace: bool, kind: Option<Type>, usual: Option<Expr> },
+    /// `usual`: the places of those that get their default.
+    SetVariables { names: Vec<str>, of: Select, usual: Vec<u64> },
+    DropVariable { name: str, if_there: bool },
+    Execute { text: Expr, into: Vec<str>, using: Vec<Item> },
     /// `text`: from the parameters on.
-    MakeFunction { name: str, replace: bool, routine: Routine, text: str },
+    /// `kept`: it belongs to a database, and not to the session.
+    MakeFunction { name: str, replace: bool, routine: Routine, text: str, kept: bool, if_new: bool },
     /// `itself`: it reads from the table that it writes over.
     Insert { name: str, columns: Vec<str>, of: Select, over: bool, itself: bool },
     Empty(str),
@@ -87,7 +93,8 @@ enum Statement {
     Never { name: str, what: str },
 }
 
-fn Parser.whole_name(mut p: Parser) -> str fails { SqlError } {
+fn Parser.whole_name(mut p: Parser) -> str needs { std.tasks.Tasks } fails { SqlError } {
+    if p.identifier()? is .Some(names) { return std.text.join(names, "\0") }
     let name = p.name()?
     while p.sign(".") { name = "$name\0${p.name()?}" }
     name
@@ -134,8 +141,8 @@ fn opened(t: Type) -> Type {
 }
 
 /// A command about tables, or `None` for a query.
-fn statement_of(sql: str, there: bool = false, given: Vec<(str, Expr)> = [], delta: bool = false) -> Option<Statement> needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Parser { tokens: lex(sql)?, at: 0, there, given: given.clone(), delta }
+fn statement_of(sql: str, there: bool = false, given: Vec<(str, Expr)> = [], delta: bool = false, around: Option<Change> = .None) -> Option<Statement> needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Parser { tokens: lex(sql)?, at: 0, there, given: given.clone(), delta, around: around.clone() }
     let s = p.statement(sql)?
     if s is .None { return .None }
     let _ = p.sign(";")
@@ -180,7 +187,8 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             let _ = p.word("RESTRICT")
             return .Some(.DropFolder { name, if_there, all: p.word("CASCADE") })
         }
-        if p.word("TEMPORARY") { if p.word("FUNCTION") { let if_there = p.if_word(false)?; return .Some(.DropFunction { name: p.name()?, if_there }) }; fail bare }
+        if p.word("TEMPORARY") { if p.word("FUNCTION") { let if_there = p.if_word(false)?; return .Some(.DropFunction { name: p.name()?, if_there, kept: false }) }; if p.word("VARIABLE") || p.word("VAR") { let if_there = p.if_word(false)?; return .Some(.DropVariable { name: p.whole_name()?, if_there }) }; fail bare }
+        if p.word("FUNCTION") { let if_there = p.if_word(false)?; return .Some(.DropFunction { name: p.whole_name()?, if_there, kept: true }) }
         let view = p.word("VIEW")
         if !view && !p.word("TABLE") { fail bare }
         let if_there = p.if_word(false)?
@@ -237,7 +245,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
                 if p.peek() != Token.Sign("(") { fail bare }
                 let routine = p.routine(name)?
                 let from = after_name(sql, name) ?? (fail bare)
-                return .Some(.MakeFunction { name, replace, routine, text: from })
+                return .Some(.MakeFunction { name, replace, routine, text: from, kept: false, if_new: false })
             }
             p.need_word("VIEW")?
             let name = p.name()?
@@ -246,6 +254,15 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             if !p.word("AS") { fail bare }
             let _ = p.select()?
             return .Some(.MakeView { name, replace, names, text: after_as(sql) ?? (fail bare) })
+        }
+        if p.word("FUNCTION") {
+            let if_new = p.if_word(true)?
+            if if_new && replace { fail SqlError { class: "INVALID_SQL_SYNTAX.CREATE_ROUTINE_WITH_IF_NOT_EXISTS_AND_REPLACE", message: "Invalid SQL syntax: Cannot create a routine with both IF NOT EXISTS and REPLACE specified." } }
+            let name = p.whole_name()?
+            if p.peek() != Token.Sign("(") { fail bare }
+            let routine = p.routine(name)?
+            let from = after_name(sql, name) ?? (fail bare)
+            return .Some(.MakeFunction { name, replace, routine, text: from, kept: true, if_new })
         }
         let global = p.word("GLOBAL")
         if global && !p.word("TEMPORARY") { p.need_word("TEMP")? }
@@ -342,7 +359,10 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         if p.word("AS") { of = .Some(p.select()?) }
         return .Some(.MakeDelta { name, columns, of, parts: [], how: .Replace, mapped: false })
     }
-    for w in ["RESTORE", "SET", "RESET", "CACHE", "UNCACHE", "CLEAR", "REFRESH", "EXPLAIN", "ANALYZE", "COMMENT", "MSCK", "GRANT", "REVOKE", "CALL", "DECLARE", "EXECUTE", "OPTIMIZE", "VACUUM", "COPY", "LOAD", "ADD", "LIST"] { if p.word(w) { fail bare } }
+    if p.word("DECLARE") { return .Some(p.declare()?) }
+    if p.word("EXECUTE") { return .Some(p.execute_text()?) }
+    if p.word("SET") { if p.word("VARIABLE") || p.word("VAR") { return .Some(p.set_variables()?) }; fail bare }
+    for w in ["RESTORE", "RESET", "CACHE", "UNCACHE", "CLEAR", "REFRESH", "EXPLAIN", "ANALYZE", "COMMENT", "MSCK", "GRANT", "REVOKE", "CALL", "OPTIMIZE", "VACUUM", "COPY", "LOAD", "ADD", "LIST"] { if p.word(w) { fail bare } }
     .None
 }
 
@@ -611,6 +631,8 @@ pub fn Service.renew(mut s: Service, name: str) needs { std.tasks.Tasks } {
 /// Temporary views made by a command in SQL are read again, once somebody asks, when a view that they name is another one now, or gone.
 fn Service.follow(mut s: Service, name: str) needs { std.tasks.Tasks } {
     s.last = .None
+    // A view may call it through another function, which its text does not say.
+    if name.starts_with(FUNCTION) { s.read_all_again() }
     let changed: Vec<str> = [name.lower()]
     let at: u64 = 0
     while at < changed.len() {
@@ -622,6 +644,9 @@ fn Service.follow(mut s: Service, name: str) needs { std.tasks.Tasks } {
     }
     s.sweep()
 }
+
+/// Every view that is a text of SQL is read again before it is used.
+fn Service.read_all_again(mut s: Service) { for v in mut s.views { if v.home == "" && v.text { v.stale = true } } }
 
 /// Works out again which views one that was made in SQL reads, and whether that still goes.
 priv fn Service.read_again(mut s: Service, name: str) needs { std.tasks.Tasks } {
@@ -649,6 +674,7 @@ priv fn Service.read_again(mut s: Service, name: str) needs { std.tasks.Tasks } 
         if x.home == FUNCTION && v.names.contains(x.name.lower()) { v.sees.push(x.id + 0) }
         if home == KEPT_HOME && old.sees.contains(x.id) { v.sees.push(x.id + 0) }
     }
+    s.functions_below(mut v.sees)
     let r = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => { s.views[i].lost = true; return } }
     let now: std.Result<Table, SqlError> = try { .Ok(as_first(table_of(r, without_rows(s.views_of(v), false))?, v.table.columns)?) } catch { e => .Err(e) }
     match now {
@@ -746,7 +772,22 @@ priv fn Service.seen_by(s: Service, text: str) -> Vec<u64> {
         if v.home == KEPT_HOME { name = name[KEPT.len()..name.len()].clone() }
         if all || name.contains("`") || mentions(text, name) { out.push(v.id + 0) }
     }
+    s.functions_below(mut out)
     out
+}
+
+/// Adds the functions that those among `ids` call.
+priv fn Service.functions_below(s: Service, mut ids: Vec<u64>) {
+    let at: u64 = 0
+    while at < ids.len() {
+        let text = ""
+        for v in s.views { if v.home == FUNCTION && v.id == ids[at] { if v.table.row(0)[0] is .Bytes(b) { text = lower_text(b.view_of()) } } }
+        if text != "" { for v in s.views {
+            if v.home != FUNCTION || v.id == 0 || ids.contains(v.id) { continue }
+            if mentions(text, v.name[FUNCTION.len()..v.name.len()].clone()) { ids.push(v.id + 0) }
+        } }
+        at += 1
+    }
 }
 
 /// The views as they were when this one was made. Tables are what they are now.
@@ -770,10 +811,10 @@ priv fn Service.views_of(s: Service, of: View) -> Vec<View> {
         // What was replaced after this one was made is not for it.
         if v.home == PAST && !of.olds.contains(v.id) { continue }
         if v.name == WORLD { rest = .Some(v.table.clone()); continue }
-        if v.home == "" || v.home == FUNCTION || v.home == KEPT_HOME || v.home == HIDDEN_VIEW { continue }
+        if v.home == "" || (v.home == FUNCTION && !v.is_kept_function()) || v.home == KEPT_HOME || v.home == HIDDEN_VIEW { continue }
         if !v.home.starts_with("\0") && !all && !mentions(text, v.name.lower()) { continue }
         let x = v.again()
-        x.here = v.home == of.base
+        x.here = v.is_in(of.base)
         out.push(x)
     }
     let rows: Vec<Vec<Value>> = []
@@ -826,16 +867,54 @@ fn Service.hide(mut s: Service, home: str, name: str) {
     s.sweep()
 }
 
+/// Whether it belongs to this database.
+fn View.is_in(v: View, home: str) -> bool { v.home == home || (v.home == FUNCTION && v.name.starts_with("$FUNCTION$home\0")) }
+
+/// CREATE FUNCTION: it stays, and all sessions have it.
+priv fn Service.keep_function(mut s: Service, name: str, replace: bool, if_new: bool, routine: Routine, text: str) needs { std.tasks.Tasks } fails { SqlError } {
+    let (home, last) = s.address(name)?
+    s.need_folder(home)?
+    let own = "$home\0$last"
+    let known: Vec<View> = []
+    let there = false
+    for v in s.views { if v.home == FUNCTION { if v.name == "$FUNCTION$own" { there = true }; known.push(v.again()) } }
+    if there && if_new { return }
+    if there && !replace { fail already_there("$home`.`$last") }
+    let how = if s.zone == "UTC" { SQL_TEXT } else { SQL_TEXT_IN_ZONE }
+    check_routine(own, routine, text, how, known)?
+    s.born += 1
+    let v = function_view(std.bytes.of_str(text), .Text, own, how)
+    v.id = s.born + 0
+    v.here = home == s.here
+    s.put(v)
+    s.follow("$FUNCTION$own")
+    s.follow("$FUNCTION$last")
+}
+
+priv fn Service.drop_kept_function(mut s: Service, name: str, if_there: bool) needs { std.tasks.Tasks } fails { SqlError } {
+    let (home, last) = s.address(name)?
+    if !name.contains("\0") && (is_function(last) || s.has_function(last)) { fail SqlError { class: "_LEGACY_ERROR_TEMP_1017", message: "$last is a built-in/temporary function. 'DROP FUNCTION' expects a persistent function. Please use fully qualified identifier to drop the persistent function.." } }
+    let own = "$FUNCTION$home\0$last"
+    let there = false
+    for v in s.views { if v.name == own { there = true } }
+    if !there { if if_there { return }; fail no_function("$NO_ROUTINE$name") }
+    s.views.retain { v => v.name != own }
+    s.changes.push(.Gone { home: FUNCTION, name: own.clone() })
+    s.changed(own)
+    s.follow(own)
+    s.follow("$FUNCTION$last")
+}
+
 /// Takes over what other sessions did.
 pub fn Service.sync(mut s: Service, shelf: Shelf) needs { std.tasks.Tasks } {
     if s.lost || s.version == shelf.version { return }
     let names: Vec<str> = []
-    for v in s.views { if v.home != "" && !v.home.starts_with("\0") { names.push(v.name.clone()) } }
-    s.views.retain { v => v.home == "" || v.home.starts_with("\0") }
-    for t in shelf.tables { let v = t.again(); v.here = v.home == s.here; if !names.contains(v.name) { names.push(v.name.clone()) }; s.views.push(v) }
+    for v in s.views { if (v.home != "" && !v.home.starts_with("\0")) || v.is_kept_function() { names.push(v.name.clone()) } }
+    s.views.retain { v => v.home == "" || (v.home.starts_with("\0") && !v.is_kept_function()) }
+    for t in shelf.tables { let v = t.again(); v.here = v.is_in(s.here); if !names.contains(v.name) { names.push(v.name.clone()) }; s.views.push(v) }
     s.folders = shelf.folders.clone()
     s.version = shelf.version
-    for n in names { s.changed(n) }
+    for n in names { s.changed(n); if n.starts_with(FUNCTION) { s.read_all_again() } }
 }
 
 /// Writes rows into a table that is there.
@@ -936,6 +1015,8 @@ fn Service.there(s: Service, home: str, name: str) -> bool { for v in s.views { 
 
 /// Does what a command says and gives the rows that it answers with.
 fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    // What stays cannot depend on what goes with the session.
+    if what is .KeepView { .. } || what is .ChangeView { .. } { s.views.retain { v => v.name != OUTER } }
     if s.strange { fail unsupported("this command after one that only a real Spark could do") }
     match what {
         .Use(name) => {
@@ -961,7 +1042,8 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             let f = name.lower()
             if f == "default" || f.contains("\0") { fail unsupported("dropping this schema") }
             if !s.folders.contains(f) { if if_there { return nothing() }; s.need_folder(f)? }
-            if !all { for v in s.views { if v.home == f { fail SqlError { class: "SCHEMA_NOT_EMPTY", message: "Cannot drop a schema `$f` because it contains objects." } } } }
+            if !all { for v in s.views { if v.home == f { fail SqlError { class: "SCHEMA_NOT_EMPTY", message: "Cannot drop a schema `$f` because it contains objects." } } }; for v in s.views { if v.name.starts_with("$FUNCTION$f\0") { fail SqlError { class: "SCHEMA_NOT_EMPTY", message: "Cannot drop a schema `$f` because it contains objects." } } } }
+            s.views.retain { v => !v.name.starts_with("$FUNCTION$f\0") }
             s.folders.retain { x => x != f && !x.starts_with("$ABOUT$f\0") }
             let gone: Vec<str> = []
             for v in s.views { if v.home == f { gone.push(v.name.clone()) } }
@@ -1025,11 +1107,17 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             for c in run(q, without_rows(s.views, false))?.columns { rows.push([.Text(c.name.clone()), .Text(simple_name(c.kind)), comment_of(c)?]) }
             return answer_of([("col_name", .Text, false), ("data_type", .Text, false), ("comment", .Text, true)], rows)
         },
-        .MakeFunction { name, replace, routine, text } => {
+        .Declare { name, replace, kind, usual } => s.declare(name, replace, kind, usual)?,
+        .SetVariables { names, of, usual } => s.set_variables(names, of, usual)?,
+        .DropVariable { name, if_there } => s.drop_variable(name, if_there)?,
+        .Execute { text, into, using } => return s.execute_text(text, into, using)?,
+        .MakeFunction { name, replace, routine, text, kept: true, if_new } => s.keep_function(name, replace, if_new, routine, text)?,
+        .DropFunction { name, if_there, kept: true } => s.drop_kept_function(name, if_there)?,
+        .MakeFunction { name, replace, routine, text, .. } => {
             let old = s.has_function(name)
             if (old || is_function(name)) && !replace { fail already_there(name) }
             let known: Vec<View> = []
-            for v in s.views { if v.home == FUNCTION { known.push(v.again()) } }
+            for v in s.views { if v.home == FUNCTION || v.name == OUTER { known.push(v.again()) } }
             let how = if s.zone == "UTC" { SQL_TEXT } else { SQL_TEXT_IN_ZONE }
             let v = function_view(std.bytes.of_str(text), .Text, name, how)
             if is_function(name) || (old && named_sql(call_of("$NO_ROUTINE$name", []), known) is .None) { fail SqlError { class: "USER_DEFINED_FUNCTIONS.CANNOT_REPLACE_NON_SQL_UDF_WITH_SQL_UDF", message: "User defined function is invalid: Cannot replace the non-SQL function $name with a SQL function." } }
@@ -1040,7 +1128,8 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             s.views.push(v)
             s.follow("$FUNCTION${name.lower()}")
         },
-        .DropFunction { name, if_there } => {
+        .DropFunction { name, if_there, .. } => {
+            if !s.has_function(name) && is_function(name) { fail SqlError { class: "_LEGACY_ERROR_TEMP_1255", message: "Cannot drop built-in function '$name'." } }
             if !s.has_function(name) && !if_there { fail SqlError { class: "ROUTINE_NOT_FOUND", message: "The routine `$name` cannot be found. Verify the spelling and correctness of the schema and catalog." } }
             s.forget_function(name)
             s.follow("$FUNCTION${name.lower()}")
@@ -1159,7 +1248,7 @@ priv fn Service.enter(mut s: Service, f: str) fails { SqlError } {
     s.need_folder(f)?
     s.here = f.clone()
     s.last = .None
-    for v in mut s.views { v.here = v.home == f }
+    for v in mut s.views { v.here = v.is_in(f) }
 }
 
 /// The tables of a database, and then the temporary views.

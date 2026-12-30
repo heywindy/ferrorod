@@ -4,27 +4,91 @@ namespace ferrorod
 /// The view that holds the row around a query.
 pub const OUTER: str = "\0outer"
 
+/// The table that the variables of a session are columns of.
+pub const VARIABLES: str = "session"
+
+/// How Spark writes a variable in the name of a column that is worked out from it.
+const AS_VARIABLE: str = "\0written"
+
 /// Puts the values of the row around in place of the names that only it has. None when there is no such row.
 fn outer_of(known: Vec<Column>, views: Vec<View>) -> Option<Change> {
     for v in views { if v.name == OUTER { return .Some(.Outer { known: known.clone(), columns: v.table.columns.clone(), row: v.table.row(0) }) } }
     .None
 }
 
+/// The same with nothing but the variables of the session.
+fn variables_of(known: Vec<Column>, views: Vec<View>) -> Option<Change> {
+    for v in views {
+        if v.name != OUTER { continue }
+        let columns: Vec<Column> = []
+        let row: Vec<Value> = []
+        let all = v.table.row(0)
+        for i in 0..all.len() { if v.table.columns[i].of == VARIABLES { columns.push(v.table.columns[i].clone()); row.push(all[i].clone()) } }
+        if columns.len() > 0 { return .Some(.Outer { known: known.clone(), columns, row }) }
+    }
+    .None
+}
+
 /// The query with the values of the row around it.
 fn with_outer(q: Select, known: Vec<Column>, views: Vec<View>) -> Option<Select> needs { std.tasks.Tasks } fails { SqlError } {
-    let .Some(c) = outer_of(known, views) else { return .None }
+    if outer_of(known, views) is .None { return .None }
     let items: Vec<Item> = []
+    // The name of an earlier item goes before what is around.
+    let near = known.clone()
     for i in q.items {
+        let c = outer_of(near, views) ?? (return .None)
+        if i.name is .Some(n) { near.push(Column { of: "", name: n.clone(), kind: .Null, nullable: true }) }
         let what = changed(i.what, c)?
         let name = i.name.clone()
-        if name is .None && what != i.what { if i.what is .Name { name: own, .. } { name = .Some(own.clone()) } }
-        items.push(Item { what, name, more: i.more.clone() })
+        if name is .None && what != i.what { if i.what is .Name { name: own, .. } { name = .Some(own.clone()) } else { name = with_variables(i.what, c) } }
+        let made_up = i.made_up || (i.name is .None && name is .Some(_) && is_made_up(i.what))
+        // An item of a variable is not one of a column.
+        if i.name is .None && i.what is .Call { name: called, args, .. } { if called == ITEM && changed(args[0], c)? != args[0] { made_up = true } }
+        items.push(Item { what, name, more: i.more.clone(), made_up })
     }
+    let c = outer_of(near, views) ?? (return .None)
     let out = Select { with: [], distinct: q.distinct, items, source: .Nothing, filter: .None, group: changed_all(q.group, c)?, having: .None, qualify: .None, more: [], order: [], limit: q.limit, sets: q.sets.clone() }
-    if q.filter is .Some(e) { out.filter = .Some(changed(e, c)?) }
+    if q.filter is .Some(e) { out.filter = .Some(changed(e, outer_of(known, views) ?? c)?) }
     if q.having is .Some(e) { out.having = .Some(changed(e, c)?) }
     if q.qualify is .Some(e) { out.qualify = .Some(changed(e, c)?) }
     .Some(out)
+}
+
+/// The name of an unnamed item that uses variables, or None when it cannot be told.
+priv fn with_variables(e: Expr, c: Change) -> Option<str> needs { std.tasks.Tasks } {
+    let .Outer { known, columns, row } = c else { return .None }
+    let all = known.clone()
+    let others: Vec<Column> = []
+    let cells: Vec<Value> = []
+    for i in 0..columns.len() {
+        if columns[i].of != VARIABLES { others.push(columns[i].clone()); cells.push(row[i].clone()); continue }
+        let text = try { literal_text(row[i], columns[i].kind)? } catch { SqlError { .. } => continue }
+        all.push(Column { of: AS_VARIABLE, name: "variablereference(system.session.${columns[i].name}=$text)", kind: columns[i].kind.clone(), nullable: true })
+    }
+    if all.len() == known.len() { return .None }
+    try {
+        let what = changed(e, .Written { known: known.clone(), all: all.clone() })?
+        // What only the row around has is written in another way.
+        if changed(what, .Outer { known: all.clone(), columns: others.clone(), row: cells.clone() })? != what { return .None }
+        .Some(title(what, Scope.of(all))?)
+    } catch { SqlError { .. } => .None }
+}
+
+/// A value as Spark writes it in SQL.
+priv fn literal_text(v: Value, t: Type) -> str fails { SqlError } {
+    if v is .Null { return "CAST(NULL AS ${sql_name(t)})" }
+    match t {
+        .Int => text_of(cast(v, .Text)?),
+        .Bool => text_of(cast(v, .Text)?),
+        .Long => "${text_of(cast(v, .Text)?)}L",
+        .Small => "${text_of(cast(v, .Text)?)}S",
+        .Tiny => "${text_of(cast(v, .Text)?)}Y",
+        .Decimal { .. } => "${text_of(cast(v, .Text)?)}BD",
+        .Date => "DATE '${text_of(cast(v, .Text)?)}'",
+        .Text => "'${text_of(v).replace("\\", "\\\\").replace("'", "\\'")}'",
+        .List { of, .. } => { let all: Vec<str> = []; for x in items_of(v) { all.push(literal_text(x, of.view())?) }; "ARRAY(${std.text.join(all, ", ")})" },
+        _ => fail unsupported("this item without an alias"),
+    }
 }
 
 fn sorted_outer(sorting: Vec<Order>, known: Vec<Column>, views: Vec<View>) -> Vec<Order> needs { std.tasks.Tasks } fails { SqlError } {
@@ -45,11 +109,30 @@ priv fn around(views: Vec<View>, columns: Vec<Column>, row: Vec<Value>) -> Vec<V
         let r = v.table.row(0)
         for i in 0..r.len() {
             let hidden = false
-            for c in columns { if same_name(c.name, v.table.columns[i].name) && same_name(c.of, v.table.columns[i].of) { hidden = true } }
+            for c in columns { if same_name(c.name, v.table.columns[i].name) && (same_name(c.of, v.table.columns[i].of) || v.table.columns[i].of == VARIABLES) { hidden = true } }
             if !hidden { all.push(v.table.columns[i].clone()); cells.push(r[i].clone()) }
         }
     }
     out.push(View { name: OUTER, table: Table.of(all, [cells], false), home: NEEDS_FILE })
+    out
+}
+
+/// The views without the variables that a column hides.
+priv fn without_variables(views: Vec<View>, columns: Vec<Column>) -> Vec<View> {
+    let out: Vec<View> = []
+    for v in views {
+        if v.name != OUTER { out.push(v.again()); continue }
+        let keep: Vec<Column> = []
+        let row: Vec<Value> = []
+        let all = v.table.row(0)
+        for i in 0..all.len() {
+            let c = v.table.columns[i].clone()
+            let hidden = false
+            if c.of == VARIABLES { for x in columns { if same_name(x.name, c.name) { hidden = true } } }
+            if !hidden { keep.push(c); row.push(all[i].clone()) }
+        }
+        if keep.len() > 0 { out.push(View { name: OUTER, table: Table.of(keep, [row], false), home: NEEDS_FILE }) }
+    }
     out
 }
 
@@ -143,7 +226,8 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr nee
             .In { list, .. } => if list[0] is .Query { of, .. } { of.view().to_owned() } else { continue },
             _ => continue,
         }
-        let alone = try { let _ = run(of, views)?; true } catch { x => if is_missing(x) { false } else { fail x } }
+        // A column around the query goes before a variable, so that a query with the name of one is not alone.
+        let alone = try { let _ = run(of, without_variables(views, columns))?; true } catch { x => if is_missing(x) { false } else { fail x } }
         if alone { continue }
         // Once without values, to learn the type.
         let nothing: Vec<Value> = []

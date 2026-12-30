@@ -28,6 +28,7 @@ pub struct Service {
     born: u64 = 0,
     /// The time zone of the session.
     pub zone: str = "UTC",
+    variables: Vec<Variable> = [],
 }
 
 /// The answer to the last question. A client asks for one table several times: when it has the text, for its columns, and for its rows.
@@ -127,6 +128,7 @@ priv fn as_literal(v: Value, kind: Type) -> spark.connect.Expression_Literal fai
 /// What a command answers with: rows that the client may ask for.
 fn answer_with(t: Table, zone: str = "UTC") -> Vec<u8> fails { SqlError } {
     let rows: spark.connect.LocalRelation = if t.columns.len() == 0 { spark.connect.LocalRelation { schema: .Some("") } } else { spark.connect.LocalRelation { data: .Some(to_arrow(t, zone)?) } }
+    for c in t.columns { if c.notes != "" { rows.schema = .Some(json_of_columns(t.columns)) } }
     let a = spark.connect.ExecutePlanResponse {}
     a.response_type = .Some(.SqlCommandResult(spark.connect.ExecutePlanResponse_SqlCommandResult { relation: .Some(spark.connect.Relation { rel_type: .Some(.LocalRelation(rows)) }) }))
     a.encode()
@@ -168,7 +170,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 let text = if relation.rel_type is .Some(.Sql(x)) { x.query.clone() } else { "" }
                 if s.here != "default" { let low = text.lower(); if low.contains("current_database") || low.contains("current_schema") { fail unsupported("current_database() after USE") } }
                 let given: Vec<(str, Expr)> = if relation.rel_type is .Some(.Sql(x)) { given_to(x, Memory.of(s.views).zone)? } else { [] }
-                if text != "" { if statement_of(text, s.zone != "UTC", given, Memory.of(s.views).delta)? is .Some(what) {
+                if text != "" { if statement_of(text, s.zone != "UTC", given, Memory.of(s.views).delta, outer_of([], s.views))? is .Some(what) {
                     // A view keeps its text, and the values would be lost.
                     if given.len() > 0 && (what is .MakeView { .. } || what is .KeepView { .. } || what is .ChangeView { .. }) { fail unsupported("a view with parameters") }
                     let t = s.obey(what)?

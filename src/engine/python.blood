@@ -32,15 +32,47 @@ fn function_view(command: Vec<u8>, kind: Type, name: str, how: str) -> View {
 fn named_sql(e: Expr, views: Vec<View>) -> Option<(str, str, str)> {
     let .Call { name, .. } = e else { return .None }
     if !name.starts_with(NO_ROUTINE) { return .None }
-    let want = "$FUNCTION${name[NO_ROUTINE.len()..name.len()].lower()}"
-    for v in views { if v.name == want {
+    if function_at(name, views) is .Some(i) {
+        let v = views[i]
         let row = v.table.row(0)
         let how = text_of(row[3])
         if how != SQL_TEXT && how != SQL_TEXT_IN_ZONE { return .None }
         let .Bytes(b) = row[0] else { return .None }
         return .Some((text_of(row[2]), std.bytes.to_str(b) catch { std.Malformed => "" }, how))
-    } }
+    }
     .None
+}
+
+/// A function that stays has the name `database\0name`.
+fn View.is_kept_function(v: View) -> bool { v.home == FUNCTION && v.name[FUNCTION.len()..v.name.len()].contains("\0") }
+
+/// The function that a call means: one of the session goes before one of the current database.
+priv fn function_at(name: str, views: Vec<View>) -> Option<u64> {
+    let raw = name[NO_ROUTINE.len()..name.len()].lower()
+    let parts = raw.split("\0")
+    let n = parts.len()
+    let last = parts[n - 1].clone()
+    if n == 1 { for i in 0..views.len() { if views[i].name == "$FUNCTION$last" { return .Some(i) } } }
+    if n == 1 { for i in 0..views.len() { if views[i].here && views[i].is_kept_function() && views[i].name.ends_with("\0$last") { return .Some(i) } }; return .None }
+    if n > 3 || (n == 3 && parts[0] != "spark_catalog") { return .None }
+    for i in 0..views.len() { if views[i].name == "$FUNCTION${parts[n - 2]}\0$last" { return .Some(i) } }
+    .None
+}
+
+/// The name of an item with the full names of the functions that stay.
+priv fn full_names(text: str, views: Vec<View>) -> str {
+    let out = text.clone()
+    for v in views {
+        if !v.is_kept_function() { continue }
+        let own = v.name[FUNCTION.len()..v.name.len()].clone()
+        let full = "spark_catalog.${own.replace("\0", ".")}("
+        out = out.replace("$NO_ROUTINE$own(", full).replace("${NO_ROUTINE}spark_catalog\0$own(", full)
+        let parts = own.split("\0")
+        let hidden = false
+        for x in views { if x.name == "$FUNCTION${parts[1]}" { hidden = true } }
+        if v.here && !hidden { out = out.replace("$NO_ROUTINE${parts[1]}(", full) }
+    }
+    out.replace(NO_ROUTINE, "")
 }
 
 /// The call that a name without a routine stands for.
@@ -62,15 +94,17 @@ fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec
     let known: Vec<View> = []
     for v in views { if v.home == FUNCTION { known.push(v.again()) } }
     if known.len() == 0 { return .None }
+    for v in views { if v.name == OUTER { known.push(v.again()) } }
     let c: Change = .Functions(copies(known))
     let out = own_select(q)
     let same = true
     for i in mut out.items {
+        if i.what is .Call { name, .. } { if is_generator(name) && has_sql_call(i.what, known) { fail not_there(i.what, "Generate", known) } }
         let e = changed(i.what, c)?
         if e == i.what { continue }
         same = false
         // The column has the name of the call, not of what it becomes. A Python function says its name itself.
-        if i.name is .None { if has_sql_call(i.what, known) { i.name = .Some(title(i.what, Scope.of(columns))?.replace(NO_ROUTINE, "")) } }
+        if i.name is .None { if has_sql_call(i.what, known) { i.name = .Some(full_names(title(changed(i.what, .Arranged(copies(known)))?, Scope.of(columns))?, known)) } }
         i.what = e
     }
     if out.filter is .Some(f) { out.filter = .Some(changed(f, c)?) }
@@ -78,12 +112,31 @@ fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec
     if out.qualify is .Some(f) { out.qualify = .Some(changed(f, c)?) }
     out.group = changed_all(q.group, c)?
     let order: Vec<Order> = []
-    for o in sorting { let by = changed(o.by, c)?; if by != o.by { same = false }; order.push(Order { by, down: o.down, nulls_first: o.nulls_first }) }
+    for o in sorting { if has_sql_call(o.by, known) { fail not_there(o.by, "Sort", known) }; let by = changed(o.by, c)?; if by != o.by { same = false }; order.push(Order { by, down: o.down, nulls_first: o.nulls_first }) }
     if same && out.filter == q.filter && out.having == q.having && out.qualify == q.qualify && out.group == q.group { return .None }
     .Some((out, order))
 }
 
-priv fn has_sql_call(e: Expr, views: Vec<View>) -> bool {
+/// Spark puts the text of a function in place of its call only in some parts of a query.
+priv fn not_there(e: Expr, part: str, views: Vec<View>) -> SqlError {
+    let calls: Vec<str> = []
+    sql_calls(e, views, mut calls)
+    let name = if calls.len() == 0 { "" } else { calls[0].clone() }
+    if name.contains("\0") { name = "spark_catalog\0$name" }
+    SqlError { class: "UNSUPPORTED_SQL_UDF_USAGE", message: "Using SQL function `${name.replace("\0", "`.`")}` in $part is not supported." }
+}
+
+priv fn sql_calls(e: Expr, views: Vec<View>, mut out: Vec<str>) {
+    if named_sql(e, views) is .Some((name, _, _)) { out.push(name.clone()) }
+    match e {
+        .Call { args, .. } => for a in args { sql_calls(a, views, mut out) },
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => sql_calls(of.view(), views, mut out),
+        .Binary { left, right, .. } => { sql_calls(left.view(), views, mut out); sql_calls(right.view(), views, mut out) },
+        _ => (),
+    }
+}
+
+fn has_sql_call(e: Expr, views: Vec<View>) -> bool {
     match e {
         .Call { args, .. } => { if !(named_sql(e, views) is .None) { return true }; for a in args { if has_sql_call(a, views) { return true } }; false },
         .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => has_sql_call(of.view(), views),
@@ -517,7 +570,7 @@ fn join_with_python(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: 
     for v in views { if v.home == FUNCTION { known.push(v.again()) } }
     let check: Option<Expr> = match on { .Some(e) => .Some(if known.len() > 0 { changed(e, .Functions(known))? } else { e.clone() }), .None => .None }
     let .Some(e) = check else { return join(a, b, kind, on, using, r, mut m)? }
-    if !has_python(e) { return join(a, b, kind, on, using, r, mut m)? }
+    if !has_python(e) { return join(a, b, kind, .Some(e.clone()), using, r, mut m)? }
     let left = Snakes { table: a.clone() }
     let right = Snakes { table: b.clone() }
     let what = e.clone()

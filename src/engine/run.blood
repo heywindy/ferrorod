@@ -896,10 +896,10 @@ priv fn kept_view(v: View, alias: str, views: Vec<View>, r: Reads) -> Table need
     let text = with_kept_views(v.query, views)
     let inner: Vec<View> = []
     for w in views {
-        if w.home == "" || w.home == FUNCTION { continue }
+        if w.home == "" || (w.home == FUNCTION && !w.is_kept_function()) || w.name == OUTER { continue }
         if !w.home.starts_with("\0") && !w.name.starts_with("\0") && !is_built(text) && !mentions(text, w.name.lower()) { continue }
         let x = w.again()
-        x.here = w.home == v.base
+        x.here = w.is_in(v.base)
         inner.push(x)
     }
     let plan = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => fail not_found(v.name) }
@@ -912,7 +912,13 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
     match source {
         .Nothing => Table { columns: [], cols: [], count: if is_dry(views) { 0 } else { 1 }, parts: .Known([if is_dry(views) { 0 } else { 1 }]) },
         .Given(t) => t.only(t.columns, r),
-        .Values { rows, alias } => { let m = Memory.of(views); unless_dry(values_of(rows, alias, mut m)?, views) },
+        .Values { rows, alias } => {
+            let m = Memory.of(views)
+            let .Some(c) = outer_of([], views) else { return unless_dry(values_of(rows, alias, mut m)?, views) }
+            let own: Vec<Vec<Expr>> = []
+            for r in rows { own.push(changed_all(r, c)?) }
+            unless_dry(values_of(own, alias, mut m)?, views)
+        },
         .Range { args, alias } => {
             let n: Vec<i64> = []
             for a in args {

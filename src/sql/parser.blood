@@ -108,11 +108,11 @@ pub struct Select {
 
 /// `there`: the session is in another time zone than UTC.
 /// `delta`: tables are of Delta when nothing else is said. `mapping`: what a table says about the names of its columns.
-struct Parser { tokens: Vec<Token>, at: u64, there: bool = false, delta: bool = false, mapping: str = "", given: Vec<(str, Expr)> = [] }
+struct Parser { tokens: Vec<Token>, at: u64, there: bool = false, delta: bool = false, mapping: str = "", given: Vec<(str, Expr)> = [], around: Option<Change> = .None }
 
 /// `given`: what stands for `:name`, or for each `?`.
-pub fn parse(sql: str, there: bool = false, given: Vec<(str, Expr)> = []) -> Select needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Parser { tokens: lex(sql)?, at: 0, there, given: given.clone() }
+pub fn parse(sql: str, there: bool = false, given: Vec<(str, Expr)> = [], around: Option<Change> = .None) -> Select needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Parser { tokens: lex(sql)?, at: 0, there, given: given.clone(), around: around.clone() }
     let q = p.select()?
     let _ = p.sign(";")
     if !(p.peek() is .End) { fail p.wrong() }
@@ -178,6 +178,9 @@ priv fn Parser.fields(mut p: Parser) -> Vec<Field> fails { SqlError } {
 
 /// Before the name of a function that Spark does not have.
 pub const NO_ROUTINE: str = "\0none"
+
+/// An argument with its name.
+const LABELLED: str = "\0labelled"
 
 fn Parser.peek(p: Parser) -> Token { p.tokens[p.at].clone() }
 
@@ -289,10 +292,10 @@ priv fn Parser.star(mut p: Parser, of: str) -> Expr fails { SqlError } {
 }
 
 /// IDENTIFIER('a.b'): a name that is worked out.
-priv fn Parser.identifier(mut p: Parser) -> Option<Vec<str>> needs { std.tasks.Tasks } fails { SqlError } {
+fn Parser.identifier(mut p: Parser) -> Option<Vec<str>> needs { std.tasks.Tasks } fails { SqlError } {
     if p.at + 1 >= p.tokens.len() || p.tokens[p.at + 1] != Token.Sign("(") || !p.word("IDENTIFIER") { return .None }
     p.at += 1
-    let e = p.expr()?
+    let e = p.settled()?
     p.need_sign(")")?
     let m = Memory.new()
     let b = bind(e, Scope.of([])) catch { SqlError { .. } => fail SqlError { class: "NOT_A_CONSTANT_STRING.NOT_CONSTANT", message: "The expression used for the routine or clause IDENTIFIER must be a constant STRING which is NOT NULL." } }
@@ -303,6 +306,12 @@ priv fn Parser.identifier(mut p: Parser) -> Option<Vec<str>> needs { std.tasks.T
     loop { names.push(inner.name()?); if !inner.sign(".") { break } }
     if !(inner.peek() is .End) { fail inner.wrong() }
     .Some(names)
+}
+
+/// An expression that has its value before there are rows, so that variables stand for theirs.
+priv fn Parser.settled(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    let e = p.expr()?
+    if p.around is .Some(c) { changed(e, c)? } else { e }
 }
 
 /// `(a, b)` as a struct, or one expression.
@@ -411,9 +420,9 @@ priv fn Parser.organized(mut p: Parser, mut q: Select) -> bool needs { std.tasks
         if whole { q.order[0].by = .Star("\0all") }
     }
     if p.word("LIMIT") {
-        if !p.word("ALL") { q.limit = .Some(row_count(p.expr()?, "limit")?) }
+        if !p.word("ALL") { q.limit = .Some(row_count(p.settled()?, "limit")?) }
     }
-    if p.word("OFFSET") { q.skip = row_count(p.expr()?, "offset")? }
+    if p.word("OFFSET") { q.skip = row_count(p.settled()?, "offset")? }
     p.at > start_of_it
 }
 
@@ -551,7 +560,7 @@ priv fn row_count(e: Expr, what: str) -> u64 fails { SqlError } {
         if x.class.starts_with("UNRESOLVED_COLUMN") { fail SqlError { class: "INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE", message: "The limit like expression \"${shown(e, Scope.of([])) catch { _ => "" }}\" is invalid. The $what expression must evaluate to a constant value" } }
         fail x
     } }
-    let text = shown(e, Scope.of([]))?
+    let text = shown(e, Scope.of([])) catch { _ => "" }
     if !(b.kind is .Int || b.kind is .Tiny || b.kind is .Small) { fail SqlError { class: "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE", message: "The limit like expression \"$text\" is invalid. The $what expression must be integer type, but got \"${sql_name(b.kind)}\"" } }
     let m = Memory.new()
     let v = eval(b.what, [], mut m)?
@@ -1048,7 +1057,7 @@ priv fn Parser.group_part(mut p: Parser, mut group: Vec<Expr>) -> Vec<u64> needs
     [p.group_place(mut group)?]
 }
 
-priv fn Parser.is_sign(p: Parser, s: str) -> bool { match p.tokens[p.at] { .Sign(x) => x == s, _ => false } }
+fn Parser.is_sign(p: Parser, s: str) -> bool { match p.tokens[p.at] { .Sign(x) => x == s, _ => false } }
 
 /// ROLLUP, CUBE or GROUPING SETS, when one is here.
 priv fn Parser.special_group(mut p: Parser, mut group: Vec<Expr>) -> Option<Vec<Vec<u64>>> needs { std.tasks.Tasks } fails { SqlError } {
@@ -1319,6 +1328,10 @@ priv fn Parser.primary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
     }
     if p.identifier()? is .Some(names) {
         if p.sign("(") { return p.call(names[names.len() - 1].lower())? }
+        // Spark gives such a column another name than one that is written plainly.
+        if p.around is .Some(.Outer { columns, .. }) && (p.peek() is .End || p.is_sign(",") || (p.peek() is .Word(w) && is_word(w, "FROM"))) {
+            for c in columns { if same_name(c.name, names[names.len() - 1]) { fail unsupported("IDENTIFIER of a variable without an alias") } }
+        }
         return .Name { of: if names.len() > 1 { names[names.len() - 2].clone() } else { "" }, name: names[names.len() - 1].clone() }
     }
     let first = p.name()?
@@ -1326,9 +1339,20 @@ priv fn Parser.primary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
     if p.sign(".") {
         if p.sign("*") { return p.star(first)? }
         let name = p.name()?
+        // `schema.function(…)`, and with the catalog before it.
+        if p.sign("(") { return p.call(routine_name([first, name]))? }
+        if p.is_sign(".") && (p.tokens[p.at + 1] is .Word(_) || p.tokens[p.at + 1] is .Name(_)) {
+            if p.at + 2 < p.tokens.len() && p.tokens[p.at + 2] == Token.Sign("(") { p.at += 1; let last = p.name()?; p.at += 1; return p.call(routine_name([first, name, last]))? }
+            if is_word(first, "SYSTEM") && is_word(name, "SESSION") { p.at += 1; return .Name { of: name, name: p.name()? } }
+        }
         return .Name { of: first, name }
     }
     .Name { of: "", name: first }
+}
+
+/// The name of a routine with its schema in one text.
+priv fn routine_name(parts: Vec<str>) -> str {
+    std.text.join(parts, "\0").lower()
 }
 
 priv fn Parser.cases(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
@@ -1452,6 +1476,7 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
     if !p.sign(")") {
         distinct = p.word("DISTINCT")
         loop {
+            if p.own_argument(name)? is .Some(x) { args.push(x.clone()); if !p.sign(",") { break }; continue }
             p.argument_name(name, args.len())?
             if p.lambda() is .Some(names) { args.push(lambda_of(names, p.expr()?)?) } else if p.sign("*") { args.push(p.star("")?) } else { args.push(p.expr()?) }
             // A name may also follow without AS.
@@ -1492,6 +1517,14 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
     if distinct { fail unsupported("DISTINCT with OVER") }
     if !p.is_sign("(") { return .Window { name: name.clone(), args, partition: [.Name { of: "\0over", name: p.name()? }], order: [], frame: .None } }
     p.over(name, args)?
+}
+
+/// `x => 1` for a function that the engine does not know yet: who knows it puts it in its place.
+priv fn Parser.own_argument(mut p: Parser, name: str) -> Option<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+    if !name.starts_with(NO_ROUTINE) || p.at + 2 >= p.tokens.len() || p.tokens[p.at + 1] != Token.Sign("=") || p.tokens[p.at + 2] != Token.Sign(">") { return .None }
+    let own = p.name()?
+    p.at += 2
+    .Some(call_of(LABELLED, [.Literal { value: .Text(own), kind: .Text }, p.expr()?]))
 }
 
 /// `collection => x`: the name of an argument in its usual place.

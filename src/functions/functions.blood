@@ -951,6 +951,11 @@ fn small_enough(n: i64, size: u64) -> () fails { SqlError } {
 fn is_generator(name: str) -> bool { name == "variant_explode" || name == "variant_explode_outer" || name == "stack" || name == "json_tuple" || name == "explode" || name == "explode_outer" || name == "posexplode" || name == "posexplode_outer" || name == "inline" || name == "inline_outer" }
 
 fn no_function(name: str) -> SqlError {
+    if name == LABELLED { return unsupported("names for the arguments of this function") }
     if !name.starts_with(NO_ROUTINE) { return unsupported("the function $name") }
-    SqlError { class: "UNRESOLVED_ROUTINE", message: "Cannot resolve routine `${name[NO_ROUTINE.len()..name.len()]}` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]." }
+    let whole = name[NO_ROUTINE.len()..name.len()].clone()
+    let parts = whole.split("\0")
+    if parts.len() == 3 && parts[0] != "spark_catalog" { return SqlError { class: "REQUIRES_SINGLE_PART_NAMESPACE", message: "spark_catalog requires a single-part namespace, but got `${parts[0]}`.`${parts[1]}`." } }
+    let own = name[NO_ROUTINE.len()..name.len()].clone().replace("\0", "`.`")
+    SqlError { class: "UNRESOLVED_ROUTINE", message: "Cannot resolve routine `$own` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]." }
 }
