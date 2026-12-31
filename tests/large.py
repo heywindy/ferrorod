@@ -2,10 +2,10 @@
 so that no server can answer from what it still knows of the run before. Answers must agree.
 usage: large.py servers.json [rows]"""
 import json, os, signal, subprocess, sys, time
-from against_spark import plain, serve
+from against_spark import plain, rivals, serve
 
 n = int(sys.argv[2]) if len(sys.argv) > 2 else 200000
-servers = json.load(open(sys.argv[1])); os.environ["FERROROD_BOOK"] = "/nonexistent"; os.environ.pop("FERROROD_SPARK", None)
+servers = rivals(sys.argv[1]); os.environ["FERROROD_BOOK"] = "/nonexistent"; os.environ.pop("FERROROD_SPARK", None)
 def questions(n): return {
     "filter": f"SELECT count(*) AS n FROM range({n}) WHERE id % 7 = 3 AND id > 100",
     "group": f"SELECT id % 1000 AS k, count(*) AS n, sum(id) AS s, max(id) AS m FROM range({n}) GROUP BY id % 1000 ORDER BY k LIMIT 20",

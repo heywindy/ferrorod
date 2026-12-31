@@ -4,7 +4,7 @@ import datetime, decimal, glob, json, os, re, signal, sys, tempfile, traceback
 import pyarrow as pa, pyarrow.parquet as pq
 from concurrent.futures import ThreadPoolExecutor
 from pyspark.sql import SparkSession, Row, functions as F, types as Y
-from against_spark import plain, schema, serve
+from against_spark import free_port, plain, schema, serve
 from frames import agree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,9 +65,9 @@ def main():
     known = json.load(open(book)) if os.path.exists(book) and "--fresh" not in sys.argv else {}
     missing = [x for x in stories if "\n".join(x) not in known]
     with ThreadPoolExecutor(3) as pool:
-        ours = pool.submit(tell, servers["ours"], 15160 + 20 * OLD, stories)
+        ours = pool.submit(tell, servers["ours"], free_port(), stories)
         asked = [(name, [x for x in missing if (x in delta) == (name == "delta")]) for name in ("spark", "delta")]
-        asked = [(part, pool.submit(tell, servers[name], 15161 + 20 * OLD + i, part)) for i, (name, part) in enumerate(asked) if part]
+        asked = [(part, pool.submit(tell, servers[name], free_port(), part)) for name, part in asked if part]
         ours = ours.result()
         for part, answers in asked: known.update(("\n".join(k), v) for k, v in zip(part, answers.result()))
     json.dump({"\n".join(k): known["\n".join(k)] for k in stories}, open(book, "w"), indent=0)

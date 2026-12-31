@@ -1,0 +1,29 @@
+namespace ferrorod
+
+priv fn told(sql: str) -> str {
+    match effect_of_sql(sql) {
+        .None => "none",
+        .World => "world",
+        .Makes { name, kind, fresh } => "makes $name ${if kind is .Temporary { "temporary" } else if kind is .Function { "function" } else { "kept" }} $fresh",
+        .Changes(name) => "changes $name",
+        .Drops { name, .. } => "drops $name",
+    }
+}
+
+test "commands name what they change" {
+    assert told("SELECT 1") == "none"
+    assert told("(SELECT 1)") == "none"
+    assert told("-- why\nWITH x AS (SELECT 1) SELECT * FROM x") == "none"
+    assert told("FROM a INSERT INTO b SELECT 1") == "world"
+    assert told("create or replace temp view `V` as select 1") == "makes v temporary true"
+    assert told("CREATE TABLE IF NOT EXISTS main.x.Kept (a INT)") == "makes kept kept false"
+    assert told("CREATE GLOBAL TEMP VIEW g AS SELECT 1") == "world"
+    assert told("CREATE SCHEMA s") == "world"
+    assert told("INSERT OVERWRITE TABLE a.b SELECT 1") == "changes b"
+    assert told("INSERT OVERWRITE DIRECTORY '/x' SELECT 1") == "world"
+    assert told("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE") == "changes t"
+    assert told("ALTER TABLE a RENAME TO b") == "world"
+    assert told("DROP TABLE IF EXISTS a.b") == "drops b"
+    assert told("SET x = 1") == "world"
+    assert told("") == "world"
+}

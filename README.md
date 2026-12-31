@@ -17,16 +17,19 @@ This is a young project and versions come often. Before you trust it with a suit
 
 ## Install
 
-For a Mac with Apple silicon and macOS 15 or later. On Linux (x86-64, Ubuntu 24.04 or as recent), use `ferrorod-linux-x86_64` in the address.
+For a Mac with Apple silicon and macOS 15 or later. On Linux (x86-64, Ubuntu 24.04 or as recent), write `ferrorod-linux-x86_64` for `ferrorod-macos-arm64`.
 
 ```sh
 mkdir -p ~/.local/bin && cd ~/.local/bin
-curl -fL -o ferrorod.new https://github.com/heywindy/ferrorod/releases/latest/download/ferrorod-macos-arm64
-chmod +x ferrorod.new && mv -f ferrorod.new ferrorod
+from=https://github.com/heywindy/ferrorod/releases/latest/download
+curl -fL -O $from/ferrorod-macos-arm64 -O $from/SHA256SUMS.txt
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt &&
+  chmod +x ferrorod-macos-arm64 && mv -f ferrorod-macos-arm64 ferrorod
+rm SHA256SUMS.txt
 ~/.local/bin/ferrorod --version
 ```
 
-The same lines update it. When the shell says `command not found: ferrorod`, put `export PATH="$HOME/.local/bin:$PATH"` into `~/.zshrc` or `~/.bashrc` and open a new terminal. Each [release](https://github.com/heywindy/ferrorod/releases) has a `SHA256SUMS.txt`. With Blood 0.0.27, `blood build ferrorod.main --release --lto full -o build/ferrorod` builds it.
+The same lines update it. When the shell says `command not found: ferrorod`, put `export PATH="$HOME/.local/bin:$PATH"` into `~/.zshrc` or `~/.bashrc` and open a new terminal. `shasum` says `OK` when the file is the one that was published; otherwise nothing is installed. From 0.0.17 on, `gh attestation verify ~/.local/bin/ferrorod --repo heywindy/ferrorod` also proves which commit it was built from. With Blood 0.0.27, `blood build ferrorod.main --release --lto full -o build/ferrorod` builds it.
 
 ## Use
 
@@ -46,7 +49,7 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 
 ## Is it right?
 
-It answers as Spark 4.0 does or says that it cannot; it does not guess. What it cannot do can be asked of a real Spark once and is then replayed from a recording: see `ferrorod --help`.
+It answers as Spark 4.0 does or says that it cannot; it does not guess. What it cannot do can be asked of a real Spark once and is then [replayed from a recording](docs/recording.md). Every function that is refused, and the versions of PySpark and Python that are tested, are in [what works](docs/support.md).
 
 | | ferrorod | [Sail](https://github.com/lakehq/sail) 0.8 | Spark 4.0 |
 |---|---|---|---|

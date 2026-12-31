@@ -14,7 +14,7 @@ src/
 ├── generated/      # made from the protocol by tools/, not edited
 └── timing/         # the engine alone, for measuring
 tests/              # comparisons with a real Spark, and the answers it gave
-tools/              # what makes src/generated
+tools/              # the checks, and what makes src/generated
 python/             # what makes src/connect/worker.blood and beside.blood
 ```
 
@@ -31,11 +31,23 @@ All files are one namespace, so a name exists once.
 - Inner loop: `blood check` and `blood test`
 - `tools/check.sh python` runs every check that needs no JVM; CI runs the same. It also asks [bandage](https://github.com/anveld-dev/bandage) whether a function got more tangled than it is on `main`, and then fails: put the new part in a function of its own.
 - `python tests/speed.py build/ferrorod old/ferrorod` times the steps of a test suite, and fails when one is slower than in an older build. Run it against the last release before a new one.
-- With a real Spark at hand, before a pull request: `./test.sh python servers.json questions.json book-folder`. `servers.json` says how to start `ours`, `spark` and `delta` (a Spark with Delta), each listening on `$PORT`.
+- With a real Spark at hand, also `tools/check-with-spark.sh python`: see below.
 - A new behaviour gets a line in the file of `tests/` it belongs to. The first run asks a real Spark and keeps the answer in `tests/spark_answers.json`.
 - `tests/manual.txt` has the examples of Spark's own manual. `tests/gaps.py` asks for them anew, and lists by kind what is missing.
 - Where Spark itself is wrong, the right answer and the reason go into `tests/meant.json`.
 - After editing a file in `python/` run it from this folder.
+
+## With a real Spark
+
+`tools/check.sh` compares with answers that Spark gave before. Two things need Spark itself: recording it and replaying it, and folders of Delta that both write and read. It takes Java 17 and Spark 4.0.1, and `spark-submit` loads Delta 4.0.0 the first time.
+
+```sh
+python3.12 -m venv ~/spark-4.0.1 && ~/spark-4.0.1/bin/pip install pyspark==4.0.1
+export SPARK_HOME=~/spark-4.0.1/lib/python3.12/site-packages/pyspark   # and JAVA_HOME, when java is not in the PATH
+tools/check.sh python && tools/check-with-spark.sh python
+```
+
+`python` is one with `tests/requirements.txt`. How each server is started is in [tests/servers.example.json](tests/servers.example.json); for other places copy it and give the copy as the second argument. The same file lets a new line in `tests/` be asked of Spark: `python tests/frames.py tests/servers.example.json`.
 
 ## Branches and releases
 

@@ -3,7 +3,7 @@ usage: frames.py servers.json [--old]   (--old: with spark.sql.ansi.enabled = fa
 import math, datetime, decimal, functools, json, os, signal, sys, traceback
 from concurrent.futures import ThreadPoolExecutor
 from pyspark.sql import Row, Window, functions as F, types as Y
-from against_spark import FROM_SQL, SCHEMA, T, plain, schema, serve
+from against_spark import FROM_SQL, SCHEMA, T, free_port, plain, schema, serve
 
 PROGRAMS = """
 DEEP(90, lambda d, i: d.withColumn("id", F.col("id") + 1) if i % 2 else d.select("*").alias(f"d{i}"))
@@ -261,7 +261,7 @@ def main():
         return out
 
     with ThreadPoolExecutor(len(names)) as pool:
-        jobs = {n: pool.submit(ask, n, 15050 + 20 * OLD + i, missing if n == "spark" else PROGRAMS) for i, n in enumerate(names)}
+        jobs = {n: pool.submit(ask, n, free_port(), missing if n == "spark" else PROGRAMS) for n in names}
         got = {n: j.result() for n, j in jobs.items()}
     known.update(zip(missing, got.get("spark", [])))
     if not rivals: json.dump({p: known[p] for p in PROGRAMS}, open(book, "w"), indent=0)

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Every check that needs no JVM: what real Spark answered is in the files beside the tests.
+# Every check that needs no JVM: what real Spark answered is in the files beside the tests. The others are in tools/check-with-spark.sh.
 # usage: tools/check.sh [python]   (a Python with tests/requirements.txt)
 set -e
 cd "$(dirname "$0")/.."; here=$PWD; py=${1:-python3}
@@ -27,8 +27,10 @@ run kinds "$py" tests/kinds.py "$out/servers.json"
 run hostile "$py" -W ignore tests/hostile.py "$here/build/ferrorod"
 run errors "$py" -W ignore tests/errors.py "$out/servers.json"
 run long build/ferrorod run "$py" -W ignore tests/long.py
+run ends "$py" tests/ends.py "$here/build/ferrorod"
+run support build/ferrorod run "$py" tests/support.py
 run dead build/ferrorod run "$py" -W error tests/dead.py
 run suite build/ferrorod run "$py" -m pytest -q -p no:cacheprovider -W error tests/suite
 wait
-for n in many frames frames-old stories stories-old classic sets kinds errors hostile long dead suite; do grep -A2 '^WRONG' "$out/$n.txt" | cut -c1-600 || true; tail -1 "$out/$n.txt"; done
+for n in many frames frames-old stories stories-old classic sets kinds errors hostile long ends support dead suite; do grep -A2 '^WRONG' "$out/$n.txt" | cut -c1-600 || true; tail -1 "$out/$n.txt"; done
 if [ -s "$out/bad" ]; then for n in $(cat "$out/bad"); do echo "FAILED: $n"; tail -15 "$out/$n.err" | cut -c1-300; done; exit 1; fi

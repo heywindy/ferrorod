@@ -69,7 +69,7 @@ def main():
     finally:
         for p, _ in (a, b): p.terminate()
     print(f"folders: {steps} readings, {wrong} wrong")
-    sys.exit(1 if wrong else 0)
+    sys.stdout.flush(); os._exit(1 if wrong else 0)  # The client would go on calling servers that are gone.
 
 
 main()

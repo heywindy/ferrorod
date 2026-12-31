@@ -35,18 +35,12 @@ Published only when all of these hold, measured on one computer with the same cl
 
 The row of `tests/frames.py` and the two paragraphs below are from 2026-12-30.
 
-To measure it yourself, write a `servers.json` that says how each server is started; it gets its port in `$PORT`. Only `spark` needs Java.
-
-```json
-{"ours": ["sh", "-c", "exec build/ferrorod $PORT"],
- "sail": ["sh", "-c", "exec sail spark server --port $PORT"],
- "spark": ["sh", "-c", "exec $SPARK_HOME/bin/spark-submit --class org.apache.spark.sql.connect.service.SparkConnectServer --master 'local[*]' --conf spark.connect.grpc.binding.port=$PORT --conf spark.ui.enabled=false --conf spark.sql.shuffle.partitions=1 --conf spark.sql.session.timeZone=UTC spark-internal"]}
-```
+To measure it yourself: [tests/servers.example.json](tests/servers.example.json) says how each server is started. Only Spark needs Java; [CONTRIBUTING.md](CONTRIBUTING.md#with-a-real-spark) says where to get it.
 
 ```sh
 pip install -r tests/requirements.txt
-python tests/doctests.py servers.json                                # the examples in the documentation
-python tests/against_spark.py servers.json tests/from_issues.json    # questions, first answer, time and memory
+python tests/doctests.py tests/servers.example.json                                # the examples in the documentation
+python tests/against_spark.py tests/servers.example.json tests/from_issues.json    # questions, first answer, time and memory
 ```
 
 Large data (`tests/large.py`), milliseconds, ferrorod / Sail:
