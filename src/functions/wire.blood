@@ -666,9 +666,11 @@ priv fn sealed(plain: Vec<u8>, key: Vec<u8>, mode: str, padding: str, iv: Vec<u8
     if iv.len() > 0 && mode == "ECB" { fail SqlError { class: "UNSUPPORTED_FEATURE.AES_MODE_IV", message: "AES-ECB does not take an initialization vector" } }
     if aad.len() > 0 && mode != "GCM" { fail SqlError { class: "UNSUPPORTED_FEATURE.AES_MODE_AAD", message: "AES-$mode does not take additional authenticated data" } }
     if iv.len() == 0 && want > 0 {
-        // Spark takes a new one every time. This one depends on all that goes in, so that no two texts share one.
+        // Spark takes a new one every time. This one depends on all that goes in, so that no two texts share one. The length says
+        // where the text ends: 'ab' with the additional data 'c' is not 'a' with 'bc'.
         let all = std.bytes.Bytes.new()
         all.push_bytes(key.view_of())
+        all.push_bytes(std.bytes.of_str("${plain.len()}:").view_of())
         all.push_bytes(plain.view_of())
         all.push_bytes(aad.view_of())
         start = std.crypto.sha256(all.view_of())[0..want].to_vec()

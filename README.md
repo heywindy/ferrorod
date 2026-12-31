@@ -82,4 +82,4 @@ It is made for many small questions, as tests ask them. For large data use Spark
 
 ## More
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has the layout of the code, [STRATEGY.md](STRATEGY.md) the aims and all numbers. Apache Spark is a trademark of the Apache Software Foundation, which has nothing to do with this project.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout of the code, [STRATEGY.md](STRATEGY.md) the aims and all numbers. [SECURITY.md](SECURITY.md) says which programs it starts (yours, Python, and `sysctl` on a Mac), what its native code is for, and why its cryptography is not for real data. Apache Spark is a trademark of the Apache Software Foundation, which has nothing to do with this project.
