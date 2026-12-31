@@ -195,6 +195,138 @@ def unread():
         except Exception: seen.append("fails")
     return seen
 ask("columns that nobody reads", unread)
+
+# A DataFrame that is joined with itself. Which column `d.k` means depends on where the DataFrame was used before.
+def same(name, f):
+    d = s.sql("select k, v, v as rr from values (1,'x'),(2,'y'),(3,'x') t(k,v)")
+    try: r = f(d); r = [r.columns, sorted(map(str, r.collect()))]
+    except Exception as e: r = "UNSUPPORTED_FEATURE" if "UNSUPPORTED_FEATURE" in str(e) else "ambiguous" if "ambiguous" in str(e) else type(e).__name__
+    out.append(["join with itself: " + name, r])
+def self_direct(d):
+    return d.join(d,d.k==d.k)
+same("self_direct", self_direct)
+def self_using(d):
+    return d.join(d,'k').select(d.k)
+same("self_using", self_using)
+def filt(d):
+    b=d.filter(d.k>1); return d.join(b,d.k==b.k).select(d.v)
+same("filt", filt)
+def filt_semi(d):
+    b=d.filter(d.k>1); return d.join(b,d.k==b.k,'semi').select(d.v,d['*'])
+same("filt_semi", filt_semi)
+def renamed(d):
+    b=d.withColumnRenamed('v','w'); return d.join(b,d.v==b.w).select(d.v,b.w)
+same("renamed", renamed)
+def renamed_k(d):
+    b=d.withColumnRenamed('v','w'); return d.join(b,d.v==b.w).select(d.k)
+same("renamed_k", renamed_k)
+def agg(d):
+    b=d.groupBy(d.v).agg(F.max(d.k).alias('m')); return d.join(b,(d.v==b.v)&(d.k==b.m)).select(d.k,b.m)
+same("agg", agg)
+def agg_v(d):
+    b=d.groupBy(d.v).agg(F.max(d.k).alias('m')); return d.join(b,d.v==b.v).select(d.v,b.m)
+same("agg_v", agg_v)
+def three(d):
+    b=d.select('k',F.lit(1).alias('o')); c=d.select('k',F.lit(2).alias('t')); return d.join(b,d.k==b.k).join(c,d.k==c.k).select(d.v,b.o,c.t)
+same("three", three)
+def three_star(d):
+    b=d.select('k',F.lit(1).alias('o')); c=d.select('k',F.lit(2).alias('t')); return d.join(b,'k').join(c,'k').select(d['*'],b.o,c.t)
+same("three_star", three_star)
+def union(d):
+    u=d.union(d); return u.select(d.k)
+same("union", union)
+def union_join(d):
+    u=d.union(d); return d.join(u,d.k==u.k).select(d.v)
+same("union_join", union_join)
+def union_join2(d):
+    u=d.union(d).select(F.col('k').alias('kk')); return d.join(u,d.k==u.kk).select(d.v,u.kk)
+same("union_join2", union_join2)
+def nested(d):
+    b=d.select(d.k.alias('kb'),d.v); j=d.join(b,d.k==b.kb); p=j.select(d.k,b.kb); return p.select(d.k)
+same("nested", nested)
+def nested_hidden(d):
+    b=d.filter(d.k>1); j=d.join(b,d.k==b.k).select(d.rr.alias('a'),F.lit(1).alias('z')); return j.select(d.v)
+same("nested_hidden", nested_hidden)
+def left_drop(d):
+    b=d.select('k',F.lit('q').alias('z')); return d.join(b,d.k==b.k,'left').drop(b.k)
+same("left_drop", left_drop)
+def left_drop_d(d):
+    b=d.select('k',F.lit('q').alias('z')); return d.join(b,d.k==b.k,'left').drop(d.k)
+same("left_drop_d", left_drop_d)
+def withcol(d):
+    b=d.select('k',F.lit('q').alias('z')); return d.join(b,d.k==b.k,'left').withColumn('n',F.concat(d.v,b.z)).select('n',d.rr)
+same("withcol", withcol)
+def order(d):
+    b=d.select('k',F.lit('q').alias('z')); return d.join(b,d.k==b.k).select(b.z,d.v).orderBy(d.v)
+same("order", order)
+def filt_after(d):
+    b=d.select('k',F.lit('q').alias('z')); return d.join(b,d.k==b.k).select(b.z,d.v).filter(d.v=='x')
+same("filt_after", filt_after)
+def star_both(d):
+    b=d.filter(d.k>1); return d.join(b,d.k==b.k).select(d['*'])
+same("star_both", star_both)
+def star_b(d):
+    b=d.select('k',F.lit(5).alias('z')); return d.join(b,d.k==b.k).select(b['*'],d.v)
+same("star_b", star_b)
+def star_one(d):
+    e=s.sql("select 1 k2, 'e' w"); return d.join(e,d.k==e.k2).select(d['*'],e.w)
+same("star_one", star_one)
+def cross(d):
+    b=d.select(F.col('k').alias('k2')); return d.crossJoin(b).filter(d.k<b.k2).select(d.k,b.k2)
+same("cross", cross)
+def window(d):
+    from pyspark.sql import Window
+    b=d.withColumn('n',F.row_number().over(Window.partitionBy(d.v).orderBy(d.k))).filter('n=1').select('k','n'); return d.join(b,d.k==b.k,'left').select(d.k,b.n)
+same("window", window)
+def bb(d):
+    b=d.select('k','v'); return b.join(b.select('k'),'k').select(b.v,d.v)
+same("bb", bb)
+def alias2(d):
+    a=d.alias('a'); b=d.alias('b'); return a.join(b,a.k==b.k).select(a.k)
+same("alias2", alias2)
+def alias3(d):
+    a=d.alias('a'); b=d.alias('b'); return a.join(b,F.col('a.k')==F.col('b.k')).select(a.k,b.v,F.col('b.rr'))
+same("alias3", alias3)
+def alias4(d):
+    a=d.alias('a'); b=d.alias('b'); return a.join(b,F.col('a.k')==F.col('b.k')).select(d.k)
+same("alias4", alias4)
+def ck(d):
+    e=d.join(d.select('k'),'k').localCheckpoint(); f=e.select('k','v'); return e.join(f,e.k==f.k).select(e.rr,f.v)
+same("ck", ck)
+def ck2(d):
+    e=d.select('v','k').localCheckpoint(); f=d.select(F.col('k').alias('q'),'rr'); return f.join(e,f.q==e.k).select(e.k,f.rr,e.v,d.rr)
+same("ck2", ck2)
+def ck3(d):
+    e=d.localCheckpoint(); f=e.withColumn('v',F.upper('v')); return f.join(e.groupBy('v').count(),'v','left').groupBy(f.v).count()
+same("ck3", ck3)
+def dedup(d):
+    b=d.dropDuplicates(['v']).select('v',F.lit(1).alias('one')); return d.join(b,d.v==b.v).select(d.k,b.one)
+same("dedup", dedup)
+def inter(d):
+    return d.intersect(d).select(d.k)
+same("inter", inter)
+def exc(d):
+    return d.exceptAll(d.filter(d.k>1)).select(d.k)
+same("exc", exc)
+def group_two(d):
+    b=d.select('k',F.lit(1).alias('o')); return d.join(b,d.k==b.k).groupBy(d.v,b.o).agg(F.count(d.rr),F.max(b.k))
+same("group_two", group_two)
+def right(d):
+    b=d.filter(d.k>2).select('k','rr'); return b.join(d,d.k==b.k,'right').select(d.k,b.k)
+same("right", right)
+def full(d):
+    b=d.select((d.k+1).alias('k'),'rr'); return d.join(b,d.k==b.k,'full').select(d.k,b.k)
+same("full", full)
+def full_v(d):
+    b=d.select((d.k+1).alias('k'),'rr'); return d.join(b,d.k==b.k,'full').select(d.v,b.rr)
+same("full_v", full_v)
+
+# A VARIANT in files of Parquet.
+s.sql("drop table if exists loose"); s.sql("create table loose (k int, x variant, l array<struct<a:string,b:variant>>) using parquet")
+s.sql("insert into loose values (1, null, null)")
+s.sql("insert into loose select 2, to_variant_object(named_struct('a', 1)), array(named_struct('a', 'q', 'b', parse_json('{\"z\":[1,2.5,\"w\"]}')), named_struct('a', null, 'b', null))")
+ask("variants in parquet", lambda: s.sql("select k, to_json(x) x, to_json(l) l from loose order by k"))
+ask("their types", lambda: s.table("loose").dtypes)
 s.stop()
 s = builder.getOrCreate()
 ask("after stop", lambda: s.range(2))

@@ -68,7 +68,7 @@ fn may_lose(from: Type, to: Type) -> bool {
 fn time_lost(a: Type, b: Type) -> bool { (a is .Text && text_read(a, b)) || (a is .Text && b is .Variant) || (a is .Variant && b is .Text) || (a is .Date && b is .Local) || (a is .Local && b is .Date) }
 
 /// True when no value is lost on the way from one type to the other.
-priv fn always_fits(from: Type, to: Type) -> bool { from == to || from is .Null || to is .Text || (from.is_whole() && to.is_whole() && digits_of(from).0 < digits_of(to).0) || (from.is_whole() && to is .Double) || (to.is_float() && from.is_whole()) || (from is .Float && to is .Double) }
+priv fn always_fits(from: Type, to: Type) -> bool { from == to || (from is .Text && to is .Binary) || from is .Null || to is .Text || (from.is_whole() && to.is_whole() && digits_of(from).0 < digits_of(to).0) || (from.is_whole() && to is .Double) || (to.is_float() && from.is_whole()) || (from is .Float && to is .Double) }
 
 /// `nullable` is what Spark says of the type, whatever the rows are.
 pub struct Bound { pub what: Expr, pub kind: Type, pub nullable: bool }
@@ -97,7 +97,8 @@ priv fn beside(b: Bound, e: Expr, other: Type, old: Option<bool>) -> Bound fails
     // A text beside another type becomes that type.
     if b.kind is .Text && !(other is .Text || other is .Null) {
         let to = beside_text(other)?
-        return Bound { what: .Cast { of: Box.new(b.what.clone()), to: to.clone(), lenient: false }, kind: to, nullable: true }
+        let nullable = b.nullable || may_lose(b.kind, to)
+        return Bound { what: .Cast { of: Box.new(b.what.clone()), to: to.clone(), lenient: false }, kind: to, nullable }
     }
     // A whole number that is written out needs only its own digits beside a DECIMAL.
     if other is .Decimal { .. } && !(b.kind is .Tiny) { if e is .Literal { value: .Whole(n), .. } {
@@ -215,7 +216,7 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
             if b.kind is .Span { .. } && op != "NOT" { return Bound { what: call_of("\0spannegative", [b.what.clone()]), kind: b.kind.clone(), nullable: b.nullable } }
             let ok = b.kind is .Null || (if op == "NOT" { b.kind is .Bool } else { b.kind.is_number() })
             if !ok { fail mismatch(op, b.kind) }
-            Bound { nullable: b.nullable, kind: if op == "NOT" { .Bool } else { b.kind }, what: .Unary { op: op.clone(), of: Box.new(b.what) } }
+            Bound { nullable: b.nullable, kind: if op == "NOT" { .Bool } else if b.kind is .Null { .Double } else { b.kind }, what: .Unary { op: op.clone(), of: Box.new(b.what) } }
         },
         .Binary { op, left, right } => {
             let a = bind(left.view(), s)?
@@ -223,9 +224,13 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
             if op == "||" && a.kind is .Binary && b.kind is .Binary { return bind(.Call { name: "concat", args: [left.view().to_owned(), right.view().to_owned()], distinct: false }, s)? }
             if op == "||" { return Bound { what: .Binary { op: op.clone(), left: Box.new(to_text(a)?), right: Box.new(to_text(b)?) }, kind: .Text, nullable: a.nullable || b.nullable } }
             if s.old && (a.kind is .Calendar || b.kind is .Calendar) { fail unsupported("an INTERVAL of months and days without ANSI") }
+            let (l, r) = sides_of(op, a, b, s.old)?
+            a = l
+            b = r
             if bind_span_operation(op, a, b)? is .Some(x) { return x.clone() }
             // `date + 1` is a function of dates.
             if (op == "+" || op == "-") && a.kind is .Date && b.kind.is_whole() && !(b.kind is .Long) { return Bound { what: call_of(if op == "+" { "date_add" } else { "date_sub" }, [a.what.clone(), b.what.clone()]), kind: .Date, nullable: a.nullable || b.nullable } }
+            if op == "+" && b.kind is .Date && a.kind.is_whole() && !(a.kind is .Long) { return Bound { what: call_of("date_add", [b.what.clone(), a.what.clone()]), kind: .Date, nullable: a.nullable || b.nullable } }
             if s.old && (op == "AND" || op == "OR") && (a.kind is .Text || b.kind is .Text) { fail SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "The left and right operands of the binary operator have incompatible types (\"${sql_name(a.kind)}\" and \"${sql_name(b.kind)}\")." } }
             let old: Option<bool> = if !s.old || op == "AND" || op == "OR" { .None } else { .Some(op == "+" || op == "-" || op == "*" || op == "/" || op == "%") }
             if s.old { if (a.kind is .Float) != (b.kind is .Float) && a.kind.is_number() && b.kind.is_number() && !(a.kind is .Double || b.kind is .Double) { fail unsupported("FLOAT beside another number without ANSI") }; if (a.kind is .Bool) != (b.kind is .Bool) && (a.kind.is_number() || b.kind.is_number()) { fail unsupported("BOOLEAN beside a number without ANSI") } }
@@ -272,7 +277,8 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
                 if b.kind is .Date && (to.is_number() || to is .Bool) { return Bound { what: .Cast { of: Box.new(b.what), to: to.clone(), lenient: false }, kind: to.clone(), nullable: true } }
                 if is_span(to) || is_span(b.kind) || b.kind is .Map { .. } || !may_cast(b.kind, to) { fail unsupported("a cast of ${sql_name(b.kind)} to ${sql_name(to)} without ANSI") }
             }
-            if !may_cast(b.kind, to) { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", message: "Cannot cast \"${sql_name(b.kind)}\" to \"${sql_name(to)}\"" } }
+            if to is .Binary && !lenient && !s.old && b.kind.is_whole() { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION", message: "Cannot cast \"${sql_name(b.kind)}\" to \"BINARY\" with ANSI mode on" } }
+            if !may_cast(b.kind, to) || (to is .Binary && !s.old && !(b.kind is .Text || b.kind is .Binary || b.kind is .Null || b.kind is .Variant)) { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", message: "Cannot cast \"${sql_name(b.kind)}\" to \"${sql_name(to)}\"" } }
             if b.kind == to { return Bound { what: b.what, kind: to.clone(), nullable } }
             Bound { what: casting(b.what, b.kind, to, lenient)?, kind: to.clone(), nullable }
         },
@@ -624,14 +630,16 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
             "+" | "-" if is_span(kind_of(left.view(), s)) || is_span(kind_of(right.view(), s)) => {
                 let x = kind_of(left.view(), s)
                 let y = kind_of(right.view(), s)
-                if is_span(x) && is_span(y) { return "(${shown(left.view(), s)?} $op ${shown(right.view(), s)?})" }
+                if (is_span(x) || x is .Null) && (is_span(y) || y is .Null) { return "(${shown(left.view(), s)?} $op ${shown(right.view(), s)?})" }
                 // The time stands in front.
                 let (time, span) = if is_span(y) { (shown(left.view(), s)?, shown(right.view(), s)?) } else { (shown(right.view(), s)?, shown(left.view(), s)?) }
                 if (x is .Date && y is .Span { from: 2, to: 2 }) || (y is .Date && x is .Span { from: 2, to: 2 }) { let days = "extractansiintervaldays($span)"; return "date_add($time, ${if op == "+" { days } else { "(- $days)" }})" }
                 "$time $op $span"
             },
-            "-" if kind_of(left.view(), s) is .Date && kind_of(right.view(), s) is .Date => "(${shown(left.view(), s)?} - ${shown(right.view(), s)?})",
+            "*" if is_span(kind_of(right.view(), s)) => "(${shown(right.view(), s)?} * ${shown(left.view(), s)?})",
+            "-" if kind_of(left.view(), s) is .Date && (is_time(kind_of(right.view(), s)) || kind_of(right.view(), s) is .Text) => "(${shown(left.view(), s)?} - ${shown(right.view(), s)?})",
             "+" | "-" if kind_of(left.view(), s) is .Date => "${if op == "+" { "date_add" } else { "date_sub" }}(${shown(left.view(), s)?}, ${shown(right.view(), s)?})",
+            "+" if kind_of(right.view(), s) is .Date => "date_add(${shown(right.view(), s)?}, ${shown(left.view(), s)?})",
             ">" | ">=" | "<" | "<=" if left.view() is .Literal { value: .Decimal { .. }, .. } && kind_of(right.view(), s).is_whole() => "(${whole_beside(left.view(), op == ">" || op == "<=")} $op ${shown(right.view(), s)?})",
             ">" | ">=" | "<" | "<=" if right.view() is .Literal { value: .Decimal { .. }, .. } && kind_of(left.view(), s).is_whole() => "(${shown(left.view(), s)?} $op ${whole_beside(right.view(), op == ">=" || op == "<")})",
             "<>" => "(NOT (${shown(left.view(), s)?} = ${shown(right.view(), s)?}))",

@@ -175,6 +175,29 @@ def plan_module(m):
         for r in self._references: plan.with_relations.references.add().CopyFrom(r.plan(session))
         return plan
     if hasattr(m.LogicalPlan, '_with_relations'): m.LogicalPlan._with_relations = with_relations
+    keep_messages(m)
+
+def keep_messages(m):
+    # A DataFrame of 50 steps is asked for its types after each one, and each time all steps before are written out again from Python.
+    # A step never changes once it is made, so its message is kept. Those with rows of their own are not: they would be there many times.
+    import weakref
+    kept = weakref.WeakKeyDictionary()
+    def keeping(before):
+        def plan(self, session):
+            mine = kept.get(self)
+            if mine is not None and mine[0]() is session: return mine[1]
+            made = before(self, session)
+            if made.ByteSize() < 200000: kept[self] = (weakref.ref(session), made)
+            return made
+        return plan
+    own = ('LocalRelation', 'CachedLocalRelation', 'CachedRelation', 'CachedRemoteRelation', 'LogicalPlan')
+    for kind in list(vars(m).values()):
+        if isinstance(kind, type) and issubclass(kind, m.LogicalPlan) and kind.__name__ not in own and 'plan' in vars(kind): kind.plan = keeping(kind.plan)
+
+def errors_module(m):
+    # PySpark notes for every column from which line of the program it comes, looks for IPython each time, and sends it all along with
+    # each question. Nothing here says it to anybody.
+    if hasattr(m, 'is_debugging_enabled'): m.is_debugging_enabled = lambda: False
 
 def client_module(m):
     # The name of the client is text that every request has.
@@ -189,7 +212,7 @@ def client_module(m):
     for name in ('_execute_plan_request_with_metadata', '_analyze_plan_request_with_metadata'):
         setattr(m.SparkConnectClient, name, telling(getattr(m.SparkConnectClient, name)))
 
-CHANGES = {'pyspark.sql.connect.plan': plan_module, 'pyspark.sql.connect.client.core': client_module, 'pyspark.sql.session': session_module, 'pyspark.sql.connect.session': connect_session_module, 'pyspark.sql.connect.dataframe': dataframe_module}
+CHANGES = {'pyspark.errors.utils': errors_module, 'pyspark.sql.connect.plan': plan_module, 'pyspark.sql.connect.client.core': client_module, 'pyspark.sql.session': session_module, 'pyspark.sql.connect.session': connect_session_module, 'pyspark.sql.connect.dataframe': dataframe_module}
 
 class Finder:
     # Changes a module right after it is loaded.

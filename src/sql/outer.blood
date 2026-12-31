@@ -301,12 +301,111 @@ fn with_users(e: Expr, columns: Vec<Column>, views: Vec<View>) -> Expr needs { s
             if !without { used.push(columns[k].name.clone()) }
         }
         if used.len() == 0 { continue }
-        // Spark lists several in the order in which the query has them.
-        if used.len() > 1 || !named_once(of.view(), used[0], columns) { fail unsupported("this item without an alias") }
-        let shown: Expr = .Call { name: TITLED, args: [.Literal { value: .Text("$word(${used[0]})"), kind: .Text }], distinct: false }
+        let names: Vec<str> = []
+        if used.len() == 1 && named_once(of.view(), used[0], columns) { names.push(used[0].clone()) } else {
+            let u = Users { columns: columns.clone(), views: around(views, columns, { let none: Vec<Value> = []; for _ in columns { none.push(.Null) }; none }) }
+            u.of_query(of.view())?
+            // What was found by leaving each column out must be what the text says.
+            for n in used { let there = false; for m in u.names { there = there || m == n }; if !there { fail nameless() } }
+            for m in u.names { let there = false; for n in used { there = there || m == n }; if !there { fail nameless() } }
+            names = u.names.clone()
+        }
+        let shown: Expr = .Call { name: TITLED, args: [.Literal { value: .Text("$word(${std.text.join(names, ", ")})"), kind: .Text }], distinct: false }
         out = changed(out, .Put { what: if word == "exists" { q.clone() } else { inner.clone() }, by: shown })?
     }
     out
+}
+
+priv fn nameless() -> SqlError { unsupported("this item without an alias") }
+
+/// Finds every place where a query uses the row around it. Spark lists them from the outermost step of its plan to the innermost, each as
+/// often as it is there: ORDER BY, HAVING, GROUP BY, the items, WHERE, and then what the query reads.
+priv struct Users { columns: Vec<Column>, views: Vec<View>, names: Vec<str> = [] }
+
+priv fn Users.of_query(mut u: Users, q: Select) needs { std.tasks.Tasks } fails { SqlError } {
+    if q.with.len() > 0 || !(q.qualify is .None) || q.sets.len() > 0 { fail nameless() }
+    if q.more.len() > 0 {
+        // Its order and limit are for all of it.
+        if q.order.len() > 0 { fail nameless() }
+        let first = q.clone()
+        first.more = []
+        u.of_query(first)?
+        for m in q.more { u.of_query(m.of)? }
+        return
+    }
+    let inner = load(q.source, u.views, Reads.everything())?.columns
+    let given: Vec<str> = []
+    for i in q.items { if i.name is .Some(n) { given.push(n.clone()) } }
+    for o in q.order { u.of_expr(o.by, inner, given)? }
+    if q.having is .Some(e) { u.of_expr(e, inner, given)? }
+    let before = u.names.len()
+    for e in q.group { if e is .Literal { .. } { fail nameless() }; u.of_expr(e, inner, given)? }
+    if q.group.len() > 0 && u.names.len() > before { fail nameless() }
+    for i in q.items { u.of_expr(i.what, inner, [])? }
+    if q.filter is .Some(e) { u.of_expr(e, inner, [])? }
+    u.of_source(q.source)?
+}
+
+priv fn Users.of_source(mut u: Users, s: Source) needs { std.tasks.Tasks } fails { SqlError } {
+    match s {
+        .Nothing | .Named { .. } | .Given(_) => (),
+        .Query { of, .. } => u.of_query(of.view())?,
+        .Renamed { of, .. } => u.of_source(of.view())?,
+        .Join { left, right, on, .. } => {
+            if on is .Some(e) { u.of_expr(e, load(s, u.views, Reads.everything())?.columns, [])? }
+            u.of_source(left.view())?
+            u.of_source(right.view())?
+        },
+        .Values { rows, .. } => for r in rows { for e in r { u.of_expr(e, [], [])? } },
+        _ => fail nameless(),
+    }
+}
+
+/// `inner`: the columns that hide those of the row around. `given`: names that the items of the query make.
+priv fn Users.of_expr(mut u: Users, e: Expr, inner: Vec<Column>, given: Vec<str>) fails { SqlError } {
+    match e {
+        .Name { of, name } => {
+            for c in inner {
+                if same_name(c.name, name) && c.is_of(of) { return }
+                // A field of a column, or something with a longer name.
+                if of != "" && (same_name(c.name, of) || of.contains(".")) { fail nameless() }
+            }
+            for g in given { if same_name(g, name) { fail nameless() } }
+            let found: Vec<str> = []
+            for c in u.columns { if same_name(c.name, name) && c.is_of(of) { found.push(c.name.clone()) } }
+            if found.len() != 1 { fail nameless() }
+            u.names.push(found[0].clone())
+        },
+        .Literal { .. } | .Known { .. } => (),
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => u.of_expr(of.view(), inner, given)?,
+        .Binary { op, left, right } => {
+            let before = u.names.len()
+            u.of_expr(left.view(), inner, given)?
+            let half = u.names.len()
+            u.of_expr(right.view(), inner, given)?
+            // Spark turns the two sides around for a number of days and a date.
+            if (op == "+" || op == "-") && half > before && u.names.len() > half {
+                for i in before..u.names.len() { for c in u.columns { if same_name(c.name, u.names[i]) && !c.kind.is_number() { fail nameless() } } }
+            }
+        },
+        .Case { whens, other, style } => {
+            let before = u.names.len()
+            for w in whens { u.of_expr(w.on, inner, given)?; u.of_expr(w.then, inner, given)? }
+            u.of_expr(other.view(), inner, given)?
+            // Spark works out the first argument beside the rest, and lists it last.
+            if style is .NullIf && u.names.len() > before { fail nameless() }
+        },
+        .In { of, list } => { u.of_expr(of.view(), inner, given)?; for a in list { u.of_expr(a, inner, given)? } },
+        .Call { name, args, .. } => {
+            let before = u.names.len()
+            for a in args { u.of_expr(a, inner, given)? }
+            if u.names.len() == before { return }
+            // Others are written in another way before they are shown, and may then have an argument twice.
+            match name { "coalesce" | "upper" | "lower" | "length" | "abs" | "concat" | "round" | "year" | "month" | "date_add" | "date_sub" | "nvl" | "ifnull" | "like" | "rlike" | "startswith" | "endswith" | "contains" | "element_at" => (), _ => fail nameless() }
+        },
+        .Star(_) => (),
+        _ => fail nameless(),
+    }
 }
 
 /// Whether the query names the column from around it in one place only. Spark shows it once for every place.

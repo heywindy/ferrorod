@@ -2,7 +2,31 @@
 namespace ferrorod
 
 /// What is known while a plan is worked out: the columns of every DataFrame in it by the number of its plan.
-priv struct Planner { known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None, steps: Vec<Step> = [], from: Option<u64> = .None, trees: Vec<Text_read> = [] }
+priv struct Planner { known: Map<i64, Vec<Column>>, again: Again, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None, steps: Vec<Step> = [], from: Option<u64> = .None, trees: Vec<Text_read> = [], under: Under = Under {}, bytes: Vec<u8> = [], classic: bool = false }
+
+/// DataFrames that stand in one plan more than once, as in a join with itself. Their columns have other numbers each time.
+priv struct Again {
+    /// All but the last time.
+    others: Vec<(i64, Vec<Column>)> = [],
+    /// The columns that met in each join.
+    joined: Vec<Vec<u64>> = [],
+    /// For the columns of all but the first time: the number that the column had then.
+    bases: Vec<(u64, u64)> = [],
+}
+
+priv fn Again.copied(a: Again) -> Again { Again { others: a.others.clone(), joined: a.joined.clone(), bases: a.bases.clone() } }
+
+/// What the step that is worked out now stands on: its own inputs, and the columns that it sees. Only known when a DataFrame is there again.
+priv struct Under { inputs: Vec<(i64, Vec<Column>)> = [], seen: Vec<u64> = [], start: u64 = 1 }
+
+priv fn plan_number(r: spark.connect.Relation) -> Option<i64> { if r.common is .Some(c) { if c.plan_id is .Some(id) { return .Some(id + 0) } }; .None }
+
+/// Whether this makes rows and has no other DataFrame for its input.
+priv fn is_source(r: spark.connect.Relation) -> bool {
+    match r.rel_type { .Some(.Sql(_)) | .Some(.Read(_)) | .Some(.LocalRelation(_)) | .Some(.CachedLocalRelation(_)) | .Some(.CachedRemoteRelation(_)) | .Some(.Range(_)) => true, _ => false }
+}
+
+priv fn seen_in(columns: Vec<Column>, mut out: Vec<u64>) { for c in columns { if !c.of.starts_with(BEHIND) { out.push(c.id) } } }
 
 /// A query that was read from its text. A view is asked for its columns, for what it needs and for its rows, and is read once for all of that.
 struct Text_read { text: str, there: bool, of: Select }
@@ -22,7 +46,7 @@ priv fn Planner.tree(mut p: Planner, text: str, there: bool) -> u64 needs { std.
 
 /// A plan of which the columns are known, and what the planner knew after it. A program makes a DataFrame from the one before it, and with this
 /// only the new step is worked out.
-struct Step { id: i64, of: Vec<u8>, columns: Vec<Column>, from: Option<u64>, known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64 }
+struct Step { id: i64, of: Vec<u8>, columns: Vec<Column>, from: Option<u64>, known: Map<i64, Vec<Column>>, again: Again, next: u64 }
 
 /// What observe() saw.
 struct Noted { name: str, columns: Vec<Column>, row: Vec<Value> }
@@ -32,7 +56,7 @@ pub const LAZY: str = "\0plan\0"
 
 /// The table, and what was observed on the way.
 fn work_out(r: spark.connect.Relation, views: Vec<View>, mut trees: Vec<Text_read>, late: bool = false) -> (Table, Vec<Noted>) needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone, trees: std.mem.replace(mut trees, []) }
+    let p = Planner { known: Map.new(), again: Again {}, next: 1, classic: is_handed(views), zone: Memory.of(views).zone, trees: std.mem.replace(mut trees, []) }
     let done: std.Result<Table, SqlError> = try { .Ok(p.table(r, views)?) } catch { e => .Err(e) }
     trees = std.mem.replace(mut p.trees, [])
     let t = match done { .Ok(t) => t, .Err(e) => fail e }
@@ -45,7 +69,7 @@ fn work_out(r: spark.connect.Relation, views: Vec<View>, mut trees: Vec<Text_rea
 
 /// `late` and `asked`: as for `run`.
 pub fn table_of(r: spark.connect.Relation, views: Vec<View>, late: bool = false, asked: Option<Reads> = .None) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone, asked: match asked { .Some(a) => .Some(a.again()), .None => .None } }
+    let p = Planner { known: Map.new(), again: Again {}, next: 1, classic: is_handed(views), zone: Memory.of(views).zone, asked: match asked { .Some(a) => .Some(a.again()), .None => .None } }
     let t = p.table(r, views)?
     if !late { t = t.sound()? }
     keep_notes(mut t)
@@ -136,18 +160,30 @@ priv fn views_then(r: spark.connect.Relation, views: Vec<View>) -> Option<Vec<Vi
 }
 
 /// The columns of a plan. If the next plan can start from it, it is a step more.
-fn columns_after(r: spark.connect.Relation, views: Vec<View>, mut steps: Vec<Step>, mut trees: Vec<Text_read>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone, steps: std.mem.replace(mut steps, []), trees: std.mem.replace(mut trees, []) }
+fn columns_after(r: spark.connect.Relation, made: Vec<u8>, views: Vec<View>, mut steps: Vec<Step>, mut trees: Vec<Text_read>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { known: Map.new(), again: Again {}, next: 1, classic: is_handed(views), zone: Memory.of(views).zone, steps: std.mem.replace(mut steps, []), trees: std.mem.replace(mut trees, []), bytes: made.clone() }
     let done: std.Result<Table, SqlError> = try { .Ok(p.table(r, views)?.sound()?) } catch { e => .Err(e) }
     steps = std.mem.replace(mut p.steps, [])
     trees = std.mem.replace(mut p.trees, [])
     let t = match done { .Ok(t) => t, .Err(e) => fail e }
     // What stands apart from the plan or is observed is not in the columns.
     if p.apart.len() == 0 && p.noted.len() == 0 && r.common is .Some(c) { if c.plan_id is .Some(id) {
-        steps.push(Step { id: id + 0, of: r.encode(), columns: t.columns.clone(), from: p.from, known: std.mem.replace(mut p.known, Map.new()), twice: p.twice.clone(), next: p.next })
+        steps.push(Step { id: id + 0, of: std.mem.replace(mut p.bytes, []), columns: t.columns.clone(), from: p.from, known: std.mem.replace(mut p.known, Map.new()), again: p.again.copied(), next: p.next })
     } }
     keep_notes(mut t)
     t
+}
+
+/// Whether the bytes of a plan contain those of one that it starts from. The first input of a step stands before all else in it,
+/// so this saves writing the plan out again to compare it.
+priv fn is_near_start(whole: [u8], part: [u8]) -> bool {
+    if part.len < 16 { return false }
+    let at: u64 = 0
+    while at + part.len <= whole.len && at < 4096 {
+        if whole[at] == part[0] && whole[at + 1] == part[1] && whole[at + part.len - 1] == part[part.len - 1] { if std.bytes.eq(whole[at..at + part.len], part) { return true } }
+        at += 1
+    }
+    false
 }
 
 /// The columns of this plan if it is the first that is asked and was worked out before.
@@ -159,10 +195,10 @@ priv fn Planner.step(mut p: Planner, r: spark.connect.Relation) -> Option<Table>
     while at > 0 {
         at -= 1
         if p.steps[at].id != id { continue }
-        if p.steps[at].of != r.encode() { return .None }
+        if !is_near_start(p.bytes.view_of(), p.steps[at].of.view_of()) && p.steps[at].of != r.encode() { return .None }
         p.asked = .None
         p.from = .Some(at)
-        p.twice = p.steps[at].twice.clone()
+        p.again = p.steps[at].again.copied()
         p.next = p.steps[at].next
         let t = Table.of(p.steps[at].columns.clone(), [], false)
         t.parts = .Known([0])
@@ -183,14 +219,190 @@ priv fn Planner.columns_of_plan(p: Planner, id: i64) -> Option<Vec<Column>> {
 }
 
 priv fn Planner.table(mut p: Planner, r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    if p.step(r) is .Some(t) { return t }
+    p.under.inputs = []
+    p.under.seen = []
+    let start = p.next
+    if p.step(r) is .Some(t) { p.stand_on(r, t, start); return t }
+    // Spark does not look into a UNION for a DataFrame, and what is in one knows only what is there.
+    let union = !p.classic && r.rel_type is .Some(.SetOp(x)) && x.view().set_op_type is .Union
+    let known: Map<i64, Vec<Column>> = if union { std.mem.replace(mut p.known, Map.new()) } else { Map.new() }
+    let from: Option<u64> = if union { std.mem.replace(mut p.from, .None) } else { .None }
+    let again = if union { std.mem.replace(mut p.again, Again {}) } else { Again {} }
     let t = if names_tables(r) && views_then(r, views) is .Some(then) { p.made(r, then)? } else { p.made(r, views)? }
+    if union { p.known = known; p.from = from; p.again = again }
+    // Rows that were kept may still have the numbers from the plan that made them, and here these are others.
+    if is_source(r) { for c in mut t.columns { c.id = 0 } }
     for c in mut t.columns { if c.id == 0 { c.id = p.next; p.next += 1 } }
     if r.common is .Some(c) { if c.plan_id is .Some(id) {
-        if !(p.columns_of_plan(id) is .None) { p.twice.push(id) }
+        if p.columns_of_plan(id) is .Some(before) { p.once_more(id + 0, before, t.columns) }
         p.known.insert(id, t.columns.clone())
     } }
+    p.stand_on(r, t, start)
     t
+}
+
+/// A DataFrame is there again.
+priv fn Planner.once_more(mut p: Planner, id: i64, before: Vec<Column>, now: Vec<Column>) {
+    let first = before.clone()
+    for (other, columns) in p.again.others { if other == id { first = columns.clone(); break } }
+    if first.len() == now.len() { for i in 0..now.len() {
+        if p.base_of(now[i].id) != now[i].id { continue }
+        let base = p.base_of(first[i].id)
+        if base != now[i].id { p.again.bases.push((now[i].id + 0, base)) }
+    } }
+    p.again.others.push((id, before.clone()))
+}
+
+priv fn Planner.base_of(p: Planner, id: u64) -> u64 { for (own, base) in p.again.bases { if own == id { return base + 0 } }; id }
+
+priv fn Planner.stand_on(mut p: Planner, r: spark.connect.Relation, t: Table, start: u64) {
+    p.under.start = start
+    if p.again.others.len() == 0 { return }
+    p.under.inputs = []
+    p.under.seen = []
+    if plan_number(r) is .Some(id) { p.under.inputs.push((id, t.columns.clone())) }
+    seen_in(t.columns, mut p.under.seen)
+}
+
+/// Without a server a column is one number that it got when its DataFrame was made. Where that is there again, Spark gives other numbers to
+/// the columns on the right, so the number means the one on the left.
+priv fn Planner.first_of(p: Planner, id: u64) -> u64 {
+    let base = p.base_of(id)
+    let first: u64 = if base >= p.under.start { base } else { ANY_NUMBER }
+    for (own, of) in p.again.bases { if of == base && own >= p.under.start && own < first { first = own + 0 } }
+    if first == ANY_NUMBER { base } else { first }
+}
+
+priv const ANY_NUMBER: u64 = 1 << 62
+
+priv fn Planner.number_of(p: Planner, plan: i64, name: str, of: str) -> u64 fails { SqlError } {
+    let .Some(columns) = p.columns_of_plan(plan) else { fail unsupported("a column of a DataFrame that is no part of this one") }
+    let .Some(id) = one_named(columns, name, of)? else { fail unknown_column(name) }
+    p.first_of(id)
+}
+
+/// The same as `which` for a program with a master of its own.
+priv fn Planner.which_number(p: Planner, plan: i64, name: str, of: str) -> u64 fails { SqlError } {
+    let first = p.number_of(plan, name, of)?
+    // If this DataFrame is also where the column has another number now, and that one can be seen, Spark says that it cannot tell.
+    let all: Vec<u64> = []
+    for (id, columns) in p.again.others { if id == plan { if one_named(columns, name, of)? is .Some(c) { all.push(c + 0) } } }
+    if p.columns_of_plan(plan) is .Some(columns) { if one_named(columns, name, of)? is .Some(c) { all.push(c + 0) } }
+    for i in all { if i != first && p.under.seen.contains(i) {
+        fail SqlError { class: "_LEGACY_ERROR_TEMP_1182", message: "Column $name#$first are ambiguous. It's probably because you joined several Datasets together, and some of these Datasets are the same. This column points to one of the Datasets but Spark is unable to figure out which one. Please alias the Datasets with different names via `Dataset.as` before joining them, and specify the column using qualified name, e.g. `df.as(\"a\").join(df.as(\"b\"), $$\"a.id\" > $$\"b.id\")`. You can also set spark.sql.analyzer.failAmbiguousSelfJoin to false to disable this check." }
+    } }
+    if !p.under.seen.contains(first) { fail unsupported("a column of a DataFrame that is used twice and is no longer part of this one") }
+    first
+}
+
+/// What `drop` takes away. Without a server nobody asks there whether the column could be another one.
+priv fn Planner.dropped(p: Planner, e: spark.connect.Expression) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    if p.classic && p.again.others.len() > 0 { if e.expr_type is .Some(.UnresolvedAttribute(c)) { if c.plan_id is .Some(plan) {
+        let parts = name_parts(c.unparsed_identifier)?
+        if parts.len() == 1 { return .Attr { id: p.number_of(plan, parts[0], "")?, name: parts[0].clone() } }
+    } } }
+    p.expr(e)?
+}
+
+/// The condition of a join. Without a server `a.k == b.k` means both sides even if the two are one column.
+priv fn Planner.condition(p: Planner, e: spark.connect.Expression, a: Vec<Column>, b: Vec<Column>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+    if !p.classic || p.again.others.len() == 0 { return p.expr(e)? }
+    let .Some(.UnresolvedFunction(f)) = e.expr_type else { return p.expr(e)? }
+    let name = f.function_name.lower()
+    if name == "and" || name == "or" || name == "not" || name == "!" {
+        let args: Vec<Expr> = []
+        for x in f.arguments { args.push(p.condition(x, a, b)?) }
+        return function(name, args, false)?
+    }
+    if (name == "==" || name == "=" || name == "<=>") && f.arguments.len() == 2 {
+        let sides: Vec<(u64, str)> = []
+        for x in f.arguments { if x.expr_type is .Some(.UnresolvedAttribute(c)) { if c.plan_id is .Some(plan) {
+            let parts = name_parts(c.unparsed_identifier)?
+            if parts.len() <= 2 { sides.push((p.number_of(plan, parts[parts.len() - 1], if parts.len() == 2 { parts[0] } else { "" })?, parts[parts.len() - 1].clone())) }
+        } } }
+        if sides.len() == 2 { if sides[0].0 == sides[1].0 {
+            let left = one_of_side(a, sides[0].1)?
+            let right = one_of_side(b, sides[1].1)?
+            return function(name, [.Attr { id: left, name: sides[0].1.clone() }, .Attr { id: right, name: sides[1].1.clone() }], false)?
+        } }
+    }
+    p.expr(e)?
+}
+
+priv fn one_of_side(columns: Vec<Column>, name: str) -> u64 fails { SqlError } {
+    let found: Option<u64> = .None
+    for c in columns {
+        if c.of.starts_with(BEHIND) || !same_name(c.name, name) { continue }
+        if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference `$name` is ambiguous" } }
+        found = .Some(c.id)
+    }
+    found ?? (fail unsupported("a condition with a column that one side does not have"))
+}
+
+/// The columns of a DataFrame that is there more than once: the one that is an input itself, or the only one that can be seen from here.
+priv fn Planner.which(p: Planner, plan: i64, name: str, of: str) -> u64 fails { SqlError } {
+    let several = several_of(quoted_name(name))
+    let all: Vec<u64> = []
+    for (id, columns) in p.again.others { if id == plan { if one_named(columns, name, of)? is .Some(c) { all.push(c + 0) } } }
+    if p.columns_of_plan(plan) is .Some(columns) { if one_named(columns, name, of)? is .Some(c) { all.push(c + 0) } }
+    // Below a join that sees both, Spark cannot tell them apart either, whatever is left of them later.
+    for ids in p.again.joined { let met: u64 = 0; for i in all { if ids.contains(i) { met += 1 } }; if met > 1 {
+        let now: u64 = 0
+        for i in all { if p.under.seen.contains(i) { now += 1 } }
+        fail if now > 0 { several } else { unsupported("a column of a DataFrame that is used twice, below another join") }
+    } }
+    let own: Vec<u64> = []
+    for (id, columns) in p.under.inputs { if id == plan { if one_named(columns, name, of)? is .Some(c) { own.push(c + 0) } else { fail unsupported("a column that this DataFrame does not have, and that is used twice") } } }
+    if own.len() > 1 { fail several }
+    if own.len() == 1 { return own[0] }
+    all.retain { i => p.under.seen.contains(i) }
+    if all.len() > 1 { fail several }
+    if all.len() == 0 { fail unsupported("a column of a DataFrame that is used twice and is no longer part of this one") }
+    all[0]
+}
+
+priv fn several_of(name: str) -> SqlError {
+    SqlError { class: "AMBIGUOUS_COLUMN_REFERENCE", message: "Column \"$name\" is ambiguous. It's because you joined several DataFrame together, and some of these DataFrames are the same.\nThis column points to one of the DataFrames but Spark is unable to figure out which one.\nPlease alias the DataFrames with different names via `DataFrame.alias` before joining them,\nand specify the column using qualified name, e.g. `df.alias(\"a\").join(df.alias(\"b\"), col(\"a.id\") > col(\"b.id\"))`." }
+}
+
+priv fn quoted_name(name: str) -> str { name.replace("`", "``") }
+
+/// The number of the column with this name.
+priv fn one_named(columns: Vec<Column>, name: str, of: str) -> Option<u64> fails { SqlError } {
+    let found: Option<u64> = .None
+    for c in columns {
+        if !same_name(c.name, name) || (of != "" && !same_name(c.of, of)) { continue }
+        if found is .Some(_) { fail unsupported("a name that two columns have in a DataFrame that is used twice") }
+        found = .Some(c.id)
+    }
+    found
+}
+
+/// `df['*']`: the columns of that DataFrame, wherever they are now.
+priv fn Planner.star_of_plan(p: Planner, plan: i64) -> Vec<Item> fails { SqlError } {
+    if p.classic && p.again.others.len() > 0 {
+        let .Some(columns) = p.columns_of_plan(plan) else { fail unsupported("* of a DataFrame that is no part of this one") }
+        let out: Vec<Item> = []
+        for c in columns {
+            let first = p.first_of(c.id)
+            if c.of.starts_with(BEHIND) || !p.under.seen.contains(first) { fail unsupported("* of a DataFrame that is used twice") }
+            out.push(Item { what: .Attr { id: first, name: c.name.clone() }, name: .None })
+        }
+        return out
+    }
+    let all: Vec<Vec<Column>> = []
+    for (id, columns) in p.again.others { if id == plan { all.push(columns.clone()) } }
+    if p.columns_of_plan(plan) is .Some(columns) { all.push(columns) }
+    if all.len() == 0 { fail SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column `*`" } }
+    if all.len() > 1 { all.retain { columns => { let here = true; for c in columns { here = here && p.under.seen.contains(c.id) }; here } } }
+    if all.len() > 1 { fail several_of("unresolveddataframestar()") }
+    if all.len() != 1 { fail unsupported("* of a DataFrame that is used twice") }
+    let out: Vec<Item> = []
+    for c in all[0] {
+        if c.of.starts_with(BEHIND) { fail unsupported("* of a DataFrame with a key that USING hides") }
+        out.push(Item { what: .Attr { id: c.id, name: c.name.clone() }, name: .None })
+    }
+    out
 }
 
 /// What some expressions read of the input.
@@ -277,7 +489,7 @@ priv fn Planner.given_in(mut p: Planner, q: spark.connect.SQL) -> Vec<(str, Expr
 }
 
 pub fn given_to(q: spark.connect.SQL, zone: Zone) -> Vec<(str, Expr)> needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Planner { known: Map.new(), twice: [], next: 1, zone: zone.clone() }
+    let p = Planner { known: Map.new(), again: Again {}, next: 1, zone: zone.clone() }
     p.given_in(q)?
 }
 
@@ -332,6 +544,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
                     for i in p.fitting(t, form)? { items.push(Item { what: .At(i), name: .None }) }
                     continue
                 }
+                if e.expr_type is .Some(.UnresolvedStar(s)) { if s.plan_id is .Some(plan) { if s.unparsed_target is .None { for i in p.star_of_plan(plan)? { items.push(i.clone()) }; continue } } }
                 items.push(p.item(e)?)
             }
             let out = run_one(query(items, t), views, [], .None, true, asked)?
@@ -466,9 +679,20 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             p.asked = with_reads(asked, own)
             let a = p.late_input(x.view().left, views)?
             p.asked = with_reads(asked, own)
+            let start = p.under.start
             let b = p.late_input(x.view().right, views)?
+            p.under.start = start
+            if p.again.others.len() > 0 {
+                p.under.inputs = []
+                p.under.seen = []
+                if x.view().left is .Some(l) { if plan_number(l.view()) is .Some(id) { p.under.inputs.push((id, a.columns.clone())) } }
+                if x.view().right is .Some(r) { if plan_number(r.view()) is .Some(id) { p.under.inputs.push((id, b.columns.clone())) } }
+                seen_in(a.columns, mut p.under.seen)
+                seen_in(b.columns, mut p.under.seen)
+            }
             let how: Joining = match x.view().join_type { .Inner | .Cross => .Inner, .FullOuter => .Full, .LeftOuter => .Left, .RightOuter => .Right, .LeftAnti => .Anti, .LeftSemi => .Semi, _ => fail unsupported("this kind of join") }
-            let on: Option<Expr> = match x.view().join_condition { .Some(e) => .Some(p.expr(e)?), .None => .None }
+            let on: Option<Expr> = match x.view().join_condition { .Some(e) => .Some(p.condition(e, a.columns, b.columns)?), .None => .None }
+            if p.again.others.len() > 0 { p.again.joined.push(p.under.seen.clone()) }
             let m = Memory.of(views)
             let all = Reads.everything()
             if asked is .Some(r) { all.sift = r.sift.clone(); if !r.all && !r.queries { all.later = .Some(r.names.clone()) } }
@@ -514,7 +738,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             let gone: Vec<u64> = []
             for n in x.view().column_names { for i in 0..t.columns.len() { if same_name(t.columns[i].name, n) { gone.push(i) } } }
             for e in x.view().columns {
-                let what = p.expr(e)?
+                let what = p.dropped(e)?
                 if what is .Call { name: "\0field", .. } { continue }
                 if !(what is .Attr { .. } || what is .Name { .. }) { fail unsupported("dropping what is no column") }
                 // Dropping a column that is not there is no mistake.
@@ -652,6 +876,8 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
         .UnresolvedTableValuedFunction(f) => table_function(f.function_name.lower(), p.all(f.arguments)?, "", views)?,
         .LateralJoin(x) => {
             let left = p.input(x.view().left, views)?
+            p.under.inputs = []
+            p.under.seen = []
             let .Some(right) = x.view().right else { fail unsupported("a join of nothing") }
             let how: Joining = match x.view().join_type { .Inner | .Cross => .Inner, .LeftOuter => .Left, _ => fail SqlError { class: "UNSUPPORTED_JOIN_TYPE", message: "Unsupported join type for LATERAL" } }
             let on: Option<Expr> = match x.view().join_condition { .Some(e) => .Some(p.expr(e)?), .None => .None }
@@ -732,6 +958,7 @@ priv fn Planner.set_operation(mut p: Planner, x: spark.connect.SetOperation, vie
     let a = p.late_input(x.left_input, views)?
     p.asked = if few is .Some(r) { .Some(r.again()) } else { .None }
     let b = p.late_input(x.right_input, views)?
+    if p.again.others.len() > 0 && !(x.set_op_type is .Union) { let met: Vec<u64> = []; seen_in(a.columns, mut met); seen_in(b.columns, mut met); p.again.joined.push(met) }
     // The names of the first are what was asked for. Where the second has others, it was asked for the wrong ones.
     if !(few is .None) {
         let alike = a.columns.len() == b.columns.len()
@@ -871,9 +1098,10 @@ priv fn Planner.expr(p: Planner, e: spark.connect.Expression) -> Expr needs { st
             }
             if parts.len() > 2 || (a.is_metadata_column ?? false) { fail unsupported("the name ${a.unparsed_identifier}") }
             let .Some(plan) = a.plan_id else { return if parts.len() == 1 { .Name { of: "", name: parts[0].clone() } } else { .Name { of: parts[0].clone(), name: parts[1].clone() } } }
-            if p.twice.contains(plan) { fail unsupported("a column of a DataFrame that is used twice") }
             let name = parts[parts.len() - 1].clone()
-            let .Some(columns) = p.columns_of_plan(plan) else { fail SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column `$name`" } }
+            if p.classic && p.again.others.len() > 0 { return .Attr { id: p.which_number(plan, name, if parts.len() == 2 { parts[0] } else { "" })?, name } }
+            for (id, _) in p.again.others { if id == plan { return .Attr { id: p.which(plan, name, if parts.len() == 2 { parts[0] } else { "" })?, name } } }
+            let .Some(columns) = p.columns_of_plan(plan) else { fail if p.classic { unsupported("a column of a DataFrame that is no part of this one") } else { SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column \"$name\". It's probably because of illegal references like `df1.select(df2.col(\"a\"))`." } } }
             let found: Option<u64> = .None
             for c in columns {
                 if !same_name(c.name, name) || (parts.len() == 2 && !same_name(c.of, parts[0])) { continue }

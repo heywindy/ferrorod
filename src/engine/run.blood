@@ -1153,7 +1153,12 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
             // What the rows have to meet later may be asked of a side only if none of its rows can come back with NULL for the other.
             let a = load(left.view(), views, if kind is .Right || kind is .Full { inside.unsifted() } else { inside })?
             let b = load(right.view(), views, if kind is .Inner || kind is .Right { inside } else { inside.unsifted() })?
-            join_asking(a, b, kind, on, using, r, views, mut m)?
+            let known = a.columns.clone()
+            for c in b.columns { known.push(c.clone()) }
+            let asked: Option<Expr> = match (on.clone(), outer_of(known, views)) { (.Some(e), .Some(c)) => .Some(changed(e, c)?), (e, _) => e }
+            // Spark loses such a column, or takes one row for all.
+            if kind is .Full && asked != on { fail unsupported("FULL JOIN on a column from around the query") }
+            join_asking(a, b, kind, asked, using, r, views, mut m)?
         },
     }
 }

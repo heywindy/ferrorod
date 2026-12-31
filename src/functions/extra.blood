@@ -131,7 +131,12 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
             Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?, .Literal { value: .Whole(if b[0].kind is .Int { 32 } else { 64 }), kind: .Int }]), kind: b[0].kind.clone(), nullable: any }
         },
         "hex" => { if n != 1 || !(whole_kind(b[0].kind) || b[0].kind is .Text || b[0].kind is .Binary) { fail bare }; Bound { what: call_of(name, whats), kind: .Text, nullable: any } },
-        "positive" => { if n != 1 || !b[0].kind.is_number() { fail bare }; b[0].clone() },
+        "positive" => {
+            if n != 1 { fail bare }
+            if b[0].kind is .Text || (b[0].kind is .Null && !s.old) { return Bound { what: .Cast { of: Box.new(whats[0].clone()), to: .Double, lenient: false }, kind: .Double, nullable: true } }
+            if !b[0].kind.is_number() { fail if b[0].kind is .Null { bare } else { SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve +: it does not take ${sql_name(b[0].kind)}" } } }
+            b[0].clone()
+        },
         "elt" => {
             if n < 2 || !whole_kind(b[0].kind) { fail bare }
             let list: Vec<Expr> = [given(b[0], .Int, name)?]

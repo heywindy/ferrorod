@@ -332,8 +332,24 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             Bound { what: call_of(if name == "floor" { "\0floor" } else { "\0ceil" }, [whats[0].clone(), .Literal { value: .Whole(if digits > d.1 { d.1 } else { digits }), kind: .Int }]), kind: scaled(d.0, d.1, digits), nullable: true }
         },
         "pmod" => {
-            if n != 2 || !b[0].kind.is_number() || !b[1].kind.is_number() { fail bare }
-            if b[0].kind.is_float() || b[1].kind.is_float() { let kind = wider(b[0].kind, b[1].kind)?; return .Some(Bound { what: call_of(name, [widened(b[0], kind), widened(b[1], kind)]), kind, nullable: true }) }
+            if n != 2 { fail bare }
+            if !b[0].kind.is_number() || !b[1].kind.is_number() {
+                if s.old && (b[0].kind is .Text || b[1].kind is .Text) { fail bare }
+                let (l, r) = sides_of(name, b[0], b[1], s.old)?
+                let sides = [l, r]
+                for i in 0u64..2 {
+                    let other = sides[1 - i].kind.clone()
+                    if !other.is_number() { continue }
+                    // A text is a number as large as there is beside another one.
+                    if sides[i].kind is .Text { let to: Type = if other.is_whole() { .Long } else { .Double }; sides[i] = Bound { what: .Cast { of: Box.new(sides[i].what.clone()), to: to.clone(), lenient: false }, kind: to, nullable: true } }
+                    if sides[i].kind is .Null { sides[i] = Bound { what: .Literal { value: .Null, kind: other.clone() }, kind: other, nullable: true } }
+                }
+                if !sides[0].kind.is_number() || !sides[1].kind.is_number() { fail bare }
+                let own: Vec<Expr> = []
+                for x in sides { own.push(.Ready { what: Box.new(x.what.clone()), kind: x.kind.clone(), nullable: x.nullable }) }
+                return .Some(bind(call_of(name, own), s)?)
+            }
+            if b[0].kind.is_float() || b[1].kind.is_float() { let kind: Type = if b[0].kind == b[1].kind { b[0].kind.clone() } else { if s.old { fail bare }; .Double }; return .Some(Bound { what: call_of(name, [widened(b[0], kind), widened(b[1], kind)]), kind, nullable: true }) }
             if b[0].kind is .Decimal { .. } || b[1].kind is .Decimal { .. } {
                 let (x, y) = (digits_of(b[0].kind), digits_of(b[1].kind))
                 let kind = decimal_result("%", x.0, x.1, y.0, y.1)
