@@ -20,18 +20,34 @@ Published only when all of these hold, measured on one computer with the same cl
 | a real test suite against Sail | clearly faster |
 | large data against Sail | not slower on what the engine claims |
 
-## Where it stands (2026-12-30, one Mac with 10 cores)
+## Where it stands (2026-12-31, one Mac with 10 cores)
 
 | | ferrorod | Sail 0.8 | Spark 4.0 |
 |---|---|---|---|
-| documented things of PySpark that work completely, of 709 | **653** | 583 | 704 |
-| examples in them that print something else than Spark | 10 | 104 | |
+| documented things of PySpark that work completely, of 709 | **658** | 583 | 704 |
+| examples in them that print something else than Spark | 6 | 102 | |
 | programs of `tests/frames.py` with the same answer, of 1,790 | **1,751** | 966 (1,135 when `nullable` does not count) | |
-| questions in SQL, of 170 | **164** | 118 | |
-| of these, from the issues of others, of 112 | **107** | 76 | |
-| first answer | **15 ms** | 60 ms | 3,540 ms |
-| one small question | **0.96 ms** | 2.09 ms | 21.8 ms |
-| memory | **1.9 MB** | 58 MB | 1,000 MB |
+| questions in SQL, of 170, with the same rows, names, types and notes of columns | **166** | 87 (138 when only the rows count) | |
+| of these, from the issues of others, of 112 | **109** | 46 (89 when only the rows count) | |
+| first answer | **14 ms** | 91 ms | 3,766 ms |
+| one small question | **0.96 ms** | 2.05 ms | 21.97 ms |
+| memory | **3.5 MB** | 69 MB | 991 MB |
+
+The row of `tests/frames.py` and the two paragraphs below are from 2026-12-30.
+
+To measure it yourself, write a `servers.json` that says how each server is started; it gets its port in `$PORT`. Only `spark` needs Java.
+
+```json
+{"ours": ["sh", "-c", "exec build/ferrorod $PORT"],
+ "sail": ["sh", "-c", "exec sail spark server --port $PORT"],
+ "spark": ["sh", "-c", "exec $SPARK_HOME/bin/spark-submit --class org.apache.spark.sql.connect.service.SparkConnectServer --master 'local[*]' --conf spark.connect.grpc.binding.port=$PORT --conf spark.ui.enabled=false --conf spark.sql.shuffle.partitions=1 --conf spark.sql.session.timeZone=UTC spark-internal"]}
+```
+
+```sh
+pip install -r tests/requirements.txt
+python tests/doctests.py servers.json                                # the examples in the documentation
+python tests/against_spark.py servers.json tests/from_issues.json    # questions, first answer, time and memory
+```
 
 Large data (`tests/large.py`), milliseconds, ferrorod / Sail:
 

@@ -1,6 +1,34 @@
+<img src="docs/icon.svg" alt="" width="96" height="96">
+
 # ferrorod
 
-Runs PySpark tests without a JVM. One small program that speaks Spark Connect, written in Blood.
+**Runs PySpark tests without a JVM.** One small program that speaks Spark Connect, written in [Blood](https://www.blood.so).
+
+[![check](https://github.com/heywindy/ferrorod/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/heywindy/ferrorod/actions/workflows/check.yml) [![release](https://img.shields.io/github/v/release/heywindy/ferrorod)](https://github.com/heywindy/ferrorod/releases)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/run-dark.svg">
+  <img src="docs/run-light.svg" alt="29 tests in 1.0 s with ferrorod, and in 15.7 s with Spark 4.0 and its JVM">
+</picture>
+
+<sub>Both ran on one Mac, one after the other. The test left out looks for an error that only ferrorod has. The picture is drawn by <a href="tools/picture.py">tools/picture.py</a> from what the commands printed.</sub>
+
+This is a young project and versions come often. Before you trust it with a suite, run the suite once with Spark and once with ferrorod and compare. What was wrong in earlier versions is in the [changes](CHANGELOG.md).
+
+## Install
+
+For a Mac with Apple silicon and macOS 15 or later. On Linux (x86-64, Ubuntu 24.04 or as recent), use `ferrorod-linux-x86_64` in the address.
+
+```sh
+mkdir -p ~/.local/bin && cd ~/.local/bin
+curl -fL -o ferrorod.new https://github.com/heywindy/ferrorod/releases/latest/download/ferrorod-macos-arm64
+chmod +x ferrorod.new && mv -f ferrorod.new ferrorod
+~/.local/bin/ferrorod --version
+```
+
+The same lines update it. When the shell says `command not found: ferrorod`, put `export PATH="$HOME/.local/bin:$PATH"` into `~/.zshrc` or `~/.bashrc` and open a new terminal. Each [release](https://github.com/heywindy/ferrorod/releases) has a `SHA256SUMS.txt`. With Blood 0.0.27, `blood build ferrorod.main --release --lto full -o build/ferrorod` builds it.
+
+## Use
 
 ```sh
 ferrorod run pytest tests
@@ -16,28 +44,39 @@ ferrorod 15002
 spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 ```
 
-## Install
+## Is it right?
 
-For a Mac with Apple silicon and macOS 15 or later. On Linux (x86-64, Ubuntu 24.04 or as recent), use `ferrorod-linux-x86_64` in the address.
+It answers as Spark 4.0 does or says that it cannot; it does not guess. What it cannot do can be asked of a real Spark once and is then replayed from a recording: see `ferrorod --help`.
 
-```sh
-mkdir -p ~/.local/bin && cd ~/.local/bin
-curl -fL -o ferrorod.new https://github.com/heywindy/ferrorod/releases/latest/download/ferrorod-macos-arm64
-chmod +x ferrorod.new && mv -f ferrorod.new ferrorod
-```
+| | ferrorod | [Sail](https://github.com/lakehq/sail) 0.8 | Spark 4.0 |
+|---|---|---|---|
+| things in PySpark's documentation whose examples all work, of 709 | 658 | 583 | 704 |
+| examples in them that print something else than Spark | 6 | 102 | |
 
-The same lines update it. Each [release](https://github.com/heywindy/ferrorod/releases) has a `SHA256SUMS.txt`. With Blood 0.0.27, `blood build ferrorod.main --release --lto full -o build/ferrorod` builds it.
+Before each release about 26,000 recorded answers of real Spark are compared, in values, types, order and the words of errors. Those that differ without an explanation have to be none.
 
-## What it does
+| | |
+|---|---|
+| SQL and DataFrames, functions in Python and pandas, windows, VARIANT, temporary views, SQL functions, csv, json, parquet, text | yes |
+| Delta tables: `MERGE`, `UPDATE`, `DELETE`, `VERSION AS OF`, `DESCRIBE HISTORY` | yes, in memory |
+| Delta folders: `format("delta").save(path)` and `load(path)` | on the disk, and Spark reads them; not yet changed by SQL |
+| settings of old Spark, such as `spark.sql.ansi.enabled=false` | most |
+| streaming, ORC, Python table functions, deletion vectors, `sparkContext` beyond its settings | not yet |
 
-This is a young project and versions come often. Before you trust it with a suite, run the suite once with Spark and once with ferrorod and compare; what was wrong in earlier versions is in the [changes](CHANGELOG.md).
+One known difference: a DataFrame or view always reads what a table holds now, where a Spark with a JVM may keep to the files that it found earlier: `collect()` a second time on the same DataFrame gives the old rows there, or fails when the table was overwritten in between.
 
-It answers as Spark 4.0 does or says that it cannot; it does not guess. What it cannot do can be asked of a real Spark once and is then replayed from a recording: see `ferrorod --help`. One known difference: a DataFrame or view always reads what a table holds now, where a Spark with a JVM may keep to the files that it found earlier: `collect()` a second time on the same DataFrame gives the old rows there, or fails when the table was overwritten in between.
+An answer that is not Spark's is a bug: [tell us](https://github.com/heywindy/ferrorod/issues/new/choose) the question and both answers.
 
-Tables of Delta work in memory: `USING delta`, `MERGE INTO`, `UPDATE`, `DELETE`, `VERSION AS OF` and `TIMESTAMP AS OF`. Folders of Delta (`format("delta").save(path)` and `load(path)`) are on the disk, and Spark with Delta reads what ferrorod wrote and the other way round.
+## How fast?
 
-On one Mac, a suite of 29 small tests takes 0.8 s here and 20.9 s with Spark and its JVM. The server needs 3 MB of memory where Spark needs 1,000 MB, and gives its first answer after 15 ms and not 3.5 s.
+| | ferrorod | Sail 0.8 | Spark 4.0 |
+|---|---|---|---|
+| first answer after the start | 14 ms | 91 ms | 3,766 ms |
+| one small question | 0.96 ms | 2.05 ms | 21.97 ms |
+| memory of the server | 3.5 MB | 69 MB | 991 MB |
 
-Not there yet: changing a folder of Delta in SQL, `DESCRIBE HISTORY` of a folder, deletion vectors, streaming, Python table functions, ORC, `sparkContext` beyond its settings. Numbers and what they are measured with are in [STRATEGY.md](STRATEGY.md), the layout of the code in [CONTRIBUTING.md](CONTRIBUTING.md).
+It is made for many small questions, as tests ask them. For large data use Spark: ferrorod works on one computer and keeps tables in memory. For functions in Python over many rows Sail is faster: 200,000 rows through pandas take it 8 ms and ferrorod 55 ms. How to measure this yourself is in [STRATEGY.md](STRATEGY.md).
 
-Apache Spark is a trademark of the Apache Software Foundation, which has nothing to do with this project.
+## More
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout of the code, [STRATEGY.md](STRATEGY.md) the aims and all numbers. Apache Spark is a trademark of the Apache Software Foundation, which has nothing to do with this project.
