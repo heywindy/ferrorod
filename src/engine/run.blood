@@ -148,7 +148,9 @@ priv fn sorted(keys_of: Vec<Vec<Value>>, keys: Vec<Key>) -> Vec<u64> {
 /// What an aggregate has seen so far.
 priv struct Tally { count: i64, whole: i64, big: Option<std.bigint.BigInt>, scale: i64, double: f64, best: Value, any: bool, seen: Map<str, bool>, list: Vec<Value>, numbers: Vec<f64>, table: u64 = 16, old: bool = false, loose: bool = false, part: u64 = 0, before: f64 = 0.0, stops: Vec<u64> = [] }
 
-priv fn Tally.new(old: bool) -> Tally { Tally { old, count: 0, whole: 0, big: .None, scale: 0, double: 0.0, best: .Null, any: false, seen: Map.new(), list: [], numbers: [] } }
+// Put into the loops over the rows of a window, this makes them a quarter slower: it is copied in parts there.
+@inline(never)
+priv fn Tally.new(old: bool, loose: bool = false) -> Tally { Tally { old, loose, count: 0, whole: 0, big: .None, scale: 0, double: 0.0, best: .Null, any: false, seen: Map.new(), list: [], numbers: [] } }
 
 /// The rows that follow are in this partition. Spark adds up DOUBLE in each partition, and then the sums.
 priv fn Tally.turn(mut t: Tally, name: str, part: u64) {
@@ -820,6 +822,241 @@ priv fn number_late(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, lo
     }
 }
 
+/// The rows of a query in the order of a window. `whose`: the partition of each, and `which` what tells different
+/// keys apart, both along the sorted rows, whose places are `places`. The first `groups` of `keys` are the partition.
+priv struct Lined { keys: Vec<Key>, groups: u64, shown: Vec<Col>, whose: Vec<u64>, which: Vec<u64>, places: Vec<u64> }
+
+/// What an aggregate over a window reads, and the type it gives.
+priv struct Summed { reads: Vec<Value>, kind: Type, old: bool, loose: bool }
+
+/// Where the partition ends that begins at `from`.
+priv fn part_end(whose: Vec<u64>, from: u64) -> u64 {
+    let to = from + 1
+    while to < whose.len() && whose[from] == whose[to] { to += 1 }
+    to
+}
+
+/// `rank` and `row_number` along many sorted rows, a piece on each thread.
+/// `code`: the numbers of the rows in order; from the bit `rest` on they tell the partition.
+priv fn number_in_pieces(ranks: bool, code: Vec<u64>, move places: Vec<u64>, rest: u64, n: u64) -> Numbered needs { std.tasks.Tasks } {
+    let numbers: Vec<i64> = Vec.filled(n, 0)
+    std.tasks.par_for_chunks_mut(mut numbers, PIECE, |q, mut part| {
+        let from = q * PIECE
+        // Where the partition of the first row begins, and the rows that are equal to it.
+        let begin = first_like(code, from, rest)
+        let run = first_like(code, from, 0)
+        for i in 0..part.len() {
+            let k = from + i
+            if k > 0 { if code[k - 1] != code[k] { run = k; if (code[k - 1] >> rest) != (code[k] >> rest) { begin = k } } }
+            part[i] = ((if ranks { run } else { k }) - begin).to_i64() + 1
+        }
+    })
+    Numbered { values: Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }, kind: .Int, nullable: false, line: places }
+}
+
+/// `lag` and `lead`: the value some rows before or after, or a default where there is none.
+priv fn rows_beside(w: Win, scope: Scope, cols: Vec<Col>, n: u64, l: Lined, mut m: Memory) -> Numbered needs { std.tasks.Tasks } fails { SqlError } {
+    if w.args.len() == 0 || w.args.len() > 3 { fail unsupported("${w.name} with ${w.args.len()} arguments") }
+    let a = bind(w.args[0], scope)?
+    let step: i64 = 1
+    if w.args.len() > 1 { if w.args[1] is .Literal { value, kind: _ } { if value is .Whole(k) { step = k } else { fail unsupported("this step of ${w.name}") } } else { fail unsupported("this step of ${w.name}") } }
+    let reads = column(a.what, cols, n, mut m)?.values()?
+    let out: Vec<Value> = Vec.filled(n, .Null)
+    if w.args.len() == 3 {
+        let d = bind(w.args[2], scope)?
+        if d.kind != a.kind && !(d.kind is .Null) { if wider(a.kind, d.kind, true)? != a.kind { fail unsupported("this default of ${w.name}") } }
+        out = column(widened(d, a.kind), cols, n, mut m)?.values()?
+        if d.nullable || time_lost(d.kind, a.kind) { a.nullable = true }
+    }
+    let from: u64 = 0
+    while from < l.places.len() {
+        let to = part_end(l.whose, from)
+        for i in from..to {
+            let other = if w.name == "lag" { i.to_i64() - step } else { i.to_i64() + step }
+            if other >= from.to_i64() && other < to.to_i64() { out[l.places[i]] = reads[l.places[other.to_u64()]].clone() }
+        }
+        from = to
+    }
+    Numbered { values: Col.of(out), kind: a.kind, nullable: !never_null(w.name) && !(w.args.len() == 3 && !a.nullable) }
+}
+
+/// Whether a frame that ends at the current row leaves out the rows that are equal to it.
+priv fn ends_at_row(frame: Option<Frame>) -> bool fails { SqlError } {
+    let .Some(f) = frame else { return false }
+    if !(f.from is .None) || f.to != Option.Some(0i64) { fail unsupported("nth_value over such rows") }
+    f.rows
+}
+
+/// `nth_value`: the value of the `nth` row that the frame holds, without NULLs when `skip_null`.
+priv fn nth_of_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, l: Lined, mut m: Memory) -> Numbered needs { std.tasks.Tasks } fails { SqlError } {
+    let a = bind(w.args[0], scope)?
+    let nth: i64 = 0
+    if w.args.len() < 2 || w.args.len() > 3 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `nth_value` requires [2, 3] parameters but the actual number is ${w.args.len()}." } }
+    if w.args[1] is .Literal { value: .Whole(k), .. } { nth = k + 0 } else { fail unsupported("this nth_value") }
+    let skip_null = w.args.len() == 3 && w.args[2] == Expr.Literal { value: .Bool(true), kind: .Bool }
+    let kind = type_of_aggregate(w.name, a.kind)?
+    let reads = column(a.what, cols, n, mut m)?.values()?
+    let out: Vec<Value> = Vec.filled(n, .Null)
+    // Without a word on the frame an order ends it at the current row and its equals.
+    let part = match w.frame { .Some(f) => !(f.to is .None), .None => w.order.len() > 0 }
+    let from: u64 = 0
+    while from < l.places.len() {
+        let to = part_end(l.whose, from)
+        let by_rows = part && ends_at_row(w.frame)?
+        let k: i64 = 0
+        let v: Value = .Null
+        let i = from
+        while i < to {
+            let end = if part { i + 1 } else { to }
+            while !by_rows && end < to && l.which[i] == l.which[end] { end += 1 }
+            for j in i..end { if skip_null && reads[l.places[j]] is .Null { continue }; k += 1; if k == nth { v = reads[l.places[j]].clone() } }
+            for j in i..end { out[l.places[j]] = v.clone() }
+            i = end
+        }
+        from = to
+    }
+    Numbered { values: Col.of(out), kind, nullable: !never_null(w.name) }
+}
+
+/// Whether a row with `y` is in the range around a row with `x`. NULL is near to NULL only.
+priv fn in_range(x: Option<f64>, y: Option<f64>, before: bool, f: Frame) -> bool {
+    match x {
+        .None => (y is .None) || (if before { f.from is .None } else { f.to is .None }),
+        .Some(a) => match y {
+            .None => if before { f.from is .None } else { f.to is .None },
+            .Some(b) => (match f.from { .Some(n) => b >= a + n.to_f64(), .None => true }) && (match f.to { .Some(n) => b <= a + n.to_f64(), .None => true }),
+        },
+    }
+}
+
+/// The numbers of a partition by which a range is measured, which rise.
+priv fn measures(l: Lined, from: u64, to: u64, f: Frame, down: bool, most: Option<i64>) -> Vec<Option<f64>> fails { SqlError } {
+    // NULL is equal to NULL here, and to nothing else.
+    let own: Vec<Option<f64>> = []
+    for i in from..to {
+        own.push(match l.shown[l.groups].at(l.places[i]) {
+            .Null => .None,
+            .Date(x) if x > 100000000 || x < -100000000 => fail unsupported("a range over dates as far away as these"),
+            .Whole(x) if most is .Some(top) && leaves_type(x, top, f, down) => fail unsupported("a range that ends beyond the type of its column"),
+            .Date(x) if f.unit > 0 => .Some(if down { -(x * DAY).to_f64() } else { (x * DAY).to_f64() }),
+            .Moment(x) if f.unit > 0 => { if x > 9007199254740992 || x < -9007199254740992 { fail unsupported("a range over times as far away as these") }; .Some(if down { -x.to_f64() } else { x.to_f64() }) },
+            _ if f.unit > 0 => fail SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE", message: "The data type used in the order specification does not support the data type which is used in the range frame." },
+            .Whole(x) | .Date(x) => { if x > 9007199254740992 || x < -9007199254740992 { fail unsupported("a range over numbers as large as these") }; .Some(if down { -x.to_f64() } else { x.to_f64() }) },
+            .Double(x) => .Some(if down { -x } else { x + 0.0 }),
+            _ => fail SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE", message: "The data type used in the order specification does not support the data type which is used in the range frame." },
+        })
+    }
+    own
+}
+
+/// An aggregate over those rows of the same partition whose keys are near to that of each row.
+priv fn sum_near(w: Win, f: Frame, scope: Scope, l: Lined, s: Summed) -> Vec<Value> needs { std.tasks.Tasks } fails { SqlError } {
+    let out: Vec<Value> = Vec.filled(l.places.len(), .Null)
+    let from: u64 = 0
+    while from < l.places.len() {
+        let to = part_end(l.whose, from)
+        if l.keys.len() != l.groups + 1 { fail if l.keys.len() == l.groups { SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_WITHOUT_ORDER", message: "A range window frame cannot be used in an unordered window specification." } } else { SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_MULTI_ORDER", message: "A range window frame with value boundaries cannot be used in a window specification with multiple order by expressions." } } }
+        let down = l.keys[l.groups].down
+        if f.unit > 0 && f.unit < 20 { fail unsupported("a frame over a range of months") }
+        let most = most_of(bind(w.order[0].by, scope)?.kind)
+        let own = measures(l, from, to, f, down, most)?
+        let size = to - from
+        for i in 0..size {
+            let t = Tally.new(s.old, s.loose)
+            for j in 0..size {
+                if in_range(own[i], own[j], j < i, f) { t.add(w.name, s.reads[l.places[from + j]])? }
+            }
+            out[l.places[from + i]] = t.result(w.name, s.kind)?
+        }
+        from = to
+    }
+    out
+}
+
+/// An aggregate over so many rows before and after each.
+priv fn sum_counted(w: Win, f: Frame, l: Lined, s: Summed) -> Vec<Value> needs { std.tasks.Tasks } fails { SqlError } {
+    let out: Vec<Value> = Vec.filled(l.places.len(), .Null)
+    let from: u64 = 0
+    while from < l.places.len() {
+        let to = part_end(l.whose, from)
+        for i in from..to {
+            let first = match f.from { .Some(n) => i.to_i64() + n, .None => from.to_i64() }
+            let last = match f.to { .Some(n) => i.to_i64() + n, .None => to.to_i64() - 1 }
+            let t = Tally.new(s.old, s.loose)
+            let j = if first < from.to_i64() { from.to_i64() } else { first }
+            while j <= last && j < to.to_i64() { t.add(w.name, s.reads[l.places[j.to_u64()]])?; j += 1 }
+            out[l.places[i]] = t.result(w.name, s.kind)?
+        }
+        from = to
+    }
+    out
+}
+
+/// An aggregate over all rows of a partition up to each row and its equals.
+priv fn sum_up_to(w: Win, l: Lined, whole: bool, s: Summed) -> Vec<Value> needs { std.tasks.Tasks } fails { SqlError } {
+    // Up to the current row and all that are equal to it in order; without an order that is the whole partition.
+    let out: Vec<Value> = Vec.filled(l.places.len(), .Null)
+    let from: u64 = 0
+    while from < l.places.len() {
+        let to = part_end(l.whose, from)
+        let t = Tally.new(s.old, s.loose)
+        let i = from
+        while i < to {
+            let end = i + 1
+            while end < to && (l.keys.len() == l.groups || whole || l.which[i] == l.which[end]) { end += 1 }
+            for j in i..end { t.add(w.name, s.reads[l.places[j]])? }
+            for j in i..end { out[l.places[j]] = t.result(w.name, s.kind)? }
+            i = end
+        }
+        from = to
+    }
+    out
+}
+
+/// An aggregate over a window.
+priv fn sum_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, loose: bool, l: Lined, mut m: Memory) -> Numbered needs { std.tasks.Tasks } fails { SqlError } {
+    let a = argument(w.name, w.args, scope)?
+    let kind = type_of_aggregate(w.name, a.kind)?
+    let s = Summed { reads: column(a.what, cols, n, mut m)?.values()?, kind: kind.clone(), old: m.zone.old, loose }
+    let whole = match w.frame { .Some(f) => !f.rows && f.to is .None, .None => false }
+    let out = match w.frame {
+        .Some(f) if f.rows => sum_counted(w, f, l, s)?,
+        .Some(f) if !(f.from is .None && (f.to is .None || f.to == Option.Some(0i64))) => sum_near(w, f, scope, l, s)?,
+        _ => sum_up_to(w, l, whole, s)?,
+    }
+    Numbered { values: Col.of(out), kind, nullable: !never_null(w.name) }
+}
+
+/// `percent_rank`, `cume_dist` and `ntile`: where a row is in its partition as a share.
+priv fn share_rows(w: Win, n: u64, l: Lined) -> Numbered fails { SqlError } {
+    let numbers: Vec<i64> = Vec.filled(n, 0)
+    let buckets: i64 = 1
+    if w.name == "ntile" { if w.args.len() == 1 { if w.args[0] is .Literal { value: .Whole(b), .. } { buckets = b + 0 } else { fail unsupported("this ntile") } }; if buckets < 1 { fail unsupported("ntile of $buckets") } }
+    let shares: Vec<f64> = Vec.filled(n, 0.0)
+    let from: u64 = 0
+    while from < n {
+        let to = part_end(l.whose, from)
+        let size = (to - from).to_i64()
+        let i = from
+        while i < to {
+            let end = i + 1
+            while end < to && l.which[end] == l.which[i] { end += 1 }
+            for j in i..end {
+                let at = (j - from).to_i64()
+                let small = size / buckets
+                let large = size % buckets
+                // The first buckets take one more when it does not come out even.
+                numbers[l.places[j]] = if at < large * (small + 1) { at / (small + 1) + 1 } else { large + (at - large * (small + 1)) / small + 1 }
+                shares[l.places[j]] = if w.name == "cume_dist" { (end - from).to_f64() / size.to_f64() } else if size == 1 { 0.0 } else { (i - from).to_f64() / (size - 1).to_f64() }
+            }
+            i = end
+        }
+        from = to
+    }
+    if w.name == "ntile" { return Numbered { values: Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }, kind: .Int, nullable: false } }
+    Numbered { values: Col { cells: .Double(shares), holes: [] }, kind: .Double, nullable: false }
+}
+
 /// `stay`: the rows are going to be put in the order of the window.
 priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, loose: bool, mut m: Memory) -> Numbered needs { std.tasks.Tasks } fails { SqlError } {
     let by: Vec<Expr> = []
@@ -838,22 +1075,7 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, lo
         .Some(p) => {
             let l = in_line(p.code, p.bits)
             if stay && n >= MANY && (w.name == "row_number" || w.name == "rank") {
-                let ranks = w.name == "rank"
-                let code = l.code
-                let rest = p.rest
-                let numbers: Vec<i64> = Vec.filled(n, 0)
-                std.tasks.par_for_chunks_mut(mut numbers, PIECE, |q, mut part| {
-                    let from = q * PIECE
-                    // Where the partition of the first row begins, and the rows that are equal to it.
-                    let begin = first_like(code, from, rest)
-                    let run = first_like(code, from, 0)
-                    for i in 0..part.len() {
-                        let k = from + i
-                        if k > 0 { if code[k - 1] != code[k] { run = k; if (code[k - 1] >> rest) != (code[k] >> rest) { begin = k } } }
-                        part[i] = ((if ranks { run } else { k }) - begin).to_i64() + 1
-                    }
-                })
-                return Numbered { values: Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }, kind: .Int, nullable: false, line: l.places }
+                return number_in_pieces(w.name == "rank", l.code, move l.places, p.rest, n)
             }
             whose = Vec.filled(n, 0); for k in 0..n { whose[k] = l.code[k] >> p.rest }; places = l.places; which = l.code
         },
@@ -864,155 +1086,19 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, lo
             for p in places { whose.push(a[p]); which.push(b[p]) }
         },
     }
-    let out: Vec<Value> = []
-    let ranks = is_ranking(w.name)
-    if !ranks {
-        let moves = w.name == "lag" || w.name == "lead"
-        if moves && (w.args.len() == 0 || w.args.len() > 3) { fail unsupported("${w.name} with ${w.args.len()} arguments") }
-        let a = if moves { bind(w.args[0], scope)? } else if w.name == "nth_value" { bind(w.args[0], scope)? } else { argument(w.name, w.args, scope)? }
-        let step: i64 = 1
-        if moves && w.args.len() > 1 { if w.args[1] is .Literal { value, kind: _ } { if value is .Whole(n) { step = n } else { fail unsupported("this step of ${w.name}") } } else { fail unsupported("this step of ${w.name}") } }
-        let nth: i64 = 0
-        if w.name == "nth_value" && (w.args.len() < 2 || w.args.len() > 3) { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `nth_value` requires [2, 3] parameters but the actual number is ${w.args.len()}." } }
-        if w.name == "nth_value" { if w.args[1] is .Literal { value: .Whole(k), .. } { nth = k + 0 } else { fail unsupported("this nth_value") } }
-        let skip_null = w.name == "nth_value" && w.args.len() == 3 && w.args[2] == Expr.Literal { value: .Bool(true), kind: .Bool }
-        let kind = if moves { a.kind } else { type_of_aggregate(w.name, a.kind)? }
-        let reads = column(a.what, cols, n, mut m)?.values()?
-        out = Vec.filled(n, .Null)
-        if moves && w.args.len() == 3 {
-            let d = bind(w.args[2], scope)?
-            if d.kind != a.kind && !(d.kind is .Null) { if wider(a.kind, d.kind, true)? != a.kind { fail unsupported("this default of ${w.name}") } }
-            out = column(widened(d, a.kind), cols, n, mut m)?.values()?
-            if d.nullable || time_lost(d.kind, a.kind) { a.nullable = true }
+    if !is_ranking(w.name) || w.name == "percent_rank" || w.name == "cume_dist" || w.name == "ntile" {
+        let l = Lined { keys, groups, shown, whose, which, places }
+        return match w.name {
+            "lag" | "lead" => rows_beside(w, scope, cols, n, l, mut m)?,
+            "nth_value" => nth_of_rows(w, scope, cols, n, l, mut m)?,
+            "percent_rank" | "cume_dist" | "ntile" => share_rows(w, n, l)?,
+            _ => sum_rows(w, scope, cols, n, loose, l, mut m)?,
         }
-        let whole = match w.frame { .Some(f) => !f.rows && f.to is .None, .None => false }
-        let from: u64 = 0
-        while from < places.len() {
-            let to = from + 1
-            while to < places.len() && whose[from] == whose[to] { to += 1 }
-            if moves {
-                for i in from..to {
-                    let other = if w.name == "lag" { i.to_i64() - step } else { i.to_i64() + step }
-                    if other >= from.to_i64() && other < to.to_i64() { out[places[i]] = reads[places[other.to_u64()]].clone() }
-                }
-            } else if w.name == "nth_value" {
-                // Without a word on the frame an order ends it at the current row and its equals.
-                let part = match w.frame { .Some(f) => !(f.to is .None), .None => w.order.len() > 0 }
-                if part {
-                    let by_rows = false
-                    if w.frame is .Some(f) { if !(f.from is .None) || f.to != Option.Some(0i64) { fail unsupported("nth_value over such rows") }; by_rows = f.rows }
-                    let k: i64 = 0
-                    let v: Value = .Null
-                    let i = from
-                    while i < to {
-                        let end = i + 1
-                        while !by_rows && end < to && which[i] == which[end] { end += 1 }
-                        for j in i..end { if skip_null && reads[places[j]] is .Null { continue }; k += 1; if k == nth { v = reads[places[j]].clone() } }
-                        for j in i..end { out[places[j]] = v.clone() }
-                        i = end
-                    }
-                    from = to
-                    continue
-                }
-                let k: i64 = 0
-                let v: Value = .Null
-                for i in from..to { if skip_null && reads[places[i]] is .Null { continue }; k += 1; if k == nth { v = reads[places[i]].clone() } }
-                for i in from..to { out[places[i]] = v.clone() }
-            } else if w.frame is .Some(f) && !f.rows && !(f.from is .None && (f.to is .None || f.to == Option.Some(0i64))) {
-                if keys.len() != groups + 1 { fail if keys.len() == groups { SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_WITHOUT_ORDER", message: "A range window frame cannot be used in an unordered window specification." } } else { SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_MULTI_ORDER", message: "A range window frame with value boundaries cannot be used in a window specification with multiple order by expressions." } } }
-                let down = keys[groups].down
-                if f.unit > 0 && f.unit < 20 { fail unsupported("a frame over a range of months") }
-                let most = most_of(bind(w.order[0].by, scope)?.kind)
-                // NULL is equal to NULL here, and to nothing else.
-                let own: Vec<Option<f64>> = []
-                for i in from..to {
-                    own.push(match shown[groups].at(places[i]) {
-                        .Null => .None,
-                        .Date(x) if x > 100000000 || x < -100000000 => fail unsupported("a range over dates as far away as these"),
-                        .Whole(x) if most is .Some(top) && leaves_type(x, top, f, down) => fail unsupported("a range that ends beyond the type of its column"),
-                        .Date(x) if f.unit > 0 => .Some(if down { -(x * DAY).to_f64() } else { (x * DAY).to_f64() }),
-                        .Moment(x) if f.unit > 0 => { if x > 9007199254740992 || x < -9007199254740992 { fail unsupported("a range over times as far away as these") }; .Some(if down { -x.to_f64() } else { x.to_f64() }) },
-                        _ if f.unit > 0 => fail SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE", message: "The data type used in the order specification does not support the data type which is used in the range frame." },
-                        .Whole(x) | .Date(x) => { if x > 9007199254740992 || x < -9007199254740992 { fail unsupported("a range over numbers as large as these") }; .Some(if down { -x.to_f64() } else { x.to_f64() }) },
-                        .Double(x) => .Some(if down { -x } else { x + 0.0 }),
-                        _ => fail SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE", message: "The data type used in the order specification does not support the data type which is used in the range frame." },
-                    })
-                }
-                let size = to - from
-                for i in 0..size {
-                    let t = Tally.new(m.zone.old)
-                    t.loose = loose
-                    for j in 0..size {
-                        let inside = match own[i] {
-                            .None => (own[j] is .None) || (if j < i { f.from is .None } else { f.to is .None }),
-                            .Some(x) => match own[j] {
-                                .None => if j < i { f.from is .None } else { f.to is .None },
-                                .Some(y) => (match f.from { .Some(n) => y >= x + n.to_f64(), .None => true }) && (match f.to { .Some(n) => y <= x + n.to_f64(), .None => true }),
-                            },
-                        }
-                        if inside { t.add(w.name, reads[places[from + j]])? }
-                    }
-                    out[places[from + i]] = t.result(w.name, kind)?
-                }
-            } else if w.frame is .Some(f) && f.rows {
-                for i in from..to {
-                    let first = match f.from { .Some(n) => i.to_i64() + n, .None => from.to_i64() }
-                    let last = match f.to { .Some(n) => i.to_i64() + n, .None => to.to_i64() - 1 }
-                    let t = Tally.new(m.zone.old)
-                    t.loose = loose
-                    let j = if first < from.to_i64() { from.to_i64() } else { first }
-                    while j <= last && j < to.to_i64() { t.add(w.name, reads[places[j.to_u64()]])?; j += 1 }
-                    out[places[i]] = t.result(w.name, kind)?
-                }
-            } else {
-                // Up to the current row and all that are equal to it in order; without an order that is the whole partition.
-                let t = Tally.new(m.zone.old)
-                t.loose = loose
-                let i = from
-                while i < to {
-                    let end = i + 1
-                    while end < to && (keys.len() == groups || whole || which[i] == which[end]) { end += 1 }
-                    for j in i..end { t.add(w.name, reads[places[j]])? }
-                    for j in i..end { out[places[j]] = t.result(w.name, kind)? }
-                    i = end
-                }
-            }
-            from = to
-        }
-        return Numbered { values: Col.of(out), kind, nullable: !never_null(w.name) && !(moves && w.args.len() == 3 && !a.nullable) }
     }
     let numbers: Vec<i64> = Vec.filled(n, 0)
     let place: i64 = 0
     let rank: i64 = 0
     let dense: i64 = 0
-    if w.name == "percent_rank" || w.name == "cume_dist" || w.name == "ntile" {
-        let buckets: i64 = 1
-        if w.name == "ntile" { if w.args.len() == 1 { if w.args[0] is .Literal { value: .Whole(b), .. } { buckets = b + 0 } else { fail unsupported("this ntile") } }; if buckets < 1 { fail unsupported("ntile of $buckets") } }
-        let shares: Vec<f64> = Vec.filled(n, 0.0)
-        let from: u64 = 0
-        while from < n {
-            let to = from + 1
-            while to < n && whose[to] == whose[from] { to += 1 }
-            let size = (to - from).to_i64()
-            let i = from
-            while i < to {
-                let end = i + 1
-                while end < to && which[end] == which[i] { end += 1 }
-                for j in i..end {
-                    let at = (j - from).to_i64()
-                    let small = size / buckets
-                    let large = size % buckets
-                    // The first buckets take one more when it does not come out even.
-                    numbers[places[j]] = if at < large * (small + 1) { at / (small + 1) + 1 } else { large + (at - large * (small + 1)) / small + 1 }
-                    shares[places[j]] = if w.name == "cume_dist" { (end - from).to_f64() / size.to_f64() } else if size == 1 { 0.0 } else { (i - from).to_f64() / (size - 1).to_f64() }
-                }
-                i = end
-            }
-            from = to
-        }
-        if w.name == "ntile" { return Numbered { values: Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }, kind: .Int, nullable: false } }
-        return Numbered { values: Col { cells: .Double(shares), holes: [] }, kind: .Double, nullable: false }
-    }
     let kind: u64 = match w.name { "row_number" => 0, "rank" => 1, _ => 2 }
     for k in 0..n {
         let same_group = k > 0 && whose[k - 1] == whose[k]
