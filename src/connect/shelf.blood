@@ -200,8 +200,401 @@ priv fn Parser.with_before_insert(p: Parser) -> bool {
     false
 }
 
+priv fn other_command() -> SqlError { unsupported("this command") }
+
+/// What follows DESCRIBE.
+priv fn Parser.after_describe(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    if p.word("HISTORY") {
+        if p.peek() is .Word(_) || p.peek() is .Name(_) {
+            let name = p.whole_name()?
+            let most: Option<u64> = .None
+            if p.word("LIMIT") {
+                let .Number(n) = p.peek() else { fail p.wrong() }
+                most = .Some(std.num.parse_u64(n) catch { std.Malformed { .. } | std.Overflow => fail p.wrong() })
+                p.at += 1
+            }
+            return .History { name, most }
+        }
+        p.at -= 1
+    }
+    if p.word("DETAIL") {
+        if p.peek() is .Word(_) || p.peek() is .Name(_) { return .Detail(p.whole_name()?) }
+        p.at -= 1
+    }
+    let _ = p.word("TABLE")
+    let start = p.at
+    if p.word("QUERY") || p.word("SELECT") || p.word("WITH") || p.word("VALUES") { if !(p.tokens[start] is .Word(w) && is_word(w, "QUERY")) { p.at = start }; return .Result(p.select()?) }
+    for w in ["FUNCTION", "DATABASE", "SCHEMA", "NAMESPACE"] { if p.word(w) { fail other_command() } }
+    let more = p.word("EXTENDED") || p.word("FORMATTED")
+    let name = p.whole_name()?
+    if p.word("PARTITION") || p.word("AS") { fail other_command() }
+    let column = if p.peek() is .End || p.peek() == Token.Sign(";") { "" } else { p.whole_name()? }
+    .Describe { name, more, column }
+}
+
+/// `LIKE '…'`, also without the word. Everything fits when there is none.
+priv fn Parser.pattern(mut p: Parser) -> str fails { SqlError } { if p.word("LIKE") || p.peek() is .Text(_) { p.text()? } else { "*" } }
+
+/// The database in SHOW TABLES and SHOW VIEWS.
+priv fn Parser.home_shown(mut p: Parser) -> str fails { SqlError } { if p.word("IN") || p.word("FROM") { p.name()? } else { "" } }
+
+/// The table in SHOW COLUMNS, whose database may come after it.
+priv fn Parser.table_of_columns(mut p: Parser) -> str needs { std.tasks.Tasks } fails { SqlError } {
+    if !p.word("IN") && !p.word("FROM") { fail p.wrong() }
+    let name = p.whole_name()?
+    if !p.word("IN") && !p.word("FROM") { return name }
+    let home = p.whole_name()?
+    let parts = name.split("\0")
+    if parts.len() > 1 && !same_name(parts[parts.len() - 2], home) { fail SqlError { class: "SHOW_COLUMNS_WITH_CONFLICT_NAMESPACE", message: "SHOW COLUMNS with conflicting namespaces: `$home` != `${parts[parts.len() - 2]}`." } }
+    "$home\0${parts[parts.len() - 1]}"
+}
+
+/// What follows SHOW.
+priv fn Parser.after_show(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    if p.word("TABLES") {
+        let home = p.home_shown()?
+        let like = p.pattern()?
+        return .Tables { home, like }
+    }
+    if p.word("VIEWS") {
+        let home = p.home_shown()?
+        let like = p.pattern()?
+        return .Views { home, like }
+    }
+    if p.word("DATABASES") || p.word("SCHEMAS") || p.word("NAMESPACES") { return .Folders(p.pattern()?) }
+    if p.word("COLUMNS") { return .Columns(p.table_of_columns()?) }
+    if p.word("CATALOGS") { return .Catalogs(p.pattern()?) }
+    if p.word("TBLPROPERTIES") {
+        let name = p.whole_name()?
+        let key: Option<str> = .None
+        if p.sign("(") { key = .Some(if p.peek() is .Text(_) { p.text()? } else { p.whole_name()?.replace("\0", ".") }); p.need_sign(")")? }
+        return .Properties { name, key }
+    }
+    if p.word("CREATE") { p.need_word("TABLE")?; return .Creation(p.whole_name()?) }
+    fail other_command()
+}
+
+/// What follows DROP.
+priv fn Parser.after_drop(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    if p.word("DATABASE") || p.word("SCHEMA") || p.word("NAMESPACE") {
+        let if_there = p.if_word(false)?
+        let name = p.whole_name()?
+        let _ = p.word("RESTRICT")
+        return .DropFolder { name, if_there, all: p.word("CASCADE") }
+    }
+    if p.word("TEMPORARY") { if p.word("FUNCTION") { let if_there = p.if_word(false)?; return .DropFunction { name: p.name()?, if_there, kept: false } }; if p.word("VARIABLE") || p.word("VAR") { let if_there = p.if_word(false)?; return .DropVariable { name: p.whole_name()?, if_there } }; fail other_command() }
+    if p.word("FUNCTION") { let if_there = p.if_word(false)?; return .DropFunction { name: p.whole_name()?, if_there, kept: true } }
+    let view = p.word("VIEW")
+    if !view && !p.word("TABLE") { fail other_command() }
+    let if_there = p.if_word(false)?
+    let name = p.whole_name()?
+    let _ = p.word("PURGE")
+    .Drop { name, view, if_there }
+}
+
+/// `PARTITION (p = 3)`: every row gets this value. Without a value it comes from the last column.
+priv fn Parser.partition_filled(mut p: Parser) -> (Vec<(str, bool)>, Vec<Item>) needs { std.tasks.Tasks } fails { SqlError } {
+    let into: Vec<(str, bool)> = []
+    let fixed: Vec<Item> = []
+    if !p.word("PARTITION") { return (into, fixed) }
+    p.need_sign("(")?
+    loop { let key = p.name()?; let set = p.sign("="); into.push((key.clone(), set)); if set { fixed.push(Item { what: p.expr()?, name: .Some(key) }) }; if !p.sign(",") { break } }
+    p.need_sign(")")?
+    (into, fixed)
+}
+
+/// Whether the rest of the text has this table after FROM or JOIN.
+priv fn Parser.reads_from(p: Parser, name: str) -> bool {
+    for i in p.at..p.tokens.len() {
+        let here = match p.tokens[i] { .Word(w) => w.lower(), .Name(w) => w.lower(), _ => "" }
+        let from = if i == 0 { "" } else { match p.tokens[i - 1] { .Word(w) => w.upper(), _ => "" } }
+        if here == name.lower() && (from == "FROM" || from == "JOIN") { return true }
+    }
+    false
+}
+
+/// What follows INSERT.
+priv fn Parser.after_insert(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    let over = p.word("OVERWRITE")
+    if !over { p.need_word("INTO")? }
+    if p.word("DIRECTORY") || p.word("LOCAL") { fail other_command() }
+    let _ = p.word("TABLE")
+    let name = p.whole_name()?
+    if p.word("BY") || p.word("REPLACE") { fail other_command() }
+    let (into, fixed) = p.partition_filled()?
+    if into.len() > 1 { fail unsupported("INSERT into several partitions") }
+    let columns: Vec<str> = []
+    if p.peek() == Token.Sign("(") && !(p.tokens[p.at + 1] is .Word(w) && (is_word(w, "SELECT") || is_word(w, "VALUES") || is_word(w, "WITH"))) {
+        p.at += 1
+        loop { columns.push(p.name()?); if !p.sign(",") { break } }
+        p.need_sign(")")?
+    }
+    let itself = over && p.reads_from(name)
+    if p.ahead.len() > 0 {
+        let all = p.tokens[0..p.at].to_vec()
+        for t in std.mem.replace(mut p.ahead, []) { all.push(t.clone()) }
+        for t in p.tokens[p.at..p.tokens.len()] { all.push(t.clone()) }
+        p.tokens = all
+    }
+    let of = p.select()?
+    if fixed.len() > 0 {
+        if columns.len() > 0 { columns.push(into[0].0.clone()) }
+        let whole = select_of([Item { what: .Star(""), name: .None }, fixed[0].clone()], Table.of([], [], false), [])
+        whole.source = .Query { of: Box.new(of), alias: "" }
+        of = whole
+    }
+    .Insert { name, columns, of, over, itself, into }
+}
+
+/// CREATE SCHEMA.
+priv fn Parser.new_folder(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    let if_new = p.if_word(true)?
+    let name = p.whole_name()?
+    let place = ""
+    let about = ""
+    loop {
+        if p.word("LOCATION") { place = p.text()?; if place == "" { fail SqlError { class: "INVALID_EMPTY_LOCATION", message: "The location name cannot be empty string, but `` was given." } } }
+        else if p.word("COMMENT") { about = p.text()? }
+        else if p.word("WITH") {
+            if !p.word("DBPROPERTIES") { p.need_word("PROPERTIES")? }
+            p.need_sign("(")?
+            // Only DESCRIBE DATABASE tells them, which is not here.
+            loop { let _ = p.text()?; let _ = p.sign("="); let _ = p.text()?; if !p.sign(",") { break } }
+            p.need_sign(")")?
+        } else { break }
+    }
+    .MakeFolder { name, if_new, place, about }
+}
+
+/// CREATE TEMPORARY FUNCTION and VIEW.
+priv fn Parser.new_temporary(mut p: Parser, sql: str, replace: bool) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    if p.word("FUNCTION") {
+        if p.if_word(true)? { fail SqlError { class: "INVALID_SQL_SYNTAX.CREATE_TEMP_FUNC_WITH_IF_NOT_EXISTS", message: "Invalid SQL syntax: CREATE TEMPORARY FUNCTION with IF NOT EXISTS is not allowed." } }
+        let name = p.name()?
+        if p.peek() != Token.Sign("(") { fail other_command() }
+        let routine = p.routine(name)?
+        let from = after_name(sql, name) ?? (fail other_command())
+        return .MakeFunction { name, replace, routine, text: from, kept: false, if_new: false }
+    }
+    p.need_word("VIEW")?
+    let name = if p.identifier()? is .Some(parts) { if parts.len() > 1 { fail other_command() }; parts[0].clone() } else { p.name()? }
+    if p.columns_then_using()? is .Some(columns) { return p.view_of_files(name, false, replace, columns)? }
+    let names: Vec<str> = []
+    if p.sign("(") { loop { names.push(p.name()?); if p.word("COMMENT") { fail unsupported("COMMENT of a column of a temporary view") }; if !p.sign(",") { break } }; p.need_sign(")")? }
+    if !p.word("AS") { fail other_command() }
+    let of = p.select()?
+    .MakeView { name, replace, names, text: after_as(sql) ?? (fail other_command()), of }
+}
+
+/// CREATE FUNCTION, which stays with its database.
+priv fn Parser.new_function(mut p: Parser, sql: str, replace: bool) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    let if_new = p.if_word(true)?
+    if if_new && replace { fail SqlError { class: "INVALID_SQL_SYNTAX.CREATE_ROUTINE_WITH_IF_NOT_EXISTS_AND_REPLACE", message: "Invalid SQL syntax: Cannot create a routine with both IF NOT EXISTS and REPLACE specified." } }
+    let name = p.whole_name()?
+    if p.peek() != Token.Sign("(") { fail other_command() }
+    let routine = p.routine(name)?
+    let from = after_name(sql, name) ?? (fail other_command())
+    .MakeFunction { name, replace, routine, text: from, kept: true, if_new }
+}
+
+/// CREATE VIEW, and GLOBAL TEMPORARY VIEW.
+priv fn Parser.new_view(mut p: Parser, sql: str, replace: bool, global: bool) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    p.need_word("VIEW")?
+    let if_new = p.if_word(true)?
+    if if_new && (replace || global) { fail other_command() }
+    let name = p.whole_name()?
+    if global && !name.contains("\0") { if p.columns_then_using()? is .Some(columns) { return p.view_of_files(name, true, replace, columns)? }; name = "global_temp\0$name" }
+    let columns: Vec<Column> = []
+    if p.sign("(") {
+        loop {
+            let own = p.name()?
+            columns.push(Column { of: "", name: own, kind: .Null, nullable: true, notes: if p.word("COMMENT") { "{\"comment\":${quoted(p.text()?)}}" } else { "" } })
+            if !p.sign(",") { break }
+        }
+        p.need_sign(")")?
+    }
+    p.about_delta()?
+    let about = p.about.clone()
+    for (k, _) in about { if k == PLACE { fail other_command() } }
+    if !p.word("AS") { fail other_command() }
+    let text = p.rest_of(sql)?
+    let _ = p.select()?
+    .KeepView { name, how: if replace { .OrReplace } else if if_new { .IfNew } else { .New }, columns, text, about }
+}
+
+/// Reads to the end, and tells whether there was an AS.
+priv fn Parser.has_as(mut p: Parser) -> bool {
+    let found = false
+    while !(p.peek() is .End) { if p.word("AS") { found = true }; if !(p.peek() is .End) { p.at += 1 } }
+    found
+}
+
+/// The columns in `PARTITIONED BY (…)`.
+priv fn Parser.partitioned_by(mut p: Parser) -> Vec<str> fails { SqlError } {
+    let parts: Vec<str> = []
+    if !p.word("PARTITIONED") { return parts }
+    p.need_word("BY")?
+    p.need_sign("(")?
+    loop { parts.push(p.name()?); if !p.sign(",") { break } }
+    p.need_sign(")")?
+    parts
+}
+
+/// CREATE TABLE.
+priv fn Parser.new_table(mut p: Parser, replace: bool) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    let outside = p.word("EXTERNAL")
+    if !p.word("TABLE") { fail other_command() }
+    let if_new = p.if_word(true)?
+    let name = p.whole_name()?
+    let how: Making = if replace { .OrReplace } else if if_new { .IfNew } else { .New }
+    if replace && !p.names_delta() { return .Never { name, what: if p.has_as() { "REPLACE TABLE AS SELECT" } else { "REPLACE TABLE" } } }
+    if p.word("LIKE") {
+        if replace { fail other_command() }
+        let of = p.whole_name()?
+        let form = if p.word("USING") { p.name()?.lower() } else { "" }
+        p.about_delta()?
+        return .Alike { name, of, if_new, form, delta: p.delta, about: p.about.clone() }
+    }
+    let columns: Vec<Column> = []
+    if p.sign("(") { columns = p.new_columns()?; p.need_sign(")")? }
+    let delta = p.delta
+    let form = ""
+    if p.word("USING") { form = p.name()?.lower(); delta = form == "delta"; if !delta && form != "parquet" && form != "orc" && form != "csv" && form != "json" { fail unsupported("tables made with USING $form") } }
+    let orc = form == "orc"
+    if form != "csv" && form != "json" { form = "" }
+    let parts = p.partitioned_by()?
+    p.about_delta()?
+    let of: Option<Select> = .None
+    if p.word("AS") || p.peek() is .Word(w) && is_word(w, "SELECT") { if columns.len() > 0 { fail other_command() }; of = .Some(p.select()?) }
+    let placed = false
+    for (k, _) in p.about { if k == PLACE { placed = true } }
+    if placed && (delta || orc) { fail unsupported("LOCATION of such a table") }
+    if outside && !placed { fail SqlError { class: "_LEGACY_ERROR_TEMP_1069", message: "CREATE EXTERNAL TABLE must be accompanied by LOCATION." } }
+    if delta { return .MakeDelta { name, columns, of, parts, how, mapped: p.mapping == "name", about: p.about.clone() } }
+    for c in mut columns { c.nullable = true }
+    .MakeTable { name, columns, of, if_new, parts, form, about: p.about.clone() }
+}
+
+/// What follows CREATE.
+priv fn Parser.after_create(mut p: Parser, sql: str) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    let replace = p.word("OR")
+    if replace { p.need_word("REPLACE")? }
+    if p.word("DATABASE") || p.word("SCHEMA") || p.word("NAMESPACE") { return p.new_folder()? }
+    if p.word("TEMPORARY") || p.word("TEMP") { return p.new_temporary(sql, replace)? }
+    if p.word("FUNCTION") { return p.new_function(sql, replace)? }
+    let global = p.word("GLOBAL")
+    if global && !p.word("TEMPORARY") { p.need_word("TEMP")? }
+    if global || p.peek() is .Word(w) && is_word(w, "VIEW") { return p.new_view(sql, replace, global)? }
+    p.new_table(replace)?
+}
+
+/// ALTER VIEW.
+priv fn Parser.change_of_view(mut p: Parser, sql: str) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    let name = p.whole_name()?
+    if p.word("RENAME") { p.need_word("TO")?; return .RenameView { name, to: p.whole_name()?, view: true } }
+    if p.word("SET") { p.need_word("TBLPROPERTIES")?; p.properties()?; return .About { name, view: true, set: p.about.clone(), unset: [] } }
+    if p.word("UNSET") { return .About { name, view: true, set: [], unset: p.unset()? } }
+    let _ = p.word("AS")
+    let text = p.rest_of(sql)?
+    if !(p.peek() is .Word(w) && (is_word(w, "SELECT") || is_word(w, "WITH") || is_word(w, "VALUES") || is_word(w, "TABLE"))) { fail other_command() }
+    let _ = p.select()?
+    .ChangeView { name, text }
+}
+
+/// ALTER TABLE ... DROP COLUMNS.
+priv fn Parser.columns_to_drop(mut p: Parser, move name: str) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    if !p.word("COLUMNS") && !p.word("COLUMN") { fail other_command() }
+    let if_there = p.if_word(false)?
+    let open = p.sign("(")
+    let columns: Vec<str> = []
+    loop { columns.push(p.whole_name()?); if !p.sign(",") { break } }
+    if open { p.need_sign(")")? }
+    .Without { name, columns, if_there }
+}
+
+/// ALTER TABLE ... ALTER COLUMN, and CHANGE.
+priv fn Parser.change_of_column(mut p: Parser, move name: str, changes: bool) -> Statement fails { SqlError } {
+    if !p.word("COLUMN") && !changes { fail other_command() }
+    let column = p.name()?
+    if p.peek() == Token.Sign(".") { fail other_command() }
+    let kind: Option<Type> = .None
+    if p.word("TYPE") { kind = .Some(p.kind()?) } else if changes && !(p.peek() is .Word(w) && is_word(w, "COMMENT")) {
+        let other = p.name()?
+        let _ = p.sign(":")
+        kind = .Some(p.kind()?)
+        if !same_name(other, column) { fail SqlError { class: "_LEGACY_ERROR_TEMP_0034", message: "Renaming column is not supported in Hive-style ALTER COLUMN, please run RENAME COLUMN instead." } }
+    }
+    let notes: Option<str> = if p.word("COMMENT") { .Some(p.text()?) } else { .None }
+    if kind is .None && notes is .None { fail other_command() }
+    .Remark { name, column, notes, kind }
+}
+
+/// ALTER TABLE.
+priv fn Parser.change_of_table(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    p.need_word("TABLE")?
+    let name = p.whole_name()?
+    if p.word("SET") { p.need_word("TBLPROPERTIES")?; p.properties()?; return if p.mapping == "name" { .Mapped(name) } else if p.mapping == "" { .About { name, view: false, set: p.about.clone(), unset: [] } } else { fail unsupported("column mapping that ends") } }
+    if p.word("RENAME") {
+        if p.word("TO") { return .RenameView { name, to: p.whole_name()?, view: false } }
+        p.need_word("COLUMN")?
+        let from = p.whole_name()?
+        p.need_word("TO")?
+        return .Recall { name, from, to: p.name()? }
+    }
+    if p.word("DROP") { return p.columns_to_drop(move name)? }
+    if p.word("UNSET") { return .About { name, view: false, set: [], unset: p.unset()? } }
+    let changes = p.word("CHANGE")
+    if changes || p.word("ALTER") { return p.change_of_column(move name, changes)? }
+    if !p.word("ADD") || !(p.word("COLUMNS") || p.word("COLUMN")) { fail other_command() }
+    let open = p.sign("(")
+    let columns = p.new_columns()?
+    if open { p.need_sign(")")? }
+    .More { name, columns }
+}
+
+/// What follows ALTER.
+priv fn Parser.after_alter(mut p: Parser, sql: str) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    if p.word("VIEW") { return p.change_of_view(sql)? }
+    p.change_of_table()?
+}
+
+/// What follows REPLACE, which is a table of Delta.
+priv fn Parser.after_replace(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    p.need_word("TABLE")?
+    if !p.names_delta() { fail other_command() }
+    let name = p.whole_name()?
+    let columns: Vec<Column> = []
+    if p.sign("(") { columns = p.new_columns()?; p.need_sign(")")? }
+    p.need_word("USING")?
+    let _ = p.name()?
+    let of: Option<Select> = .None
+    if p.word("AS") { of = .Some(p.select()?) }
+    .MakeDelta { name, columns, of, parts: [], how: .Replace, mapped: false, about: [] }
+}
+
+/// What follows COMMENT.
+priv fn Parser.after_comment(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    p.need_word("ON")?
+    if p.word("DATABASE") || p.word("SCHEMA") || p.word("NAMESPACE") { fail other_command() }
+    p.need_word("TABLE")?
+    let name = p.whole_name()?
+    p.need_word("IS")?
+    .About { name, view: false, set: [(REMARK, if p.word("NULL") { "" } else { p.text()? })], unset: [] }
+}
+
+/// What follows ANALYZE.
+priv fn Parser.after_analyze(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    if !p.word("TABLE") { fail other_command() }
+    let name = p.whole_name()?
+    p.need_word("COMPUTE")?
+    p.need_word("STATISTICS")?
+    // What it finds is shown for each column.
+    if p.word("FOR") { return .About { name, view: false, set: [(COUNTED, "")], unset: [] } }
+    let _ = p.word("NOSCAN")
+    .Known(name)
+}
+
 priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { std.tasks.Tasks } fails { SqlError } {
-    let bare = unsupported("this command")
     // `WITH … INSERT INTO t SELECT …`: the queries belong to what is put in.
     if p.with_before_insert() {
         let from = p.at
@@ -216,318 +609,22 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
         return .Some(.Use(p.whole_name()?))
     }
     if p.word("TRUNCATE") { p.need_word("TABLE")?; return .Some(.Empty(p.whole_name()?)) }
-    if p.word("DESCRIBE") || p.word("DESC") {
-        if p.word("HISTORY") {
-            if p.peek() is .Word(_) || p.peek() is .Name(_) {
-                let name = p.whole_name()?
-                let most: Option<u64> = .None
-                if p.word("LIMIT") {
-                    let .Number(n) = p.peek() else { fail p.wrong() }
-                    most = .Some(std.num.parse_u64(n) catch { std.Malformed { .. } | std.Overflow => fail p.wrong() })
-                    p.at += 1
-                }
-                return .Some(.History { name, most })
-            }
-            p.at -= 1
-        }
-        if p.word("DETAIL") {
-            if p.peek() is .Word(_) || p.peek() is .Name(_) { return .Some(.Detail(p.whole_name()?)) }
-            p.at -= 1
-        }
-        let _ = p.word("TABLE")
-        let start = p.at
-        if p.word("QUERY") || p.word("SELECT") || p.word("WITH") || p.word("VALUES") { if !(p.tokens[start] is .Word(w) && is_word(w, "QUERY")) { p.at = start }; return .Some(.Result(p.select()?)) }
-        for w in ["FUNCTION", "DATABASE", "SCHEMA", "NAMESPACE"] { if p.word(w) { fail bare } }
-        let more = p.word("EXTENDED") || p.word("FORMATTED")
-        let name = p.whole_name()?
-        if p.word("PARTITION") || p.word("AS") { fail bare }
-        let column = if p.peek() is .End || p.peek() == Token.Sign(";") { "" } else { p.whole_name()? }
-        return .Some(.Describe { name, more, column })
-    }
-    if p.word("SHOW") {
-        if p.word("TABLES") {
-            let home = if p.word("IN") || p.word("FROM") { p.name()? } else { "" }
-            let like = if p.word("LIKE") || p.peek() is .Text(_) { p.text()? } else { "*" }
-            return .Some(.Tables { home, like })
-        }
-        if p.word("VIEWS") {
-            let home = if p.word("IN") || p.word("FROM") { p.name()? } else { "" }
-            let like = if p.word("LIKE") || p.peek() is .Text(_) { p.text()? } else { "*" }
-            return .Some(.Views { home, like })
-        }
-        if p.word("DATABASES") || p.word("SCHEMAS") || p.word("NAMESPACES") { return .Some(.Folders(if p.word("LIKE") || p.peek() is .Text(_) { p.text()? } else { "*" })) }
-        if p.word("COLUMNS") { if !p.word("IN") && !p.word("FROM") { fail p.wrong() }; let name = p.whole_name()?; if p.word("IN") || p.word("FROM") { let home = p.whole_name()?; let parts = name.split("\0"); if parts.len() > 1 && !same_name(parts[parts.len() - 2], home) { fail SqlError { class: "SHOW_COLUMNS_WITH_CONFLICT_NAMESPACE", message: "SHOW COLUMNS with conflicting namespaces: `$home` != `${parts[parts.len() - 2]}`." } }; name = "$home\0${parts[parts.len() - 1]}" }; return .Some(.Columns(name)) }
-        if p.word("CATALOGS") { return .Some(.Catalogs(if p.word("LIKE") || p.peek() is .Text(_) { p.text()? } else { "*" })) }
-        if p.word("TBLPROPERTIES") {
-            let name = p.whole_name()?
-            let key: Option<str> = .None
-            if p.sign("(") { key = .Some(if p.peek() is .Text(_) { p.text()? } else { p.whole_name()?.replace("\0", ".") }); p.need_sign(")")? }
-            return .Some(.Properties { name, key })
-        }
-        if p.word("CREATE") { p.need_word("TABLE")?; return .Some(.Creation(p.whole_name()?)) }
-        fail bare
-    }
-    if p.word("DROP") {
-        if p.word("DATABASE") || p.word("SCHEMA") || p.word("NAMESPACE") {
-            let if_there = p.if_word(false)?
-            let name = p.whole_name()?
-            let _ = p.word("RESTRICT")
-            return .Some(.DropFolder { name, if_there, all: p.word("CASCADE") })
-        }
-        if p.word("TEMPORARY") { if p.word("FUNCTION") { let if_there = p.if_word(false)?; return .Some(.DropFunction { name: p.name()?, if_there, kept: false }) }; if p.word("VARIABLE") || p.word("VAR") { let if_there = p.if_word(false)?; return .Some(.DropVariable { name: p.whole_name()?, if_there }) }; fail bare }
-        if p.word("FUNCTION") { let if_there = p.if_word(false)?; return .Some(.DropFunction { name: p.whole_name()?, if_there, kept: true }) }
-        let view = p.word("VIEW")
-        if !view && !p.word("TABLE") { fail bare }
-        let if_there = p.if_word(false)?
-        let name = p.whole_name()?
-        let _ = p.word("PURGE")
-        return .Some(.Drop { name, view, if_there })
-    }
-    if p.word("INSERT") {
-        let over = p.word("OVERWRITE")
-        if !over { p.need_word("INTO")? }
-        if p.word("DIRECTORY") || p.word("LOCAL") { fail bare }
-        let _ = p.word("TABLE")
-        let name = p.whole_name()?
-        if p.word("BY") || p.word("REPLACE") { fail bare }
-        // `PARTITION (p = 3)`: every row gets this value. Without a value it comes from the last column.
-        let into: Vec<(str, bool)> = []
-        let fixed: Vec<Item> = []
-        if p.word("PARTITION") {
-            p.need_sign("(")?
-            loop { let key = p.name()?; let set = p.sign("="); into.push((key.clone(), set)); if set { fixed.push(Item { what: p.expr()?, name: .Some(key) }) }; if !p.sign(",") { break } }
-            p.need_sign(")")?
-        }
-        if into.len() > 1 { fail unsupported("INSERT into several partitions") }
-        let columns: Vec<str> = []
-        if p.peek() == Token.Sign("(") && !(p.tokens[p.at + 1] is .Word(w) && (is_word(w, "SELECT") || is_word(w, "VALUES") || is_word(w, "WITH"))) {
-            p.at += 1
-            loop { columns.push(p.name()?); if !p.sign(",") { break } }
-            p.need_sign(")")?
-        }
-        let itself = false
-        if over { for i in p.at..p.tokens.len() {
-            let here = match p.tokens[i] { .Word(w) => w.lower(), .Name(w) => w.lower(), _ => "" }
-            let from = if i == 0 { "" } else { match p.tokens[i - 1] { .Word(w) => w.upper(), _ => "" } }
-            if here == name.lower() && (from == "FROM" || from == "JOIN") { itself = true }
-        } }
-        if p.ahead.len() > 0 {
-            let all = p.tokens[0..p.at].to_vec()
-            for t in std.mem.replace(mut p.ahead, []) { all.push(t.clone()) }
-            for t in p.tokens[p.at..p.tokens.len()] { all.push(t.clone()) }
-            p.tokens = all
-        }
-        let of = p.select()?
-        if fixed.len() > 0 {
-            if columns.len() > 0 { columns.push(into[0].0.clone()) }
-            let whole = select_of([Item { what: .Star(""), name: .None }, fixed[0].clone()], Table.of([], [], false), [])
-            whole.source = .Query { of: Box.new(of), alias: "" }
-            of = whole
-        }
-        return .Some(.Insert { name, columns, of, over, itself, into })
-    }
-    if p.word("CREATE") {
-        let replace = p.word("OR")
-        if replace { p.need_word("REPLACE")? }
-        if p.word("DATABASE") || p.word("SCHEMA") || p.word("NAMESPACE") {
-            let if_new = p.if_word(true)?
-            let name = p.whole_name()?
-            let place = ""
-            let about = ""
-            loop {
-                if p.word("LOCATION") { place = p.text()?; if place == "" { fail SqlError { class: "INVALID_EMPTY_LOCATION", message: "The location name cannot be empty string, but `` was given." } } }
-                else if p.word("COMMENT") { about = p.text()? }
-                else if p.word("WITH") {
-                    if !p.word("DBPROPERTIES") { p.need_word("PROPERTIES")? }
-                    p.need_sign("(")?
-                    // Only DESCRIBE DATABASE tells them, which is not here.
-                    loop { let _ = p.text()?; let _ = p.sign("="); let _ = p.text()?; if !p.sign(",") { break } }
-                    p.need_sign(")")?
-                } else { break }
-            }
-            return .Some(.MakeFolder { name, if_new, place, about })
-        }
-        if p.word("TEMPORARY") || p.word("TEMP") {
-            if p.word("FUNCTION") {
-                if p.if_word(true)? { fail SqlError { class: "INVALID_SQL_SYNTAX.CREATE_TEMP_FUNC_WITH_IF_NOT_EXISTS", message: "Invalid SQL syntax: CREATE TEMPORARY FUNCTION with IF NOT EXISTS is not allowed." } }
-                let name = p.name()?
-                if p.peek() != Token.Sign("(") { fail bare }
-                let routine = p.routine(name)?
-                let from = after_name(sql, name) ?? (fail bare)
-                return .Some(.MakeFunction { name, replace, routine, text: from, kept: false, if_new: false })
-            }
-            p.need_word("VIEW")?
-            let name = if p.identifier()? is .Some(parts) { if parts.len() > 1 { fail bare }; parts[0].clone() } else { p.name()? }
-            if p.columns_then_using()? is .Some(columns) { return .Some(p.view_of_files(name, false, replace, columns)?) }
-            let names: Vec<str> = []
-            if p.sign("(") { loop { names.push(p.name()?); if p.word("COMMENT") { fail unsupported("COMMENT of a column of a temporary view") }; if !p.sign(",") { break } }; p.need_sign(")")? }
-            if !p.word("AS") { fail bare }
-            let of = p.select()?
-            return .Some(.MakeView { name, replace, names, text: after_as(sql) ?? (fail bare), of })
-        }
-        if p.word("FUNCTION") {
-            let if_new = p.if_word(true)?
-            if if_new && replace { fail SqlError { class: "INVALID_SQL_SYNTAX.CREATE_ROUTINE_WITH_IF_NOT_EXISTS_AND_REPLACE", message: "Invalid SQL syntax: Cannot create a routine with both IF NOT EXISTS and REPLACE specified." } }
-            let name = p.whole_name()?
-            if p.peek() != Token.Sign("(") { fail bare }
-            let routine = p.routine(name)?
-            let from = after_name(sql, name) ?? (fail bare)
-            return .Some(.MakeFunction { name, replace, routine, text: from, kept: true, if_new })
-        }
-        let global = p.word("GLOBAL")
-        if global && !p.word("TEMPORARY") { p.need_word("TEMP")? }
-        if global || p.peek() is .Word(w) && is_word(w, "VIEW") {
-            p.need_word("VIEW")?
-            let if_new = p.if_word(true)?
-            if if_new && (replace || global) { fail bare }
-            let name = p.whole_name()?
-            if global && !name.contains("\0") { if p.columns_then_using()? is .Some(columns) { return .Some(p.view_of_files(name, true, replace, columns)?) }; name = "global_temp\0$name" }
-            let columns: Vec<Column> = []
-            if p.sign("(") {
-                loop {
-                    let own = p.name()?
-                    columns.push(Column { of: "", name: own, kind: .Null, nullable: true, notes: if p.word("COMMENT") { "{\"comment\":${quoted(p.text()?)}}" } else { "" } })
-                    if !p.sign(",") { break }
-                }
-                p.need_sign(")")?
-            }
-            p.about_delta()?
-            let about = p.about.clone()
-            for (k, _) in about { if k == PLACE { fail bare } }
-            if !p.word("AS") { fail bare }
-            let text = p.rest_of(sql)?
-            let _ = p.select()?
-            return .Some(.KeepView { name, how: if replace { .OrReplace } else if if_new { .IfNew } else { .New }, columns, text, about })
-        }
-        let outside = p.word("EXTERNAL")
-        if !p.word("TABLE") { fail bare }
-        let if_new = p.if_word(true)?
-        let name = p.whole_name()?
-        let how: Making = if replace { .OrReplace } else if if_new { .IfNew } else { .New }
-        if replace && !p.names_delta() { let what = "REPLACE TABLE"; while !(p.peek() is .End) { if p.word("AS") { what = "REPLACE TABLE AS SELECT" }; if !(p.peek() is .End) { p.at += 1 } }; return .Some(.Never { name, what }) }
-        if p.word("LIKE") {
-            if replace { fail bare }
-            let of = p.whole_name()?
-            let form = if p.word("USING") { p.name()?.lower() } else { "" }
-            p.about_delta()?
-            return .Some(.Alike { name, of, if_new, form, delta: p.delta, about: p.about.clone() })
-        }
-        let columns: Vec<Column> = []
-        if p.sign("(") { columns = p.new_columns()?; p.need_sign(")")? }
-        let delta = p.delta
-        let form = ""
-        if p.word("USING") { form = p.name()?.lower(); delta = form == "delta"; if !delta && form != "parquet" && form != "orc" && form != "csv" && form != "json" { fail unsupported("tables made with USING $form") } }
-        let orc = form == "orc"
-        if form != "csv" && form != "json" { form = "" }
-        let parts: Vec<str> = []
-        if p.word("PARTITIONED") {
-            p.need_word("BY")?
-            p.need_sign("(")?
-            loop { parts.push(p.name()?); if !p.sign(",") { break } }
-            p.need_sign(")")?
-        }
-        p.about_delta()?
-        let of: Option<Select> = .None
-        if p.word("AS") || p.peek() is .Word(w) && is_word(w, "SELECT") { if columns.len() > 0 { fail bare }; of = .Some(p.select()?) }
-        let placed = false
-        for (k, _) in p.about { if k == PLACE { placed = true } }
-        if placed && (delta || orc) { fail unsupported("LOCATION of such a table") }
-        if outside && !placed { fail SqlError { class: "_LEGACY_ERROR_TEMP_1069", message: "CREATE EXTERNAL TABLE must be accompanied by LOCATION." } }
-        if delta { return .Some(.MakeDelta { name, columns, of, parts, how, mapped: p.mapping == "name", about: p.about.clone() }) }
-        for c in mut columns { c.nullable = true }
-        return .Some(.MakeTable { name, columns, of, if_new, parts, form, about: p.about.clone() })
-    }
-    if p.word("ALTER") {
-        if p.word("VIEW") {
-            let name = p.whole_name()?
-            if p.word("RENAME") { p.need_word("TO")?; return .Some(.RenameView { name, to: p.whole_name()?, view: true }) }
-            if p.word("SET") { p.need_word("TBLPROPERTIES")?; p.properties()?; return .Some(.About { name, view: true, set: p.about.clone(), unset: [] }) }
-            if p.word("UNSET") { return .Some(.About { name, view: true, set: [], unset: p.unset()? }) }
-            let _ = p.word("AS")
-            let text = p.rest_of(sql)?
-            if !(p.peek() is .Word(w) && (is_word(w, "SELECT") || is_word(w, "WITH") || is_word(w, "VALUES") || is_word(w, "TABLE"))) { fail bare }
-            let _ = p.select()?
-            return .Some(.ChangeView { name, text })
-        }
-        p.need_word("TABLE")?
-        let name = p.whole_name()?
-        if p.word("SET") { p.need_word("TBLPROPERTIES")?; p.properties()?; return .Some(if p.mapping == "name" { .Mapped(name) } else if p.mapping == "" { .About { name, view: false, set: p.about.clone(), unset: [] } } else { fail unsupported("column mapping that ends") }) }
-        if p.word("RENAME") {
-            if p.word("TO") { return .Some(.RenameView { name, to: p.whole_name()?, view: false }) }
-            p.need_word("COLUMN")?
-            let from = p.whole_name()?
-            p.need_word("TO")?
-            return .Some(.Recall { name, from, to: p.name()? })
-        }
-        if p.word("DROP") {
-            if !p.word("COLUMNS") && !p.word("COLUMN") { fail bare }
-            let if_there = p.if_word(false)?
-            let open = p.sign("(")
-            let columns: Vec<str> = []
-            loop { columns.push(p.whole_name()?); if !p.sign(",") { break } }
-            if open { p.need_sign(")")? }
-            return .Some(.Without { name, columns, if_there })
-        }
-        if p.word("UNSET") { return .Some(.About { name, view: false, set: [], unset: p.unset()? }) }
-        let changes = p.word("CHANGE")
-        if changes || p.word("ALTER") {
-            if !p.word("COLUMN") && !changes { fail bare }
-            let column = p.name()?
-            if p.peek() == Token.Sign(".") { fail bare }
-            let kind: Option<Type> = .None
-            if p.word("TYPE") { kind = .Some(p.kind()?) } else if changes && !(p.peek() is .Word(w) && is_word(w, "COMMENT")) {
-                let other = p.name()?
-                let _ = p.sign(":")
-                kind = .Some(p.kind()?)
-                if !same_name(other, column) { fail SqlError { class: "_LEGACY_ERROR_TEMP_0034", message: "Renaming column is not supported in Hive-style ALTER COLUMN, please run RENAME COLUMN instead." } }
-            }
-            let notes: Option<str> = if p.word("COMMENT") { .Some(p.text()?) } else { .None }
-            if kind is .None && notes is .None { fail bare }
-            return .Some(.Remark { name, column, notes, kind })
-        }
-        if !p.word("ADD") || !(p.word("COLUMNS") || p.word("COLUMN")) { fail bare }
-        let open = p.sign("(")
-        let columns = p.new_columns()?
-        if open { p.need_sign(")")? }
-        return .Some(.More { name, columns })
-    }
+    if p.word("DESCRIBE") || p.word("DESC") { return .Some(p.after_describe()?) }
+    if p.word("SHOW") { return .Some(p.after_show()?) }
+    if p.word("DROP") { return .Some(p.after_drop()?) }
+    if p.word("INSERT") { return .Some(p.after_insert()?) }
+    if p.word("CREATE") { return .Some(p.after_create(sql)?) }
+    if p.word("ALTER") { return .Some(p.after_alter(sql)?) }
     for w in ["DELETE", "UPDATE", "MERGE"] { if p.word(w) { return .Some(p.change(w)?) } }
-    if p.word("REPLACE") {
-        p.need_word("TABLE")?
-        if !p.names_delta() { fail bare }
-        let name = p.whole_name()?
-        let columns: Vec<Column> = []
-        if p.sign("(") { columns = p.new_columns()?; p.need_sign(")")? }
-        p.need_word("USING")?
-        let _ = p.name()?
-        let of: Option<Select> = .None
-        if p.word("AS") { of = .Some(p.select()?) }
-        return .Some(.MakeDelta { name, columns, of, parts: [], how: .Replace, mapped: false, about: [] })
-    }
+    if p.word("REPLACE") { return .Some(p.after_replace()?) }
     if p.word("DECLARE") { return .Some(p.declare()?) }
     if p.word("EXECUTE") { return .Some(p.execute_text()?) }
-    if p.word("SET") { if p.word("VARIABLE") || p.word("VAR") { return .Some(p.set_variables()?) }; fail bare }
-    if p.word("COMMENT") {
-        p.need_word("ON")?
-        if p.word("DATABASE") || p.word("SCHEMA") || p.word("NAMESPACE") { fail bare }
-        p.need_word("TABLE")?
-        let name = p.whole_name()?
-        p.need_word("IS")?
-        return .Some(.About { name, view: false, set: [(REMARK, if p.word("NULL") { "" } else { p.text()? })], unset: [] })
-    }
-    if p.word("REFRESH") { if !p.word("TABLE") { fail bare }; return .Some(.Known(p.whole_name()?)) }
-    if p.word("ANALYZE") {
-        if !p.word("TABLE") { fail bare }
-        let name = p.whole_name()?
-        p.need_word("COMPUTE")?
-        p.need_word("STATISTICS")?
-        // What it finds is shown for each column.
-        if p.word("FOR") { return .Some(.About { name, view: false, set: [(COUNTED, "")], unset: [] }) }
-        let _ = p.word("NOSCAN")
-        return .Some(.Known(name))
-    }
+    if p.word("SET") { if p.word("VARIABLE") || p.word("VAR") { return .Some(p.set_variables()?) }; fail other_command() }
+    if p.word("COMMENT") { return .Some(p.after_comment()?) }
+    if p.word("REFRESH") { if !p.word("TABLE") { fail other_command() }; return .Some(.Known(p.whole_name()?)) }
+    if p.word("ANALYZE") { return .Some(p.after_analyze()?) }
     if p.word("MSCK") { p.need_word("REPAIR")?; p.need_word("TABLE")?; return .Some(.Repair(p.whole_name()?)) }
-    for w in ["RESTORE", "RESET", "CACHE", "UNCACHE", "CLEAR", "EXPLAIN", "MSCK", "GRANT", "REVOKE", "CALL", "OPTIMIZE", "VACUUM", "COPY", "LOAD", "ADD", "LIST"] { if p.word(w) { fail bare } }
+    for w in ["RESTORE", "RESET", "CACHE", "UNCACHE", "CLEAR", "EXPLAIN", "MSCK", "GRANT", "REVOKE", "CALL", "OPTIMIZE", "VACUUM", "COPY", "LOAD", "ADD", "LIST"] { if p.word(w) { fail other_command() } }
     .None
 }
 
