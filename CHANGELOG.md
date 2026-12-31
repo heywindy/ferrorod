@@ -1,5 +1,10 @@
 # Changes
 
+## 0.0.18
+
+- **Wrong before:** `aes_encrypt` without an IV could start in the same way for two inputs under one key, when only the border between the text and the additional data differed. What it gives without an IV is other than before; `aes_decrypt` reads both.
+- `SECURITY.md` says which programs ferrorod starts, what its native code is for, and what its cryptography is not for.
+
 ## 0.0.17
 
 - A `collect_set` of more than 11 values whose order depends on the partitions no longer stops the question. It is refused only where somebody asks for the order: `size`, `array_contains`, `exists`, `forall`, `sort_array`, `array_max`, `arrays_overlap` and the like get their answer, also through views, joins and UNION ALL.
