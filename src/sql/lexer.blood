@@ -37,7 +37,7 @@ pub fn lex(sql: str) -> Vec<Token> fails { SqlError } {
                 let start = i + 1
                 i = start
                 while i < n && sql.byte(i) != quote { i += 1 }
-                if i == n { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "a string has no end" } }
+                if i == n { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${sql[start - 1..start]}'" } }
                 out.push(.Text(sql[start..i].clone()))
                 i += 1
                 continue
@@ -146,7 +146,7 @@ priv fn lex_text(sql: str, at: u64, mut out: Vec<Token>) -> u64 fails { SqlError
         } else { text.push_byte(c) }
         i += 1
     }
-    fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "a string has no end" }
+    fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${if quote == '"' { "\"" } else { "'" }}'" }
 }
 
 /// Where a comment ends. There can be others inside of it.

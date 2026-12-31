@@ -1,0 +1,184 @@
+/// Errors in the words of Spark.
+namespace ferrorod
+
+/// An error of types names the expression that it is about.
+fn about(e: SqlError, what: Expr, s: Scope) -> SqlError {
+    if e.class == "INVALID_EXTRACT_BASE_FIELD_TYPE" { if e.message.contains("a value. Need") { if what is .Name { of, .. } { if !of.contains("\0") { return SqlError { class: e.class.clone(), message: e.message.replace("a value. Need", "a value from \"$of\". Need") } } } } }
+    if !e.class.starts_with("DATATYPE_MISMATCH.") || e.message.starts_with("Cannot resolve \"") || what is .Name { .. } || what is .Attr { .. } { return e.clone() }
+    let text = shown(what, s) catch { SqlError { .. } => return e.clone() }
+    if text.contains("\0") { return e.clone() }
+    let said = e.message.clone()
+    if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { if all_types(what, s) is .Some(t) { said = t } }
+    if said.contains(IT_HAS) { if part_with(what, said, s) is .Some(p) { said = said.replace(IT_HAS, "however \"$p\" has the type") } }
+    SqlError { class: e.class.clone(), message: "Cannot resolve \"$text\" due to data type mismatch: $said" }
+}
+
+priv const IT_HAS: str = "however it has the type"
+
+/// A parameter of another type than `needs`, which has its quotes. The expression is put in by `about`.
+fn unexpected(which: str, needs: str, got: Type) -> SqlError {
+    SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The $which parameter requires the $needs type, $IT_HAS \"${sql_name(got)}\"." }
+}
+
+priv fn sides_named(what: Expr) -> Vec<Expr> {
+    match what {
+        .Call { args, .. } => args.clone(),
+        .Binary { left, right, .. } => [left.view().to_owned(), right.view().to_owned()],
+        .Unary { of, .. } | .Cast { of, .. } => [of.view().to_owned()],
+        .In { of, list } => { let out = [of.view().to_owned()]; for x in list { out.push(x.clone()) }; out },
+        .Case { whens, .. } => { let out: Vec<Expr> = []; for w in whens { out.push(w.on.clone()) }; out },
+        _ => [],
+    }
+}
+
+/// The part that has the type which the text complains of.
+priv fn part_with(what: Expr, said: str, s: Scope) -> Option<str> {
+    for p in sides_named(what) {
+        if !said.ends_with("$IT_HAS \"${sql_name(kind_of(p, s))}\".") { continue }
+        let text = shown(p, s) catch { SqlError { .. } => return .None }
+        return if text.contains("\0") { .None } else { .Some(text) }
+    }
+    .None
+}
+
+/// `Input to `if` should all be the same type`, with the type of each.
+priv fn all_types(what: Expr, s: Scope) -> Option<str> {
+    let (name, of): (str, Vec<Expr>) = match what {
+        .In { .. } => ("in", sides_named(what)),
+        .Call { name, args, .. } => (name.clone(), args.clone()),
+        .Case { whens, other, style } => {
+            let out: Vec<Expr> = []
+            for w in whens { out.push(w.then.clone()) }
+            if !(style is .Bare) { out.push(other.view().to_owned()) }
+            (if style is .If { "if" } else { "casewhen" }, out)
+        },
+        _ => return .None,
+    }
+    let listed = name == "in" || name == "if" || name == "casewhen" || name == "greatest" || name == "least"
+    let types: Vec<str> = []
+    for x in of { types.push("\"${sql_name(kind_of(x, s))}\"") }
+    if types.len() < 2 || name.starts_with("\0") { return .None }
+    .Some("Input to `$name` should all be the same type, but it's ${if listed { "[${std.text.join(types, ", ")}]" } else { "(${std.text.join(types, " or ")})" }}.")
+}
+
+/// A set operation over a column of two types that do not go together. `at` counts from 0.
+fn not_alike(how: str, at: u64, first: Type, second: Type) -> SqlError {
+    let which = match at { 0 => "first", 1 => "second", 2 => "third", _ => "${at + 1}th" }
+    SqlError { class: "INCOMPATIBLE_COLUMN_TYPE", message: "$how can only be performed on tables with compatible column types. The $which column of the second table is \"${sql_name(second)}\" type which is not compatible with \"${sql_name(first)}\" at the same column of the first table.." }
+}
+
+/// No column is called this: the names that are most like it come first, five at most.
+fn no_column(s: Scope, of: str, name: str) -> SqlError {
+    // `OVER w` that no WINDOW explains.
+    if of == "\0over" { return no_window(name) }
+    let whole = whole_name(of, name)
+    let near: Vec<(u64, str, str)> = []
+    let one = true
+    for c in s.columns { if c.of != LAMBDA && !c.of.starts_with("\0") && c.of != s.columns[0].of { one = false } }
+    let plain = if of == "" { name.clone() } else { "${of.replace("\0", ".")}.$name" }
+    for i in 0..s.columns.len() {
+        let c = s.columns[i]
+        if c.of == LAMBDA || c.of.starts_with("\0") || c.name.starts_with("\0") { continue }
+        let known = whole_name(if of == "" && one { "" } else { c.of.clone() }, c.name)
+        // What was selected stands beside what it was selected from.
+        let twice = false
+        for (_, _, n) in near { if s.split > 0 && i >= s.split && n == known { twice = true } }
+        if !twice { near.push((steps_between(known, plain), c.name.clone(), known)) }
+    }
+    if near.len() == 0 { return SqlError { class: "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION", message: "A column, variable, or function parameter with name $whole cannot be resolved." } }
+    near.sort_by(|a, b| { if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater } })
+    let best: Vec<str> = []
+    for (_, _, n) in near { if best.len() < 5 { best.push(n.clone()) } }
+    SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name $whole cannot be resolved. Did you mean one of the following? [${std.text.join(best, ", ")}]." }
+}
+
+/// How many letters have to change to make one text of the other (Levenshtein).
+priv fn steps_between(a: str, b: str) -> u64 {
+    let (x, y): (Vec<std.text.Char>, Vec<std.text.Char>) = ([], [])
+    for c in std.text.chars(a) { x.push(c) }
+    for c in std.text.chars(b) { y.push(c) }
+    let row: Vec<u64> = []
+    for j in 0..y.len() + 1 { row.push(j) }
+    for i in 0..x.len() {
+        let before = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let same = before + (if x[i] == y[j] { 0 } else { 1 })
+            before = row[j + 1]
+            let other = (if row[j] < before { row[j] } else { before }) + 1
+            row[j + 1] = if same < other { same } else { other }
+        }
+    }
+    row[y.len()]
+}
+
+fn no_window(name: str) -> SqlError { SqlError { class: "MISSING_WINDOW_SPECIFICATION", message: "Window specification is not defined in the WINDOW clause for $name." } }
+
+/// A day that the calendar does not have, as Java says it.
+fn no_such_day(y: i64, m: i64, d: i64) -> SqlError {
+    let said = if m < 1 || m > 12 { "Invalid value for MonthOfYear (valid values 1 - 12): $m" }
+        else if d < 1 || d > 31 { "Invalid value for DayOfMonth (valid values 1 - 28/31): $d" }
+        else if m == 2 && d == 29 { "Invalid date 'February 29' as '$y' is not a leap year" }
+        else { "Invalid date '${["", "", "FEBRUARY", "", "APRIL", "", "JUNE", "", "", "SEPTEMBER", "", "NOVEMBER", ""][m.to_u64()]} $d'" }
+    SqlError { class: "DATETIME_FIELD_OUT_OF_BOUNDS", message: "$said. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error." }
+}
+
+/// A cast that ANSI has not, with the function that does it if there is one.
+fn no_cast(from: Type, to: Type) -> SqlError {
+    let text = "cannot cast \"${sql_name(from)}\" to \"${sql_name(to)}\""
+    let how = if from is .Date && to.is_number() { "`UNIX_DATE`" } else if from.is_number() && to is .Date { "`DATE_FROM_UNIX_DATE`" } else { return SqlError { class: "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", message: "$text." } }
+    SqlError { class: "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION", message: "$text.\nTo convert values from \"${sql_name(from)}\" to \"${sql_name(to)}\", you can use the functions $how instead." }
+}
+
+/// unionByName() of tables that do not have the same names.
+fn no_name_among(name: str, among: Vec<Column>) -> SqlError {
+    let all: Vec<str> = []
+    for c in among { all.push(c.name.clone()) }
+    SqlError { class: "_LEGACY_ERROR_TEMP_1201", message: "Cannot resolve column name \"$name\" among (${std.text.join(all, ", ")})." }
+}
+
+/// A key of a join that one side does not have.
+fn no_key(name: str, side: str, among: Vec<Column>) -> SqlError {
+    let all: Vec<str> = []
+    for c in among { all.push("`${c.name}`") }
+    all.sort()
+    SqlError { class: "UNRESOLVED_USING_COLUMN_FOR_JOIN", message: "USING column `$name` cannot be resolved on the $side side of the join. The $side-side columns: [${std.text.join(all, ", ")}]." }
+}
+
+/// Several columns are called this.
+fn several_columns(s: Scope, of: str, name: str) -> SqlError {
+    let all: Vec<str> = []
+    for c in s.columns { if same_name(c.name, name) && c.is_of(of) { all.push(whole_name(c.of, c.name)) } }
+    SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference ${whole_name(of, name)} is ambiguous, could be: [${std.text.join(all, ", ")}]." }
+}
+
+/// `name` stands beside an aggregate and is none, nor something that makes the groups.
+fn not_grouped(name: str, groups: bool) -> SqlError {
+    if !groups { return SqlError { class: "MISSING_GROUP_BY", message: "The query does not include a GROUP BY clause. Add GROUP BY or turn it into the window functions using OVER clauses." } }
+    SqlError { class: "MISSING_AGGREGATION", message: "The non-aggregating expression \"$name\" is based on columns which are not participating in the GROUP BY clause.\nAdd the columns or the expression to the GROUP BY, aggregate the expression, or use \"any_value($name)\" if you do not care which of the values within a group is returned." }
+}
+
+fn not_as_wide(how: str, first: u64, second: u64) -> SqlError {
+    SqlError { class: "NUM_COLUMNS_MISMATCH", message: "$how can only be performed on inputs with the same number of columns, but the first input has $first columns and the second input has $second columns." }
+}
+
+fn no_field(fields: Vec<Field>, name: str) -> SqlError {
+    let all: Vec<str> = []
+    for f in fields { all.push("`${f.name}`") }
+    SqlError { class: "FIELD_NOT_FOUND", message: "No such struct field `$name` in ${std.text.join(all, ", ")}." }
+}
+
+/// The types that an operator takes.
+fn wanted_by(op: str) -> str {
+    match op {
+        "+" | "-" | "negative" => "(\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL\")",
+        "/" => "(\"DOUBLE\" or \"DECIMAL\")",
+        "AND" | "OR" | "NOT" => "\"BOOLEAN\"",
+        "&" | "|" | "^" => "\"INTEGRAL\"",
+        _ => "\"NUMERIC\"",
+    }
+}
+
+test "the names that are most like the missing one come first" {
+    assert steps_between("`foo`", "`fob`") == 1 && steps_between("", "abc") == 3 && steps_between("kitten", "sitting") == 3
+}

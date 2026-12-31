@@ -228,12 +228,12 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
                 "UTF-8" => .Bytes(bytes_in(a[0])),
                 "US-ASCII" | "ISO-8859-1" => { for i in 0..t.len() { if t.byte(i) > 127 { fail SqlError { class: "MALFORMED_CHARACTER_CODING", message: "Invalid value found when performing `encode` with $set" } } }; .Bytes(bytes_in(a[0])) },
                 "UTF-16BE" | "UTF-16LE" | "UTF-16" | "UTF-32" => fail unsupported("the character set $set"),
-                _ => fail SqlError { class: "INVALID_PARAMETER_VALUE.CHARSET", message: "Expects one of the 'iso-8859-1', 'us-ascii', 'utf-16', 'utf-16be', 'utf-16le', 'utf-32', 'utf-8', but got $set" },
+                _ => fail SqlError { class: "INVALID_PARAMETER_VALUE.CHARSET", message: "The value of parameter(s) `charset` in `$name` is invalid: expects one of the iso-8859-1, us-ascii, utf-16, utf-16be, utf-16le, utf-32, utf-8, but got ${text_of(a[1])}" },
             }
         },
         "decode" => {
             let set = text_of(a[1]).upper()
-            if !["UTF-8", "US-ASCII", "ISO-8859-1"].to_vec().contains(set) { if set.starts_with("UTF-") { fail unsupported("the character set $set") }; fail SqlError { class: "INVALID_PARAMETER_VALUE.CHARSET", message: "Expects one of the 'iso-8859-1', 'us-ascii', 'utf-16', 'utf-16be', 'utf-16le', 'utf-32', 'utf-8', but got $set" } }
+            if !["UTF-8", "US-ASCII", "ISO-8859-1"].to_vec().contains(set) { if set.starts_with("UTF-") { fail unsupported("the character set $set") }; fail SqlError { class: "INVALID_PARAMETER_VALUE.CHARSET", message: "The value of parameter(s) `charset` in `$name` is invalid: expects one of the iso-8859-1, us-ascii, utf-16, utf-16be, utf-16le, utf-32, utf-8, but got ${text_of(a[1])}" } }
             let b = bytes_in(a[0])
             if set != "UTF-8" { for x in b { if x > 127 { fail unsupported("letters beyond ASCII in $set") } } }
             .Text(std.bytes.to_str(b.view_of()) ?? (fail SqlError { class: "MALFORMED_CHARACTER_CODING", message: "Invalid value found when performing `decode` with UTF-8" }))

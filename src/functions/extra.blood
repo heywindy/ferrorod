@@ -134,7 +134,7 @@ fn bind_extra(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
         "positive" => {
             if n != 1 { fail bare }
             if b[0].kind is .Text || (b[0].kind is .Null && !s.old) { return Bound { what: .Cast { of: Box.new(whats[0].clone()), to: .Double, lenient: false }, kind: .Double, nullable: true } }
-            if !b[0].kind.is_number() { fail if b[0].kind is .Null { bare } else { SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve +: it does not take ${sql_name(b[0].kind)}" } } }
+            if !b[0].kind.is_number() { fail if b[0].kind is .Null { bare } else { SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "+ does not take \"${sql_name(b[0].kind)}\"." } } }
             b[0].clone()
         },
         "elt" => {
@@ -468,7 +468,7 @@ fn call_extra(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError
                 let .Some(all) = g[0] else { break }
                 if name == "regexp_instr" { return .Whole(letters_before(t, all.lo) + 1) }
                 if name == "regexp_substr" { return if all.hi == all.lo { .Null } else { .Text(t[all.lo..all.hi].clone()) } }
-                if group < 0 || group.to_u64() >= g.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", message: "Expects group index between 0 and ${g.len() - 1}, but got $group" } }
+                if group < 0 || group.to_u64() >= g.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", message: "The value of parameter(s) `idx` in `$name` is invalid: Expects group index between 0 and ${g.len() - 1}, but got $group" } }
                 found.push(match g[group.to_u64()] { .Some(s) => .Text(t[s.lo..s.hi].clone()), .None => .Text("") })
                 if all.hi > all.lo { at = all.hi } else { at = all.hi + 1; while at < t.len() && (t.byte(at) & 192) == 128 { at += 1 } }
             }

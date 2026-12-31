@@ -1,0 +1,175 @@
+/// The text of an error as Spark has it. The engine says what is wrong in the words of Spark, but often only the beginning, and Spark's own
+/// text says how it goes on, which SQLSTATE it has and what its gaps are called.
+namespace ferrorod
+
+/// `gaps`: what stands in each gap of Spark's text, for `getMessageParameters`.
+pub struct Told { pub text: str, pub full: bool, pub state: str, pub gaps: Vec<(str, str)> }
+
+priv struct Wording { text: str, gap: bool }
+
+/// Spark's text for a class, in pieces, and its SQLSTATE.
+priv fn told_by_spark(class: str) -> Option<(str, Vec<Wording>)> {
+    let sign = "\n$class\t"
+    let at = ERRORS_OF_SPARK.find(sign) catch { std.NotFound { .. } => return .None }
+    let rest = ERRORS_OF_SPARK[at + sign.len()..ERRORS_OF_SPARK.len()]
+    let end = rest.find("\n") catch { std.NotFound { .. } => rest.len() }
+    let line = rest[0..end].clone()
+    let parts = line.split("\t")
+    if parts.len() != 2 { return .None }
+    .Some((parts[0].clone(), pieces_of(parts[1].replace("\r", "\n"))))
+}
+
+priv fn in_a_gap(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' }
+
+/// `The table <name> is not there` as its words and its gaps.
+priv fn pieces_of(text: str) -> Vec<Wording> {
+    let out: Vec<Wording> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '<' {
+            let end = at + 1
+            while end < text.len() && in_a_gap(text.byte(end)) { end += 1 }
+            if end > at + 1 && end < text.len() && text.byte(end) == '>' {
+                if at > from { out.push(Wording { text: text[from..at].clone(), gap: false }) }
+                out.push(Wording { text: text[at + 1..end].clone(), gap: true })
+                at = end + 1
+                from = at
+                continue
+            }
+        }
+        at += 1
+    }
+    if from < text.len() { out.push(Wording { text: text[from..text.len()].clone(), gap: false }) }
+    out
+}
+
+/// What is the same for every error.
+priv fn usual_gap(class: str, name: str) -> Option<str> {
+    match name {
+        "configVal" => .Some("'false'"),
+        "mapKeyDedupPolicy" => .Some("\"spark.sql.mapKeyDedupPolicy\""),
+        "alternative" => .Some(""),
+        "func" if class == "CANNOT_PARSE_TIMESTAMP" => .Some("`try_to_timestamp`"),
+        "suggestion" if class == "CONVERSION_INVALID_INPUT" => .Some("`try_to_binary`"),
+        "ansiConfig" | "config" => .Some("\"spark.sql.ansi.enabled\""),
+        "docroot" => .Some("https://spark.apache.org/docs/latest"),
+        _ => .None,
+    }
+}
+
+priv fn no_dot(t: str) -> str { if t.ends_with(".") { t[0..t.len() - 1].clone() } else { t.clone() } }
+
+/// How much of the end of `text` is the beginning of `words`, so that the text stops in the middle of them.
+priv fn begun(text: str, words: str) -> u64 {
+    let n = if words.len() < text.len() { words.len() } else { text.len() }
+    while n > 0 {
+        if words.is_char_boundary(n) && text.is_char_boundary(text.len() - n) { if text[text.len() - n..text.len()] == words[0..n] && words[0..n].trim() != "" { return n } }
+        n -= 1
+    }
+    0
+}
+
+/// Where the text of a gap ends before the words `next`, of which ours may have only the beginning.
+priv fn end_of_gap(rest: str, next: str, last: bool) -> u64 {
+    if next == "" { return rest.len() }
+    if last && rest.ends_with(next) { return rest.len() - next.len() }
+    rest.find(next) catch { std.NotFound { .. } => {
+        let some = begun(rest, next)
+        if some > 0 { return rest.len() - some }
+        let bare = no_dot(rest)
+        if begun(bare, next) == 0 && !next.starts_with(".") && next.starts_with(" If ") { return rest.len() }
+        bare.len() - begun(bare, next)
+    } }
+}
+
+/// The same for a text that has its class in front.
+fn told_with_class(class: str, said: str) -> Told {
+    let front = "[$class] "
+    if !said.starts_with(front) { return told_in_full(class, said) }
+    let told = told_in_full(class, said[front.len()..said.len()].clone())
+    Told { text: "$front${told.text}", state: told.state.clone(), gaps: told.gaps.clone(), full: told.full }
+}
+
+/// The text with its SQLSTATE behind it.
+fn with_state(text: str, state: str, full: bool) -> str {
+    if state == "" || text.contains("SQLSTATE: ") { return text.clone() }
+    let end = if full || text.ends_with(".") || text.ends_with("!") || text.ends_with(" ") { "" } else { "." }
+    "$text$end SQLSTATE: $state"
+}
+
+/// The whole text for the error `class`, of which `said` is all or the beginning. Where it does not follow Spark's words it stays as it is.
+fn told_in_full(class: str, said: str) -> Told {
+    let .Some((state, pieces)) = told_by_spark(class) else { return Told { text: said.clone(), state: "", gaps: [], full: false } }
+    let as_said = Told { text: said.clone(), state: state.clone(), gaps: [], full: false }
+    // Spark knows the setting that the text of a cast does not name.
+    let gaps: Vec<(str, str)> = if class == "CAST_INVALID_INPUT" || class == "CAST_OVERFLOW" { [("ansiConfig", "\"spark.sql.ansi.enabled\"")] } else { [] }
+    let out = ""
+    // Where a class has no words of its own, those of its kind begin with a space.
+    let rest = if pieces.len() > 0 && pieces[0].text.starts_with(" ") && !said.starts_with(" ") { " $said" } else { said.clone() }
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        if !p.gap {
+            if rest.starts_with(p.text) { out = "$out${p.text}"; rest = rest[p.text.len()..rest.len()].clone(); continue }
+            // Ours ends inside these words.
+            if !p.text.starts_with(no_dot(rest)) { return as_said }
+            let more = the_rest(class, pieces, i, gaps) ?? (return as_said)
+            for q in pieces[i..pieces.len()] { if q.gap { if usual_gap(class, q.text) is .Some(v) { gaps.push((q.text.clone(), v)) } } }
+            return Told { text: "$out$more", state, gaps, full: true }
+        }
+        let next = if i + 1 < pieces.len() { pieces[i + 1].text.clone() } else { "" }
+        let end = end_of_gap(rest, next, i + 2 == pieces.len())
+        let value = rest[0..end].clone()
+        out = "$out$value"
+        rest = rest[end..rest.len()].clone()
+        gaps.push((p.text.clone(), value))
+    }
+    if rest != "" { return as_said }
+    Told { text: out, state, gaps, full: true }
+}
+
+/// Spark's words from the piece `from` on, unless a gap is left whose text nobody knows.
+priv fn the_rest(class: str, pieces: Vec<Wording>, from: u64, gaps: Vec<(str, str)>) -> Option<str> {
+    let out = ""
+    for p in pieces[from..pieces.len()] {
+        if !p.gap { out = "$out${p.text}"; continue }
+        let known: Option<str> = usual_gap(class, p.text)
+        for (name, v) in gaps { if name == p.text { known = .Some(v.clone()) } }
+        let .Some(v) = known else { return .None }
+        out = "$out$v"
+    }
+    .Some(out)
+}
+
+/// `{"objectName": "`a`"}`
+/// The letters below the space, which JSON does not take as they are.
+priv fn plain_letters(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= 32 { out.push_byte(c) } else { for x in std.bytes.of_str("\\u00${if c < 16 { "0" } else { "1" }}${"0123456789abcdef"[(c % 16).to_u64()..(c % 16).to_u64() + 1]}") { out.push_byte(x) } }
+    }
+    std.bytes.to_str(out.view_of()) ?? t.clone()
+}
+
+fn as_json(pairs: Vec<(str, str)>) -> str {
+    let out = "{"
+    for (k, v) in pairs {
+        if out.len() > 1 { out = "$out," }
+        out = "$out\"$k\":\"${plain_letters(v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"))}\""
+    }
+    "$out}"
+}
+
+test "the beginning of an error is told in full" {
+    let t = told_in_full("TABLE_OR_VIEW_NOT_FOUND", "The table or view `a` cannot be found.")
+    assert t.state == "42P01" && t.text.ends_with("DROP TABLE IF EXISTS.") && t.gaps[0].1 == "`a`"
+    let d = told_in_full("DIVIDE_BY_ZERO", "Division by zero")
+    let o = told_in_full("ARITHMETIC_OVERFLOW", "integer overflow. Use 'try_add' to tolerate overflow and return NULL instead.")
+    assert o.text.starts_with("integer overflow. Use 'try_add' to tolerate overflow and return NULL instead. If necessary set \"spark") && o.gaps[0].1 == "integer overflow"
+    assert told_in_full("AMBIGUOUS_REFERENCE", "Reference `a` is ambiguous, could be: [`t`.`a`, `u`.`a`].").gaps[1].1 == "[`t`.`a`, `u`.`a`]"
+    assert d.text.contains("\"spark.sql.ansi.enabled\"") && as_json(d.gaps) == "{\"config\":\"\\\"spark.sql.ansi.enabled\\\"\"}"
+    assert told_in_full("DIVIDE_BY_ZERO", "Something else").text == "Something else"
+    assert as_json([("a", "x\u{0}y")]) == "{\"a\":\"x\\u0000y\"}"
+    assert told_in_full("NOT_OF_SPARK", "x").state == ""
+}

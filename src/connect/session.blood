@@ -73,7 +73,7 @@ priv fn refused(e: SqlError) -> grpc.Status {
         "EXEC_IMMEDIATE_DUPLICATE_ARGUMENT_ALIASES" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_SQL_SYNTAX" if e.class.ends_with("DEFAULT_REQUIRED") || e.class.ends_with("AND_REPLACE") => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_SQL_SYNTAX" if e.class.ends_with("IF_NOT_EXISTS") => "org.apache.spark.sql.catalyst.parser.ParseException",
-        "SPECIFY_CLUSTER_BY_WITH_PARTITIONED_BY_IS_NOT_ALLOWED" | "_LEGACY_ERROR_TEMP_0029" | "_LEGACY_ERROR_TEMP_0034" | "_LEGACY_ERROR_TEMP_0035" | "MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS" => "org.apache.spark.sql.catalyst.parser.ParseException",
+        "SPECIFY_CLUSTER_BY_WITH_PARTITIONED_BY_IS_NOT_ALLOWED" | "_LEGACY_ERROR_TEMP_0026" | "_LEGACY_ERROR_TEMP_0029" | "_LEGACY_ERROR_TEMP_0034" | "_LEGACY_ERROR_TEMP_0035" | "MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "INVALID_INTERVAL_FORMAT" | "INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION" => "java.lang.IllegalArgumentException",
         "INTERVAL_DIVIDED_BY_ZERO" | "INTERVAL_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
         "SQL_CONF_NOT_FOUND" => "org.apache.spark.SparkNoSuchElementException",
@@ -85,13 +85,14 @@ priv fn refused(e: SqlError) -> grpc.Status {
     }
     // Old errors with a number do not show it.
     let old = e.class.starts_with("_LEGACY_ERROR_TEMP_") && !e.class.contains("DELTA")
-    let text = if old || e.message.starts_with("[") || e.class.starts_with("\0") { e.message.clone() } else { "[${e.class}] ${e.message}" }
+    let told = told_with_class(e.class, e.message)
+    let text = with_state(if old || e.message.starts_with("[") || e.class.starts_with("\0") { told.text.clone() } else { "[${e.class}] ${told.text}" }, told.state, told.full)
     let info = std.bytes.Bytes.new()
     put_bytes(mut info, 1, std.bytes.of_str(class))
     put_bytes(mut info, 2, "org.apache.spark")
-    for (k, v) in [("classes", "[\"$class\"]"), ("errorClass", e.class.clone()), ("messageParameters", "{}")] {
+    for (k, v) in [("classes", "[\"$class\"]"), ("errorClass", e.class.clone()), ("messageParameters", as_json(told.gaps)), ("sqlState", told.state.clone())] {
         // An error of Java itself has no class of Spark's.
-        if k == "errorClass" && v.starts_with("\0") { continue }
+        if k == "errorClass" && v.starts_with("\0") || k == "sqlState" && v == "" { continue }
         let entry = std.bytes.Bytes.new()
         put_bytes(mut entry, 1, std.bytes.of_str(k))
         put_bytes(mut entry, 2, std.bytes.of_str(v))

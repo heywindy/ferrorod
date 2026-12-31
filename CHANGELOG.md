@@ -1,5 +1,11 @@
 # Changes
 
+## 0.0.16
+
+- Errors say what Spark's say: the whole text, the SQLSTATE, `getSqlState()` and `getMessageParameters()`. Names that are most like a missing column are proposed, types that do not go together are listed, and a cast names the function to use. Of the 2,284 errors in Spark's own SQL tests that had the right class, 1,823 are now the same to the letter up to the SQLSTATE. `tests/errors.py` compares 137 with real Spark.
+- **Wrong before:** `df["nope"]` and `fillna(…, subset=["nope"])` did not fail for a column that is not there.
+- `OVER w` without a WINDOW is MISSING_WINDOW_SPECIFICATION.
+
 ## 0.0.15
 
 - **Ended the server before (0.0.13 and 0.0.14):** a lambda beside a window function in one SELECT, such as `transform(h, x -> x + 1), row_number() OVER (…)`, also in the schema alone. The names of a lambda were taken for columns of the table.

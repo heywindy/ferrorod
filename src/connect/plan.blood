@@ -278,7 +278,7 @@ priv const ANY_NUMBER: u64 = 1 << 62
 
 priv fn Planner.number_of(p: Planner, plan: i64, name: str, of: str) -> u64 fails { SqlError } {
     let .Some(columns) = p.columns_of_plan(plan) else { fail unsupported("a column of a DataFrame that is no part of this one") }
-    let .Some(id) = one_named(columns, name, of)? else { fail unknown_column(name) }
+    let .Some(id) = one_named(columns, name, of)? else { fail unknown_column(name, columns) }
     p.first_of(id)
 }
 
@@ -477,7 +477,9 @@ priv fn place_of(t: Table, name: str) -> Option<u64> fails { SqlError } {
     found
 }
 
-priv fn unknown_column(name: str) -> SqlError { SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name `$name` cannot be resolved" } }
+priv fn all_there(names: Vec<str>, t: Table) fails { SqlError } { for n in names { if place_of(t, n)? is .None { fail unknown_column(n, t.columns) } } }
+
+fn unknown_column(name: str, among: Vec<Column>) -> SqlError { no_column(Scope.of(among, false), "", name) }
 
 /// What stands for the parameters of a text.
 priv fn Planner.given_in(mut p: Planner, q: spark.connect.SQL) -> Vec<(str, Expr)> needs { std.tasks.Tasks } fails { SqlError } {
@@ -704,7 +706,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             let t = p.late_input(x.view().input, views)?
             if x.view().within_watermark ?? false { fail unsupported("watermarks") }
             let by: Vec<u64> = []
-            for n in x.view().column_names { by.push(place_of(t, n)? ?? (fail unknown_column(n))) }
+            for n in x.view().column_names { by.push(place_of(t, n)? ?? (fail SqlError { class: "\0plan", message: "Invalid deduplicate column $n" })) }
             if x.view().all_columns_as_keys ?? false { for i in 0..t.columns.len() { by.push(i) } }
             let keys: Vec<Col> = []
             for i in by { t.cols[i].sound()?; keys.push(t.cols[i].clone()) }
@@ -777,7 +779,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
         .DropNa(x) => {
             let t = p.input(x.view().input, views)?
             let by: Vec<u64> = []
-            for n in x.view().cols { by.push(place_of(t, n)? ?? (fail unknown_column(n))) }
+            for n in x.view().cols { by.push(place_of(t, n)? ?? (fail unknown_column(n, t.columns))) }
             if by.len() == 0 { for i in 0..t.columns.len() { by.push(i) } }
             let least = match x.view().min_non_nulls { .Some(n) => n.to_i64(), .None => by.len().to_i64() }
             let kept: Vec<u64> = []
@@ -797,6 +799,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             let values = x.view().values.clone()
             let cols = x.view().cols.clone()
             if values.len() != 1 && values.len() != cols.len() { fail unsupported("this fillna") }
+            all_there(cols, t)?
             let items: Vec<Item> = []
             for i in 0..t.columns.len() {
                 let c = t.columns[i]
@@ -974,14 +977,14 @@ priv fn Planner.set_operation(mut p: Planner, x: spark.connect.SetOperation, vie
             match place_of(b, c.name)? {
                 .Some(i) => items.push(Item { what: .At(i), name: .Some(c.name.clone()) }),
                 .None => {
-                    if !missing { fail unknown_column(c.name) }
+                    if !missing { fail no_name_among(c.name, b.columns) }
                     items.push(Item { what: .Literal { value: .Null, kind: .Null }, name: .Some(c.name.clone()) })
                 },
             }
         }
         for i in 0..b.columns.len() {
             if !(place_of(a, b.columns[i].name)? is .None) { continue }
-            if !missing { fail SqlError { class: "NUM_COLUMNS_MISMATCH", message: "UNION needs the same number of columns: ${a.columns.len()} and ${b.columns.len()}" } }
+            if !missing { fail not_as_wide("UNION", a.columns.len(), b.columns.len()) }
             items.push(Item { what: .At(i), name: .None })
             extra.push(Item { what: .Literal { value: .Null, kind: .Null }, name: .Some(b.columns[i].name.clone()) })
         }
@@ -1109,7 +1112,7 @@ priv fn Planner.expr(p: Planner, e: spark.connect.Expression) -> Expr needs { st
                 if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference `$name` is ambiguous" } }
                 found = .Some(c.id)
             }
-            let .Some(id) = found else { fail unknown_column(a.unparsed_identifier) }
+            let .Some(id) = found else { fail unknown_column(a.unparsed_identifier, columns) }
             .Attr { id, name }
         },
         .UnresolvedStar(s) => {

@@ -239,6 +239,13 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
 
 fn Service.forget(mut s: Service, name: str) { s.retire(name) }
 
+priv fn Service.is_local(mut s: Service, x: spark.connect.AnalyzePlanRequest_IsLocal) -> bool needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(plan) = x.plan else { return false }
+    let .Some(.Root(relation)) = plan.op_type else { return false }
+    s.settle(relation, false)?
+    relation.rel_type is .Some(.LocalRelation(_))
+}
+
 fn Service.analyze(mut s: Service, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks } fails { SqlError } {
     if s.has_stale() { s.freshen(lower_text(req.encode().view_of()), true) }
     let result: spark.connect.AnalyzePlanResponse_Result = match req.analyze {
@@ -271,7 +278,8 @@ fn Service.analyze(mut s: Service, req: spark.connect.AnalyzePlanRequest) -> Vec
             .GetStorageLevel(spark.connect.AnalyzePlanResponse_GetStorageLevel { storage_level: .Some(level) })
         },
         .Some(.IsLocal(x)) => {
-            let local = if x.plan is .Some(plan) { if plan.op_type is .Some(.Root(r)) { r.rel_type is .Some(.LocalRelation(_)) } else { false } } else { false }
+            // PySpark asks this for df["name"], to hear whether there is such a column.
+            let local = s.is_local(x)?
             .IsLocal(spark.connect.AnalyzePlanResponse_IsLocal { is_local: local })
         },
         .Some(.IsStreaming(x)) => {
