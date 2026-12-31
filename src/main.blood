@@ -1,6 +1,6 @@
 namespace ferrorod
 
-const VERSION: str = "0.0.16"
+const VERSION: str = "0.0.17"
 const USAGE: str = "usage: ferrorod [port]
        ferrorod run program [argument ...]
 
@@ -8,16 +8,50 @@ A Spark Connect server for tests, without a JVM. The port is 15002 unless you gi
 With `run`, sessions of PySpark in that program that have a master are of ferrorod,
 one server for each process: ferrorod run pytest tests
 
-  FERROROD_BOOK=folder       where recordings are (.ferrorod)
-  FERROROD_SPARK=host:port   a real Spark Connect server, asked only for what is not recorded yet
   FERROROD_PYTHON=program    the Python for functions of the user (PYSPARK_PYTHON, python3)
   FERROROD_CORES=number      into how many parts rows are divided, as with local[number] (all cores)
-  FERROROD_ENGINE=off        answer only from recordings and the real Spark"
+
+What it can do, and how to record what it cannot from a real Spark:
+https://github.com/heywindy/ferrorod/blob/main/docs/support.md
+https://github.com/heywindy/ferrorod/blob/main/docs/recording.md"
 
 priv fn var(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? other.clone() }
 
+/// What was asked for goes to the output, where `| less` finds it.
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) ?? () }
+
+/// Starts the program and waits for its end, and hands on to it a signal that asks this process to end. So neither the program nor the folder stays behind.
+priv fn run_through(start: std.sys.Command, how: std.sys.SpawnOptions) -> std.sys.Exit needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    let own = std.sys.Process.pid().to_u64()
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let program = std.sync.Atomic.new(0u64)
+    let ended = std.sync.Atomic.new(false)
+    let end = scope {
+        let waits: std.tasks.Task<std.sys.Exit, std.sys.IoError> = fork {
+            // A signal of its own ends the wait below; it goes no further, as `ended` is looked at first.
+            defer { ended.store(true, .Release); std.sys.Process.kill(own, 1) ?? () }
+            let child = std.sys.spawn_io(start, how)?
+            program.store(child.pid().to_u64(), .Release)
+            child.wait()?
+        }
+        while !ended.load(.Acquire) {
+            let came = std.sys.Signals.wait(watcher, .None) ?? .None
+            if ended.load(.Acquire) { break }
+            // It may have come before the program was there.
+            while program.load(.Acquire) == 0 && !ended.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+            if ended.load(.Acquire) { break }
+            let to = program.load(.Acquire)
+            // Of an interrupt the terminal tells the program itself.
+            if came == .Some(.Term) { std.sys.Process.kill(to, 15) ?? () } else if came == .Some(.Hup) { std.sys.Process.kill(to, 1) ?? () }
+        }
+        waits.join()
+    }
+    std.sys.Signals.close(move watcher) ?? ()
+    end?
+}
+
 /// Runs a program of the user with a file beside it that changes PySpark. See python/beside.py.
-priv fn run_beside(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
+priv fn run_beside(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
     let mark = std.text.to_hex(std.sys.Random.bytes(8) catch { _ => { std.sys.Stdio.eprintln("ferrorod: no random numbers"); return 1 } })
     let folder = "${var("TMPDIR", "/tmp")}/ferrorod-$mark"
     let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ferrorod: where this program is cannot be found"); return 1 } }
@@ -29,7 +63,7 @@ priv fn run_beside(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     start.args = ["FERROROD_PROGRAM=$own", "PYTHONPATH=$folder${if paths == "" { "" } else { ":$paths" }}"]
     for a in args { start.args.push(a.clone()) }
     let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
-    let end = try { std.sys.spawn_io(start, how)?.wait()? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: ${kind.message()}"); return 1 } }
+    let end = try { run_through(start, how)? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: ${kind.message()}"); return 1 } }
     match end { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
 }
 
@@ -43,8 +77,8 @@ priv fn end_with_parent() needs { std.sys.Stdio, std.sys.Process } {
 pub fn main() -> u8 {
     provide { std.sys.Host, http.DnsLookup, tls.Disabled, std.tasks.PoolTasks } {
         let args = std.os.args()
-        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.eprintln(USAGE); return 0 }
-        if args.len() > 0 && args[0] == "--version" { std.sys.Stdio.eprintln("ferrorod $VERSION"); return 0 }
+        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") { say(USAGE); return 0 }
+        if args.len() > 0 && args[0] == "--version" { say("ferrorod $VERSION"); return 0 }
         if args.len() > 1 && args[0] == "run" { return run_beside(args[1..args.len()].to_vec()) }
         let beside = args.len() == 1 && args[0] == "beside"
         let port = if beside { 0 } else if args.len() > 0 { std.num.parse_u64(args[0]) ?? 65536 } else { 15002 }

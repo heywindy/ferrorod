@@ -72,8 +72,8 @@ def plain(text):
 
 
 def main():
-    from against_spark import serve
-    servers = json.load(open(sys.argv[1])); os.environ["FERROROD_BOOK"] = "/nonexistent"; os.environ.pop("FERROROD_SPARK", None)
+    from against_spark import rivals, serve
+    servers = rivals(sys.argv[1]); os.environ["FERROROD_BOOK"] = "/nonexistent"; os.environ.pop("FERROROD_SPARK", None)
     here, up, got = os.path.abspath(__file__), {}, {}
     try:
         book = sys.argv[sys.argv.index("--known") + 1] if "--known" in sys.argv else None

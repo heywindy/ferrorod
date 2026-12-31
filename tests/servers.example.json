@@ -1,0 +1,7 @@
+{
+ "ours": ["sh", "-c", "exec build/ferrorod $PORT"],
+ "sail": ["sh", "-c", "exec sail spark server --port $PORT"],
+ "spark": ["sh", "-c", "exec \"$SPARK_HOME/bin/spark-submit\" --class org.apache.spark.sql.connect.service.SparkConnectServer --master 'local[*]' --conf spark.connect.grpc.binding.port=$PORT --conf spark.ui.enabled=false --conf spark.sql.shuffle.partitions=1 --conf spark.sql.session.timeZone=UTC --conf spark.sql.warehouse.dir=$(mktemp -d) spark-internal"],
+ "delta": ["sh", "-c", "exec \"$SPARK_HOME/bin/spark-submit\" --class org.apache.spark.sql.connect.service.SparkConnectServer --master 'local[*]' --conf spark.connect.grpc.binding.port=$PORT --conf spark.ui.enabled=false --conf spark.sql.shuffle.partitions=1 --conf spark.sql.session.timeZone=UTC --conf spark.sql.warehouse.dir=$(mktemp -d) --packages io.delta:delta-spark_2.13:4.0.0 --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog spark-internal"],
+ "classic": ["sh", "-c", "PYTHONPATH=\"$SPARK_HOME/..\" PYSPARK_PYTHON=\"${PYTHON:-python3}\" exec \"${PYTHON:-python3}\" \"$@\"", "classic"]
+}

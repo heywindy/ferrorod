@@ -3,12 +3,13 @@ usage: many.py command [sessions]   (the server must listen on the port in $PORT
 import os, signal, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pyspark.sql import SparkSession
-from against_spark import footprint, serve
+from against_spark import footprint, free_port, serve
 
 n = int(sys.argv[2]) if len(sys.argv) > 2 else 40
-p, _, _ = serve(["sh", "-c", "exec " + sys.argv[1]], 15079)
+port = free_port()
+p, _, _ = serve(["sh", "-c", "exec " + sys.argv[1]], port)
 try:
-    spark = [SparkSession.builder.remote("sc://localhost:15079").create() for _ in range(n)]
+    spark = [SparkSession.builder.remote(f"sc://localhost:{port}").create() for _ in range(n)]
 
     def work(i):
         spark[i].sql(f"SELECT {i} AS x").createOrReplaceTempView("mine")

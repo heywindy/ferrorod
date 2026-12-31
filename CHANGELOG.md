@@ -4,6 +4,10 @@
 
 - A `collect_set` of more than 11 values whose order depends on the partitions no longer stops the question. It is refused only where somebody asks for the order: `size`, `array_contains`, `exists`, `forall`, `sort_array`, `array_max`, `arrays_overlap` and the like get their answer, also through views, joins and UNION ALL.
 - Text columns: `x IN ('a', 'b', …)` over 37,600 rows takes under 1 ms instead of 65. An expression with two regular expressions compiled both again for every row: 164 ms, now 34 on one core. From 8,192 rows on, what is worked out row by row is shared out over the cores: 8 ms.
+- `ferrorod run` ends together with its program: asked to end (SIGTERM, SIGHUP), it hands that on, waits, and removes its folder in `$TMPDIR`. The program stayed behind before, for example after a job in CI was cancelled.
+- `ferrorod --help` and `--version` print to the output and not to the errors, so `ferrorod --help | less` shows something.
+- New pages: [what works and what does not](docs/support.md), with every function that is refused, and [how to record a real Spark](docs/recording.md), which was in `--help`.
+- The lines that install ferrorod check the SHA-256 of the file, and each release says which commit it was built from: `gh attestation verify`.
 
 ## 0.0.16
 

@@ -3,7 +3,7 @@ usage: errors.py servers.json [--fresh]   (servers.json names `ours`, and `spark
 
 A line of errors.txt is a query, or an expression with the DataFrames `df` and `other`. Those that begin with `~` have the class and SQLSTATE of Spark and other words. When one gets Spark's words the `~` has to go."""
 import json, os, re, sys
-from against_spark import serve
+from against_spark import free_port, serve
 from pyspark.sql import functions as F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,11 +24,11 @@ def told(spark, question):
 
 missing = [l for l in lines if l.lstrip("~ ") not in known]
 if missing:
-    p, spark, _ = serve(servers["spark"], 15930)
+    p, spark, _ = serve(servers["spark"], free_port())
     for l in missing: known[l.lstrip("~ ")] = told(spark, l.lstrip("~ "))
     p.terminate()
     json.dump(known, open(book, "w"), indent=0, sort_keys=True)
-p, spark, _ = serve(servers["ours"], 15931)
+p, spark, _ = serve(servers["ours"], free_port())
 bad = same = refused = 0
 for l in lines:
     question, open_ = l.lstrip("~ "), l.startswith("~")
@@ -39,4 +39,4 @@ for l in lines:
     if got[:2] != want[:2] or whole == open_: bad += 1; print("WRONG", l, "\n   spark", want, "\n   ours ", got)
 p.terminate()
 print("errors: %d questions, %d in the words of Spark, %d refused, %d wrong" % (len(lines), same, refused, bad))
-sys.exit(1 if bad else 0)
+sys.stdout.flush(); os._exit(1 if bad else 0)  # The client would go on calling servers that are gone.

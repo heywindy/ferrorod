@@ -72,8 +72,22 @@ SELECT cast(1.10 AS decimal(5,2)) AS d
 """.strip().split("\n")
 
 
+def rivals(path):
+    """The servers that are all asked the same: `delta` and `classic` in servers.json are for other tests."""
+    return {n: c for n, c in json.load(open(path)).items() if n not in ("delta", "classic")}
+
+
+def free_port():
+    """So that two checks at the same time never speak to the server of the other."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def serve(command, port, tries=3):
     """A server that has answered once, and how long that took. Now and then Sail fails its very first request; then it is started again."""
+    with socket.socket() as s:
+        if s.connect_ex(("127.0.0.1", port)) == 0: raise SystemExit(f"port {port} is in use: is another check running?")
     started = time.time()
     p = subprocess.Popen(command, env=dict(os.environ, PORT=str(port)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     while time.time() - started < 60:
@@ -134,7 +148,7 @@ def ordered(q):
 
 def main():
     """The servers are in servers.json: name -> command. The first is ours, and "spark" is right by definition."""
-    servers = json.load(open(sys.argv[1]))
+    servers = rivals(sys.argv[1])
     asked = [["basic", q] for q in QUESTIONS] + [x for f in sys.argv[2:] for x in json.load(open(f))]
     # Whoever is first pays for the start of Python's gRPC, so each starts once before it counts.
     for i, c in enumerate(servers.values()): p = serve(c, 15100 + i)[0]; os.killpg(p.pid, signal.SIGKILL); p.wait()
