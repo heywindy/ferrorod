@@ -491,50 +491,390 @@ fn same(a: Value, b: Value) -> bool { if a is .Null || b is .Null { a is .Null &
 fn holds(list: Vec<Value>, v: Value) -> bool { for x in list { if same(x, v) { return true } }; false }
 fn small(n: i64) -> i64 fails { SqlError } { if n > 2147483647 || n < -2147483648 { fail overflow(.Int) }; n }
 
+/// `xs[i]`, which has to be there.
+priv fn item_of(a: Vec<Value>) -> Value fails { SqlError } {
+    let x = items_of(a[0])
+    let i = whole_of(a[1])
+    if i < 0 || i >= x.len().to_i64() { fail SqlError { class: "INVALID_ARRAY_INDEX", message: "The index $i is out of bounds. The array has ${x.len()} elements" } }
+    x[i.to_u64()].clone()
+}
+
+/// `get`: NULL for a place that is not there.
+priv fn item_if_there(a: Vec<Value>) -> Value {
+    let x = items_of(a[0])
+    let i = whole_of(a[1])
+    if i < 0 || i >= x.len().to_i64() { .Null } else { x[i.to_u64()].clone() }
+}
+
+/// The element at a place that is counted from 1, or from the end.
+priv fn element_of(a: Vec<Value>) -> Value fails { SqlError } {
+    let x = items_of(a[0])
+    let i = whole_of(a[1])
+    let n = x.len().to_i64()
+    if i == 0 { fail SqlError { class: "INVALID_INDEX_OF_ZERO", message: "The index 0 is invalid" } }
+    if i > n || i < -n { fail SqlError { class: "INVALID_ARRAY_INDEX_IN_ELEMENT_AT", message: "The index $i is out of bounds. The array has $n elements" } }
+    x[(if i > 0 { i - 1 } else { n + i }).to_u64()].clone()
+}
+
+/// Keys and values in turns.
+priv fn map_of_pairs(a: Vec<Value>, m: Memory) -> Value fails { SqlError } {
+    let pairs: Vec<Value> = []
+    let i: u64 = 0
+    while i < a.len() { pairs.push(.Record([a[i].clone(), a[i + 1].clone()])); i += 2 }
+    map_of(pairs, m.last_wins)?
+}
+
+/// The keys of a map, or its values.
+priv fn sides_of_map(name: str, a: Vec<Value>) -> Value {
+    let out: Vec<Value> = []
+    for p in items_of(a[0]) { if p is .Record(x) { out.push(x[if name == "map_keys" { 0 } else { 1 }].clone()) } }
+    .List(out)
+}
+
+/// A list of pairs.
+priv fn map_of_entries(a: Vec<Value>, m: Memory) -> Value fails { SqlError } {
+    let x = items_of(a[0])
+    for p in x { if p is .Null { return .Null } }
+    map_of(x, m.last_wins)?
+}
+
+/// Several maps as one.
+priv fn maps_together(a: Vec<Value>, m: Memory) -> Value fails { SqlError } {
+    let out: Vec<Value> = []
+    for v in a { for p in items_of(v) { out.push(p.clone()) } }
+    map_of(out, m.last_wins)?
+}
+
+/// A list of keys and one of values.
+priv fn map_of_lists(a: Vec<Value>, m: Memory) -> Value fails { SqlError } {
+    let k = items_of(a[0])
+    let v = items_of(a[1])
+    if k.len() != v.len() { fail SqlError { class: "_LEGACY_ERROR_TEMP_2128", message: "The key array and value array of MapData must have the same length." } }
+    let pairs: Vec<Value> = []
+    for i in 0..k.len() { pairs.push(.Record([k[i].clone(), v[i].clone()])) }
+    map_of(pairs, m.last_wins)?
+}
+
+/// Whether a map has a key, or what it has there.
+priv fn found_in_map(name: str, a: Vec<Value>) -> Value {
+    for p in items_of(a[0]) { if p is .Record(x) { if compare(x[0], a[1]) == 0 { return if name == "\0key" { x[1].clone() } else { .Bool(true) } } } }
+    if name == "\0key" { .Null } else { .Bool(false) }
+}
+
+/// Whether a list has a value. NULL when only a NULL in it could be this value.
+priv fn list_has(a: Vec<Value>) -> Value {
+    let hole = false
+    for x in items_of(a[0]) { if x is .Null { hole = true } else if compare(x, a[1]) == 0 { return .Bool(true) } }
+    if hole { .Null } else { .Bool(false) }
+}
+
+/// Where a value is first, counted from 1.
+priv fn place_in_list(a: Vec<Value>) -> Value {
+    let x = items_of(a[0])
+    for i in 0..x.len() { if !(x[i] is .Null) && compare(x[i], a[1]) == 0 { return .Whole(i.to_i64() + 1) } }
+    .Whole(0)
+}
+
+/// A list in order.
+priv fn list_in_order(name: str, a: Vec<Value>) -> Value {
+    let down = a.len() == 2 && a[1] == Value.Bool(false)
+    let keys: Vec<Key> = [Key { down, nulls_first: name == "sort_array" && !down }]
+    let x = items_of(a[0])
+    let rows: Vec<Vec<Value>> = []
+    for v in x { rows.push([v.clone()]) }
+    let out: Vec<Value> = []
+    for i in sorted(rows, keys) { out.push(x[i].clone()) }
+    .List(out)
+}
+
+/// Each value of one or two lists once.
+priv fn lists_together(name: str, a: Vec<Value>) -> Value {
+    let out: Vec<Value> = []
+    for v in items_of(a[0]) { if !holds(out, v) { out.push(v.clone()) } }
+    if name == "array_union" { for v in items_of(a[1]) { if !holds(out, v) { out.push(v.clone()) } } }
+    .List(out)
+}
+
+/// The values that another list has too, or has not.
+priv fn lists_compared(name: str, a: Vec<Value>) -> Value {
+    let other = items_of(a[1])
+    let out: Vec<Value> = []
+    for v in items_of(a[0]) { if holds(other, v) == (name == "array_intersect") && !holds(out, v) { out.push(v.clone()) } }
+    .List(out)
+}
+
+/// The texts of a list with something between them.
+priv fn list_as_text(a: Vec<Value>) -> Value {
+    let p: Vec<str> = []
+    for v in items_of(a[0]) { if v is .Null { if a.len() == 3 { p.push(text_of(a[2])) } } else { p.push(text_of(v)) } }
+    .Text(std.text.join(p, text_of(a[1])))
+}
+
+/// The largest or the smallest value.
+priv fn best_of_list(name: str, a: Vec<Value>) -> Value {
+    let best: Value = .Null
+    for v in items_of(a[0]) { if v is .Null { continue }; if best is .Null || (compare(v, best) > 0) == (name == "array_max") && compare(v, best) != 0 { best = v.clone() } }
+    best
+}
+
+/// `n` values from a place on, which may be counted from the end.
+priv fn part_of_list(a: Vec<Value>) -> Value fails { SqlError } {
+    let x = items_of(a[0])
+    let from = whole_of(a[1])
+    let n = whole_of(a[2])
+    if from == 0 { fail SqlError { class: "INVALID_PARAMETER_VALUE.START", message: "The value of parameter `start` in `slice` is invalid: Expects a positive or a negative value for `start`, but got 0" } }
+    if n < 0 { fail SqlError { class: "INVALID_PARAMETER_VALUE.LENGTH", message: "The value of parameter `length` in `slice` is invalid: Expects `length` greater than or equal to 0, but got $n" } }
+    let at = if from > 0 { from - 1 } else { x.len().to_i64() + from }
+    let out: Vec<Value> = []
+    if at < 0 { return .List(out) }
+    for i in at.to_u64()..x.len() { if (i.to_i64() - at) < n { out.push(x[i].clone()) } }
+    .List(out)
+}
+
+/// The lists in a list one after the other.
+priv fn flattened(a: Vec<Value>) -> Value {
+    let out: Vec<Value> = []
+    for v in items_of(a[0]) { if v is .Null { return .Null }; for x in items_of(v) { out.push(x.clone()) } }
+    .List(out)
+}
+
+/// Several lists one after the other.
+priv fn lists_in_a_row(a: Vec<Value>) -> Value {
+    let out: Vec<Value> = []
+    for v in a { for x in items_of(v) { out.push(x.clone()) } }
+    .List(out)
+}
+
+/// A list or a text from its end.
+priv fn from_the_end(a: Vec<Value>) -> Value {
+    if a[0] is .List(x) { let out: Vec<Value> = []; for i in 0..x.len() { out.push(x[x.len() - 1 - i].clone()) }; return .List(out) }
+    let l = letters(text_of(a[0]))
+    let out = ""
+    for i in 0..l.len() { out.push(l[l.len() - 1 - i]) }
+    .Text(out)
+}
+
+/// All numbers from one to another in steps.
+priv fn numbers_between(a: Vec<Value>) -> Value fails { SqlError } {
+    let from = whole_of(a[0])
+    let to = whole_of(a[1])
+    let step = if a.len() == 3 { whole_of(a[2]) } else if from <= to { 1 } else { -1 }
+    if (step == 0 && from != to) || (step > 0 && from > to) || (step < 0 && from < to) { fail SqlError { class: "INTERNAL_ERROR", message: "Illegal sequence boundaries: $from to $to by $step" } }
+    if step != 0 { check_count(from, to, step)? }
+    let out: Vec<Value> = []
+    let n = from
+    loop { out.push(.Whole(n)); if step == 0 { break }; n = n.checked_add(step) catch { std.Overflow => break }; if (step > 0 && n > to) || (step < 0 && n < to) { break } }
+    .List(out)
+}
+
+/// Texts, and lists of texts, with something between them.
+priv fn joined_with(a: Vec<Value>) -> Value {
+    if a[0] is .Null { return .Null }
+    let p: Vec<str> = []
+    for i in 1..a.len() { if a[i] is .List(x) { for v in x { if !(v is .Null) { p.push(text_of(v)) } } } else if !(a[i] is .Null) { p.push(text_of(a[i])) } }
+    .Text(std.text.join(p, text_of(a[0])))
+}
+
+/// The rest of a division that is not negative.
+priv fn positive_rest(a: Vec<Value>) -> Value fails { SqlError } {
+    if a[0] is .Double(x) { if a[1] is .Double(y) {
+        if y == 0.0 { fail SqlError { class: "DIVIDE_BY_ZERO", message: "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead." } }
+        let r = x % y
+        return .Double(if r < 0.0 { (r + y) % y } else { r })
+    } }
+    let y = whole_of(a[1])
+    if y == 0 { fail SqlError { class: "DIVIDE_BY_ZERO", message: "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead." } }
+    if y == -1 { return .Whole(0) }
+    let r = whole_of(a[0]) % y
+    .Whole(if r < 0 { (r + y) % y } else { r })
+}
+
+/// `ceil` and `floor` with a number of digits.
+priv fn cut_to_digits(name: str, a: Vec<Value>) -> Value fails { SqlError } {
+    let digits = whole_of(a[1])
+    if a[0] is .Big { units, scale } {
+        if digits >= scale { return moved_value(a[0], digits)? }
+        let unit = big_power(scale - digits)
+        let (q, r) = units.div_rem(unit) catch { std.DivByZero => return .Null }
+        if name == "\0ceil" && r.is_pos() { q = q.add(std.bigint.BigInt.one()) }
+        if name == "\0floor" && r.is_neg() { q = q.sub(std.bigint.BigInt.one()) }
+        return decimal_of(q, digits)
+    }
+    let (units, scale) = match a[0] { .Whole(n) => (n, 0i64), .Decimal { units, scale } => (units, scale), .Double(d) => { if d - d != 0.0 { fail unsupported("ceil and floor of $d with a scale") }; parse_decimal(java_double(d))? ?? (fail unsupported("ceil of $d")) }, _ => return .Null }
+    if digits >= scale { return .Decimal { units: units * power(digits - scale)?, scale: digits } }
+    let unit = power(scale - digits)?
+    let q = units.div_floor(unit)
+    if name == "\0ceil" && units.rem_floor(unit) != 0 { q += 1 }
+    if digits < 0 { return .Decimal { units: q * power(-digits)?, scale: 0 } }
+    .Decimal { units: q, scale: digits }
+}
+
+/// `round`, half away from zero.
+// Called from outside, it made `abs(round(x, 2))` over many rows a sixth slower.
+@inline(always)
+priv fn rounded_to_digits(a: Vec<Value>) -> Value fails { SqlError } {
+    let digits = whole_of(a[1])
+    match a[0] {
+        .Double(d) => {
+            if d != d || d - d != 0.0 { return .Double(d) }
+            let .Some((units, scale)) = parse_decimal(java_double(d))? else { return .Null }
+            if digits >= scale { return .Double(d) }
+            if digits < 0 { return .Double(as_double(.Whole(rescaled(rescaled(units, scale + -digits, 0)?, 0, -digits)?))) }
+            let r = as_double(.Decimal { units: rescaled(units, scale, digits)?, scale: digits })
+            .Double(if r == 0.0 { 0.0 } else { r })
+        },
+        .Decimal { units, scale } => if digits < 0 { .Decimal { units: rescaled(rescaled(units, scale - digits, 0)?, 0, -digits)?, scale: 0 } } else { .Decimal { units: rescaled(units, scale, digits)?, scale: digits } },
+        .Big { .. } => moved_value(a[0], digits)?,
+        .Whole(n) => if digits >= 0 { .Whole(n) } else if digits < -18 { .Whole(0) } else {
+            let r = scaled_up(divided(n, power(-digits)?), -digits)?
+            if r > whole_of(a[2]) || r < -whole_of(a[2]) - 1 { fail SqlError { class: "ARITHMETIC_OVERFLOW", message: "[ARITHMETIC_OVERFLOW] Overflow." } }
+            .Whole(r)
+        },
+        _ => .Null,
+    }
+}
+
+/// A large letter after each space.
+priv fn with_capitals(a: Vec<Value>) -> Value {
+    let start = true
+    let out = ""
+    for l in letters(text_of(a[0]).lower()) { out.push(if start { l.upper() } else { l.clone() }); start = l == " " }
+    .Text(out)
+}
+
+/// A text several times.
+priv fn text_repeated(a: Vec<Value>) -> Value fails { SqlError } {
+    let n = whole_of(a[1])
+    .Text(if n <= 0 { "" } else { small_enough(n, text_of(a[0]).len())?; std.text.join(Vec.filled(n.to_u64(), text_of(a[0])), "") })
+}
+
+/// The last letters.
+priv fn end_of_text(a: Vec<Value>) -> Value {
+    let n = whole_of(a[1])
+    let l = letters(text_of(a[0])).len().to_i64()
+    .Text(if n <= 0 { "" } else if n >= l { text_of(a[0]) } else { part(text_of(a[0]), -n, n) })
+}
+
+/// A text made as long as `n` letters.
+priv fn filled_to(name: str, a: Vec<Value>) -> Value fails { SqlError } {
+    let l = letters(text_of(a[0]))
+    let n = whole_of(a[1])
+    let with = letters(if a.len() == 3 { text_of(a[2]) } else { " " })
+    let size = l.len().to_i64()
+    if n <= size { return .Text(if n <= 0 { "" } else { part(text_of(a[0]), 1, n) }) }
+    if with.len() == 0 { return a[0].clone() }
+    small_enough(n, 1)?
+    let more = ""
+    for i in 0..(n - size).to_u64() { more.push(with[i % with.len()]) }
+    .Text(if name == "lpad" { "$more${text_of(a[0])}" } else { "${text_of(a[0])}$more" })
+}
+
+/// Where a text begins inside of another, counted in letters.
+priv fn place_in_text(name: str, a: Vec<Value>) -> Value {
+    let t = text_of(if name == "instr" { a[0] } else { a[1] })
+    let want = text_of(if name == "instr" { a[1] } else { a[0] })
+    let from: u64 = 0
+    if a.len() == 3 {
+        let n = whole_of(a[2])
+        if n < 1 { return .Whole(0) }
+        for _ in 1..n { if from >= t.len() { return .Whole(0) }; from += 1; while from < t.len() && (t.byte(from) & 192) == 128 { from += 1 } }
+    }
+    .Whole(match find_text(t, want, from) { .Some(i) => letters_before(t, i) + 1, .None => 0 })
+}
+
+/// Each letter of one text for that of another.
+priv fn letters_exchanged(a: Vec<Value>) -> Value {
+    let from = letters(text_of(a[1]))
+    let to = letters(text_of(a[2]))
+    let out = ""
+    for l in letters(text_of(a[0])) {
+        let at: Option<u64> = .None
+        for i in 0..from.len() { if at is .None && from[i] == l { at = .Some(i) } }
+        match at { .Some(i) => if i < to.len() { out.push(to[i]) }, .None => out.push(l) }
+    }
+    .Text(out)
+}
+
+/// What is before the n-th place where a text comes, or after it from the end.
+priv fn before_nth(a: Vec<Value>) -> Value {
+    let t = text_of(a[0])
+    let by = text_of(a[1])
+    let n = whole_of(a[2])
+    if by == "" || n == 0 { return .Text("") }
+    let p = t.split(by)
+    let k = if n > 0 { n } else { -n }
+    if k >= p.len().to_i64() { return .Text(t) }
+    let kept: Vec<str> = []
+    for i in 0..p.len() { if (n > 0 && i.to_i64() < k) || (n < 0 && i.to_i64() >= p.len().to_i64() - k) { kept.push(p[i].clone()) } }
+    .Text(std.text.join(kept, by))
+}
+
+/// The number of the first letter.
+priv fn number_of_letter(a: Vec<Value>) -> Value fails { SqlError } {
+    let t = text_of(a[0])
+    if t == "" { return .Whole(0) }
+    if t.byte(0) >= 128 { fail unsupported("ascii of other letters") }
+    .Whole(t.byte(0).to_i64())
+}
+
+/// The parts between the places where a pattern fits.
+priv fn split_by(a: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let t = text_of(a[0])
+    let most = if a.len() == 3 { whole_of(a[2]) } else { -1 }
+    let out: Vec<Value> = []
+    if text_of(a[1]) == "" && most <= 0 { for l in letters(t) { out.push(.Text(l.clone())) }; return .List(if t == "" { [.Text("")] } else { out }) }
+    m.prepare(text_of(a[1]), "split")?
+    let at: u64 = 0
+    while most <= 0 || out.len().to_i64() + 1 < most {
+        let .Some(g) = m.find(t, at)? else { break }
+        let .Some(whole) = g[0] else { break }
+        if whole.hi == whole.lo { fail unsupported("split by a pattern that fits nothing") }
+        out.push(.Text(t[at..whole.lo].clone()))
+        at = whole.hi
+    }
+    out.push(.Text(t[at..t.len()].clone()))
+    .List(out)
+}
+
+/// A day from its numbers.
+priv fn day_made(a: Vec<Value>) -> Value fails { SqlError } {
+    let y = whole_of(a[0])
+    let mo = whole_of(a[1])
+    let d = whole_of(a[2])
+    if mo < 1 || mo > 12 || d < 1 || d > month_length(y, mo) { fail no_such_day(y, mo, d) }
+    .Date(days_of(y, mo, d))
+}
+
+/// NULL where a number has no logarithm. `log` has the base first.
+priv fn logarithm(name: str, a: Vec<Value>) -> Value {
+    let d = as_double(a[if name == "log" { 1 } else { 0 }])
+    if d <= (if name == "log1p" { -1.0 } else { 0.0 }) { return .Null }
+    .Double(match name {
+        "ln" => strict_ln(d),
+        "log10" => strict_log10(d),
+        "log2" => strict_ln(d) / strict_ln(2.0),
+        "log1p" => strict_log1p(d),
+        _ => { let base = as_double(a[0]); if base <= 0.0 { return .Null }; strict_ln(d) / strict_ln(base) },
+    })
+}
+
 fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
     match name {
         "\0float" => if a[0] is .Double(d) { if d.abs() >= 9223372036854775808.0 && d - d == 0.0 { fail unsupported("a FLOAT as large as $d as text") }; .Text(java_float(d)) } else { .Null },
         "array" => .List(a.clone()),
         "struct" => .Record(a.clone()),
         "\0field" => { let i = whole_of(a[1]).to_u64(); if a[0] is .Record(x) { x[i].clone() } else { .Null } },
-        "\0item" => {
-            let x = items_of(a[0])
-            let i = whole_of(a[1])
-            if i < 0 || i >= x.len().to_i64() { fail SqlError { class: "INVALID_ARRAY_INDEX", message: "The index $i is out of bounds. The array has ${x.len()} elements" } }
-            x[i.to_u64()].clone()
-        },
-        "get" => { let x = items_of(a[0]); let i = whole_of(a[1]); if i < 0 || i >= x.len().to_i64() { .Null } else { x[i.to_u64()].clone() } },
-        "element_at" => {
-            let x = items_of(a[0])
-            let i = whole_of(a[1])
-            let n = x.len().to_i64()
-            if i == 0 { fail SqlError { class: "INVALID_INDEX_OF_ZERO", message: "The index 0 is invalid" } }
-            if i > n || i < -n { fail SqlError { class: "INVALID_ARRAY_INDEX_IN_ELEMENT_AT", message: "The index $i is out of bounds. The array has $n elements" } }
-            x[(if i > 0 { i - 1 } else { n + i }).to_u64()].clone()
-        },
+        "\0item" => item_of(a)?,
+        "get" => item_if_there(a),
+        "element_at" => element_of(a)?,
         "size" => .Whole(items_of(a[0]).len().to_i64()),
-        "map" => {
-            let pairs: Vec<Value> = []
-            let i: u64 = 0
-            while i < a.len() { pairs.push(.Record([a[i].clone(), a[i + 1].clone()])); i += 2 }
-            map_of(pairs, m.last_wins)?
-        },
+        "map" => map_of_pairs(a, m)?,
         "map_entries" => .List(items_of(a[0])),
-        "map_keys" | "map_values" => { let out: Vec<Value> = []; for p in items_of(a[0]) { if p is .Record(x) { out.push(x[if name == "map_keys" { 0 } else { 1 }].clone()) } }; .List(out) },
-        "map_from_entries" => { let x = items_of(a[0]); for p in x { if p is .Null { return .Null } }; map_of(x, m.last_wins)? },
-        "map_concat" => { let out: Vec<Value> = []; for v in a { for p in items_of(v) { out.push(p.clone()) } }; map_of(out, m.last_wins)? },
-        "map_from_arrays" => {
-            let k = items_of(a[0])
-            let v = items_of(a[1])
-            if k.len() != v.len() { fail SqlError { class: "_LEGACY_ERROR_TEMP_2128", message: "The key array and value array of MapData must have the same length." } }
-            let pairs: Vec<Value> = []
-            for i in 0..k.len() { pairs.push(.Record([k[i].clone(), v[i].clone()])) }
-            map_of(pairs, m.last_wins)?
-        },
-        "map_contains_key" | "\0key" => {
-            for p in items_of(a[0]) { if p is .Record(x) { if compare(x[0], a[1]) == 0 { return if name == "\0key" { x[1].clone() } else { .Bool(true) } } } }
-            if name == "\0key" { .Null } else { .Bool(false) }
-        },
+        "map_keys" | "map_values" => sides_of_map(name, a),
+        "map_from_entries" => map_of_entries(a, m)?,
+        "map_concat" => maps_together(a, m)?,
+        "map_from_arrays" => map_of_lists(a, m)?,
+        "map_contains_key" | "\0key" => found_in_map(name, a),
         "\0+shift" | "\0-shift" => {
             shifted(name, a, Zone {})?
         },
@@ -543,222 +883,44 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
         "try_divide" => if as_double(a[1]) == 0.0 { .Null } else { .Double(as_double(a[0]) / as_double(a[1])) },
         "get_json_object" => json_at(text_of(a[0]), text_of(a[1]))?,
         "json_array_length" => json_length(text_of(a[0])),
-        "ln" => { let d = as_double(a[0]); if d <= 0.0 { .Null } else { .Double(strict_ln(d)) } },
-        "log10" => { let d = as_double(a[0]); if d <= 0.0 { .Null } else { .Double(strict_log10(d)) } },
-        "log2" => { let d = as_double(a[0]); if d <= 0.0 { .Null } else { .Double(strict_ln(d) / strict_ln(2.0)) } },
-        "log1p" => { let d = as_double(a[0]); if d <= -1.0 { .Null } else { .Double(strict_log1p(d)) } },
-        "log" => { let d = as_double(a[1]); let base = as_double(a[0]); if d <= 0.0 || base <= 0.0 { .Null } else { .Double(strict_ln(d) / strict_ln(base)) } },
+        "ln" | "log10" | "log2" | "log1p" | "log" => logarithm(name, a),
         "sin" => .Double(strict_sin(as_double(a[0]))?), "cos" => .Double(strict_cos(as_double(a[0]))?), "tan" => .Double(strict_tan(as_double(a[0]))?),
         "asin" => .Double(strict_asin(as_double(a[0]))), "acos" => .Double(strict_acos(as_double(a[0]))), "atan" => .Double(strict_atan(as_double(a[0]))),
         "sinh" => .Double(strict_sinh(as_double(a[0]))), "cosh" => .Double(strict_cosh(as_double(a[0]))), "tanh" => .Double(strict_tanh(as_double(a[0]))),
         "exp" => .Double(strict_exp(as_double(a[0]))), "expm1" => .Double(strict_expm1(as_double(a[0]))), "cbrt" => .Double(strict_cbrt(as_double(a[0]))),
         "pow" | "power" => .Double(strict_pow(as_double(a[0]), as_double(a[1]))),
         "atan2" => .Double(strict_atan2(as_double(a[0]), as_double(a[1]))),
-        "array_contains" => {
-            let hole = false
-            for x in items_of(a[0]) { if x is .Null { hole = true } else if compare(x, a[1]) == 0 { return .Bool(true) } }
-            if hole { .Null } else { .Bool(false) }
-        },
-        "array_position" => { let x = items_of(a[0]); for i in 0..x.len() { if !(x[i] is .Null) && compare(x[i], a[1]) == 0 { return .Whole(i.to_i64() + 1) } }; .Whole(0) },
-        "sort_array" | "array_sort" => {
-            let down = a.len() == 2 && a[1] == Value.Bool(false)
-            let keys: Vec<Key> = [Key { down, nulls_first: name == "sort_array" && !down }]
-            let x = items_of(a[0])
-            let rows: Vec<Vec<Value>> = []
-            for v in x { rows.push([v.clone()]) }
-            let out: Vec<Value> = []
-            for i in sorted(rows, keys) { out.push(x[i].clone()) }
-            .List(out)
-        },
-        "array_distinct" | "array_union" => {
-            let out: Vec<Value> = []
-            for v in items_of(a[0]) { if !holds(out, v) { out.push(v.clone()) } }
-            if name == "array_union" { for v in items_of(a[1]) { if !holds(out, v) { out.push(v.clone()) } } }
-            .List(out)
-        },
-        "array_intersect" | "array_except" => {
-            let other = items_of(a[1])
-            let out: Vec<Value> = []
-            for v in items_of(a[0]) { if holds(other, v) == (name == "array_intersect") && !holds(out, v) { out.push(v.clone()) } }
-            .List(out)
-        },
-        "array_join" => {
-            let p: Vec<str> = []
-            for v in items_of(a[0]) { if v is .Null { if a.len() == 3 { p.push(text_of(a[2])) } } else { p.push(text_of(v)) } }
-            .Text(std.text.join(p, text_of(a[1])))
-        },
-        "array_max" | "array_min" => {
-            let best: Value = .Null
-            for v in items_of(a[0]) { if v is .Null { continue }; if best is .Null || (compare(v, best) > 0) == (name == "array_max") && compare(v, best) != 0 { best = v.clone() } }
-            best
-        },
-        "slice" => {
-            let x = items_of(a[0])
-            let from = whole_of(a[1])
-            let n = whole_of(a[2])
-            if from == 0 { fail SqlError { class: "INVALID_PARAMETER_VALUE.START", message: "The value of parameter `start` in `slice` is invalid: Expects a positive or a negative value for `start`, but got 0" } }
-            if n < 0 { fail SqlError { class: "INVALID_PARAMETER_VALUE.LENGTH", message: "The value of parameter `length` in `slice` is invalid: Expects `length` greater than or equal to 0, but got $n" } }
-            let at = if from > 0 { from - 1 } else { x.len().to_i64() + from }
-            let out: Vec<Value> = []
-            if at < 0 { return .List(out) }
-            for i in at.to_u64()..x.len() { if (i.to_i64() - at) < n { out.push(x[i].clone()) } }
-            .List(out)
-        },
-        "flatten" => { let out: Vec<Value> = []; for v in items_of(a[0]) { if v is .Null { return .Null }; for x in items_of(v) { out.push(x.clone()) } }; .List(out) },
-        "concat" => { let out: Vec<Value> = []; for v in a { for x in items_of(v) { out.push(x.clone()) } }; .List(out) },
-        "reverse" => {
-            if a[0] is .List(x) { let out: Vec<Value> = []; for i in 0..x.len() { out.push(x[x.len() - 1 - i].clone()) }; return .List(out) }
-            let l = letters(text_of(a[0]))
-            let out = ""
-            for i in 0..l.len() { out.push(l[l.len() - 1 - i]) }
-            .Text(out)
-        },
-        "sequence" => {
-            let from = whole_of(a[0])
-            let to = whole_of(a[1])
-            let step = if a.len() == 3 { whole_of(a[2]) } else if from <= to { 1 } else { -1 }
-            if (step == 0 && from != to) || (step > 0 && from > to) || (step < 0 && from < to) { fail SqlError { class: "INTERNAL_ERROR", message: "Illegal sequence boundaries: $from to $to by $step" } }
-            if step != 0 { check_count(from, to, step)? }
-            let out: Vec<Value> = []
-            let n = from
-            loop { out.push(.Whole(n)); if step == 0 { break }; n = n.checked_add(step) catch { std.Overflow => break }; if (step > 0 && n > to) || (step < 0 && n < to) { break } }
-            .List(out)
-        },
+        "array_contains" => list_has(a),
+        "array_position" => place_in_list(a),
+        "sort_array" | "array_sort" => list_in_order(name, a),
+        "array_distinct" | "array_union" => lists_together(name, a),
+        "array_intersect" | "array_except" => lists_compared(name, a),
+        "array_join" => list_as_text(a),
+        "array_max" | "array_min" => best_of_list(name, a),
+        "slice" => part_of_list(a)?,
+        "flatten" => flattened(a),
+        "concat" => lists_in_a_row(a),
+        "reverse" => from_the_end(a),
+        "sequence" => numbers_between(a)?,
         "to_json" => .Null,
-        "concat_ws" => {
-            if a[0] is .Null { return .Null }
-            let p: Vec<str> = []
-            for i in 1..a.len() { if a[i] is .List(x) { for v in x { if !(v is .Null) { p.push(text_of(v)) } } } else if !(a[i] is .Null) { p.push(text_of(a[i])) } }
-            .Text(std.text.join(p, text_of(a[0])))
-        },
-        "pmod" => {
-            if a[0] is .Double(x) { if a[1] is .Double(y) {
-                if y == 0.0 { fail SqlError { class: "DIVIDE_BY_ZERO", message: "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead." } }
-                let r = x % y
-                return .Double(if r < 0.0 { (r + y) % y } else { r })
-            } }
-            let y = whole_of(a[1])
-            if y == 0 { fail SqlError { class: "DIVIDE_BY_ZERO", message: "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead." } }
-            if y == -1 { return .Whole(0) }
-            let r = whole_of(a[0]) % y
-            .Whole(if r < 0 { (r + y) % y } else { r })
-        },
+        "concat_ws" => joined_with(a),
+        "pmod" => positive_rest(a)?,
         "isnan" => .Bool(if a[0] is .Double(d) { d != d } else { false }),
         "nanvl" => if a[0] is .Double(d) { if d != d { a[1].clone() } else { a[0].clone() } } else { .Null },
-        "\0ceil" | "\0floor" => {
-            let digits = whole_of(a[1])
-            if a[0] is .Big { units, scale } {
-                if digits >= scale { return moved_value(a[0], digits)? }
-                let unit = big_power(scale - digits)
-                let (q, r) = units.div_rem(unit) catch { std.DivByZero => return .Null }
-                if name == "\0ceil" && r.is_pos() { q = q.add(std.bigint.BigInt.one()) }
-                if name == "\0floor" && r.is_neg() { q = q.sub(std.bigint.BigInt.one()) }
-                return decimal_of(q, digits)
-            }
-            let (units, scale) = match a[0] { .Whole(n) => (n, 0i64), .Decimal { units, scale } => (units, scale), .Double(d) => { if d - d != 0.0 { fail unsupported("ceil and floor of $d with a scale") }; parse_decimal(java_double(d))? ?? (fail unsupported("ceil of $d")) }, _ => return .Null }
-            if digits >= scale { return .Decimal { units: units * power(digits - scale)?, scale: digits } }
-            let unit = power(scale - digits)?
-            let q = units.div_floor(unit)
-            if name == "\0ceil" && units.rem_floor(unit) != 0 { q += 1 }
-            if digits < 0 { return .Decimal { units: q * power(-digits)?, scale: 0 } }
-            .Decimal { units: q, scale: digits }
-        },
-        "\0round" => {
-            let digits = whole_of(a[1])
-            match a[0] {
-                .Double(d) => {
-                    if d != d || d - d != 0.0 { return .Double(d) }
-                    let .Some((units, scale)) = parse_decimal(java_double(d))? else { return .Null }
-                    if digits >= scale { return .Double(d) }
-                    if digits < 0 { return .Double(as_double(.Whole(rescaled(rescaled(units, scale + -digits, 0)?, 0, -digits)?))) }
-                    let r = as_double(.Decimal { units: rescaled(units, scale, digits)?, scale: digits })
-                    .Double(if r == 0.0 { 0.0 } else { r })
-                },
-                .Decimal { units, scale } => if digits < 0 { .Decimal { units: rescaled(rescaled(units, scale - digits, 0)?, 0, -digits)?, scale: 0 } } else { .Decimal { units: rescaled(units, scale, digits)?, scale: digits } },
-                .Big { .. } => moved_value(a[0], digits)?,
-                .Whole(n) => if digits >= 0 { .Whole(n) } else if digits < -18 { .Whole(0) } else {
-                    let r = scaled_up(divided(n, power(-digits)?), -digits)?
-                    if r > whole_of(a[2]) || r < -whole_of(a[2]) - 1 { fail SqlError { class: "ARITHMETIC_OVERFLOW", message: "[ARITHMETIC_OVERFLOW] Overflow." } }
-                    .Whole(r)
-                },
-                _ => .Null,
-            }
-        },
-        "initcap" => {
-            let start = true
-            let out = ""
-            for l in letters(text_of(a[0]).lower()) { out.push(if start { l.upper() } else { l.clone() }); start = l == " " }
-            .Text(out)
-        },
-        "repeat" => { let n = whole_of(a[1]); .Text(if n <= 0 { "" } else { small_enough(n, text_of(a[0]).len())?; std.text.join(Vec.filled(n.to_u64(), text_of(a[0])), "") }) },
+        "\0ceil" | "\0floor" => cut_to_digits(name, a)?,
+        "\0round" => rounded_to_digits(a)?,
+        "initcap" => with_capitals(a),
+        "repeat" => text_repeated(a)?,
         "left" => .Text(if whole_of(a[1]) <= 0 { "" } else { part(text_of(a[0]), 1, whole_of(a[1])) }),
-        "right" => { let n = whole_of(a[1]); let l = letters(text_of(a[0])).len().to_i64(); .Text(if n <= 0 { "" } else if n >= l { text_of(a[0]) } else { part(text_of(a[0]), -n, n) }) },
-        "lpad" | "rpad" => {
-            let l = letters(text_of(a[0]))
-            let n = whole_of(a[1])
-            let with = letters(if a.len() == 3 { text_of(a[2]) } else { " " })
-            let size = l.len().to_i64()
-            if n <= size { return .Text(if n <= 0 { "" } else { part(text_of(a[0]), 1, n) }) }
-            if with.len() == 0 { return a[0].clone() }
-            small_enough(n, 1)?
-            let more = ""
-            for i in 0..(n - size).to_u64() { more.push(with[i % with.len()]) }
-            .Text(if name == "lpad" { "$more${text_of(a[0])}" } else { "${text_of(a[0])}$more" })
-        },
-        "instr" | "locate" | "position" => {
-            let t = text_of(if name == "instr" { a[0] } else { a[1] })
-            let want = text_of(if name == "instr" { a[1] } else { a[0] })
-            let from: u64 = 0
-            if a.len() == 3 {
-                let n = whole_of(a[2])
-                if n < 1 { return .Whole(0) }
-                for _ in 1..n { if from >= t.len() { return .Whole(0) }; from += 1; while from < t.len() && (t.byte(from) & 192) == 128 { from += 1 } }
-            }
-            .Whole(match find_text(t, want, from) { .Some(i) => letters_before(t, i) + 1, .None => 0 })
-        },
+        "right" => end_of_text(a),
+        "lpad" | "rpad" => filled_to(name, a)?,
+        "instr" | "locate" | "position" => place_in_text(name, a),
         "replace" => .Text(if text_of(a[1]) == "" { text_of(a[0]) } else { text_of(a[0]).replace(text_of(a[1]), if a.len() == 3 { text_of(a[2]) } else { "" }) }),
-        "translate" => {
-            let from = letters(text_of(a[1]))
-            let to = letters(text_of(a[2]))
-            let out = ""
-            for l in letters(text_of(a[0])) {
-                let at: Option<u64> = .None
-                for i in 0..from.len() { if at is .None && from[i] == l { at = .Some(i) } }
-                match at { .Some(i) => if i < to.len() { out.push(to[i]) }, .None => out.push(l) }
-            }
-            .Text(out)
-        },
-        "substring_index" => {
-            let t = text_of(a[0])
-            let by = text_of(a[1])
-            let n = whole_of(a[2])
-            if by == "" || n == 0 { return .Text("") }
-            let p = t.split(by)
-            let k = if n > 0 { n } else { -n }
-            if k >= p.len().to_i64() { return .Text(t) }
-            let kept: Vec<str> = []
-            for i in 0..p.len() { if (n > 0 && i.to_i64() < k) || (n < 0 && i.to_i64() >= p.len().to_i64() - k) { kept.push(p[i].clone()) } }
-            .Text(std.text.join(kept, by))
-        },
+        "translate" => letters_exchanged(a),
+        "substring_index" => before_nth(a),
         "char_length" | "character_length" => .Whole(letters(text_of(a[0])).len().to_i64()),
-        "ascii" => { let t = text_of(a[0]); if t == "" { return .Whole(0) }; if t.byte(0) >= 128 { fail unsupported("ascii of other letters") }; .Whole(t.byte(0).to_i64()) },
-        "split" => {
-            let t = text_of(a[0])
-            let most = if a.len() == 3 { whole_of(a[2]) } else { -1 }
-            let out: Vec<Value> = []
-            if text_of(a[1]) == "" && most <= 0 { for l in letters(t) { out.push(.Text(l.clone())) }; return .List(if t == "" { [.Text("")] } else { out }) }
-            m.prepare(text_of(a[1]), "split")?
-            let at: u64 = 0
-            while most <= 0 || out.len().to_i64() + 1 < most {
-                let .Some(g) = m.find(t, at)? else { break }
-                let .Some(whole) = g[0] else { break }
-                if whole.hi == whole.lo { fail unsupported("split by a pattern that fits nothing") }
-                out.push(.Text(t[at..whole.lo].clone()))
-                at = whole.hi
-            }
-            out.push(.Text(t[at..t.len()].clone()))
-            .List(out)
-        },
+        "ascii" => number_of_letter(a)?,
+        "split" => split_by(a, mut m)?,
         "year" => .Whole(day_of(days_in(a[0])).year),
         "month" => .Whole(day_of(days_in(a[0])).month),
         "quarter" => .Whole((day_of(days_in(a[0])).month - 1) / 3 + 1),
@@ -775,13 +937,7 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
         "datediff" | "date_diff" => .Whole(days_in(a[0]) - days_in(a[1])),
         "add_months" => .Date(small(add_months(days_in(a[0]), small(whole_of(a[1]))?))?),
         "last_day" => { let d = day_of(days_in(a[0])); .Date(days_of(d.year, d.month, month_length(d.year, d.month))) },
-        "make_date" => {
-            let y = whole_of(a[0])
-            let mo = whole_of(a[1])
-            let d = whole_of(a[2])
-            if mo < 1 || mo > 12 || d < 1 || d > month_length(y, mo) { fail no_such_day(y, mo, d) }
-            .Date(days_of(y, mo, d))
-        },
+        "make_date" => day_made(a)?,
         "trunc" => match text_of(a[1]).upper() {
             "YEAR" | "YYYY" | "YY" | "QUARTER" | "MONTH" | "MM" | "MON" | "WEEK" => match first_day(days_in(a[0]), text_of(a[1])) { .Some(d) => .Date(small(d)?), .None => .Null },
             _ => .Null,
