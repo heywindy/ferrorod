@@ -26,8 +26,11 @@ priv fn Zone.offset(z: Zone, at: i64, local: bool) -> i64 {
     z.steps[low * 2]
 }
 
-pub fn Zone.to_local(z: Zone, at: i64) -> i64 { if z.steps.len() == 0 { at } else { at + z.offset(at, false) } }
-pub fn Zone.to_utc(z: Zone, at: i64) -> i64 { if z.steps.len() == 0 { at } else { at - z.offset(at, true) } }
+/// The last hours that a number can hold have no local time of their own.
+priv fn near_edge(at: i64, more: i64) -> i64 { at.checked_add(more) catch { std.Overflow => if more < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 } } }
+
+pub fn Zone.to_local(z: Zone, at: i64) -> i64 { if z.steps.len() == 0 { at } else { near_edge(at, z.offset(at, false)) } }
+pub fn Zone.to_utc(z: Zone, at: i64) -> i64 { if z.steps.len() == 0 { at } else { near_edge(at, -z.offset(at, true)) } }
 
 /// `+8`, `-03:30` or `+05:30:15` in microseconds.
 fn offset_of(text: str) -> Option<i64> {

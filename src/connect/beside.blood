@@ -29,7 +29,7 @@ def cores_of(options):
     if given.isdigit() and int(given) > 0: return given
     master = options.get('spark.master', os.environ.get('MASTER', 'local[*]'))
     if master == 'local': return '1'
-    m = re.fullmatch(r'local[[]([0-9]+)(,[ ]*[0-9]+)?[]]', master)
+    m = re.fullmatch('local.([0-9]+)(,[ ]*[0-9]+)?]', master)
     return m.group(1) if m else None
 
 class Server:
@@ -39,7 +39,8 @@ class Server:
     @classmethod
     def url(cls, options):
         import subprocess
-        if cls.process is None or cls.owner != os.getpid() or cls.process.poll() is not None:
+        if cls.process is not None and cls.owner == os.getpid(): cls.alive()
+        if cls.process is None or cls.owner != os.getpid():
             env = {k: v for k, v in os.environ.items() if k not in ('SPARK_REMOTE', 'SPARK_CONNECT_MODE_ENABLED')}
             env['PYTHONPATH'] = os.pathsep.join(p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p and p != HERE)
             env.setdefault('PYSPARK_PYTHON', sys.executable)
@@ -51,6 +52,14 @@ class Server:
             cls.port = cls.process.stdout.readline().decode().strip()
             if not cls.port.isdigit(): raise RuntimeError('ferrorod did not start')
         return 'sc://localhost:' + cls.port
+
+    @classmethod
+    def alive(cls, wait=0):
+        # What the sessions knew is gone with it, so that a new one in its place would answer wrongly.
+        import subprocess
+        try: code = cls.process.wait(wait)
+        except subprocess.TimeoutExpired: return
+        raise RuntimeError('ferrorod ended while it worked (exit code %s). This is a mistake in ferrorod: the last thing it wrote says where.' % code)
 
     @classmethod
     def close(cls):
@@ -200,6 +209,12 @@ def errors_module(m):
     if hasattr(m, 'is_debugging_enabled'): m.is_debugging_enabled = lambda: False
 
 def client_module(m):
+    # PySpark asks a server that is gone for ten minutes. This one was started here and does not come back.
+    patient = m.DefaultPolicy.can_retry
+    def can_retry(self, e):
+        if Server.process is not None and Server.owner == os.getpid() and patient(self, e): Server.alive(0.2)
+        return patient(self, e)
+    m.DefaultPolicy.can_retry = can_retry
     # The name of the client is text that every request has.
     def telling(before):
         def request(self, *a, **k):

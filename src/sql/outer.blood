@@ -98,7 +98,7 @@ fn sorted_outer(sorting: Vec<Order>, known: Vec<Column>, views: Vec<View>) -> Ve
     out
 }
 
-/// The views, and this row with what was around it before.
+/// The views, and this row. What was around it before is out of sight, as in Spark, but for the variables.
 priv fn around(views: Vec<View>, columns: Vec<Column>, row: Vec<Value>) -> Vec<View> {
     let out: Vec<View> = []
     let all: Vec<Column> = columns.clone()
@@ -109,11 +109,26 @@ priv fn around(views: Vec<View>, columns: Vec<Column>, row: Vec<Value>) -> Vec<V
         let r = v.table.own_row(0)
         for i in 0..r.len() {
             let hidden = false
-            for c in columns { if same_name(c.name, v.table.columns[i].name) && (same_name(c.of, v.table.columns[i].of) || v.table.columns[i].of == VARIABLES) { hidden = true } }
+            if v.table.columns[i].of != VARIABLES { continue }
+            for c in columns { if same_name(c.name, v.table.columns[i].name) { hidden = true } }
             if !hidden { all.push(v.table.columns[i].clone()); cells.push(r[i].clone()) }
         }
     }
     out.push(View { name: OUTER, table: Table.of(all, [cells], false), home: NEEDS_FILE })
+    out
+}
+
+/// The views for a query inside of this one, which sees the rows of this one but not what is around both.
+fn nearest(views: Vec<View>) -> Vec<View> {
+    let out: Vec<View> = []
+    for v in views {
+        if v.name != OUTER { out.push(v.again()); continue }
+        let keep: Vec<Column> = []
+        let row: Vec<Value> = []
+        let all = v.table.own_row(0)
+        for i in 0..all.len() { if v.table.columns[i].of == VARIABLES { keep.push(v.table.columns[i].clone()); row.push(all[i].clone()) } }
+        if keep.len() > 0 { out.push(View { name: OUTER, table: Table.of(keep, [row], false), home: NEEDS_FILE }) }
+    }
     out
 }
 

@@ -19,7 +19,8 @@ priv fn no_variable(whole: str) -> SqlError { SqlError { class: "UNRESOLVED_VARI
 fn Parser.declare(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
     let replace = p.word("OR")
     if replace { p.need_word("REPLACE")? }
-    if !p.word("VARIABLE") { let _ = p.word("VAR") }
+    // `DECLARE var = 1` makes a variable of that name.
+    if !(p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] == Token.Sign("=")) && !p.word("VARIABLE") { let _ = p.word("VAR") }
     let name = p.whole_name()?
     let plain = p.peek() is .End || p.is_sign("=") || p.is_sign(";") || (p.peek() is .Word(w) && is_word(w, "DEFAULT"))
     let kind: Option<Type> = if plain { .None } else { .Some(p.kind()?) }

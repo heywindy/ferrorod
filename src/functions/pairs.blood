@@ -126,7 +126,8 @@ fn bind_folding(name: str, args: Vec<Expr>, s: Scope) -> Bound fails { SqlError 
         let zero = bind(args[1], s)?
         let .Lambda { names, body } = args[2] else { fail bare }
         let merge = bind(body.view(), with_names(s, names, [(zero.kind.clone(), true), (of.view().to_owned(), nulls)])?)?
-        if !same_shape(merge.kind, zero.kind) { fail bare }
+        // The names of fields do not count.
+        if !same_shape(named_like(merge.kind, zero.kind), zero.kind) { fail bare }
         let list: Vec<Expr> = [first.what, zero.what, .Lambda { names: names.clone(), body: Box.new(merge.what) }]
         let kind = zero.kind.clone()
         if args.len() == 4 {

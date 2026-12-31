@@ -17,6 +17,8 @@ pub enum Change {
     Arranged(Vec<View>),
     /// Names of variables become what Spark writes for them. `all`: the columns, and the variables with these names.
     Written { known: Vec<Column>, all: Vec<Column> },
+    /// In GROUP BY an item has its name, where no column has it.
+    Items { names: Vec<str>, items: Vec<Expr>, known: Vec<Column> },
     /// One expression stands for another.
     Put { what: Expr, by: Expr },
     /// Queries inside of expressions become their values.
@@ -135,6 +137,12 @@ priv fn Change.replace(c: Change, e: Expr) -> Option<Expr> needs { std.tasks.Tas
         .Functions(views) => match named_python(e, views)? {
             .Some(.Call { name, args, distinct }) => .Some(.Call { name: name.clone(), args: changed_all(args, c)?, distinct }),
             _ => .None,
+        },
+        .Items { names, items, known } => {
+            let .Name { of: "", name } = e else { return .None }
+            for k in known { if same_name(k.name, name) { return .None } }
+            for i in 0..items.len() { if same_name(names[i], name) { return .Some(items[i].clone()) } }
+            .None
         },
         .Put { what, by } => if e == what { .Some(by.clone()) } else { .None },
         .Queries(views) => {

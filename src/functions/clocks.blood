@@ -32,7 +32,7 @@ fn bind_clock(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
         "current_date" | "curdate" => { if n > 0 { fail wrong }; Bound { what: call_of("\0today", []), kind: .Date, nullable: false } },
         "current_timezone" => { if n > 0 { fail wrong }; Bound { what: call_of(name, []), kind: .Text, nullable: false } },
         // A moment that was written out, as the clock on the wall shows it.
-        "\0at" => if n == 1 { b[0].clone() } else { Bound { what: call_of("to_utc_timestamp", whats), kind: .Moment, nullable: false } },
+        "\0at" => if n == 1 { Bound { what: b[0].what.clone(), kind: b[0].kind.clone(), nullable: false } } else { Bound { what: call_of("to_utc_timestamp", whats), kind: .Moment, nullable: false } },
         "\0known" | "\0unknown" => {
             if !(b[0].kind is .Bool | .Null) { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve \"IS UNKNOWN\" due to data type mismatch: The first parameter requires the \"BOOLEAN\" type, however it has the type \"${sql_name(b[0].kind)}\"." } }
             Bound { what: .IsNull { of: Box.new(whats[0].clone()), negated: name == "\0known" }, kind: .Bool, nullable: false }
@@ -101,4 +101,23 @@ fn shown_clock(name: str, p: Vec<str>) -> Option<str> {
         "unix_timestamp" if p.len() == 0 => .Some("unix_timestamp(current_timestamp(), yyyy-MM-dd HH:mm:ss)"),
         _ => .None,
     }
+}
+
+/// The days that have a name: `DATE 'today'`, `TIMESTAMP 'yesterday Asia/Tokyo'`. Spark takes no notice of the zone.
+fn special_day(text: str, kind: Type) -> Option<Expr> {
+    let s = text.trim()
+    let i: u64 = 0
+    while i < s.len() && ((s.byte(i) >= 'a' && s.byte(i) <= 'z') || (s.byte(i) >= 'A' && s.byte(i) <= 'Z')) { i += 1 }
+    let word = s[0..i].lower()
+    let rest = s[i..s.len()].trim().clone()
+    let days: i64 = match word { "epoch" | "now" | "today" => 0, "tomorrow" => 1, "yesterday" => -1, _ => return .None }
+    if rest != "" && (word == "now" || !(rest.upper() == "UTC" || rest.upper() == "ZULU" || rest == "Z" || rest.contains("/") || rest.starts_with("+") || rest.starts_with("-") || rest.len() == 3)) { return .None }
+    // What it is in SQL is only known in the zone of the session, so it has no name of its own.
+    let special: Expr = match kind {
+        .Date => if word == "epoch" { return .Some(.Literal { value: .Date(0), kind: .Date }) } else if days == 0 { call_of("current_date", []) } else { call_of("date_add", [call_of("current_date", []), .Literal { value: .Whole(days), kind: .Int }]) },
+        _ if word == "epoch" => Expr.Literal { value: .Moment(0), kind: kind.clone() },
+        _ if word == "now" => call_of(if kind is .Moment { "current_timestamp" } else { "localtimestamp" }, []),
+        _ => { let .Some(day) = special_day(if days == 0 { "today" } else { word }, .Date) else { return .None }; Expr.Cast { of: Box.new(day.clone()), to: kind.clone(), lenient: false } },
+    }
+    .Some(call_of("\0at", [special]))
 }

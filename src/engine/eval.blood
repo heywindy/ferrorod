@@ -416,6 +416,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
             let values: Vec<Value> = []
             for a in args {
                 let v = eval(a, row, mut m)?
+                if name == "nanvl" && values.len() == 0 { if v is .Double(d) { if d == d { return v } } }
                 if name == "coalesce" { if !(v is .Null) { return v } } else if v is .Null && !keep { return .Null }
                 values.push(v)
             }
@@ -492,6 +493,8 @@ priv fn cast(v: Value, to: Type) -> Value fails { SqlError } {
             .Int | .Long => {
                 let most = if to is .Int { 2147483648.0 } else { 9223372036854775808.0 }
                 let least = if to is .Int { -2147483649.0 } else { -9223372036854775809.0 }
+                // Java has no larger BIGINT than the one next to this DOUBLE.
+                if to is .Long && d == most { return .Whole(9223372036854775807) }
                 if !(d < most && (d > least || d == -9223372036854775808.0)) { fail SqlError { class: "CAST_OVERFLOW", message: "The value ${d}D of the type \"DOUBLE\" cannot be cast to \"$shown\" due to an overflow" } }
                 .Whole(d.to_i64())
             },
@@ -541,11 +544,14 @@ priv fn like(text: str, t: u64, pattern: str, p: u64) -> bool {
 }
 
 /// Counts letters from 1, or from the end when `from` is negative.
-priv fn part(text: str, from: i64, count: i64) -> str {
+priv fn part(text: str, start: i64, count: i64) -> str {
+    let from = start + 0
     let starts: Vec<u64> = []
     for i in 0..text.len() { if (text.byte(i) & 192) != 128 { starts.push(i) } }
     let n = starts.len().to_i64()
     starts.push(text.len())
+    if count <= 0 { return "" }
+    if from < -n && from < -4294967296 { from = -4294967296 }
     let first = if from > 0 { from - 1 } else if from < 0 { n + from } else { 0 }
     let end = if count > n - first { n } else { first + count }
     if first < 0 { first = 0 }

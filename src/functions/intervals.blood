@@ -11,10 +11,13 @@ priv fn unit_size(i: i64) -> i64 { match i { 0 => 12, 1 => 1, 2 => DAY, 3 => 360
 
 fn span_type_text(from: i64, to: i64) -> str { if from == to { unit_name(from) } else { "${unit_name(from)} TO ${unit_name(to)}" } }
 
-/// Seconds with their fraction, but no zeros at its end.
+/// Only for what is left after a division: the lowest number has no opposite.
+priv fn without_sign(n: i64) -> i64 { if n < 0 { -n } else { n } }
+
+/// Seconds with their fraction, but no zeros at its end. Without a sign.
 priv fn seconds_text(micros: i64, wide: bool) -> str {
-    let whole = micros / 1000000
-    let rest = micros % 1000000
+    let whole = without_sign(micros / 1000000)
+    let rest = without_sign(micros % 1000000)
     let head = if wide { padded(whole, 2) } else { "$whole" }
     if rest == 0 { return head }
     let tail = padded(rest, 6)
@@ -25,14 +28,15 @@ priv fn seconds_text(micros: i64, wide: bool) -> str {
 /// The length as SQL writes it.
 fn span_text(n: i64, from: i64, to: i64) -> str {
     let minus = n < 0
-    let left = if minus { -n } else { n }
+    let left = n + 0
     let s = if minus { "-" } else { "" }
     if to == 5 && from == 5 { s.push(seconds_text(left, true)) } else {
         for i in from..to + 1 {
             if i > from { s.push(if i == 1 { "-" } else if i == 3 { " " } else { ":" }) }
             if i == 5 { s.push(seconds_text(left, true)); continue }
             let size = unit_size(i)
-            s.push(if i < 3 { "${left / size}" } else { padded(left / size, 2) })
+            let count = without_sign(left / size)
+            s.push(if i < 3 { "$count" } else { padded(count, 2) })
             left = left % size
         }
     }
@@ -49,7 +53,7 @@ fn calendar_text(months: i64, days: i64, micros: i64) -> str {
     let left = micros % 3600000000
     if left / 60000000 != 0 { out.push("${left / 60000000} minutes") }
     left = left % 60000000
-    if left != 0 { out.push("${if left < 0 { "-" } else { "" }}${seconds_text(if left < 0 { -left } else { left }, false)} seconds") }
+    if left != 0 { out.push("${if left < 0 { "-" } else { "" }}${seconds_text(left, false)} seconds") }
     if out.len() == 0 { "0 seconds" } else { std.text.join(out, " ") }
 }
 
@@ -81,7 +85,7 @@ fn parse_span(text: str, from: i64, to: i64) -> Option<i64> fails { SqlError } {
         if turned { rest = rest[1..rest.len()].trim().clone() }
         if !rest.starts_with("'") || !rest.upper().ends_with(end) || rest.len() <= end.len() { return .None }
         let n = parse_span(rest[1..rest.len() - end.len()], from, to)?
-        return if n is .Some(x) { .Some(if turned { -x } else { x }) } else { .None }
+        return if n is .Some(x) { .Some(if turned { turned_span(x)? } else { x }) } else { .None }
     }
     let minus = t.starts_with("-")
     if minus || t.starts_with("+") { t = t[1..t.len()].clone() }
@@ -96,10 +100,14 @@ fn parse_span(text: str, from: i64, to: i64) -> Option<i64> fails { SqlError } {
         }
         let .Some(n) = span_number(part, i)? else { return .None }
         if i > from && n >= (match i { 1 => 12, 3 => DAY, 4 => 3600000000, _ => 60000000 }) { return .None }
-        sum = sum.checked_add(n) catch { std.Overflow => fail too_long() }
+        // The longest one is a negative one.
+        if minus { sum = sum.checked_sub(n) catch { std.Overflow => fail too_long() } } else { sum = sum.checked_add(n) catch { std.Overflow => fail too_long() } }
     }
-    .Some(if minus { -sum } else { sum })
+    .Some(sum)
 }
+
+/// The other way. The longest one has none.
+fn turned_span(n: i64) -> i64 fails { SqlError } { 0i64.checked_sub(n) catch { std.Overflow => fail too_long() } }
 
 fn is_span(t: Type) -> bool { t is .Span { .. } || t is .Calendar }
 
@@ -112,6 +120,26 @@ fn parts_of_span(v: Value) -> (i64, i64, i64) {
     }
 }
 
+/// What Java says when a time does not fit into a number.
+fn long_overflow() -> SqlError { SqlError { class: "", message: "long overflow" } }
+
+/// The microseconds of a number of days.
+fn days_in_micros(days: i64) -> i64 fails { SqlError } { days.checked_mul(DAY) catch { std.Overflow => fail long_overflow() } }
+
+fn later(at: i64, micros: i64) -> i64 fails { SqlError } { at.checked_add(micros) catch { std.Overflow => fail long_overflow() } }
+
+/// Fails when a sequence with these ends, which go the right way, would have too many elements.
+fn check_count(from: i64, to: i64, step: i64) fails { SqlError } {
+    let (a, _) = big_parts(.Whole(from))
+    let (b, _) = big_parts(.Whole(to))
+    let (by, _) = big_parts(.Whole(step))
+    let count = (b.sub(a).div(by) catch { std.DivByZero => return }).add(std.bigint.BigInt.one()).to_str()
+    if count.len() > 10 || count.len() == 10 && count > "2147483632" {
+        fail SqlError { class: "COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER", message: "Can't create array with $count elements which exceeding the array size limit 2147483632, the value of parameter(s) `count` in the function `sequence` is invalid." }
+    }
+    if count.len() > 8 { fail unsupported("a sequence of $count elements") }
+}
+
 /// The time so much later, on the calendar for months and days.
 priv fn moved(t: Value, months: i64, days: i64, micros: i64) -> Value fails { SqlError } {
     if t is .Date(d) {
@@ -119,17 +147,28 @@ priv fn moved(t: Value, months: i64, days: i64, micros: i64) -> Value fails { Sq
         return .Date(small(add_months(d, months) + days)?)
     }
     let at = micros_in(t)
-    .Moment(((if months == 0 { floor_div(at, DAY) } else { add_months(floor_div(at, DAY), months) }) + days) * DAY + floor_mod(at, DAY) + micros)
+    let day = (if months == 0 { floor_div(at, DAY) } else { add_months(floor_div(at, DAY), months) }) + days
+    // The lowest time lies inside the first day, whose start is no number any more.
+    if day == floor_div(at, DAY) { return .Moment(later(at, micros)?) }
+    .Moment(later(later(days_in_micros(day)?, floor_mod(at, DAY))?, micros)?)
 }
 
 fn shifted(name: str, a: Vec<Value>, zone: Zone) -> Value fails { SqlError } {
     let (months, days, micros) = parts_of_span(a[1])
-    if name == "\0-shift" { months = -months; days = -days; micros = -micros }
+    if name == "\0-shift" {
+        if months == -2147483648 || days == -2147483648 || micros == -9223372036854775807 - 1 {
+            if a[1] is .Span { .. } { fail too_long() }
+            fail SqlError { class: "ARITHMETIC_OVERFLOW", message: "integer overflow" }
+        }
+        // A length of days and less can be the lowest number as a whole.
+        if a[1] is .Span { n, from, .. } { if from >= 2 && n == -9223372036854775807 - 1 { fail too_long() } }
+        months = -months; days = -days; micros = -micros
+    }
     if a[0] is .Date(_) || zone.steps.len() == 0 { return moved(a[0], months, days, micros)? }
     // Months and days are counted on the calendar, what is left over on a stopwatch.
-    if months == 0 && days == 0 { return .Moment(micros_in(a[0]) + micros) }
+    if months == 0 && days == 0 { return .Moment(later(micros_in(a[0]), micros)?) }
     let v = moved(on_the_wall(a[0], zone), months, days, 0)?
-    .Moment(zone.to_utc(micros_in(v)) + micros)
+    .Moment(later(zone.to_utc(micros_in(v)), micros)?)
 }
 
 fn is_span_name(name: str) -> bool {
@@ -270,8 +309,8 @@ fn call_span(name: str, a: Vec<Value>, zone: Zone) -> Value fails { SqlError } {
             .Calendar { months, days, micros: try { (whole_of(a[4]) * 3600000000).checked_add(whole_of(a[5]) * 60000000)?.checked_add(second_units(a[6]))? } catch { std.Overflow => fail too_long() } }
         },
         "\0between" => {
-            if a[0] is .Date(x) { if a[1] is .Date(y) { return .Span { n: (x - y) * DAY, from: 2, to: 2 } } }
-            .Span { n: micros_in(on_the_wall(a[0], zone)).checked_sub(micros_in(on_the_wall(a[1], zone))) catch { std.Overflow => fail too_long() }, from: 2, to: 5 }
+            if a[0] is .Date(x) { if a[1] is .Date(y) { let days = x - y; if days > 2147483647 || days < -2147483648 { fail SqlError { class: "", message: "integer overflow" } }; return .Span { n: days_in_micros(days)?, from: 2, to: 2 } } }
+            .Span { n: micros_in(on_the_wall(a[0], zone)).checked_sub(micros_in(on_the_wall(a[1], zone))) catch { std.Overflow => fail long_overflow() }, from: 2, to: 5 }
         },
         "\0times" => {
             if zone.steps.len() > 0 && a[0] is .Moment(_) { fail unsupported("sequence of TIMESTAMP in another time zone than UTC") }
@@ -287,6 +326,7 @@ fn call_span(name: str, a: Vec<Value>, zone: Zone) -> Value fails { SqlError } {
                 if months != 0 || (days != 0 && micros != 0) { fail unsupported("a sequence that goes the wrong way") }
                 fail SqlError { class: "\0sequence", message: "requirement failed: Illegal sequence boundaries: ${ends[0]} to ${ends[1]} by ${if a[0] is .Date(_) { days } else { way }}" }
             } }
+            if months == 0 && (days == 0 || micros == 0) && way != 0 { if a[0] is .Date(x) { if a[1] is .Date(y) { check_count(x, y, days)? } } else { check_count(micros_in(a[0]), micros_in(a[1]), way)? } }
             let out: Vec<Value> = [a[0].clone()]
             let i: i64 = 1
             while way != 0 {
@@ -334,7 +374,7 @@ fn call_span(name: str, a: Vec<Value>, zone: Zone) -> Value fails { SqlError } {
                 return .Calendar { months: x.to_i64(), days: y.to_i64(), micros: rounded(z + 86400000000.0 * (y - y.to_i64().to_f64()))? }
             }
             let out = try { match a[1] {
-                .Whole(m) => if times { n.checked_mul(m)? } else { divided(n, m) },
+                .Whole(m) => if times { n.checked_mul(m) catch { std.Overflow => fail long_overflow() } } else if m == -1 && (n == -9223372036854775807 - 1 || (from < 2 && n == -2147483648)) { fail SqlError { class: "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION", message: "Integer overflow while operating with intervals. Use `try_divide` to tolerate overflow and return NULL instead." } } else { divided(n, m) },
                 .Decimal { units, scale } => { if scale > 18 { fail unsupported("an interval times a DECIMAL as small as this") }; if times { divided(n.checked_mul(units)?, power(scale)?) } else { divided(n.checked_mul(power(scale)?)?, units) } },
                 .Big { .. } => fail too_large(),
                 _ => rounded(if times { n.to_f64() * as_double(a[1]) } else { n.to_f64() / as_double(a[1]) })?,
@@ -369,7 +409,11 @@ fn cast_span(v: Value, to: Type) -> Option<Value> fails { SqlError } {
     }
     let .Span { from: f, to: t } = to else { return .None }
     match v {
-        .Whole(x) if f == t => .Some(.Span { n: x.checked_mul(unit_size(f)) catch { std.Overflow => fail too_long() }, from: f, to: t }),
+        .Whole(x) => {
+            let n = x.checked_mul(unit_size(t)) catch { std.Overflow => fail too_long() }
+            if t < 2 && (n > 2147483647 || n < -2147483648) { fail too_long() }
+            .Some(.Span { n, from: f, to: t })
+        },
         .Decimal { .. } | .Big { .. } => {
             let (units, scale) = java_times(v, unit_size(t))?
             let whole = big_moved(units, scale, 0)?
@@ -387,8 +431,9 @@ fn cast_span(v: Value, to: Type) -> Option<Value> fails { SqlError } {
 
 fn span_castable(from: Type, to: Type) -> bool {
     if to is .Text { return true }
-    if from is .Span { from: a, to: b } { return if to is .Span { from: c, .. } { (a < 2) == (c < 2) } else { to.is_whole() || (to is .Decimal { .. } && a == b) } }
-    if to is .Span { from: a, to: b } { return from is .Null || from is .Text || from is .Decimal { .. } || (from.is_whole() && a == b) }
+    if from == to { return true }
+    if from is .Span { from: a, .. } { return if to is .Span { from: c, .. } { (a < 2) == (c < 2) } else { to.is_whole() || to is .Decimal { .. } } }
+    if to is .Span { .. } { return from is .Null || from is .Text || from is .Decimal { .. } || from.is_whole() }
     from is .Null
 }
 

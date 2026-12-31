@@ -41,7 +41,7 @@ priv const SERVICE: str = "/spark.connect.SparkConnectService/"
 priv fn refused(e: SqlError) -> grpc.Status {
     let class = match e.class.split(".")[0] {
         "PARSE_SYNTAX_ERROR" | "INVALID_TYPED_LITERAL" | "UNCLOSED_BRACKETED_COMMENT" | "MERGE_WITHOUT_WHEN" | "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION" => "org.apache.spark.sql.catalyst.parser.ParseException",
-        "DIVIDE_BY_ZERO" | "ARITHMETIC_OVERFLOW" | "CAST_OVERFLOW" | "CAST_OVERFLOW_IN_TABLE_INSERT" | "NUMERIC_VALUE_OUT_OF_RANGE" | "REMAINDER_BY_ZERO" | "BINARY_ARITHMETIC_OVERFLOW" => "java.lang.ArithmeticException",
+        "DIVIDE_BY_ZERO" | "ARITHMETIC_OVERFLOW" | "CAST_OVERFLOW" | "CAST_OVERFLOW_IN_TABLE_INSERT" | "NUMERIC_VALUE_OUT_OF_RANGE" | "REMAINDER_BY_ZERO" | "BINARY_ARITHMETIC_OVERFLOW" | "DATETIME_OVERFLOW" => "java.lang.ArithmeticException",
         "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => "java.lang.ArrayIndexOutOfBoundsException",
         "STRUCT_ARRAY_LENGTH_MISMATCH" | "INVALID_UTF8_STRING" | "INVALID_EMPTY_LOCATION" => "java.lang.IllegalArgumentException",
         "INVALID_TIMEZONE" | "DATETIME_FIELD_OUT_OF_BOUNDS" | "CANNOT_PARSE_TIMESTAMP" => "java.time.DateTimeException",
@@ -54,7 +54,7 @@ priv fn refused(e: SqlError) -> grpc.Status {
         // One that is asked for every row fails while the rows are made; one that stands alone fails before.
         "SCALAR_SUBQUERY_TOO_MANY_ROWS" if e.message.starts_with("[") => "org.apache.spark.SparkRuntimeException",
         "SCALAR_SUBQUERY_TOO_MANY_ROWS" => "org.apache.spark.SparkException",
-        "INVALID_VARIANT_CAST" | "INVALID_VARIANT_GET_PATH" | "USER_RAISED_EXCEPTION" | "INVALID_INDEX_OF_ZERO" | "DUPLICATED_MAP_KEY" | "NULL_MAP_KEY" | "_LEGACY_ERROR_TEMP_2128" => "org.apache.spark.SparkRuntimeException",
+        "INVALID_VARIANT_CAST" | "INVALID_VARIANT_GET_PATH" | "USER_RAISED_EXCEPTION" | "INVALID_INDEX_OF_ZERO" | "DUPLICATED_MAP_KEY" | "NULL_MAP_KEY" | "_LEGACY_ERROR_TEMP_2128" | "COLLECTION_SIZE_LIMIT_EXCEEDED" => "org.apache.spark.SparkRuntimeException",
         "CATALOG_NOT_FOUND" | "FAILED_READ_FILE" | "MALFORMED_RECORD_IN_PARSING" => "org.apache.spark.SparkException",
         "UNSUPPORTED_FEATURE" if e.class.len() > 19 => "org.apache.spark.sql.AnalysisException",
         "UNSUPPORTED_FEATURE" => "java.lang.UnsupportedOperationException",
@@ -572,6 +572,7 @@ pub fn Session.answer(mut s: Session, path: str, request: [u8]) -> Answer needs 
             "ExecutePlan" => s.execute(request, same_in_every_run(request, EXECUTE)?.view_of())?,
             "Config" => s.config(request, same_in_every_run(request, CONFIG)?.view_of())?,
             "AnalyzePlan" => {
+                if s.known_already(request) is .Some(p) { return s.finished("AnalyzePlan", request, Answer.good([p.clone()])) }
                 let own: Option<Vec<u8>> = .None
                 let why = s.not_used()
                 let req = spark.connect.AnalyzePlanRequest.decode(request, DEEP)?
@@ -600,6 +601,25 @@ pub fn Session.answer(mut s: Session, path: str, request: [u8]) -> Answer needs 
         if a.details.len() > 0 { if error_id(a.status) is .Some(id) { s.errors.insert(id, a.details.clone()) } }
         return a
     }
+    s.finished(path, request, a)
+}
+
+/// The answer to a question for a schema when only its last steps are new. Whatever is not plain goes the long way.
+priv fn Session.known_already(mut s: Session, request: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if !s.trusted { return .None }
+    for (k, v) in s.confs { if !is_harmless(k, v) { return .None } }
+    for n in s.named { if n.kind is .Function { return .None } }
+    let .Some(q) = s.engine.skimmed(request) else { return .None }
+    defer { s.engine.lift() }
+    s.engine.let_go(std.bytes.to_str(inside(request, 3) catch { Broken { .. } => return .None }) ?? "")
+    let rows = s.world_now(lower_text(q.short.view_of())) catch { SqlError { .. } => return .None }
+    if rows.len() > 0 { s.engine.learn_world(rows) }
+    s.engine.lay_variables()
+    s.engine.quick(q)
+}
+
+/// What every answer says about the session that gave it.
+priv fn Session.finished(mut s: Session, path: str, request: [u8], move a: Answer) -> Answer {
     if path == "ExecutePlan" { a.payloads.push(spark.connect.ExecutePlanResponse { response_type: .Some(.ResultComplete(spark.connect.ExecutePlanResponse_ResultComplete {})) }.encode()) }
     if path == "ExecutePlan" || path == "AnalyzePlan" || path == "Config" {
         let session = inside(request, 1) catch { Broken { .. } => request[0..0] }

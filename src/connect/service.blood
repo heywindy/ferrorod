@@ -198,11 +198,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
             .Some(.CreateDataframeView(v)) => {
                 let .Some(input) = v.input else { fail unsupported("a view of nothing") }
                 if v.is_global {
-                    let name = v.name.lower()
-                    if !v.replace && s.there("global_temp", name) { fail SqlError { class: "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create the temporary view `${v.name}` because it already exists." } }
-                    check_views(input, s.views, mut s.trees)?
-                    let table = table_of(input, s.views, true)?
-                    s.keep_global(name, table)
+                    s.name_global(v.name, input, v.replace)?
                     return []
                 }
                 s.name_view(v.name, input, v.replace, false)?

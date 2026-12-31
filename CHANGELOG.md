@@ -1,5 +1,26 @@
 # Changes
 
+## 0.0.15
+
+- **Ended the server before (0.0.13 and 0.0.14):** a lambda beside a window function in one SELECT, such as `transform(h, x -> x + 1), row_number() OVER (…)`, also in the schema alone. The names of a lambda were taken for columns of the table.
+- When the engine ends under `ferrorod run`, the program gets an error at once, with the exit code. PySpark asked a server that was gone for ten minutes, once for each test.
+- Rows after a window function over a join, a GROUP BY or a DISTINCT are in the order of the window, as Spark leaves them.
+- A step after a long chain of DataFrames costs less: 414 to 286 µs for `withColumn` after 30 others. Only what is new in the plan is read, and the number of the DataFrame before it stands for the rest.
+- **Wrong before:** `struct(s.*)` of a struct column gave an empty struct.
+- Tables named with their database in a column: `SELECT hs.o.id FROM hs.o`, `hs.o.*`, `spark_catalog.hs.o.id`, `global_temp.v.c`, also in MERGE, UPDATE and DELETE, and two tables of one name in different databases.
+- Names that Spark takes in more places: `(0 AS sum, 0 AS n)` as the start of `aggregate`, `VALUES (1 AS x)`, `(a JOIN b) AS t(c, …)`, `OVER (w)`, `GROUP BY` an expression that uses the names of items, `grouping__id`.
+- `WITH … INSERT INTO`, `CREATE TEMP VIEW IDENTIFIER('v')`, `DECLARE v = …`.
+- `date'today'`, `timestamp'tomorrow Zulu'`, `epoch`, `now` and `yesterday`; `timediff`; `extract('year', d)`.
+- Casts between numbers and every type of INTERVAL, and between types of INTERVAL.
+- Aggregates inside window functions without GROUP BY, `sum(count(x)) OVER ()`, and `count(*) OVER` in a grouped query. `percentile` with FILTER.
+- `t.*` of the row around a LATERAL query.
+- A correlated query sees only the row directly around it, as in Spark. A column from two levels out is UNRESOLVED_COLUMN.
+- `nanvl` works out its second argument only when it needs it.
+- `CREATE TEMP VIEW v (a INT) USING csv OPTIONS (path '…', header 'true')` for csv, json, parquet and text, also GLOBAL and without a path.
+- **Ended the server before:** times, dates and intervals at the edge of what they can hold, such as `DATE'9999-12-31' + INTERVAL '106751991' DAY`, `timestampadd` with a huge number, or `sequence` over all BIGINT. Now they give
+  Spark's error or its answer. `tests/hostile.py` asks every operator and cast over 46 such values, with and without ANSI and in two other time zones.
+- `STRING COLLATE UTF8_BINARY` is STRING. Other collations are refused by their name instead of a syntax error.
+
 ## 0.0.14
 
 - Columns of a DataFrame that is joined with itself, or with one that is made from it: `d.join(b, d.k == b.k).select(d.v, b.n)`, `d['*']`, `drop(b.k)`. Which column is meant depends on how the program

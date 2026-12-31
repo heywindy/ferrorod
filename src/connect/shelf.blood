@@ -58,6 +58,7 @@ enum Statement {
     Merge { name: str, alias: str, from: Source, on: Expr, whens: Vec<Clause> },
     MakeTable { name: str, columns: Vec<Column>, of: Option<Select>, if_new: bool, parts: Vec<str>, form: str, about: Vec<(str, str)> },
     MakeView { name: str, replace: bool, names: Vec<str>, text: str, of: Select },
+    FileView { name: str, global: bool, replace: bool, of: spark.connect.Relation },
     /// A view in a database, or a global one.
     KeepView { name: str, how: Making, columns: Vec<Column>, text: str, about: Vec<(str, str)> },
     ChangeView { name: str, text: str },
@@ -144,6 +145,27 @@ priv fn Parser.new_columns(mut p: Parser) -> Vec<Column> fails { SqlError } {
     }
 }
 
+/// The columns of a view when `USING` comes after them. If it does not, nothing was read.
+priv fn Parser.columns_then_using(mut p: Parser) -> Option<Vec<Column>> fails { SqlError } {
+    let start = p.at
+    let deep: u64 = 0
+    let at = p.at
+    // Only a bracket can stand before it.
+    while p.tokens[at] == Token.Sign("(") || deep > 0 {
+        if p.tokens[at] is .End { return .None }
+        if p.tokens[at] == Token.Sign("(") { deep += 1 }
+        if p.tokens[at] == Token.Sign(")") { deep -= 1 }
+        at += 1
+    }
+    let using = match p.tokens[at] { .Word(w) => is_word(w, "USING"), _ => false }
+    if !using { return .None }
+    if at == start { return .Some([]) }
+    p.need_sign("(")?
+    let columns = p.new_columns()?
+    p.need_sign(")")?
+    .Some(columns)
+}
+
 /// The same type with everything in it that can be NULL.
 fn opened(t: Type) -> Type {
     match t {
@@ -156,7 +178,7 @@ fn opened(t: Type) -> Type {
 
 /// A command about tables, or `None` for a query.
 fn statement_of(sql: str, there: bool = false, given: Vec<(str, Expr)> = [], delta: bool = false, around: Option<Change> = .None) -> Option<Statement> needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Parser { tokens: lex(sql)?, at: 0, there, given: given.clone(), delta, around: around.clone() }
+    let p = Parser { tokens: without_homes(lex(sql)?), at: 0, there, given: given.clone(), delta, around: around.clone() }
     let s = p.statement(sql)?
     if s is .None { return .None }
     let _ = p.sign(";")
@@ -164,8 +186,31 @@ fn statement_of(sql: str, there: bool = false, given: Vec<(str, Expr)> = [], del
     s
 }
 
+/// Whether queries with names stand before an INSERT, and nothing else.
+priv fn Parser.with_before_insert(p: Parser) -> bool {
+    if !(p.tokens[p.at] is .Word(w) && is_word(w, "WITH")) { return false }
+    let deep: i64 = 0
+    for t in p.tokens[p.at..p.tokens.len()] {
+        match t {
+            .Sign(s) => { if s == "(" { deep += 1 } else if s == ")" { deep -= 1 } },
+            .Word(w) if deep == 0 => { if is_word(w, "INSERT") { return true }; if is_word(w, "SELECT") || is_word(w, "FROM") || is_word(w, "VALUES") || is_word(w, "TABLE") { return false } },
+            _ => (),
+        }
+    }
+    false
+}
+
 priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { std.tasks.Tasks } fails { SqlError } {
     let bare = unsupported("this command")
+    // `WITH … INSERT INTO t SELECT …`: the queries belong to what is put in.
+    if p.with_before_insert() {
+        let from = p.at
+        let to = from
+        while !(p.tokens[to] is .Word(w) && is_word(w, "INSERT")) { to += 1 }
+        let with = p.tokens[from..to].to_vec()
+        p.at = to
+        p.ahead = with
+    }
     if p.word("USE") {
         let _ = p.word("DATABASE") || p.word("SCHEMA") || p.word("NAMESPACE")
         return .Some(.Use(p.whole_name()?))
@@ -266,6 +311,12 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             let from = if i == 0 { "" } else { match p.tokens[i - 1] { .Word(w) => w.upper(), _ => "" } }
             if here == name.lower() && (from == "FROM" || from == "JOIN") { itself = true }
         } }
+        if p.ahead.len() > 0 {
+            let all = p.tokens[0..p.at].to_vec()
+            for t in std.mem.replace(mut p.ahead, []) { all.push(t.clone()) }
+            for t in p.tokens[p.at..p.tokens.len()] { all.push(t.clone()) }
+            p.tokens = all
+        }
         let of = p.select()?
         if fixed.len() > 0 {
             if columns.len() > 0 { columns.push(into[0].0.clone()) }
@@ -306,9 +357,10 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
                 return .Some(.MakeFunction { name, replace, routine, text: from, kept: false, if_new: false })
             }
             p.need_word("VIEW")?
-            let name = p.name()?
+            let name = if p.identifier()? is .Some(parts) { if parts.len() > 1 { fail bare }; parts[0].clone() } else { p.name()? }
+            if p.columns_then_using()? is .Some(columns) { return .Some(p.view_of_files(name, false, replace, columns)?) }
             let names: Vec<str> = []
-            if p.sign("(") { loop { names.push(p.name()?); if !p.sign(",") { break } }; p.need_sign(")")? }
+            if p.sign("(") { loop { names.push(p.name()?); if p.word("COMMENT") { fail unsupported("COMMENT of a column of a temporary view") }; if !p.sign(",") { break } }; p.need_sign(")")? }
             if !p.word("AS") { fail bare }
             let of = p.select()?
             return .Some(.MakeView { name, replace, names, text: after_as(sql) ?? (fail bare), of })
@@ -329,7 +381,7 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             let if_new = p.if_word(true)?
             if if_new && (replace || global) { fail bare }
             let name = p.whole_name()?
-            if global && !name.contains("\0") { name = "global_temp\0$name" }
+            if global && !name.contains("\0") { if p.columns_then_using()? is .Some(columns) { return .Some(p.view_of_files(name, true, replace, columns)?) }; name = "global_temp\0$name" }
             let columns: Vec<Column> = []
             if p.sign("(") {
                 loop {
@@ -1149,6 +1201,14 @@ fn Service.usual_form(s: Service) -> str { if Memory.of(s.views).delta { "delta"
 fn exists_already(home: str, name: str) -> SqlError { SqlError { class: "TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create table or view `$home`.`$name` because it already exists." } }
 
 /// A view that every session sees.
+fn Service.name_global(mut s: Service, given: str, of: spark.connect.Relation, replace: bool) needs { std.tasks.Tasks } fails { SqlError } {
+    let name = given.lower()
+    if !replace && s.there("global_temp", name) { fail SqlError { class: "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create the temporary view `$given` because it already exists." } }
+    check_views(of, s.views, mut s.trees)?
+    let table = table_of(of, s.views, true)?
+    s.keep_global(name, table)
+}
+
 fn Service.keep_global(mut s: Service, name: str, move table: Table) needs { std.tasks.Tasks } { s.put(View { name: name.clone(), table, home: "global_temp" }) }
 
 fn Service.kept_view_at(s: Service, home: str, name: str) -> Option<u64> { for i in 0..s.views.len() { if s.views[i].home == home && s.views[i].name == name && s.views[i].query != "" { return .Some(i) } }; .None }
@@ -1257,6 +1317,7 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             if names.len() > 0 { r = spark.connect.Relation { rel_type: .Some(.ToDf(Box.new(spark.connect.ToDF { input: .Some(Box.new(r)), column_names: names.clone() }))) } }
             s.name_view(name, r, replace, true)?
         },
+        .FileView { name, global, replace, of } => { if global { s.name_global(name, of, replace)? } else { s.name_view(name, of, replace, false)? } },
         .KeepView { name, how, columns, text, about } => {
             let (home, last) = s.address(name)?
             s.keep_view(home, last, text, columns, how, about)?

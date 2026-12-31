@@ -232,6 +232,8 @@ fn Reads.of(q: Select, sorting: Vec<Order>, filter: bool) -> Reads {
 }
 
 /// The columns that an expression reads. A lambda reads its own values behind the last of them.
+/// The columns that an expression reads. The names of a lambda count as columns after the last one: who takes these numbers for places
+/// in a list needs `real_columns_in`.
 fn columns_in(e: Expr, mut out: Vec<u64>) {
     match e {
         .At(i) => if !out.contains(i) { out.push(i) },
@@ -245,6 +247,9 @@ fn columns_in(e: Expr, mut out: Vec<u64>) {
         _ => (),
     }
 }
+
+/// The same without the names of lambdas. `width`: how many columns there are.
+fn real_columns_in(e: Expr, width: u64, mut out: Vec<u64>) { columns_in(e, mut out); out.retain { i => i < width } }
 
 /// What the columns go through first in an expression: `id % 100` in `upper(concat('k', id % 100))`, and otherwise the columns themselves.
 priv fn bases(e: Expr, mut out: Vec<Expr>) {
