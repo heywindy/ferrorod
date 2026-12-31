@@ -2,7 +2,7 @@
 namespace ferrorod
 
 /// What is known while a plan is worked out: the columns of every DataFrame in it by the number of its plan.
-priv struct Planner { known: Map<i64, Vec<Column>>, again: Again, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None, steps: Vec<Step> = [], from: Option<u64> = .None, trees: Vec<Text_read> = [], under: Under = Under {}, classic: bool = false }
+priv struct Planner { known: Map<i64, Vec<Column>>, again: Again, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None, steps: Vec<Step> = [], from: Option<u64> = .None, trees: Vec<Text_read> = [], under: Under = Under {}, bytes: Vec<u8> = [], classic: bool = false }
 
 /// DataFrames that stand in one plan more than once, as in a join with itself. Their columns have other numbers each time.
 priv struct Again {
@@ -160,18 +160,30 @@ priv fn views_then(r: spark.connect.Relation, views: Vec<View>) -> Option<Vec<Vi
 }
 
 /// The columns of a plan. If the next plan can start from it, it is a step more.
-fn columns_after(r: spark.connect.Relation, views: Vec<View>, mut steps: Vec<Step>, mut trees: Vec<Text_read>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Planner { known: Map.new(), again: Again {}, next: 1, classic: is_handed(views), zone: Memory.of(views).zone, steps: std.mem.replace(mut steps, []), trees: std.mem.replace(mut trees, []) }
+fn columns_after(r: spark.connect.Relation, made: Vec<u8>, views: Vec<View>, mut steps: Vec<Step>, mut trees: Vec<Text_read>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { known: Map.new(), again: Again {}, next: 1, classic: is_handed(views), zone: Memory.of(views).zone, steps: std.mem.replace(mut steps, []), trees: std.mem.replace(mut trees, []), bytes: made.clone() }
     let done: std.Result<Table, SqlError> = try { .Ok(p.table(r, views)?.sound()?) } catch { e => .Err(e) }
     steps = std.mem.replace(mut p.steps, [])
     trees = std.mem.replace(mut p.trees, [])
     let t = match done { .Ok(t) => t, .Err(e) => fail e }
     // What stands apart from the plan or is observed is not in the columns.
     if p.apart.len() == 0 && p.noted.len() == 0 && r.common is .Some(c) { if c.plan_id is .Some(id) {
-        steps.push(Step { id: id + 0, of: r.encode(), columns: t.columns.clone(), from: p.from, known: std.mem.replace(mut p.known, Map.new()), again: p.again.copied(), next: p.next })
+        steps.push(Step { id: id + 0, of: std.mem.replace(mut p.bytes, []), columns: t.columns.clone(), from: p.from, known: std.mem.replace(mut p.known, Map.new()), again: p.again.copied(), next: p.next })
     } }
     keep_notes(mut t)
     t
+}
+
+/// Whether the bytes of a plan contain those of one that it starts from. The first input of a step stands before all else in it,
+/// so this saves writing the plan out again to compare it.
+priv fn is_near_start(whole: [u8], part: [u8]) -> bool {
+    if part.len < 16 { return false }
+    let at: u64 = 0
+    while at + part.len <= whole.len && at < 4096 {
+        if whole[at] == part[0] && whole[at + 1] == part[1] && whole[at + part.len - 1] == part[part.len - 1] { if std.bytes.eq(whole[at..at + part.len], part) { return true } }
+        at += 1
+    }
+    false
 }
 
 /// The columns of this plan if it is the first that is asked and was worked out before.
@@ -183,7 +195,7 @@ priv fn Planner.step(mut p: Planner, r: spark.connect.Relation) -> Option<Table>
     while at > 0 {
         at -= 1
         if p.steps[at].id != id { continue }
-        if p.steps[at].of != r.encode() { return .None }
+        if !is_near_start(p.bytes.view_of(), p.steps[at].of.view_of()) && p.steps[at].of != r.encode() { return .None }
         p.asked = .None
         p.from = .Some(at)
         p.again = p.steps[at].again.copied()

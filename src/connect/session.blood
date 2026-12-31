@@ -177,6 +177,9 @@ priv fn Session.may_use_engine(s: Session, question: [u8]) -> bool {
     if !s.trusted { return false }
     // Once such a setting is taken back, the engine answers again.
     for (k, v) in s.confs { if !is_harmless(k, v) { return false } }
+    let any = false
+    for n in s.named { any = any || n.kind is .Function }
+    if !any { return true }
     let text = lower_text(question)
     let sieve = Sieve.of(text)
     for n in s.named { if n.kind is .Function && sieve.mentions(text, n.name) && !s.engine.has_function(n.name) && !(n.own && !s.engine.strange) { return false } }
@@ -497,14 +500,14 @@ priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, 
 
 fn Session.zone_now(s: Session) -> Zone needs { std.sys.Fs } fails { SqlError } { if s.engine.zone == "UTC" { Zone {} } else { zone_on_disk(s.engine.zone)? } }
 
-priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest, question: [u8]) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     defer { s.engine.lift() }
     s.engine.let_go(req.client_type ?? "")
     s.engine.writing = .None
     s.engine.then = .None
     // Spark runs no function before somebody wants the rows.
     let only_types = !(sql_in(req) is .None) && effect_of(req) is .None
-    let rows = s.world_now(lower_text(req.encode().view_of()))?
+    let rows = s.world_now(lower_text(question))?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     s.engine.lay_variables()
     loop {
@@ -520,10 +523,10 @@ priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest
     }
 }
 
-priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest, question: [u8]) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
     defer { s.engine.lift() }
     s.engine.let_go(req.client_type ?? "")
-    let rows = s.world_now(lower_text(req.encode().view_of()))?
+    let rows = s.world_now(lower_text(question))?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     s.engine.lay_variables()
     loop {
@@ -546,7 +549,7 @@ priv fn Session.execute(mut s: Session, request: [u8], question: [u8]) -> Answer
     let key = s.key("ExecutePlan", question, asks_for_all(req), but)
     let own: Option<Vec<Vec<u8>>> = .None
     let why = s.not_used()
-    if s.may_use_engine(question) { try { own = .Some(s.with_files(req)?) } catch { e => { why = e } } }
+    if s.may_use_engine(question) { try { own = .Some(s.with_files(req, question)?) } catch { e => { why = e } } }
     let changes = !(effect is .None)
     let a = if own is .Some(p) {
         if changes { s.log.push(("ExecutePlan", request.to_vec())) }
@@ -573,7 +576,7 @@ pub fn Session.answer(mut s: Session, path: str, request: [u8]) -> Answer needs 
                 let why = s.not_used()
                 let req = spark.connect.AnalyzePlanRequest.decode(request, DEEP)?
                 let question = same_in_every_run(request, ANALYZE)?
-                if s.may_use_engine(question.view_of()) || req.analyze is .Some(.SparkVersion(_)) { try { own = .Some(s.analyzed(req)?) } catch { e => { why = e } } }
+                if s.may_use_engine(question.view_of()) || req.analyze is .Some(.SparkVersion(_)) { try { own = .Some(s.analyzed(req, question.view_of())?) } catch { e => { why = e } } }
                 if own is .Some(p) { Answer.good([p]) } else {
                     let key = s.key("AnalyzePlan", question.view_of(), false, "")
                     match s.look_up("AnalyzePlan", request, key, false)? { .Some(found) => found, .None => Answer.bad(missing(why)) }

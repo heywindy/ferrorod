@@ -6,6 +6,8 @@
   talks to Spark, and ferrorod follows both: under `ferrorod run` it is what a Spark with a JVM does, and over a connection it is what a Spark Connect server does. Where that Spark says that a column is
   ambiguous, so does ferrorod.
 - A DataFrame after `localCheckpoint()` beside others. Its columns could have the numbers of other columns, and then a query was refused.
+- Programs under `ferrorod run` that make many DataFrames take about half the time (42 to 20 ms for 20 steps over 40 columns, two views and two `collect`). PySpark wrote every step of a DataFrame out
+  again for each question, noted for every column from which line it came, and looked for IPython at each call. ferrorod now keeps the message of a step, and works out no plan twice.
 - VARIANT in tables and files of Parquet, also inside arrays, structs and maps. Spark reads what ferrorod writes and the other way round.
 
 ## 0.0.13

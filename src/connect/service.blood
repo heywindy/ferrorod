@@ -55,13 +55,13 @@ pub fn Service.blank(classic: bool) -> Service { let s = Service.new(classic); s
 /// Without `rows` only the columns are found out, as Spark does it until somebody asks for more.
 priv fn Service.settle(mut s: Service, r: spark.connect.Relation, rows: bool) needs { std.tasks.Tasks } fails { SqlError } {
     // The number a client gives to a plan is another one each time.
-    let bare = r.clone()
-    if !s.classic { bare.common = .None } else { s.remember(r) }
-    let of = bare.encode()
+    if s.classic { s.remember(r) }
+    let whole = r.encode()
+    let of = if s.classic { whole.clone() } else { bare_bytes(r) }
     if s.last is .Some(k) { if k.of == of && (k.rows || !rows) { return } }
     s.unsettle(false)
     if !rows {
-        let (table, wrong, only) = s.planned(r)?
+        let (table, wrong, only) = s.planned(r, whole)?
         s.last = .Some(Known { of, rows: !only, table, wrong })
         return
     }
