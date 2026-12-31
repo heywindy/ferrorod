@@ -20,16 +20,20 @@ jobs:
             runner: macos-26
             archive: macos-arm64
             sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+            bandage: 0db0b0637937126bae798ed9e8c7af765fc47ad02f9b2d8fab6ca4a860139768
           - system: linux
             runner: ubuntu-24.04
             archive: linux-x86_64
             sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+            bandage: 4636d90674c002607208c80a74270d73a7b91409bac55cf9865ee30db2a3e6b3
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The gate against tangled functions compares with main.
+          fetch-depth: 0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
@@ -41,6 +45,12 @@ jobs:
           echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
           mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install bandage 0.3.0
+        run: |
+          curl -fsSL --retry 4 -o "$RUNNER_TEMP/bandage.tar.gz" "https://github.com/anveld-dev/bandage/releases/download/v0.3.0/bandage-${{ matrix.archive }}.tar.gz"
+          echo "${{ matrix.bandage }}  $RUNNER_TEMP/bandage.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/bandage" && tar -xzf "$RUNNER_TEMP/bandage.tar.gz" -C "$RUNNER_TEMP/bandage"
+          dirname "$(find "$RUNNER_TEMP/bandage" -type f -name bandage)" >> "$GITHUB_PATH"
       - name: Install PySpark's client, which has no JVM
         run: python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q -r tests/requirements.txt
       - run: tools/check.sh "$RUNNER_TEMP/v/bin/python"
