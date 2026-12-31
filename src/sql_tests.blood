@@ -92,3 +92,12 @@ test "groups, and what is not in them" { provide { std.tasks.PoolTasks } {
 test "NULL in a list" { provide { std.tasks.PoolTasks } {
     assert show("SELECT 1 IN (1, NULL) AS a, 2 IN (1, NULL) AS b, 2 NOT IN (1, NULL) AS c, 2 NOT IN (1, 3) AS d") == "true,NULL,NULL,true"
 } }
+
+/// The first 12 bytes of what AES-GCM gives, which must be others for another text.
+priv fn start_of(text: str, more: str) -> str needs { std.tasks.Tasks } { show("SELECT substr(hex(aes_encrypt('$text', '0000111122223333', 'GCM', 'DEFAULT', '', '$more')), 1, 24)") }
+
+test "no two texts are encrypted with the same start" { provide { std.tasks.PoolTasks } {
+    assert start_of("ab", "c").len() == 24
+    assert start_of("ab", "c") != start_of("a", "bc")
+    assert show("SELECT cast(aes_decrypt(aes_encrypt('ab', '0000111122223333', 'GCM', 'DEFAULT', '', 'c'), '0000111122223333', 'GCM', 'DEFAULT', 'c') AS STRING)") == "ab"
+} }
