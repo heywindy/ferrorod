@@ -13,7 +13,9 @@ blood build ferrorod.main --release --lto full -o build/ferrorod </dev/null
 printf '{"ours": ["sh", "-c", "exec %s/build/ferrorod $PORT"]}' "$here" >"$out/servers.json"
 # The recorded answers are from a Spark with ten cores.
 export FERROROD_CORES=10 TZ=UTC PYSPARK_PYTHON="$(command -v "$py")"
-run() { name=$1; shift; { perl -e 'alarm 300; exec @ARGV' "$@" >"$out/$name.txt" 2>"$out/$name.err" || echo "$name" >>"$out/bad"; } & }
+# A rented computer with few cores needs longer than a desk.
+limit=${CHECK_SECONDS:-300}
+run() { name=$1; shift; { perl -e 'alarm shift; exec @ARGV' "$limit" "$@" >"$out/$name.txt" 2>"$out/$name.err" || { [ $? = 142 ] && echo "$name was stopped after $limit s" >>"$out/$name.err"; echo "$name" >>"$out/bad"; }; } & }
 run many "$py" tests/many.py "$here/build/ferrorod \$PORT" 40
 run frames "$py" tests/frames.py "$out/servers.json"
 run frames-old "$py" tests/frames.py "$out/servers.json" --old
