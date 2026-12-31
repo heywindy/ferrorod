@@ -3,6 +3,7 @@
 ## 0.0.17
 
 - A `collect_set` of more than 11 values whose order depends on the partitions no longer stops the question. It is refused only where somebody asks for the order: `size`, `array_contains`, `exists`, `forall`, `sort_array`, `array_max`, `arrays_overlap` and the like get their answer, also through views, joins and UNION ALL.
+- Text columns: `x IN ('a', 'b', …)` over 37,600 rows takes under 1 ms instead of 65. An expression with two regular expressions compiled both again for every row: 164 ms, now 34 on one core. From 8,192 rows on, what is worked out row by row is shared out over the cores: 8 ms.
 
 ## 0.0.16
 

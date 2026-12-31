@@ -432,16 +432,35 @@ priv fn cell_by_cell(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col fail
 /// From so many rows on it pays to look at an expression before it is worked out.
 priv const SOME: u64 = 16
 
-priv fn row_by_row(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col fails { SqlError } {
+/// From so many rows on they are shared out over the cores.
+priv const SHARED: u64 = 8192
+
+priv fn row_by_row(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
     let used: Vec<u64> = []
     columns_in(e, mut used)
-    let row: Vec<Value> = Vec.filled(cols.len(), .Null)
+    used.retain { u => u < cols.len() }
+    if n < SHARED { return Col.of(rows_between(e, cols, used, 0, n, mut m)?) }
+    let size = (n - 1) / std.tasks.Tasks.width() + 1
+    let jobs: Vec<(u64, Memory)> = []
+    for k in 0..(n - 1) / size + 1 { jobs.push((k * size, m.twin())) }
+    let shares: Vec<std.Result<Vec<Value>, SqlError>> = std.tasks.par_map(jobs, |job| {
+        let own = job.1.twin()
+        try { .Ok(rows_between(e, cols, used, job.0, if job.0 + size > n { n } else { job.0 + size }, mut own)?) } catch { x => .Err(x) }
+    })
     let out: Vec<Value> = Vec.with_capacity(n)
-    for i in 0..n {
-        for u in used { if u < cols.len() { row[u] = cols[u].at(i) } }
+    // The first row that fails is the one that would have failed without the others.
+    for s in shares { match s { .Ok(v) => for x in v { out.push(x.clone()) }, .Err(x) => fail x.clone() } }
+    Col.of(out)
+}
+
+priv fn rows_between(e: Expr, cols: Vec<Col>, used: Vec<u64>, from: u64, to: u64, mut m: Memory) -> Vec<Value> fails { SqlError } {
+    let row: Vec<Value> = Vec.filled(cols.len(), .Null)
+    let out: Vec<Value> = Vec.with_capacity(to - from)
+    for i in from..to {
+        for u in used { row[u] = cols[u].at(i) }
         out.push(eval(e, row, mut m)?)
     }
-    Col.of(out)
+    out
 }
 
 /// The rows of `c`, and then those of `d`.
@@ -507,6 +526,35 @@ priv fn among(a: Col, list: Vec<Expr>, n: u64) -> Option<Col> needs { std.tasks.
         out.push(hit)
         holes.push(a.is_hole(i) || (unknown && !hit))
     }
+    .Some(Col { cells: .Flag(out), holes })
+}
+
+/// `x IN (…)` for a whole column.
+priv fn in_list(a: Col, list: Vec<Expr>, n: u64) -> Option<Col> needs { std.tasks.Tasks } {
+    if list.len() > 16 { return among(a, list, n) }
+    if a.cells is .Text { .. } { return among_few(a, list, n) }
+    let .Whole { of: v, tag: .Whole } = a.cells else { return .None }
+    let want: Vec<i64> = []
+    for x in list { if x is .Literal { value: .Whole(k), .. } { want.push(k + 0) } else { return .None } }
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for x in v { let hit = false; for k in want { hit = hit || k == x }; out.push(hit) }
+    .Some(Col { cells: .Flag(out), holes: if want.len() == 0 { [] } else { a.holes.clone() } })
+}
+
+/// The same for a few texts, which are only looked at.
+priv fn among_few(a: Col, list: Vec<Expr>, n: u64) -> Option<Col> {
+    let .Text { bytes, ends } = a.cells else { return .None }
+    let want: Vec<Vec<u8>> = []
+    let unknown = false
+    for x in list { match written_value(x) { .Some(.Text(t)) => want.push(std.bytes.of_str(t).clone()), .Some(.Null) => { unknown = true }, _ => return .None } }
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = text_at(bytes, ends, i)
+        out.push(for w in want { if w.len() == x.len() && x == w[..] { break true } } else { false })
+    }
+    if !unknown { return .Some(Col { cells: .Flag(out), holes: a.holes.clone() }) }
+    let holes: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n { holes.push(a.is_hole(i) || !out[i]) }
     .Some(Col { cells: .Flag(out), holes })
 }
 
@@ -656,13 +704,7 @@ priv fn fast(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> need
         },
         .In { of, list } => {
             let .Some(a) = operand(of.view(), cols, n, mut m) else { return .None }
-            if list.len() > 16 { return among(a, list, n) }
-            let .Whole { of: v, tag: .Whole } = a.cells else { return .None }
-            let want: Vec<i64> = []
-            for x in list { if x is .Literal { value: .Whole(k), .. } { want.push(k + 0) } else { return .None } }
-            let out: Vec<bool> = Vec.with_capacity(n)
-            for x in v { let hit = false; for k in want { hit = hit || k == x }; out.push(hit) }
-            .Some(Col { cells: .Flag(out), holes: if want.len() == 0 { [] } else { a.holes.clone() } })
+            in_list(a, list, n)
         },
         .Call { name, args, .. } => {
             if name == "\0getfield" {

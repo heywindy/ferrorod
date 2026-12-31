@@ -1,14 +1,19 @@
 /// The value of a bound expression for one row.
 namespace ferrorod
 
-/// Keeps the last pattern, because a query uses one for all its rows.
-/// `zone`: of the session. `now`: when the question came.
-pub struct Memory { priv pattern: str, priv matcher: Option<regex.PcreMatcher>, pub zone: Zone = Zone {}, pub zones: Vec<Zone> = [], pub no_zones: Vec<str> = [], pub now: Option<i64> = .None, pub delta: bool = false, pub last_wins: bool = false, pub cores: Option<u64> = .None }
+priv struct Pattern { text: str, matcher: regex.PcreMatcher }
 
-pub fn Memory.new() -> Memory { Memory { pattern: "", matcher: .None } }
+/// A pattern may come from a column. Then there are as many as rows, and new ones take the place of others.
+priv const PATTERNS: u64 = 32
+
+/// Keeps the patterns of a query, which uses them for all its rows. `at`: the one that is meant now.
+/// `zone`: of the session. `now`: when the question came.
+pub struct Memory { priv patterns: Vec<Pattern> = [], priv at: u64 = 0, pub zone: Zone = Zone {}, pub zones: Vec<Zone> = [], pub no_zones: Vec<str> = [], pub now: Option<i64> = .None, pub delta: bool = false, pub last_wins: bool = false, pub cores: Option<u64> = .None }
+
+pub fn Memory.new() -> Memory { Memory {} }
 
 /// The same for another thread, which has to find its patterns itself.
-fn Memory.twin(m: Memory) -> Memory { let t = Memory.new(); t.zone = m.zone.clone(); t.zones = m.zones.clone(); t.now = m.now; t.last_wins = m.last_wins; t.cores = m.cores; t }
+fn Memory.twin(m: Memory) -> Memory { let t = Memory.new(); t.zone = m.zone.clone(); t.zones = m.zones.clone(); t.now = m.now; t.last_wins = m.last_wins; t.cores = m.cores; t.no_zones = m.no_zones.clone(); t.delta = m.delta; t }
 
 /// The names of what only the session can find out: a time zone, and what time it is.
 pub const NEEDS_ZONE: str = "\0zone"
@@ -825,19 +830,19 @@ priv fn property_of(name: str) -> Option<str> {
 }
 
 fn Memory.prepare(mut m: Memory, pattern: str, name: str) fails { SqlError } {
-    if m.matcher is .None || m.pattern != pattern {
-        let same = from_java(pattern)?
-        m.matcher = .Some(regex.compile_pcre(same) catch { regex.Refused { .. } => fail SqlError { class: "INVALID_PARAMETER_VALUE.PATTERN", message: "The value of parameter(s) `regexp` in `$name` is invalid: '$pattern'" } })
-        m.pattern = pattern.clone()
-    }
+    if m.at < m.patterns.len() && m.patterns[m.at].text == pattern { return }
+    for i in 0..m.patterns.len() { if m.patterns[i].text == pattern { m.at = i; return } }
+    let same = from_java(pattern)?
+    let matcher = regex.compile_pcre(same) catch { regex.Refused { .. } => fail SqlError { class: "INVALID_PARAMETER_VALUE.PATTERN", message: "The value of parameter(s) `regexp` in `$name` is invalid: '$pattern'" } }
+    if m.patterns.len() < PATTERNS { m.at = m.patterns.len(); m.patterns.push(Pattern { text: pattern.clone(), matcher }); return }
+    m.at = (m.at + 1) % PATTERNS
+    m.patterns[m.at] = Pattern { text: pattern.clone(), matcher }
 }
 
 /// The groups of the first match from `at` on.
 fn Memory.find(m: Memory, text: str, at: u64) -> Option<Vec<Option<regex.Span>>> fails { SqlError } {
-    match m.matcher {
-        .Some(r) => r.try_captures_at(text, at) catch { regex.MatchLimitExceeded { .. } => fail unsupported("a regular expression that needs this many steps") },
-        .None => .None,
-    }
+    if m.at >= m.patterns.len() { return .None }
+    m.patterns[m.at].matcher.try_captures_at(text, at) catch { regex.MatchLimitExceeded { .. } => fail unsupported("a regular expression that needs this many steps") }
 }
 
 priv fn replace_all(text: str, pattern: str, with: str, mut m: Memory) -> str fails { SqlError } {
