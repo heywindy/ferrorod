@@ -44,6 +44,54 @@ for rows in (12, 40, 200):
     s.sql("insert into ti select g, h, i from v where i % 2 = 0"); s.sql("insert into ti values " + ", ".join("('%d', 'z%d', %d)" % (i % 3, i, i) for i in range(rows)))
     for x in SOURCES:
         for q in QUESTIONS: ask("%d %s" % (rows, q.replace("{X}", x)), q.replace("{X}", x))
+# Sets whose order depends on how files of unknown size are packed: most questions do not ask for it.
+s.createDataFrame([(i % 3, "v%d" % (i % 70), i, i / 7.0 if i % 5 else None) for i in range(200)], "k int, v string, id int, d double").repartition(7).write.mode("overwrite").parquet(os.path.join(os.getcwd(), "files"))
+s.read.parquet(os.path.join(os.getcwd(), "files")).createOrReplaceTempView("l")
+s.sql("create or replace temp view c as select * from values (0, 5), (1, 40), (2, 900) c(k, lim)")
+s.sql("create or replace temp view g as select k, collect_set(v) s, collect_set(struct(v, id)) t, collect_set(id) n, collect_set(d) d, count(*) c from l group by k")
+s.sql("create or replace temp view w as select l.*, collect_set(case when id % 2 = 0 then named_struct('src', v, 'amt', cast(id as decimal(12,2))) end) over (partition by k) as vals from l")
+s.sql("create or replace temp view gg as select * from g where k < 2 union all select * from g where k = 2")
+MIXED = """select k, c from g
+select k, size(s), cardinality(t), array_size(n) from g
+select k, size(coalesce(s, array())) from g
+select k, array_contains(s, 'v3'), array_contains(n, k) from g
+select k, exists(s, x -> x = 'v3'), forall(n, x -> x >= 0) from g
+select k, exists(t, x -> x.v = 'v3' and x.id > 100) from g
+select k, sort_array(s), array_sort(n), sort_array(n, false) from g
+select k, slice(array_sort(t), 1, 3) from g
+select k, array_max(n), array_min(d) from g
+select k, size(filter(n, x -> x % 2 = 0)), array_sort(transform(n, x -> x % 5)) from g
+select k, array_sort(array_distinct(transform(n, x -> x % 5))) from g
+select k, size(array_union(s, array('zz'))), size(array_except(s, array('v3'))), arrays_overlap(s, array('v3','v4')) from g
+select k, s is null, s is not null from g
+select k, case when size(s) > 3 then 'many' else 'few' end from g where array_contains(s, 'v1')
+select g.k, lim from g join c on g.k = c.k and array_contains(g.n, c.lim)
+select g.k, exists(n, x -> abs(x - c.lim) <= 1) from g join c on g.k = c.k
+select sum(size(s)), max(array_max(n)) from g
+select k, size(s) from gg
+select k, size(s) from (select g.k, s from c left join g on g.k = c.k and c.k < 2)
+select id, exists(vals, x -> x.src = 'v3' and abs(x.amt - id) <= x.amt * 0.01BD) from w where id < 9
+select k, exists(n, x -> 10 / (x - 40) > 0) from g
+select k, exists(n, x -> 10 / (x + 1) > 5) from g
+select k, element_at(sort_array(s), 1), sort_array(s)[2] from g
+select k, count(distinct v), size(collect_set(v)), array_contains(collect_set(v), 'v9') from l group by k
+select k, size(collect_set(v)) n from l group by k having exists(collect_set(v), x -> x = 'v9')
+select k, s from g
+select k, s[0] from g
+select k, concat_ws(',', s) from g
+select k, to_json(s) from g
+select k, filter(n, x -> x > 150) from g
+select k, exists(transform(s, (x, i) -> i), i -> i = 0) from g
+select k, size(filter(s, (x, i) -> x = concat('v', i))) from g
+select k, array_sort(t, (a, b) -> 0) from g
+select k, aggregate(n, 0, (a, x) -> a * 2 + x % 2) from g
+select k, array_position(s, 'v3') from g
+select s, count(*) from g group by s
+select k, first(s) from g group by k
+select k, s = array('v1') from g
+select k, explode(s) from g
+select k, posexplode(s) from g"""
+for q in MIXED.split("\n"): ask("mixed " + q, q)
 # A Python function gets the answer of a query.
 s.sql("select * from values (1, 'a'), (2, 'b'), (3, 'c') w(n, p)").createOrReplaceTempView("w")
 s.udf.register("long", lambda x: str(len(x)) if x is not None else None, StringType())

@@ -368,6 +368,24 @@ priv fn reads_wrong(e: Expr, cols: Vec<Col>) -> bool {
     false
 }
 
+/// The columns of which `e` does not tell the order of the items: there a set whose order is open is as good as any other. And what has to work for them.
+priv fn calm_reads(e: Expr, cols: Vec<Col>, used: Vec<u64>) -> (Vec<bool>, Vec<Expr>) {
+    let calm: Vec<bool> = Vec.filled(cols.len(), false)
+    let asked: Vec<Expr> = []
+    for u in used { if u < cols.len() && has_open_order(cols[u]) && !shows_order(e, u) { calm[u] = true; asked_of_all(e, u, mut asked) } }
+    (calm, asked)
+}
+
+/// With a set of open order in the row, which error comes first is open too.
+priv fn eval_mixed(e: Expr, asked: Vec<Expr>, mixed: bool, row: Vec<Value>, mut m: Memory) -> std.Result<Value, SqlError> {
+    try {
+        for a in asked { let _ = eval(a, row, mut m)? }
+        .Ok(eval(e, row, mut m)?)
+    } catch { x => .Err(if mixed && !x.class.starts_with("\0") { unsupported(OPEN_ORDER) } else { x }) }
+}
+
+priv fn has_open_order(c: Col) -> bool { for w in c.wrong { if w.is_order() { return true } }; false }
+
 /// Stands for a cell that could not be worked out, and fails as soon as an expression reads it.
 const WRONG_CELL: str = "\0wrong\0"
 
@@ -385,14 +403,18 @@ priv fn cell_by_cell(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col fail
     let row: Vec<Value> = Vec.filled(cols.len(), .Null)
     let out: Vec<Value> = Vec.with_capacity(n)
     let wrong: Vec<Wrong> = []
+    let (calm, asked) = calm_reads(e, cols, used)
     for i in 0..n {
+        let mixed = false
         for u in used {
             if u >= cols.len() { continue }
             row[u] = cols[u].at(i)
             let k = next[u]
-            if k < cols[u].wrong.len() && cols[u].wrong[k].row == i { row[u] = .Variant("$WRONG_CELL${cols[u].wrong[k].class}\0${cols[u].wrong[k].message}"); next[u] = k + 1 }
+            if k >= cols[u].wrong.len() || cols[u].wrong[k].row != i { continue }
+            next[u] = k + 1
+            if calm[u] && row[u] is .List(_) && cols[u].wrong[k].is_order() { mixed = true } else { row[u] = .Variant("$WRONG_CELL${cols[u].wrong[k].class}\0${cols[u].wrong[k].message}") }
         }
-        let v: std.Result<Value, SqlError> = try { .Ok(eval(e, row, mut m)?) } catch { x => .Err(x) }
+        let v = eval_mixed(e, if mixed { asked } else { [] }, mixed, row, mut m)
         match v {
             .Ok(x) => out.push(x.clone()),
             .Err(x) => {
