@@ -103,10 +103,6 @@ fn has_time(t: Type) -> bool {
     match t { .Moment | .Local | .Date => true, .List { of, .. } => has_time(of.view()), .Record(f) => { for x in f { if has_time(x.kind) { return true } }; false }, .Map { key, value, .. } => has_time(key.view()) || has_time(value.view()), _ => false }
 }
 
-priv fn holds_moment(v: Value) -> bool {
-    match v { .Moment(_) => true, .List(x) | .Record(x) | .Map(x) => { for i in x { if holds_moment(i) { return true } }; false }, _ => false }
-}
-
 fn cast_at(v: Value, to: Type, z: Zone) -> Value fails { SqlError } { if z.old { return cast_old(v, to, z)? }; if z.steps.len() == 0 { cast(v, to)? } else { cast_there(v, to, z)? } }
 
 /// A cast without ANSI: what cannot be read is NULL, and what is too large loses its upper bits.

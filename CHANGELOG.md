@@ -4,6 +4,7 @@
 
 - **Ended the server before (0.0.13 and 0.0.14):** a lambda beside a window function in one SELECT, such as `transform(h, x -> x + 1), row_number() OVER (…)`, also in the schema alone. The names of a lambda were taken for columns of the table.
 - When the engine ends under `ferrorod run`, the program gets an error at once, with the exit code. PySpark asked a server that was gone for ten minutes, once for each test.
+- Bounds of a frame with a type, `RANGE BETWEEN 1Y PRECEDING AND 1L FOLLOWING`, and frames near the largest TINYINT and SMALLINT, which gave rows where Spark has an error.
 - Rows after a window function over a join, a GROUP BY or a DISTINCT are in the order of the window, as Spark leaves them.
 - A step after a long chain of DataFrames costs less: 414 to 286 µs for `withColumn` after 30 others. Only what is new in the plan is read, and the number of the DataFrame before it stands for the rest.
 - **Wrong before:** `struct(s.*)` of a struct column gave an empty struct.

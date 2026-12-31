@@ -99,17 +99,19 @@ priv fn must_be_bool(b: Bound, what: str) fails { SqlError } {
     if !(b.kind is .Bool || b.kind is .Null) { fail SqlError { class: "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN", message: "$what must be a BOOLEAN, not ${b.kind}" } }
 }
 
-/// Whether an end of the frame around this number is no INT any more. Spark works it out in the type of the column.
-priv fn leaves_int(x: i64, f: Frame, down: bool) -> bool {
+/// Whether an end of the frame around this number is beyond `most`, the largest of the column's type. Spark works it out in that type.
+priv fn leaves_type(x: i64, most: i64, f: Frame, down: bool) -> bool {
     for end in [f.from.clone(), f.to.clone()] {
         let .Some(n) = end else { continue }
-        // Then the column is a BIGINT.
-        if n > 2147483647 || n < -2147483648 { continue }
+        if n > most || n < -most - 1 { return true }
         let at = if down { x - n } else { x + n }
-        if at > 2147483647 || at < -2147483648 { return true }
+        if at > most || at < -most - 1 { return true }
     }
     false
 }
+
+/// The largest number of the types whose frames can leave them: a BIGINT is checked elsewhere.
+priv fn most_of(t: Type) -> Option<i64> { match t { .Tiny => .Some(127), .Small => .Some(32767), .Int => .Some(2147483647), _ => .None } }
 
 priv struct Key { down: bool, nulls_first: bool }
 
@@ -893,13 +895,14 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, lo
                 if keys.len() != groups + 1 { fail if keys.len() == groups { SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_WITHOUT_ORDER", message: "A range window frame cannot be used in an unordered window specification." } } else { SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_MULTI_ORDER", message: "A range window frame with value boundaries cannot be used in a window specification with multiple order by expressions." } } }
                 let down = keys[groups].down
                 if f.unit > 0 && f.unit < 20 { fail unsupported("a frame over a range of months") }
+                let most = most_of(bind(w.order[0].by, scope)?.kind)
                 // NULL is equal to NULL here, and to nothing else.
                 let own: Vec<Option<f64>> = []
                 for i in from..to {
                     own.push(match shown[groups].at(places[i]) {
                         .Null => .None,
                         .Date(x) if x > 100000000 || x < -100000000 => fail unsupported("a range over dates as far away as these"),
-                        .Whole(x) if x <= 2147483647 && x >= -2147483648 && leaves_int(x, f, down) => fail unsupported("a range that ends beyond the largest INT"),
+                        .Whole(x) if most is .Some(top) && leaves_type(x, top, f, down) => fail unsupported("a range that ends beyond the type of its column"),
                         .Date(x) if f.unit > 0 => .Some(if down { -(x * DAY).to_f64() } else { (x * DAY).to_f64() }),
                         .Moment(x) if f.unit > 0 => { if x > 9007199254740992 || x < -9007199254740992 { fail unsupported("a range over times as far away as these") }; .Some(if down { -x.to_f64() } else { x.to_f64() }) },
                         _ if f.unit > 0 => fail SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE", message: "The data type used in the order specification does not support the data type which is used in the range frame." },

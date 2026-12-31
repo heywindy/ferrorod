@@ -1477,6 +1477,15 @@ priv fn Parser.count(mut p: Parser) -> i64 fails { SqlError } {
     if minus { -i } else { i }
 }
 
+/// The same, also as `1Y`, `1S` and `1L`.
+priv fn Parser.typed_count(mut p: Parser) -> i64 fails { SqlError } {
+    let minus = p.sign("-")
+    let .Number(n) = p.peek() else { fail p.wrong() }
+    let .Literal { value: .Whole(i), .. } = number(n)? else { fail p.wrong() }
+    p.at += 1
+    if minus { -i } else { i }
+}
+
 /// One end of a frame. No number: there is no limit.
 priv fn Parser.bound(mut p: Parser, mut unit: i64) -> Option<i64> fails { SqlError } {
     if p.word("CURRENT") { p.need_word("ROW")?; return .Some(0) }
@@ -1488,7 +1497,7 @@ priv fn Parser.bound(mut p: Parser, mut unit: i64) -> Option<i64> fails { SqlErr
         let own = from * 10 + to
         if unit != 0 && unit != own { fail unsupported("a frame between two kinds of INTERVAL") }
         unit = own
-    } else { n = p.count()? }
+    } else { n = p.typed_count()? }
     if p.word("PRECEDING") { return .Some(-n) }
     p.need_word("FOLLOWING")?
     .Some(n)

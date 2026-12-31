@@ -2539,3 +2539,14 @@ s.sql("SELECT a.n an, b.n bn, rank() OVER (ORDER BY a.n, b.n) r FROM lw a JOIN l
 s.sql("SELECT a.n an, b.n bn, sum(b.n) OVER (PARTITION BY a.id ORDER BY a.n DESC, b.n) r FROM lw a JOIN lw b ON a.id = b.id")
 s.sql("SELECT id, count(*) c, rank() OVER (ORDER BY id DESC) r FROM lw GROUP BY id")
 s.sql("SELECT n, row_number() OVER (ORDER BY n DESC) r FROM (SELECT DISTINCT n, id FROM lw)")
+
+# frames that end beyond the type of their column
+s.sql("select x.id, last(x.id) over (order by x.id range between current row and 2147450884 following) l from range(32764, 32767) x")
+s.sql("select x.id, last(x.id) over (order by x.id range between current row and 4 following) l from range(2147483644, 2147483647) x")
+s.sql("select x.id, last(x.id) over (order by x.id desc range between current row and 5 following) l from range(-2147483646, -2147483645) x")
+s.sql("select a, count(*) over (order by a range between 1 preceding and 1 following) c from values (1), (2), (4) t(a)")
+s.sql("select a, count(*) over (order by a range between 1Y preceding and 1Y following) c from values (1Y), (2Y), (4Y) t(a)")
+s.sql("select a, count(*) over (order by a range between 1Y preceding and 1Y following) c from values (1Y), (127Y) t(a)")
+s.sql("select a, count(*) over (order by a range between 1 preceding and 1 following) c from values (1), (2147483647) t(a)")
+s.sql("select a, count(*) over (order by a range between 1L preceding and 1S following) c from values (1), (2), (4) t(a)")
+s.sql("select a, count(*) over (order by a rows between 1L preceding and 1Y following) c from values (1), (2), (4) t(a)")
