@@ -477,7 +477,7 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
     if e is .Name { of, name } { if of == "" { for o in outputs { if same_name(o, name) { return e.clone() } } } }
     if e is .Call { name, args, .. } {
         // Where the order does not show, any will do.
-        if args.len() > 0 && any_order(name) {
+        if any_order(name, args) {
             if args[0] is .Call { name: inner, args: of, distinct } { if inner == "collect_set" || inner == "collect_list" {
                 let list = args.clone()
                 list[0] = .Call { name: "${inner}_any", args: of.clone(), distinct }
@@ -661,55 +661,74 @@ priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory, mut born:
             let r: u64 = 0
             for p in 0..parts.len() { for _ in 0..parts[p] { let t = groups.of[r]; tallies[t].turn(name, p); tallies[t].add(name, c.at(r))?; r += 1 } }
         } else { for r in 0..n { tallies[groups.of[r]].add(name, c.at(r))? } }
-        if name == "collect_set" {
-            let large = false
-            for t in mut tallies { t.table = 16; large = large || t.list.len() > 11 }
-            if large {
-                // How many values of a group are in one partition.
-                let open = unsupported("the order of a collect_set as large as this")
-                let read: Vec<u64> = []
-                for k in g.keys { real_columns_in(k, g.width, mut read) }
-                for x in g.reads { real_columns_in(x, g.width, mut read) }
-                let (plain, apart) = (true, false)
-                for x in g.calls { if x is .Call { name: other, distinct: once, .. } { if !no_matter_how_often(other) { if once { apart = true } else { plain = false } } } }
-                // Where the rows are shows only once the session has told how many cores there are.
-                let _ = cores_of(m)?
-                let ways = grouped_from(g.rows, read, plain, apart, m) ?? (fail open)
-                let sizes: Vec<Vec<u64>> = []
-                for w in ways {
-                    let homes: Vec<i64> = Vec.with_capacity(w.len())
-                    let numbers: Vec<i64> = Vec.with_capacity(w.len())
-                    let rows: Vec<u64> = Vec.with_capacity(w.len())
-                    for (r, p) in w { rows.push(r); homes.push(p.to_i64()); numbers.push(groups.of[r].to_i64()) }
-                    let of = c.pick(rows)
-                    let most: Vec<u64> = Vec.filled(count, 16)
-                    let seen: Map<str, u64> = Map.new()
-                    for r in groups_of([Col { cells: .Whole { of: numbers.clone(), tag: .Whole }, holes: [] }, Col { cells: .Whole { of: homes.clone(), tag: .Whole }, holes: [] }, of.clone()], w.len()).first {
-                        if of.is_hole(r) { continue }
-                        let k = "${numbers[r]} ${homes[r]}"
-                        let many = (seen.get(k) ?? 0) + 1
-                        seen.insert(k, many)
-                        let own = numbers[r].to_u64()
-                        if table_for(many) > most[own] { most[own] = table_for(many) }
-                    }
-                    sizes.push(most)
-                }
-                for s in sizes { for i in 0..count { if s[i] != sizes[0][i] && tallies[i].list.len() > 1 { fail open } } }
-                for i in 0..count { tallies[i].table = sizes[0][i] }
-            }
-        }
+        // The sets whose order depends on what we cannot tell. They keep their values for those who do not ask for it.
+        let unsure: Vec<bool> = Vec.filled(count, false)
+        if name == "collect_set" { unsure = sized(g, c, groups.of, mut tallies, m)? }
         let values: Vec<Value> = Vec.with_capacity(count)
         let wrong: Vec<Wrong> = []
         // The groups with several best rows may be those that nobody reads.
         let open = (name == "max_by" || name == "min_by") && (g.rows.loose || beside_distinct(g.calls))
         for t in mut tallies {
-            if open && t.any { let e = unsupported("$name where several rows are the best and their order is open"); wrong.push(Wrong { row: values.len(), class: e.class, message: e.message }); values.push(.Null) } else { values.push(t.result(name, kind)?) }
+            if unsure[values.len()] {
+                let e = unsupported(OPEN_ORDER)
+                wrong.push(Wrong { row: values.len(), class: e.class, message: e.message })
+                values.push(.List(t.list.clone()))
+            } else if open && t.any { let e = unsupported("$name where several rows are the best and their order is open"); wrong.push(Wrong { row: values.len(), class: e.class, message: e.message }); values.push(.Null) } else { values.push(t.result(name, kind)?) }
         }
         let made = Col.of(values)
         made.wrong = wrong
         out.push(made)
     }
     (out, count)
+}
+
+/// Finds out how large Spark's table is for the set of each group, on which its order depends. Gives those of which nobody can say it.
+priv fn sized(g: Grouping, c: Col, of: Vec<u64>, mut tallies: Vec<Tally>, m: Memory) -> Vec<bool> needs { std.tasks.Tasks } fails { SqlError } {
+    let unsure: Vec<bool> = Vec.filled(tallies.len(), false)
+    let large = false
+    for t in mut tallies { t.table = 16; large = large || t.list.len() > 11 }
+    if !large { return unsure }
+    let sizes = table_sizes(g, c, of, tallies.len(), m)?
+    for i in 0..tallies.len() {
+        // A table of 16 is never too small for so few, wherever their rows are.
+        if sizes.len() == 0 { unsure[i] = tallies[i].list.len() > 11; continue }
+        for s in sizes { if s[i] != sizes[0][i] && tallies[i].list.len() > 1 { unsure[i] = true } }
+        tallies[i].table = sizes[0][i]
+    }
+    unsure
+}
+
+/// The size of the table of each group, for every way in which the rows may lie in partitions. Nothing when we do not know them.
+priv fn table_sizes(g: Grouping, c: Col, groups: Vec<u64>, count: u64, m: Memory) -> Vec<Vec<u64>> needs { std.tasks.Tasks } fails { SqlError } {
+    // How many values of a group are in one partition.
+    let read: Vec<u64> = []
+    for k in g.keys { real_columns_in(k, g.width, mut read) }
+    for x in g.reads { real_columns_in(x, g.width, mut read) }
+    let (plain, apart) = (true, false)
+    for x in g.calls { if x is .Call { name: other, distinct: once, .. } { if !no_matter_how_often(other) { if once { apart = true } else { plain = false } } } }
+    // Where the rows are shows only once the session has told how many cores there are.
+    let _ = cores_of(m)?
+    let ways = grouped_from(g.rows, read, plain, apart, m) ?? []
+    let sizes: Vec<Vec<u64>> = []
+    for w in ways {
+        let homes: Vec<i64> = Vec.with_capacity(w.len())
+        let numbers: Vec<i64> = Vec.with_capacity(w.len())
+        let rows: Vec<u64> = Vec.with_capacity(w.len())
+        for (r, p) in w { rows.push(r); homes.push(p.to_i64()); numbers.push(groups[r].to_i64()) }
+        let of = c.pick(rows)
+        let most: Vec<u64> = Vec.filled(count, 16)
+        let seen: Map<str, u64> = Map.new()
+        for r in groups_of([Col { cells: .Whole { of: numbers.clone(), tag: .Whole }, holes: [] }, Col { cells: .Whole { of: homes.clone(), tag: .Whole }, holes: [] }, of.clone()], w.len()).first {
+            if of.is_hole(r) { continue }
+            let k = "${numbers[r]} ${homes[r]}"
+            let many = (seen.get(k) ?? 0) + 1
+            seen.insert(k, many)
+            let own = numbers[r].to_u64()
+            if table_for(many) > most[own] { most[own] = table_for(many) }
+        }
+        sizes.push(most)
+    }
+    sizes
 }
 
 /// A DISTINCT beside them brings the rows of a group in another order.
@@ -1629,7 +1648,7 @@ priv fn poured(c: Col, from: Type, to: Type, zone: Zone, mut out: Vec<Value>, mu
     for i in 0..c.len() {
         if k < c.wrong.len() && c.wrong[k].row == i {
             wrong.push(Wrong { row: before + i, class: c.wrong[k].class.clone(), message: c.wrong[k].message.clone() })
-            out.push(.Null)
+            out.push(if same && c.wrong[k].is_order() { c.at(i) } else { .Null })
             k += 1
             continue
         }
@@ -2517,13 +2536,6 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
 priv fn side_by_side(a: Vec<Col>, b: Vec<Col>) -> Vec<Col> { let out = a.clone(); for c in b { out.push(c.clone()) }; out }
 
 /// True for functions that give the same for every order of a list.
-priv fn any_order(name: str) -> bool {
-    match name {
-        "sort_array" | "array_sort" | "size" | "array_size" | "cardinality" | "array_contains" | "array_max" | "array_min" => true,
-        _ => false,
-    }
-}
-
 /// Everything that is drawn is inside of an aggregate.
 priv fn drawn_inside(e: Expr) -> bool {
     match e {

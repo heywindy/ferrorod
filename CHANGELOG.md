@@ -1,5 +1,9 @@
 # Changes
 
+## 0.0.17
+
+- A `collect_set` of more than 11 values whose order depends on the partitions no longer stops the question. It is refused only where somebody asks for the order: `size`, `array_contains`, `exists`, `forall`, `sort_array`, `array_max`, `arrays_overlap` and the like get their answer, also through views, joins and UNION ALL.
+
 ## 0.0.16
 
 - Errors say what Spark's say: the whole text, the SQLSTATE, `getSqlState()` and `getMessageParameters()`. Names that are most like a missing column are proposed, types that do not go together are listed, and a cast names the function to use. Of the 2,284 errors in Spark's own SQL tests that had the right class, 1,823 are now the same to the letter up to the SQLSTATE. `tests/errors.py` compares 137 with real Spark.

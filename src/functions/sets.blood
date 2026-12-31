@@ -24,6 +24,85 @@ fn as_hashed(items: Vec<Value>, size: u64, kind: Type) -> Vec<Value> fails { Sql
     out
 }
 
+// ---- sets whose order is open: Spark's depends on where the rows were, and we cannot tell ----
+
+/// Such a cell keeps its items, and this says what is wrong with it.
+const OPEN_ORDER: str = "the order of so large a collect_set, which depends on the partitions; sort_array() around it makes it the same everywhere"
+
+fn Wrong.is_order(w: Wrong) -> bool { w.message.ends_with(OPEN_ORDER) }
+
+/// The functions that give the same for every order of their first argument.
+fn any_order(name: str, args: Vec<Expr>) -> bool {
+    match name {
+        "size" | "array_size" | "cardinality" | "array_contains" | "array_max" | "array_min" | "sort_array" => args.len() > 0,
+        // A comparison of the user may take different items for equal.
+        "array_sort" => args.len() == 1,
+        _ => false,
+    }
+}
+
+/// The same for those that take a condition.
+priv fn asks_all(name: str) -> bool { name == "exists" || name == "forall" }
+
+/// Whether an expression can tell in which order the items of column `u` are.
+fn shows_order(e: Expr, u: u64) -> bool {
+    match e {
+        .At(i) => i == u,
+        .Unary { of, .. } | .Cast { of, .. } => shows_order(of.view(), u),
+        .IsNull { of, .. } => shows_when_mixed(of.view(), u),
+        .Binary { left, right, .. } => shows_order(left.view(), u) || shows_order(right.view(), u),
+        .Case { whens, other, .. } => { for w in whens { if shows_order(w.on, u) || shows_order(w.then, u) { return true } }; shows_order(other.view(), u) },
+        .In { of, list } => shows_order(of.view(), u) || any_shows(list, u),
+        .Ready { what, .. } => shows_order(what.view(), u),
+        .Lambda { body, .. } => reads(body.view(), u),
+        .Call { name, args, .. } => {
+            if name == "arrays_overlap" { for a in args { if shows_when_mixed(a, u) { return true } }; return false }
+            if any_order(name, args) || asks_all(name) { return shows_when_mixed(args[0], u) || any_shows(args[1..args.len()].to_vec(), u) }
+            any_shows(args, u)
+        },
+        _ => reads(e, u),
+    }
+}
+
+/// The same when only the items of the result count and not their order.
+priv fn shows_when_mixed(e: Expr, u: u64) -> bool {
+    match e {
+        .At(_) => false,
+        .Ready { what, .. } => shows_when_mixed(what.view(), u),
+        .Call { name, args, .. } => match name {
+            "filter" | "transform" => {
+                // With two names the second is the place of the item.
+                if args[1] is .Lambda { names, .. } { if names.len() > 1 { return true } }
+                shows_when_mixed(args[0], u) || shows_order(args[1], u)
+            },
+            "coalesce" | "array_distinct" | "array_compact" | "array_union" | "array_intersect" | "array_except" => { for a in args { if shows_when_mixed(a, u) { return true } }; false },
+            _ => shows_order(e, u),
+        },
+        _ => shows_order(e, u),
+    }
+}
+
+priv fn any_shows(all: Vec<Expr>, u: u64) -> bool { for a in all { if shows_order(a, u) { return true } }; false }
+
+priv fn reads(e: Expr, u: u64) -> bool { let used: Vec<u64> = []; columns_in(e, mut used); used.contains(u) }
+
+/// exists() stops at the first item that answers it, so the order decides whether it comes to one that fails.
+/// These work the same conditions out for all items of column `u`: when none of them fails, the order does not matter.
+fn asked_of_all(e: Expr, u: u64, mut out: Vec<Expr>) {
+    match e {
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => asked_of_all(of.view(), u, mut out),
+        .Binary { left, right, .. } => { asked_of_all(left.view(), u, mut out); asked_of_all(right.view(), u, mut out) },
+        .Case { whens, other, .. } => { for w in whens { asked_of_all(w.on, u, mut out); asked_of_all(w.then, u, mut out) }; asked_of_all(other.view(), u, mut out) },
+        .In { of, list } => { asked_of_all(of.view(), u, mut out); for a in list { asked_of_all(a, u, mut out) } },
+        .Ready { what, .. } => asked_of_all(what.view(), u, mut out),
+        .Call { name, args, .. } => {
+            if asks_all(name) && reads(args[0], u) { out.push(.Call { name: "transform", args: args.clone(), distinct: false }) }
+            for a in args { asked_of_all(a, u, mut out) }
+        },
+        _ => (),
+    }
+}
+
 // ---- the bytes that Spark keeps a row or an array in, from which their hash comes ----
 
 priv fn put(mut out: Vec<u8>, at: u64, n: u64, size: u64) { for i in 0..size { out[at + i] = ((n >> (i * 8)) & 255).to_u8() } }
