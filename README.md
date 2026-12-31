@@ -1,7 +1,4 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/icon-dark.svg">
-  <img src="docs/icon-light.svg" alt="" width="72" height="72">
-</picture>
+<img src="docs/icon.svg" alt="" width="96" height="96">
 
 # ferrorod
 
