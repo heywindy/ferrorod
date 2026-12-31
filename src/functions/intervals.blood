@@ -102,7 +102,6 @@ fn parse_span(text: str, from: i64, to: i64) -> Option<i64> fails { SqlError } {
 }
 
 fn is_span(t: Type) -> bool { t is .Span { .. } || t is .Calendar }
-priv fn is_time(t: Type) -> bool { t is .Date || t is .Moment || t is .Local }
 
 /// Months, days and microseconds.
 fn parts_of_span(v: Value) -> (i64, i64, i64) {
@@ -147,16 +146,22 @@ fn bind_span_operation(op: str, a: Bound, b: Bound) -> Option<Bound> fails { Sql
     if op == "-" && times {
         if a.kind is .Date && b.kind is .Date { return .Some(Bound { what: call_of("\0between", [a.what.clone(), b.what.clone()]), kind: .Span { from: 2, to: 2 }, nullable: nulls }) }
         let kind: Type = .Span { from: 2, to: 5 }
-        let local = a.kind is .Local || b.kind is .Local
-        if local && (a.kind is .Moment || b.kind is .Moment) { fail unsupported("a TIMESTAMP and a TIMESTAMP_NTZ taken from each other") }
+        let local = (a.kind is .Local || b.kind is .Local) && !(a.kind is .Moment || b.kind is .Moment)
         let to: Type = if local { .Local } else { .Moment }
         let what = call_of("\0between", [widened(a, to), widened(b, to)])
-        return .Some(Bound { what: if local { call_of("\0plain", [what]) } else { what }, kind, nullable: nulls })
+        return .Some(Bound { what: if local { call_of("\0plain", [what]) } else { what }, kind, nullable: nulls || (local && (a.kind is .Date || b.kind is .Date)) })
     }
     if !is_span(a.kind) && !is_span(b.kind) { return .None }
     let no = SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "Cannot resolve \"$op\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"${sql_name(a.kind)}\" and \"${sql_name(b.kind)}\")." }
     if a.kind is .Null || b.kind is .Null { fail unsupported("$op of an interval and NULL") }
-    if a.kind is .Text || b.kind is .Text { fail unsupported("$op of an interval and a STRING") }
+    if a.kind is .Text || b.kind is .Text {
+        if op != "+" && op != "-" || a.kind is .Calendar || b.kind is .Calendar { fail unsupported("$op of an interval and a STRING") }
+        // The text is a time, and what comes out is a text again.
+        let (text, span) = if a.kind is .Text { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+        let time = Bound { what: .Cast { of: Box.new(text.what.clone()), to: .Moment, lenient: false }, kind: .Moment, nullable: true }
+        let done = bind_span_operation(op, time, span)? ?? (fail no)
+        return .Some(Bound { what: casting(done.what, .Moment, .Text, false)?, kind: .Text, nullable: true })
+    }
     if op == "+" || op == "-" {
         if is_time(a.kind) || (is_time(b.kind) && op == "+") {
             let (time, span) = if is_time(a.kind) { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }

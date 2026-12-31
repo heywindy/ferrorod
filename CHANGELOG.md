@@ -8,6 +8,10 @@
 - A DataFrame after `localCheckpoint()` beside others. Its columns could have the numbers of other columns, and then a query was refused.
 - Programs under `ferrorod run` that make many DataFrames take about half the time (42 to 20 ms for 20 steps over 40 columns, two views and two `collect`). PySpark wrote every step of a DataFrame out
   again for each question, noted for every column from which line it came, and looked for IPython at each call. ferrorod now keeps the message of a step, and works out no plan twice.
+- A join inside a correlated query may use a column from around it in `ON`. This said that there was no such column.
+- The names of correlated queries that use several columns, or one several times: `scalarsubquery(a, b)`.
+- Every operator over every pair of 19 types gives what Spark gives, also its error, with and without ANSI: `1 + date`, `date - '2024-01-01'`, `'2024-01-01' + interval '1' day`, `NULL - interval`,
+  `timestamp - timestamp_ntz`, `pmod('5', 3)`. Of 4,028 such questions 3,997 are the same and none is wrong.
 - VARIANT in tables and files of Parquet, also inside arrays, structs and maps. Spark reads what ferrorod writes and the other way round.
 
 ## 0.0.13
