@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."; here=$PWD; py=${1:-python3}
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 "$py" tests/fields.py
 blood check --all-errors </dev/null
+# No function may get more tangled than it is on main. https://github.com/anveld-dev/bandage
+if command -v bandage >/dev/null; then bandage audit --base origin/main --fail-on warn; else echo "bandage is not installed: not looked at how tangled the code is"; fi
 blood test </dev/null
 blood build ferrorod.main --release --lto full -o build/ferrorod </dev/null
 printf '{"ours": ["sh", "-c", "exec %s/build/ferrorod $PORT"]}' "$here" >"$out/servers.json"

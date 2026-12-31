@@ -29,7 +29,7 @@ All files are one namespace, so a name exists once.
 ## Workflow
 
 - Inner loop: `blood check` and `blood test`
-- `tools/check.sh python` runs every check that needs no JVM; CI runs the same.
+- `tools/check.sh python` runs every check that needs no JVM; CI runs the same. It also asks [bandage](https://github.com/anveld-dev/bandage) whether a function got more tangled than it is on `main`, and then fails: put the new part in a function of its own.
 - `python tests/speed.py build/ferrorod old/ferrorod` times the steps of a test suite, and fails when one is slower than in an older build. Run it against the last release before a new one.
 - With a real Spark at hand, before a pull request: `./test.sh python servers.json questions.json book-folder`. `servers.json` says how to start `ours`, `spark` and `delta` (a Spark with Delta), each listening on `$PORT`.
 - A new behaviour gets a line in the file of `tests/` it belongs to. The first run asks a real Spark and keeps the answer in `tests/spark_answers.json`.
