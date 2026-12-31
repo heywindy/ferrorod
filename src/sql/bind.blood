@@ -20,17 +20,15 @@ fn Scope.find(s: Scope, of: str, name: str) -> u64 fails { SqlError } {
         let found: Option<u64> = .None
         for i in from..to {
             if !same_name(s.columns[i].name, name) || !s.columns[i].is_of(of) { continue }
-            if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference ${whole_name(of, name)} is ambiguous" } }
+            if found is .Some(_) { fail several_columns(s, of, name) }
             found = .Some(i)
         }
         if found is .Some(i) { return i }
     }
-    let known = false
-    for c in s.columns { if c.of != LAMBDA { known = true } }
-    fail SqlError { class: if known { "UNRESOLVED_COLUMN.WITH_SUGGESTION" } else { "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION" }, message: "A column, variable, or function parameter with name ${whole_name(of, name)} cannot be resolved" }
+    fail no_column(s, of, name)
 }
 
-priv fn whole_name(of: str, name: str) -> str { if of == "" { "`$name`" } else { "`$of`.`$name`" } }
+fn whole_name(of: str, name: str) -> str { if of == "" { "`$name`" } else { "`$of`.`$name`" } }
 
 /// The place of the column with this id.
 priv fn Scope.find_id(s: Scope, id: u64, name: str) -> u64 fails { SqlError } {
@@ -83,8 +81,6 @@ priv fn named_like(kind: Type, like: Type) -> Type {
     .Record(out)
 }
 
-priv fn mismatch(what: str, got: Type) -> SqlError { SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve $what: it does not take $got" } }
-
 /// The value as it takes part in an operation with a value of the type `other`.
 priv fn beside(b: Bound, e: Expr, other: Type, old: Option<bool>) -> Bound fails { SqlError } {
     // Without ANSI a text is a DOUBLE in arithmetic, and what stands beside it in a comparison.
@@ -115,7 +111,7 @@ priv fn operation(op: str, a: Bound, b: Bound) -> Bound fails { SqlError } {
     if op != "AND" && op != "OR" { no_variant(a.kind, op)?; no_variant(b.kind, op)? }
     if (a.kind is .Bool && b.kind.is_number()) || (b.kind is .Bool && a.kind.is_number()) { fail SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "The left and right operands of the binary operator have incompatible types (\"${sql_name(a.kind)}\" and \"${sql_name(b.kind)}\")." } }
     let both = wider(a.kind, b.kind)?
-    if op != "+" && op != "-" && op != "*" && op != "/" && op != "%" && (has_map(a.kind) || has_map(b.kind)) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "Maps cannot be compared" } }
+    if op != "+" && op != "-" && op != "*" && op != "/" && op != "%" && (has_map(a.kind) || has_map(b.kind)) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "The `$op` does not support ordering on type \"${sql_name(if has_map(a.kind) { a.kind } else { b.kind })}\"." } }
     if both is .Decimal { .. } && (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
         let x = digits_of(a.kind)
         let y = digits_of(b.kind)
@@ -129,11 +125,11 @@ priv fn operation(op: str, a: Bound, b: Bound) -> Bound fails { SqlError } {
         return operation(op, if a.kind == both { a } else { l }, if b.kind == both { b } else { r })?
     } }
     let kind: Type = match op {
-        "AND" | "OR" => { if !(both is .Bool || both is .Null) { fail mismatch(op, both) }; .Bool },
+        "AND" | "OR" => { if !(both is .Bool || both is .Null) { fail unexpected("first", wanted_by(op), both) }; .Bool },
         "=" | "<=>" | "<>" | "<" | "<=" | ">" | ">=" => .Bool,
-        "/" => { if !(both.is_number() || both is .Null) { fail mismatch(op, both) }; .Double },
+        "/" => { if !(both.is_number() || both is .Null) { fail unexpected("first", wanted_by(op), both) }; .Double },
         // A whole number beside a FLOAT makes both a DOUBLE.
-        _ => { if !(both.is_number() || both is .Null) { fail mismatch(op, both) }; if both is .Float && a.kind != b.kind && !(a.kind is .Null || b.kind is .Null) { .Double } else { both.clone() } },
+        _ => { if !(both.is_number() || both is .Null) { fail unexpected("first", wanted_by(op), both) }; if both is .Float && a.kind != b.kind && !(a.kind is .Null || b.kind is .Null) { .Double } else { both.clone() } },
     }
     // Spark never promises a value for a division.
     let nullable = op == "/" || op == "%" || (op != "<=>" && (nulls || (both is .Local && (may_lose(a.kind, both) || may_lose(b.kind, both)))))
@@ -179,7 +175,7 @@ fn readied(e: Expr, s: Scope) -> Expr fails { SqlError } {
 }
 
 pub fn bind(e: Expr, s: Scope) -> Bound fails { SqlError } {
-    let b = bound(e, s)?
+    let b = bound(e, s) catch { x => fail about(x, e, s) }
     if s.old { if e is .Call { name, args, .. } { if may_be_null(name) && !is_sure(name, args, s) { b.nullable = true } } }
     b
 }
@@ -215,7 +211,7 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
             if (op == "-" || op == "negative") && b.kind is .Text { return bind(.Unary { op: "-", of: Box.new(.Cast { of: Box.new(.Ready { what: Box.new(b.what.clone()), kind: b.kind.clone(), nullable: b.nullable }), to: .Double, lenient: false }) }, s)? }
             if b.kind is .Span { .. } && op != "NOT" { return Bound { what: call_of("\0spannegative", [b.what.clone()]), kind: b.kind.clone(), nullable: b.nullable } }
             let ok = b.kind is .Null || (if op == "NOT" { b.kind is .Bool } else { b.kind.is_number() })
-            if !ok { fail mismatch(op, b.kind) }
+            if !ok { fail unexpected("first", wanted_by(op), b.kind) }
             Bound { nullable: b.nullable, kind: if op == "NOT" { .Bool } else if b.kind is .Null { .Double } else { b.kind }, what: .Unary { op: op.clone(), of: Box.new(b.what) } }
         },
         .Binary { op, left, right } => {
@@ -264,7 +260,7 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
             let out: Vec<When> = []
             for i in 0..whens.len() {
                 let on = bind(whens[i].on, s)?
-                if !(on.kind is .Bool || on.kind is .Null) { fail mismatch("CASE", on.kind) }
+                if !(on.kind is .Bool || on.kind is .Null) { fail unexpected("first", "\"BOOLEAN\"", on.kind) }
                 out.push(When { on: on.what, then: widened(thens[i], kind) })
             }
             Bound { what: .Case { whens: out, other: Box.new(widened(last, kind)), style }, kind, nullable }
@@ -279,8 +275,8 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
                 if b.kind is .Date && (to.is_number() || to is .Bool) { return Bound { what: .Cast { of: Box.new(b.what), to: to.clone(), lenient: false }, kind: to.clone(), nullable: true } }
                 if is_span(to) || is_span(b.kind) || b.kind is .Map { .. } || !may_cast(b.kind, to) { fail unsupported("a cast of ${sql_name(b.kind)} to ${sql_name(to)} without ANSI") }
             }
-            if to is .Binary && !lenient && !s.old && b.kind.is_whole() { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION", message: "Cannot cast \"${sql_name(b.kind)}\" to \"BINARY\" with ANSI mode on" } }
-            if !may_cast(b.kind, to) || (to is .Binary && !s.old && !(b.kind is .Text || b.kind is .Binary || b.kind is .Null || b.kind is .Variant)) { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", message: "Cannot cast \"${sql_name(b.kind)}\" to \"${sql_name(to)}\"" } }
+            if to is .Binary && !lenient && !s.old && b.kind.is_whole() { fail SqlError { class: "DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION", message: "cannot cast \"${sql_name(b.kind)}\" to \"BINARY\" with ANSI mode on" } }
+            if !may_cast(b.kind, to) || (to is .Binary && !s.old && !(b.kind is .Text || b.kind is .Binary || b.kind is .Null || b.kind is .Variant)) { fail no_cast(b.kind, to) }
             if b.kind == to { return Bound { what: b.what, kind: to.clone(), nullable } }
             Bound { what: casting(b.what, b.kind, to, lenient)?, kind: to.clone(), nullable }
         },
@@ -299,7 +295,7 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
         .Call { name, args, distinct } => {
             if name.starts_with(NO_ROUTINE) { fail no_function(name) }
             if name == PYTHON { if args[1] is .Literal { kind, .. } { for i in 4..args.len() { let _ = bind(unlabelled(args[i]), s)? }; return Bound { what: e.clone(), kind: kind.clone(), nullable: true } } }
-            if is_aggregate(name) { fail SqlError { class: "INVALID_AGGREGATE", message: "$name is not allowed here" } }
+            if is_aggregate(name) { fail SqlError { class: "NESTED_AGGREGATE_FUNCTION", message: "It is not allowed to use an aggregate function in the argument of another aggregate function. Please use the inner aggregate function in a sub-query." } }
             if distinct { fail unsupported("DISTINCT in $name") }
             if name == FOUND || name == MAYBE {
                 let b = bind(args[0], s)?
@@ -513,7 +509,7 @@ priv fn type_of_aggregate(name: str, kind: Type) -> Type fails { SqlError } {
         "avg" | "mean" if kind is .Decimal { .. } => { let d = digits_of(kind); .Decimal { precision: if d.0 + 4 > 38 { 38 } else { d.0 + 4 }, scale: if d.1 + 4 > 38 { 38 } else { d.1 + 4 } } },
         "avg" | "mean" => if kind.is_number() { .Double } else { fail unsupported("avg of $kind") },
         "min" | "max" if has_variant(kind) => { no_variant(kind, name)?; kind.clone() },
-        "min" | "max" if has_map(kind) => fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "Maps have no order" },
+        "min" | "max" if has_map(kind) => fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "The `$name` does not support ordering on type \"${sql_name(kind)}\"." },
         "min" | "max" | "first" | "last" | "first_value" | "last_value" | "any_value" | "first\0" | "last\0" | "first_value\0" | "last_value\0" | "any_value\0" | "nth_value" => kind.clone(),
         "stddev" | "stddev_samp" | "std" | "stddev_pop" | "variance" | "var_samp" | "var_pop" | "skewness" | "kurtosis" | "median" => { if !kind.is_number() || kind is .Decimal { .. } { fail unsupported("$name of ${sql_name(kind)}") }; .Double },
         "regr_count" => .Long,
@@ -528,8 +524,8 @@ priv fn type_of_aggregate(name: str, kind: Type) -> Type fails { SqlError } {
         "schema_of_variant_agg" => { if !(kind is .Variant) { fail unsupported("$name of ${sql_name(kind)}") }; .Text },
         "bitmap_construct_agg" => { if !kind.is_whole() { fail unsupported("$name of ${sql_name(kind)}") }; .Binary },
         "bitmap_or_agg" => { if !(kind is .Binary) { fail unsupported("$name of ${sql_name(kind)}") }; .Binary },
-        "count_if" => { if !(kind is .Bool || kind is .Null) { fail mismatch(name, kind) }; .Long },
-        "bool_and" | "bool_or" | "every" | "some" | "any" => { if !(kind is .Bool || kind is .Null) { fail mismatch(name, kind) }; .Bool },
+        "count_if" => { if !(kind is .Bool || kind is .Null) { fail unexpected("first", "\"BOOLEAN\"", kind) }; .Long },
+        "bool_and" | "bool_or" | "every" | "some" | "any" => { if !(kind is .Bool || kind is .Null) { fail unexpected("first", "\"BOOLEAN\"", kind) }; .Bool },
         "collect_list" | "collect_set" | "collect_list_any" | "collect_set_any" => list_of(kind, false),
         "max_by" | "min_by" => if kind is .Record(f) { f[0].kind.clone() } else { .Null },
         _ => fail no_function(name),
@@ -613,7 +609,7 @@ priv fn side_of(n: Option<i64>, side: str, unit: i64) -> str {
 }
 
 /// The type of an expression, or NULL when it has none here.
-priv fn kind_of(e: Expr, s: Scope) -> Type { try { let b = bind(e, s)?; b.kind.clone() } catch { SqlError { .. } => .Null } }
+fn kind_of(e: Expr, s: Scope) -> Type { try { let b = bind(e, s)?; b.kind.clone() } catch { SqlError { .. } => .Null } }
 
 /// Beside whole numbers Spark compares with the next whole number instead of a DECIMAL.
 priv fn whole_beside(e: Expr, up: bool) -> str {
@@ -627,7 +623,7 @@ priv fn whole_beside(e: Expr, up: bool) -> str {
 priv fn is_there(s: Scope, of: str, name: str) -> bool { try { let _ = s.find(of, name)?; true } catch { SqlError { class, .. } => class == "AMBIGUOUS_REFERENCE" } }
 
 /// An expression as Spark writes it in names and messages.
-priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
+fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
     match e {
         .Ready { .. } => fail unsupported("this item without an alias"),
         .Name { of: "\0lambda", .. } => "namedlambdavariable()",

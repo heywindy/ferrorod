@@ -1,0 +1,146 @@
+# Names
+select foo from (select 1 as fob, 2 as bar)
+select foo from values (1, 2, 3, 4, 5, 6, 7) t(a, fo, boo, food, zzzz, f, foo_1)
+select t.foo from values (1, 2) t(a, b)
+select u.a from values (1, 2) t(a, b)
+select nope from values (1) t(a) join values (2) u(b)
+select t.nope from values (1) t(a) join values (2) u(b)
+select nope
+select nope from range(3)
+select a from values (1) t(a) join values (2) u(a)
+select a from values (1) t(a) where nope > 1
+select a from values (1) t(a) order by nope
+select a from values (1) t(a) group by nope
+select upper(nope) from values (1) t(a)
+select struct(1 as x).y
+select struct(1 as x, 2 as z).y
+select * from nosuch
+select * from nodb.nosuch
+insert into nosuch values (1)
+drop table nosuch
+describe nosuch
+select nofn(1)
+select default.nofn(1)
+use nodb
+# Syntax
+select 1 +
+select from where
+selct 1
+select (1
+select 'a
+# Numbers
+select 1 / 0
+select 1 % 0
+select 1 div 0
+select 2147483647 + 1
+select 2147483647 * 2
+select -2147483648 - 1
+select 9223372036854775807L + 1L
+~ select cast(300 as tinyint)
+select cast(3000000000 as int)
+select cast(1e20 as bigint)
+select cast('a' as int)
+select cast('a' as date)
+select cast('x' as boolean)
+select cast('' as double)
+select cast(123.45 as decimal(4, 2))
+select abs(-2147483648)
+# Arrays and maps
+select array(1)[3]
+select array(1)[-1]
+select element_at(array(1), 3)
+select element_at(array(1), 0)
+select map(1, 2, 1, 3)
+select map(null, 1)
+# Types
+select 1 as a, 'x' + array(1)
+select 1 = array(1)
+select array(1) + 1
+select date'2020-01-01' + true
+select date'2020-01-01' * 2
+select true + true
+select timestamp'2020-01-01 00:00:00' / 2
+select 1 and true
+select not 1
+select cast(array(1) as int)
+select cast(1 as binary)
+select cast(date'2020-01-01' as int)
+select array(1, map(1, 2))
+select coalesce(1, array(1))
+select case when true then 1 else array(1) end
+select if(true, 1, array(1))
+select if(1, 2, 3)
+select 1 in (array(1))
+select sum(array(1))
+~ select max(map(1, 2))
+select a from values (map(1, 2)) t(a) order by a
+select a from values (1) t(a) where a
+# Aggregates and windows
+select a, count(*) from values (1, 2) t(a, b)
+select a, b, count(*) from values (1, 2) t(a, b) group by a
+~ select a, sum(b) from values (1, 2) t(a, b) group by a having c > 1
+select sum(sum(a)) from values (1) t(a)
+~ select a from values (1) t(a) where count(a) > 1
+select a from values (1) t(a) where row_number() over (order by a) = 1
+~ select sum(a) from values (1) t(a) group by sum(a)
+select a from values (1) t(a) group by 3
+select a from values (1) t(a) order by 3
+select row_number() over (partition by a) from values (1) t(a)
+select sum(a) over w from values (1) t(a)
+# Sets of rows
+select * from values (1) t(a) union select 1, 2
+select 1 union all select array(1)
+select 1 except select array(1)
+select 1 intersect select 1, 2
+select * from values (1), (1, 2)
+select * from values (1) t(a, b)
+select (select 1 union all select 2)
+select (select 1, 2)
+# Arguments
+select upper(1, 2)
+select upper()
+select substring('a')
+select date_add('x', 1)
+~ select to_date('x', 'yyyy')
+~ select to_date('2020-13-01', 'yyyy-MM-dd')
+select make_date(2020, 13, 1)
+~ select date_trunc()
+select raise_error('no')
+select assert_true(false)
+select assert_true(false, 'no')
+select date'2020-13-01'
+select timestamp'x'
+select interval 'x' day
+select explode(1)
+~ select explode(array(1)) + 1
+select encode('a', 'nope')
+select regexp_extract('a', '(a)', 3)
+select a from values (1) t(a) limit -1
+select a from values (1) t(a) limit a
+# DataFrames
+df["nope"]
+df.select("nope")
+df.select("t.a")
+df.select("a.b")
+df.alias("t").select("t.nope")
+df.filter("nope > 1")
+df.filter("a")
+df.filter(F.col("a"))
+df.withColumn("z", F.col("nope") + 1)
+df.groupBy("nope").count()
+df.groupBy("a").agg(F.sum("nope"))
+df.groupBy("a").agg(F.col("b"))
+df.groupBy("a").pivot("nope").count()
+df.orderBy("nope")
+df.dropDuplicates(["nope"])
+df.fillna(1, ["nope"])
+df.join(other, "nope")
+df.join(other, "b")
+df.join(other, "c")
+df.join(other, df.a == other.a).select("a")
+df.union(df.select("a"))
+df.unionByName(other)
+df.select(F.col("b").cast("int"))
+df.select(F.col("a") + F.array("a"))
+df.select(F.when(F.col("a"), 1))
+df.select(F.expr("nofn(a)"))

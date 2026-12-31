@@ -343,7 +343,7 @@ priv fn settings(sets: Vec<(str, Expr)>, own: Vec<Column>, first: u64) -> Vec<Ex
     for (name, e) in sets {
         let at: Option<u64> = .None
         for i in 0..own.len() { if same_name(own[i].name, name) { at = .Some(i) } }
-        let .Some(i) = at else { fail SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name `$name` cannot be resolved." } }
+        let .Some(i) = at else { fail unknown_column(name, own) }
         if seen.contains(name.lower()) { fail SqlError { class: "DELTA_CONFLICT_SET_COLUMN", message: "There is a conflict from these SET columns: [`$name`, `$name`]." } }
         seen.push(name.lower())
         out[i] = e.clone()
@@ -660,7 +660,7 @@ fn Service.insert_delta(mut s: Service, at: u64, rows: Table, columns: Vec<str>,
                 found = true
                 if i < rows.columns.len() { what[j] = .At(i) }
             } }
-            if !found { fail SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name `${columns[i]}` cannot be resolved." } }
+            if !found { fail unknown_column(columns[i], own) }
         }
         if columns.len() != rows.columns.len() { fail SqlError { class: "INSERT_COLUMN_ARITY_MISMATCH.${if rows.columns.len() < columns.len() { "NOT_ENOUGH_DATA_COLUMNS" } else { "TOO_MANY_DATA_COLUMNS" }}", message: "Cannot write to `$full`, the reason is not the same number of columns." } }
         for j in 0..own.len() { if !given[j] && !own[j].nullable { fail SqlError { class: "DELTA_INSERT_COLUMN_MISMATCH", message: "Column ${own[j].name} is not specified in INSERT" } } }
@@ -755,7 +755,7 @@ priv fn Service.column_to_change(s: Service, name: str, column: str, what: str) 
 /// ALTER TABLE … RENAME COLUMN.
 fn Service.recall(mut s: Service, name: str, from: str, to: str) needs { std.tasks.Tasks } fails { SqlError } {
     let (at, place) = s.column_to_change(name, from, "RENAME COLUMN")?
-    let .Some(i) = place else { fail unknown_column(from) }
+    let .Some(i) = place else { fail unknown_column(from, s.views[at].table.columns) }
     let v = s.views[at].again()
     for c in v.table.columns { if same_name(c.name, to) { fail SqlError { class: "FIELD_ALREADY_EXISTS", message: "Cannot rename column, because `$to` already exists." } } }
     if !v.mapped { fail SqlError { class: "DELTA_UNSUPPORTED_RENAME_COLUMN", message: "Column rename is not supported for your Delta table. Please enable Column Mapping on your Delta table with mapping mode 'name'." } }
@@ -772,7 +772,7 @@ fn Service.without(mut s: Service, name: str, columns: Vec<str>, if_there: bool)
     let at = s.table_at(name)?
     for c in columns {
         let (_, place) = s.column_to_change(name, c, "DROP COLUMN")?
-        if place is .Some(i) { gone.push(i + 0) } else if !if_there { fail unknown_column(c) }
+        if place is .Some(i) { gone.push(i + 0) } else if !if_there { fail unknown_column(c, s.views[at].table.columns) }
     }
     if gone.len() == 0 { return }
     let v = s.views[at].again()

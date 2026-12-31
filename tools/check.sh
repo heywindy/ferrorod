@@ -23,9 +23,10 @@ run classic "$py" tests/classic.py "$out/servers.json"
 run sets "$py" tests/sets.py "$out/servers.json"
 run kinds "$py" tests/kinds.py "$out/servers.json"
 run hostile "$py" -W ignore tests/hostile.py "$here/build/ferrorod"
+run errors "$py" -W ignore tests/errors.py "$out/servers.json"
 run long build/ferrorod run "$py" -W ignore tests/long.py
 run dead build/ferrorod run "$py" -W error tests/dead.py
 run suite build/ferrorod run "$py" -m pytest -q -p no:cacheprovider -W error tests/suite
 wait
-for n in many frames frames-old stories stories-old classic sets kinds hostile long dead suite; do grep -A2 '^WRONG' "$out/$n.txt" | cut -c1-600 || true; tail -1 "$out/$n.txt"; done
+for n in many frames frames-old stories stories-old classic sets kinds errors hostile long dead suite; do grep -A2 '^WRONG' "$out/$n.txt" | cut -c1-600 || true; tail -1 "$out/$n.txt"; done
 if [ -s "$out/bad" ]; then for n in $(cat "$out/bad"); do echo "FAILED: $n"; tail -15 "$out/$n.err" | cut -c1-300; done; exit 1; fi

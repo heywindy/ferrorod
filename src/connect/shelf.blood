@@ -1342,7 +1342,7 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
                 return nothing()
             } }
             let (home, last) = s.address(name)?
-            if !s.there(home, last) { fail not_found(name) }
+            if !s.there(home, last) { fail not_found("spark_catalog\0$home\0$last") }
             let is_view = !(s.kept_view_at(home, last) is .None)
             if view && !is_view { fail SqlError { class: "EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE", message: "The table `spark_catalog`.`$home`.`$last` does not support ALTER VIEW ... RENAME TO. Please use ALTER TABLE instead." } }
             if !view && is_view { fail SqlError { class: "EXPECT_TABLE_NOT_VIEW.USE_ALTER_VIEW", message: "The view `spark_catalog`.`$home`.`$last` does not support ALTER TABLE ... RENAME TO. Please use ALTER VIEW instead." } }
@@ -1401,7 +1401,7 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             // A temporary view goes first, also for DROP TABLE.
             if !name.contains("\0") { for i in 0..s.views.len() { if s.views[i].home == "" && same_name(s.views[i].name, name) { s.forget(name); s.follow(name); return nothing() } } }
             let (home, last) = s.address(name)?
-            if !s.there(home, last) { if if_there { return nothing() }; fail not_found(name) }
+            if !s.there(home, last) { if if_there { return nothing() }; fail not_found("spark_catalog\0$home\0$last") }
             let kept = !(s.kept_view_at(home, last) is .None)
             if !view && kept { fail SqlError { class: "WRONG_COMMAND_FOR_OBJECT_TYPE", message: "The operation DROP TABLE requires a EXTERNAL or MANAGED. But spark_catalog.$home.$last is a VIEW. Use DROP VIEW instead." } }
             if view && !kept && home != "global_temp" { fail SqlError { class: "WRONG_COMMAND_FOR_OBJECT_TYPE", message: "The operation DROP VIEW requires a VIEW. But `$home`.`$last` is a TABLE. Use DROP TABLE instead." } }
@@ -1437,7 +1437,7 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
                 for i in 0..columns.len() {
                     let found = false
                     for j in 0..own.len() { if same_name(own[j].name, columns[i]) { if places[j] is .Some(_) { fail SqlError { class: "COLUMN_ALREADY_EXISTS", message: "The column `${columns[i].lower()}` already exists." } }; places[j] = .Some(i); found = true } }
-                    if !found { fail SqlError { class: "UNRESOLVED_COLUMN.WITH_SUGGESTION", message: "A column, variable, or function parameter with name `${columns[i]}` cannot be resolved." } }
+                    if !found { fail unknown_column(columns[i], own) }
                 }
             } else if rows.columns.len() != own.len() { fail SqlError { class: "INSERT_COLUMN_ARITY_MISMATCH.${if rows.columns.len() < own.len() { "NOT_ENOUGH_DATA_COLUMNS" } else { "TOO_MANY_DATA_COLUMNS" }}", message: "Cannot write to `spark_catalog`.`${s.views[at].home}`.`${s.views[at].name}`, the reason is not the same number of columns." } }
             s.write(at, { let m = Memory.of(s.views); fit_for(rows, own, places, mut m)? }, over)?

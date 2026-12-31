@@ -61,7 +61,7 @@ priv fn take_windows(e: Expr, mut found: Vec<Win>) -> Expr fails { SqlError } {
             let free = name == "rank" || name == "dense_rank" || name == "percent_rank"
             if ranks && !free && args.len() > (if name == "ntile" { 1 } else { 0 }) { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "`$name` takes no arguments" } }
             if order.len() == 0 && name == "nth_value" { fail SqlError { class: "_LEGACY_ERROR_TEMP_1037", message: "Window function nth_value() requires window to be ordered, please add ORDER BY clause." } }
-            if order.len() == 0 && (ranks || moves) { fail SqlError { class: "INVALID_WINDOW_SPEC", message: "Window function $name() requires window to be ordered" } }
+            if order.len() == 0 && (ranks || moves) { fail SqlError { class: "_LEGACY_ERROR_TEMP_1037", message: "Window function $name() requires window to be ordered, please add ORDER BY clause. For example SELECT $name()(value_expr) OVER (PARTITION BY window_partition ORDER BY window_ordering) from table." } }
             found.push(Win { name: name.clone(), args: if free { [] } else { args.clone() }, partition: partition.clone(), order: order.clone(), frame: same_frame(frame) })
             .Name { of: WINDOWS, name: "${found.len() - 1}" }
         },
@@ -95,8 +95,16 @@ priv fn take_windows(e: Expr, mut found: Vec<Win>) -> Expr fails { SqlError } {
     }
 }
 
-priv fn must_be_bool(b: Bound, what: str) fails { SqlError } {
-    if !(b.kind is .Bool || b.kind is .Null) { fail SqlError { class: "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN", message: "$what must be a BOOLEAN, not ${b.kind}" } }
+/// `a ASC NULLS FIRST`
+priv fn told_order(e: Expr, by: Order, s: Scope) -> str {
+    let text = shown(e, s) catch { SqlError { .. } => "expression" }
+    "$text ${if by.down { "DESC" } else { "ASC" }} NULLS ${if by.nulls_first { "FIRST" } else { "LAST" }}"
+}
+
+priv fn must_be_bool(b: Bound, of: Expr, s: Scope) fails { SqlError } {
+    if b.kind is .Bool || b.kind is .Null { return }
+    let text = shown(of, s) catch { SqlError { .. } => "condition" }
+    fail SqlError { class: "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN", message: "Cannot resolve \"$text\" due to data type mismatch: Filter expression \"$text\" of type \"${sql_name(b.kind)}\" is not a boolean." }
 }
 
 /// Whether an end of the frame around this number is beyond `most`, the largest of the column's type. Spark works it out in that type.
@@ -524,7 +532,7 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
         .Ready { .. } => e.clone(),
         .Name { name, .. } | .Attr { name, .. } => {
             if bound is .None { let _ = bind(e, g.scope)? }
-            fail SqlError { class: if g.keys.len() == 0 && g.sets.len() == 0 { "MISSING_GROUP_BY" } else { "MISSING_AGGREGATION" }, message: "The non-aggregating expression `$name` is based on columns which are not participating in the GROUP BY clause" }
+            fail not_grouped(name, g.keys.len() > 0 || g.sets.len() > 0)
         },
         .Unary { op, of } => .Unary { op: op.clone(), of: Box.new(over_groups(of.view(), mut g, outputs)?) },
         .IsNull { of, negated } => .IsNull { of: Box.new(over_groups(of.view(), mut g, outputs)?), negated },
@@ -1026,15 +1034,15 @@ priv fn values_of(rows: Vec<Vec<Expr>>, alias: str, mut m: Memory) -> Table fail
     // Spark looks at the rows while it reads the text, unless they call a function.
     let calls = false
     for r in rows { for e in r { if sought(e, .Calls).len() > 0 { calls = true } } }
-    let early = if calls { "Invalid inline table after its functions are known." } else { INLINE }
-    for r in rows {
-        if r.len() != columns.len() { fail SqlError { class: "INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH", message: "$early Expected ${columns.len()} columns but found ${r.len()} columns" } }
+    for row in 0..rows.len() {
+        let r = rows[row]
+        if r.len() != columns.len() { fail SqlError { class: "INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH", message: "${if calls { "[INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH] " } else { "" }}$INLINE Inline table expected ${columns.len()} columns but found ${r.len()} columns in row $row." } }
         let line: Vec<Bound> = []
         for i in 0..r.len() {
             let b = bind(r[i], Scope.of([], m.zone.old))?
             // Here a FLOAT stays one beside whole numbers.
             columns[i].kind = if columns[i].kind is .Float && b.kind.is_whole() || columns[i].kind.is_whole() && b.kind is .Float { .Float } else {
-                wider_or(columns[i].kind, b.kind, false, SqlError { class: "INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE", message: "$early Found incompatible types in the column `${columns[i].name}` for inline table." })?
+                wider_or(columns[i].kind, b.kind, false, SqlError { class: "INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE", message: "${if calls { "[INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE] " } else { "" }}$INLINE Found incompatible types in the column `${columns[i].name}` for inline table." })?
             }
             if b.nullable { columns[i].nullable = true }
             line.push(b)
@@ -1127,7 +1135,7 @@ fn load(source: Source, views: Vec<View>, r: Reads) -> Table needs { std.tasks.T
         },
         .Renamed { of, names } => {
             let t = load(of.view(), views, Reads.everything())?
-            if names.len() != t.columns.len() && of.view() is .Values { .. } { fail SqlError { class: "INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH", message: "$INLINE Expected ${names.len()} columns but found ${t.columns.len()} columns in row 0." } }
+            if names.len() != t.columns.len() && of.view() is .Values { .. } { fail SqlError { class: "INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH", message: "$INLINE Inline table expected ${names.len()} columns but found ${t.columns.len()} columns in row 0." } }
             if names.len() != t.columns.len() { fail SqlError { class: "ASSIGNMENT_ARITY_MISMATCH", message: "Number of column aliases does not match number of columns: ${names.len()} and ${t.columns.len()}" } }
             for i in 0..names.len() { t.columns[i].name = names[i].clone() }
             t
@@ -1363,15 +1371,14 @@ priv fn join_all(given: Table, other: Table, kind: Joining, on: Option<Expr>, us
     if on is .Some(e) {
         let x = bind(e, scope)?
         if x.kind is .Null { fail SqlError { class: "JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE", message: "The join condition has the invalid type \"VOID\", expected \"BOOLEAN\"." } }
-        must_be_bool(x, "ON")?
+        must_be_bool(x, e, scope)?
         check = .Some(x.what)
     }
     let keys: Vec<u64> = []
     let hidden: Vec<u64> = []
     for name in using {
-        let missing = SqlError { class: "UNRESOLVED_USING_COLUMN_FOR_JOIN", message: "USING column `$name` cannot be resolved on one side of the join" }
-        let l = Scope.of(a.columns, m.zone.old).find("", name) catch { e => fail if e.class.starts_with("UNRESOLVED") { missing } else { e } }
-        let r = (Scope.of(b.columns, m.zone.old).find("", name) catch { e => fail if e.class.starts_with("UNRESOLVED") { missing } else { e } }) + a.columns.len()
+        let l = Scope.of(a.columns, m.zone.old).find("", name) catch { e => fail if e.class.starts_with("UNRESOLVED") { no_key(name, "left", a.columns) } else { e } }
+        let r = (Scope.of(b.columns, m.zone.old).find("", name) catch { e => fail if e.class.starts_with("UNRESOLVED") { no_key(name, "right", b.columns) } else { e } }) + a.columns.len()
         if m.zone.old && (all[l].kind is .Bool) != (all[r].kind is .Bool) { fail unsupported("a join of BOOLEAN with another type without ANSI") }
         let _ = wider_or(all[l].kind, all[r].kind, true, SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "The left and right operands of the binary operator have incompatible types (\"${sql_name(all[l].kind)}\" and \"${sql_name(all[r].kind)}\")." })?
         keys.push(l)
@@ -1575,10 +1582,10 @@ fn copy_of(t: Table) -> Table { Table { columns: t.columns.clone(), cols: t.cols
 
 /// All rows of `a` and then those of `b`, with the names of `a`.
 fn stacked(a: Table, b: Table, all: bool, m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    if a.columns.len() != b.columns.len() { fail SqlError { class: "NUM_COLUMNS_MISMATCH", message: "UNION needs the same number of columns: ${a.columns.len()} and ${b.columns.len()}" } }
+    if a.columns.len() != b.columns.len() { fail not_as_wide("UNION", a.columns.len(), b.columns.len()) }
     let columns: Vec<Column> = []
     for i in 0..a.columns.len() {
-        let kind = wider(a.columns[i].kind, b.columns[i].kind, true, m.zone.old) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { SqlError { class: "INCOMPATIBLE_COLUMN_TYPE", message: "UNION can only be performed on tables with compatible column types. Column ${i + 1} of the second table is \"${sql_name(b.columns[i].kind)}\" type which is not compatible with \"${sql_name(a.columns[i].kind)}\" at the same column of the first table." } } else { e } }
+        let kind = wider(a.columns[i].kind, b.columns[i].kind, true, m.zone.old) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { not_alike("UNION", i, a.columns[i].kind, b.columns[i].kind) } else { e } }
         columns.push(Column { of: a.columns[i].of.clone(), id: a.columns[i].id, name: a.columns[i].name.clone(), kind: kind.clone(), nullable: (!m.zone.old && text_read(a.columns[i].kind, b.columns[i].kind)) || time_lost(a.columns[i].kind, b.columns[i].kind) || a.columns[i].nullable || b.columns[i].nullable, notes: if a.columns[i].kind == kind { a.columns[i].notes.clone() } else { "" } })
     }
     if !all { no_maps(columns)? }
@@ -1644,7 +1651,7 @@ fn Table.plain(t: Table) -> Table { let cols: Vec<Col> = []; for c in t.cols { c
 fn at_number(e: Expr, items: Vec<Expr>, class: str) -> Expr fails { SqlError } {
     if e is .Literal { value, kind: _ } {
         if value is .Whole(n) {
-            if n < 1 || n.to_u64() > items.len() { fail SqlError { class: class.clone(), message: "position $n is not in the select list (valid range is [1, ${items.len()}])" } }
+            if n < 1 || n.to_u64() > items.len() { fail SqlError { class: class.clone(), message: "${if class.starts_with("GROUP") { "GROUP" } else { "ORDER" }} BY position $n is not in select list (valid range is [1, ${items.len()}])" } }
             return items[n.to_u64() - 1].clone()
         }
     }
@@ -1891,7 +1898,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         if q.filter is .Some(f) { if has_chance(f) {
             let what = drawn_for(f, mut wide, alone, mut m)?
             let b = bind(changed(what, queries)?, Scope.of(wide.columns, m.zone.old))?
-            must_be_bool(b, "WHERE")?
+            must_be_bool(b, f, Scope.of(input.columns, m.zone.old))?
             let kept = kept_by(b.what, wide.cols, wide.count, mut m)?
             let rest = input.pick(kept, input.loose)
             rest.parts = parts_left(input, kept)
@@ -1903,7 +1910,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         if q.filter is .Some(f) {
             // First what WHERE keeps, then what is drawn for it.
             let b = bind(changed(f, queries)?, Scope.of(input.columns, m.zone.old))?
-            must_be_bool(b, "WHERE")?
+            must_be_bool(b, f, Scope.of(input.columns, m.zone.old))?
             let kept = kept_by(b.what, input.cols, input.count, mut m)?
             let rest = input.pick(kept, input.loose)
             rest.parts = parts_left(input, kept)
@@ -1950,7 +1957,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         let filter: Option<Expr> = match q.filter { .Some(f) => .Some(answered(f, mut wide, views)?), .None => .None }
         if wide.columns.len() > before {
             let b = bind(changed(filter ?? (fail unsupported("a query in WHERE")), queries)?, Scope.of(wide.columns, m.zone.old))?
-            must_be_bool(b, "WHERE")?
+            must_be_bool(b, filter ?? .Star(""), Scope.of(input.columns, m.zone.old))?
             let kept = kept_by(b.what, wide.cols, wide.count, mut m)?
             let less = own_select(q)
             less.filter = .None
@@ -1999,7 +2006,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     let waiting: Option<Expr> = .None
     if q.filter is .Some(f) {
         let b = bind(if reads.queries { changed(f, queries)? } else { f.clone() }, Scope.of(input.columns, m.zone.old))?
-        must_be_bool(b, "WHERE")?
+        must_be_bool(b, f, Scope.of(input.columns, m.zone.old))?
         // Large groups may be made and filtered in one go.
         if input.count >= MANY && only_groups(q) { waiting = .Some(b.what) } else { input = left_by(b.what, input, q, sorting, mut m)? }
     }
@@ -2282,7 +2289,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         let all = wide.clone()
         for c in columns { all.push(c.clone()) }
         let b = bind(e, Scope { columns: all, split: wide.len(), old: m.zone.old })?
-        must_be_bool(b, what)?
+        must_be_bool(b, e, Scope.of(wide, m.zone.old))?
         let kept = kept_by(b.what, side_by_side(input.cols, out), count, mut m)?
         sifted_late = true
         let on: Vec<u64> = []
@@ -2327,7 +2334,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         for i in 0..order.len() {
             let b = bind(order[i], Scope { columns: all.clone(), split: columns.len(), old: m.zone.old })?
             no_variant(b.kind, "sortorder")?
-            if has_map(b.kind) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "Maps have no order" } }
+            if has_map(b.kind) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", message: "Cannot resolve \"${told_order(order[i], sorting[i], Scope.of(columns, m.zone.old))}\" due to data type mismatch: The `sortorder` does not support ordering on type \"${sql_name(b.kind)}\"." } }
             terms.push(b.what)
             keys.push(Key { down: sorting[i].down, nulls_first: sorting[i].nulls_first })
         }
@@ -2409,17 +2416,19 @@ priv fn Table.with_kind(t: Table, i: u64, kind: Type, zone: Zone) -> Table fails
     out
 }
 
+priv fn operator_of(without: bool, all: bool) -> str { "${if without { "EXCEPT" } else { "INTERSECT" }}${if all { " ALL" } else { "" }}" }
+
 /// The rows of `a` that `b` does not have, or those that both have. With `all` every row counts for one.
 fn sifted(a: Table, b: Table, without: bool, all: bool, zone: Zone) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     for c in a.cols { c.sound()? }
     for c in b.cols { c.sound()? }
-    if a.columns.len() != b.columns.len() { fail SqlError { class: "NUM_COLUMNS_MISMATCH", message: "This needs the same number of columns: ${a.columns.len()} and ${b.columns.len()}" } }
+    if a.columns.len() != b.columns.len() { fail not_as_wide(operator_of(without, all), a.columns.len(), b.columns.len()) }
     let columns = a.columns.clone()
     // Rows of two types meet as those of the type that holds both.
     for i in 0..columns.len() {
         let (x, y) = (a.columns[i].kind.clone(), b.columns[i].kind.clone())
         if same_shape(x, y) || (x.is_whole() && y.is_whole()) { continue }
-        let kind = wider(x, y, true, zone.old) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { SqlError { class: "INCOMPATIBLE_COLUMN_TYPE", message: "${if without { "EXCEPT" } else { "INTERSECT" }} can only be performed on tables with compatible column types." } } else { e } }
+        let kind = wider(x, y, true, zone.old) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { not_alike(operator_of(without, all), i, x, y) } else { e } }
         if has_variant(kind) { fail unsupported("a set operation over different types") }
         return sifted(a.with_kind(i, kind, zone)?, b.with_kind(i, kind, zone)?, without, all, zone)?
     }

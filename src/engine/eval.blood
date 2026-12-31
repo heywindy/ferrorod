@@ -260,7 +260,7 @@ priv fn call_zoned(name: str, a: Vec<Value>, m: Memory) -> Option<Value> fails {
         "convert_timezone" => { let i = m.find_zone(text_of(a[0]))?; let j = m.find_zone(text_of(a[1]))?; .Some(.Moment(m.zones[j].to_local(m.zones[i].to_utc(micros_in(a[2]))))) },
         // Year, month, day, hour, minute, microseconds, and the zone: none at all for a TIMESTAMP_NTZ.
         "\0made" => {
-            let bad = SqlError { class: "DATETIME_FIELD_OUT_OF_BOUNDS.WITH_SUGGESTION", message: "Invalid value for a field of the date and time. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error." }
+            let bad = SqlError { class: "DATETIME_FIELD_OUT_OF_BOUNDS", message: "Invalid value for a field of the date and time. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error." }
             let micros = match a[5] { .Decimal { units, scale } => units * power(6 - scale)?, _ => whole_of(a[5]) * 1000000 }
             if micros < 0 || micros > 60000000 { fail bad }
             // Second 60 is the next minute.
@@ -277,6 +277,14 @@ priv fn call_zoned(name: str, a: Vec<Value>, m: Memory) -> Option<Value> fails {
 }
 
 priv fn overflow(kind: Type) -> SqlError { SqlError { class: "ARITHMETIC_OVERFLOW", message: "[ARITHMETIC_OVERFLOW] ${if kind is .Int { "integer" } else { "long" }} overflow" } }
+
+/// The same for an operator that has a way around it.
+priv fn overflow_of(op: str, kind: Type) -> SqlError {
+    let way = match op { "+" => "try_add", "-" => "try_subtract", "*" => "try_multiply", _ => return overflow(kind) }
+    SqlError { class: "ARITHMETIC_OVERFLOW", message: "[ARITHMETIC_OVERFLOW] ${if kind is .Int { "integer" } else { "long" }} overflow. Use '$way' to tolerate overflow and return NULL instead." }
+}
+
+priv fn overflow_in(e: Expr) -> SqlError { if e is .Binary { op, .. } { overflow_of(op, .Int) } else { overflow(.Int) } }
 
 pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
     match e {
@@ -297,7 +305,7 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
                     return .Whole(0i64.wrapping_sub(n))
                 }
                 if op == "INT" {
-                    if n > 2147483647 || n < -2147483648 { fail overflow(.Int) }
+                    if n > 2147483647 || n < -2147483648 { fail overflow_in(of.view()) }
                     return .Whole(n)
                 }
                 if op == "TINYINT" || op == "SMALLINT" {
@@ -451,7 +459,7 @@ priv fn operate(op: str, a: Value, b: Value) -> Value fails { SqlError } {
     if a is .Whole(x) {
         if b is .Whole(y) {
             if op == "%" { return if y == 0 { fail zero } else if y == -1 { .Whole(0) } else { .Whole(x % y) } }
-            return .Whole(try { match op { "+" => x.checked_add(y)?, "-" => x.checked_sub(y)?, _ => x.checked_mul(y)? } } catch { std.Overflow => fail overflow(.Long) })
+            return .Whole(try { match op { "+" => x.checked_add(y)?, "-" => x.checked_sub(y)?, _ => x.checked_mul(y)? } } catch { std.Overflow => fail overflow_of(op, .Long) })
         }
     }
     let x = as_double(a)
@@ -491,7 +499,7 @@ priv fn cast(v: Value, to: Type) -> Value fails { SqlError } {
                 let least = if to is .Int { -2147483649.0 } else { -9223372036854775809.0 }
                 // Java has no larger BIGINT than the one next to this DOUBLE.
                 if to is .Long && d == most { return .Whole(9223372036854775807) }
-                if !(d < most && (d > least || d == -9223372036854775808.0)) { fail SqlError { class: "CAST_OVERFLOW", message: "The value ${d}D of the type \"DOUBLE\" cannot be cast to \"$shown\" due to an overflow" } }
+                if !(d < most && (d > least || d == -9223372036854775808.0)) { fail SqlError { class: "CAST_OVERFLOW", message: "The value ${java_double(d)}D of the type \"DOUBLE\" cannot be cast to \"$shown\" due to an overflow" } }
                 .Whole(d.to_i64())
             },
             _ => .Text(java_double(d)),
@@ -614,7 +622,7 @@ priv fn call_plain(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { 
             let group = if args.len() == 3 { whole_of(args[2]) } else { 1 }
             let text = text_of(args[0])
             let .Some(g) = m.find(text, 0)? else { return .Text("") }
-            if group < 0 || group.to_u64() >= g.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", message: "Expects group index between 0 and ${g.len() - 1}, but got $group" } }
+            if group < 0 || group.to_u64() >= g.len() { fail SqlError { class: "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", message: "The value of parameter(s) `idx` in `$name` is invalid: Expects group index between 0 and ${g.len() - 1}, but got $group" } }
             match g[group.to_u64()] { .Some(s) => .Text(text[s.lo..s.hi].clone()), .None => .Text("") }
         },
         "abs" => match args[0] { .Decimal { units, scale } => .Decimal { units: if units < 0 { -units } else { units }, scale }, .Big { units, scale } => .Big { units: units.abs(), scale }, .Double(d) => .Double(if d < 0.0 || d == 0.0 { 0.0 - d } else { d }), .Whole(n) => .Whole(if n < 0 { n.checked_neg() catch { std.Overflow => fail overflow(.Long) } } else { n }), _ => .Null },

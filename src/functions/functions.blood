@@ -71,7 +71,7 @@ priv fn with_field(what: Expr, kind: Type, path: Vec<str>, new: Option<Bound>) -
     let found: Vec<u64> = []
     for i in 0..all.len() { if same_name(all[i].name, path[0]) { found.push(i) } }
     if path.len() > 1 {
-        if found.len() == 0 { fail SqlError { class: "FIELD_NOT_FOUND", message: "No such struct field `${path[0]}`" } }
+        if found.len() == 0 { fail no_field(all, path[0]) }
         if found.len() > 1 { fail SqlError { class: "AMBIGUOUS_REFERENCE_TO_FIELDS", message: "Ambiguous reference to the field `${path[0]}`" } }
         let i = found[0]
         let inner = with_field(call_of("\0getfield", [what.clone(), place_literal(i)]), all[i].kind, path[1..path.len()].to_vec(), new)?
@@ -169,7 +169,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
     let done: Bound = match name {
         "array" | "\0rows of stack" => {
             let kind: Type = .Null
-            for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's [\"${sql_name(kind)}\", \"${sql_name(x.kind)}\"]." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } }, s.old)? }
+            for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's (\"${sql_name(kind)}\" or \"${sql_name(x.kind)}\")." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } }, s.old)? }
             let list: Vec<Expr> = []
             let open = any
             for x in b { if time_lost(x.kind, kind) { open = true }; list.push(widened(x, kind)) }
@@ -189,7 +189,7 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
             Bound { what: call_of(name, whats), kind: of, nullable: if n == 2 && !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 0, s)? } }
         },
         "element_at" if b[0].kind is .Map { .. } => { if n != 2 { fail wrong }; let .Map { key, value, .. } = b[0].kind else { fail bare }; if text_read(key.view(), b[1].kind) { fail SqlError { class: "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES", message: "Input to `element_at` should have been \"MAP\" followed by a value with same key type." } }; if wider(key.view(), b[1].kind)? != key.view().to_owned() { fail bare }; Bound { what: call_of("\0key", whats), kind: value.view().to_owned(), nullable: true } },
-        "element_at" => { if own && n == 2 { if b[1].kind is .Long { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve \"element_at\" due to data type mismatch: The second parameter requires the \"INT\" type, however it has the type \"BIGINT\"." } } }; if !own || n != 2 || !b[1].kind.is_whole() { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of, nullable: if !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 1, s)? } } },
+        "element_at" => { if own && n == 2 { if b[1].kind is .Long { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The second parameter requires the \"INT\" type, however it has the type \"BIGINT\"." } } }; if !own || n != 2 || !b[1].kind.is_whole() { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of, nullable: if !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 1, s)? } } },
         "get" => { if !own || n != 2 || !b[1].kind.is_whole() { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of, nullable: item_may_miss(args, 0, s)? } },
         "size" | "cardinality" if b[0].kind is .Map { .. } => Bound { what: call_of("size", whats), kind: .Int, nullable: any },
         "map" | "create_map" => {
@@ -394,7 +394,7 @@ priv fn bind_lambda(name: str, args: Vec<Expr>, s: Scope) -> Bound fails { SqlEr
     let kinds: Vec<(Type, bool)> = [(of.view().to_owned(), nulls)]
     if names.len() == 2 { kinds.push((.Int, false)) }
     let b = bind(body.view(), with_names(s, names, kinds)?)?
-    if name != "transform" && !(b.kind is .Bool || b.kind is .Null) { fail mismatch(name, b.kind) }
+    if name != "transform" && !(b.kind is .Bool || b.kind is .Null) { fail unexpected("second", "\"BOOLEAN\"", b.kind) }
     let kind: Type = match name { "transform" => list_of(b.kind, b.nullable), "filter" => list.kind.clone(), _ => .Bool }
     Bound { what: call_of(name, [list.what, .Lambda { names: names.clone(), body: Box.new(b.what) }]), kind, nullable: list.nullable || ((name == "exists" || name == "forall") && b.nullable) }
 }
@@ -466,10 +466,10 @@ fn is_cast(name: str) -> bool {
 /// A field of a struct by its name.
 fn field_of(b: Bound, label: str) -> Bound fails { SqlError } {
     if b.kind is .Map { key, value, .. } { if key.view() is .Text { return Bound { what: call_of("\0key", [b.what.clone(), .Literal { value: .Text(label.clone()), kind: .Text }]), kind: value.view().to_owned(), nullable: true } } }
-    let .Record(fields) = b.kind else { fail SqlError { class: "INVALID_EXTRACT_BASE_FIELD_TYPE", message: "Can't extract a value. Need a complex type [STRUCT, ARRAY, MAP] but got ${sql_name(b.kind)}" } }
+    let .Record(fields) = b.kind else { fail SqlError { class: "INVALID_EXTRACT_BASE_FIELD_TYPE", message: "Can't extract a value. Need a complex type [STRUCT, ARRAY, MAP] but got \"${sql_name(b.kind)}\"." } }
     let found: Option<u64> = .None
     for i in 0..fields.len() { if same_name(fields[i].name, label) { if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE_TO_FIELDS", message: "Ambiguous reference to the field `$label`" } }; found = .Some(i) } }
-    let .Some(i) = found else { fail SqlError { class: "FIELD_NOT_FOUND", message: "No such struct field `$label`" } }
+    let .Some(i) = found else { fail no_field(fields, label) }
     Bound { what: call_of(FIELD, [b.what.clone(), .Literal { value: .Whole(i.to_i64()), kind: .Int }]), kind: fields[i].kind.clone(), nullable: b.nullable || fields[i].nullable }
 }
 
@@ -779,7 +779,7 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
             let y = whole_of(a[0])
             let mo = whole_of(a[1])
             let d = whole_of(a[2])
-            if mo < 1 || mo > 12 || d < 1 || d > month_length(y, mo) { fail SqlError { class: "DATETIME_FIELD_OUT_OF_BOUNDS.WITH_SUGGESTION", message: "Invalid date '$y-$mo-$d'" } }
+            if mo < 1 || mo > 12 || d < 1 || d > month_length(y, mo) { fail no_such_day(y, mo, d) }
             .Date(days_of(y, mo, d))
         },
         "trunc" => match text_of(a[1]).upper() {

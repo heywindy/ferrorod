@@ -12,16 +12,24 @@ fn is_time(t: Type) -> bool { t is .Date || t is .Moment || t is .Local }
 
 priv fn is_small(t: Type) -> bool { t is .Int || t is .Small || t is .Tiny }
 
-/// One argument of a function that takes something else.
-priv fn unexpected(op: str, got: Type) -> SqlError { SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "Cannot resolve $op: it does not take ${sql_name(got)}" } }
+/// What goes to a DATE, and what an interval goes to.
+priv const DAYS_TO_ADD: str = "(\"INT\" or \"SMALLINT\" or \"TINYINT\")"
+priv const A_MOMENT: str = "\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\""
+
+/// A date or a moment, and something that has no distance to it.
+priv fn no_difference(x: Type, y: Type) -> SqlError {
+    if x is .Date { return unexpected("second", DAYS_TO_ADD, y) }
+    if is_time(x) { return unexpected("second", A_MOMENT, y) }
+    unexpected("first", if y is .Date { "\"DATE\"" } else { A_MOMENT }, x)
+}
 
 /// The two sides have types that do not go together.
 priv fn differing(a: Type, b: Type) -> SqlError {
-    SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "The left and right operands of the binary operator have incompatible types (\"${sql_name(a)}\" and \"${sql_name(b)}\")." }
+    SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", message: "the left and right operands of the binary operator have incompatible types (\"${sql_name(a)}\" and \"${sql_name(b)}\")." }
 }
 
 /// They go together, and the operator still does not take them.
-priv fn not_for(op: str, t: Type) -> SqlError { SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE", message: "The binary operator requires another input type for $op, not \"${sql_name(t)}\"." } }
+priv fn not_for(op: str, t: Type) -> SqlError { SqlError { class: "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE", message: "the binary operator requires the input type ${wanted_by(op)}, not \"${sql_name(t)}\"." } }
 
 /// NULL as a value of this type.
 priv fn null_as(kind: Type) -> Bound { Bound { what: .Literal { value: .Null, kind: kind.clone() }, kind: kind.clone(), nullable: true } }
@@ -58,13 +66,13 @@ fn sides_of(op: str, a: Bound, b: Bound, old: bool) -> (Bound, Bound) fails { Sq
         if x is .Null { return (null_as(y), b.clone()) }
         if y is .Null { return (a.clone(), null_as(if x is .Date { .Int } else { x })) }
         if x is .Date && is_small(y) { return same }
-        fail unexpected(op, if is_time(x) { y } else { x })
+        fail no_difference(x, y)
     }
     if op == "+" && (x is .Date || y is .Date) {
         let other = if x is .Date { y.clone() } else { x.clone() }
         if other is .Null { return if x is .Date { (a.clone(), null_as(.Int)) } else { (null_as(.Int), b.clone()) } }
         if other is .Text || is_time(other) || is_span(other) || is_small(other) { return same }
-        fail unexpected(op, other)
+        fail unexpected("second", DAYS_TO_ADD, other)
     }
     if is_span(x) || is_span(y) {
         if (op == "+" || op == "-") && (is_time(x) || is_time(y)) { return same }
@@ -75,13 +83,13 @@ fn sides_of(op: str, a: Bound, b: Bound, old: bool) -> (Bound, Bound) fails { Sq
                 if x is .Text && is_days(y) { return same }
                 if y is .Text && is_days(x) && op == "+" { return same }
                 if is_span(x) && is_span(y) && is_days(x) == is_days(y) { return same }
-                if is_days(y) || (op == "+" && is_days(x)) { fail unexpected(op, if is_days(y) { x } else { y }) }
+                if is_days(y) || (op == "+" && is_days(x)) { fail unexpected("first", A_MOMENT, if is_days(y) { x } else { y }) }
                 fail differing(x, y)
             },
             "*" | "/" => {
                 if op == "/" && !is_span(x) { fail differing(x, y) }
                 let other = if is_span(x) { b.clone() } else { a.clone() }
-                let made = if other.kind is .Null { null_as(.Double) } else if other.kind is .Text { read_for(other, .Double) } else if other.kind.is_number() { other.clone() } else { fail unexpected(op, other.kind) }
+                let made = if other.kind is .Null { null_as(.Double) } else if other.kind is .Text { read_for(other, .Double) } else if other.kind.is_number() { other.clone() } else { fail unexpected("second", "\"NUMERIC\"", other.kind) }
                 return if is_span(x) { (a.clone(), made) } else { (made, b.clone()) }
             },
             _ => fail if x == y { not_for(op, x) } else { differing(x, y) },
@@ -103,8 +111,8 @@ priv fn sides_of_text(op: str, a: Bound, b: Bound) -> (Bound, Bound) fails { Sql
         _ => {
             if other.is_number() || other is .Text { return (a.clone(), b.clone()) }
             if other is .Null { return if x is .Text { (read_for(a, .Double), null_as(.Double)) } else { (null_as(.Double), read_for(b, .Double)) } }
-            if op == "+" && other is .Date { fail unexpected(op, .Text) }
-            if op == "-" && is_time(other) { fail if x is .Text && other is .Date { unsupported("a STRING minus a DATE without ANSI") } else { unexpected(op, .Text) } }
+            if op == "+" && other is .Date { fail unexpected("second", DAYS_TO_ADD, .Text) }
+            if op == "-" && is_time(other) { fail if x is .Text && other is .Date { unsupported("a STRING minus a DATE without ANSI") } else { unexpected("second", DAYS_TO_ADD, .Text) } }
             fail differing(x, y)
         },
     }

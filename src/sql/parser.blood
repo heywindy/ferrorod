@@ -1240,7 +1240,7 @@ priv fn Parser.interval(mut p: Parser) -> Expr fails { SqlError } {
         let (field, size) = match unit { "WEEK" => (2i64, 7 * DAY), "MILLISECOND" => (5i64, 1000i64), "MICROSECOND" => (5i64, 1i64), _ => (field_number(unit), 0i64) }
         if field < 0 { fail p.wrong() }
         let n: i64 = 0
-        if size == 0 { n = span_number(text, field)? ?? (fail SqlError { class: "INVALID_INTERVAL_FORMAT.INVALID_VALUE", message: "Error parsing '$text' to interval. Invalid value '$text'." }) }
+        if size == 0 { n = span_number(text, field)? ?? (fail SqlError { class: "_LEGACY_ERROR_TEMP_0026", message: "Can only use numbers in the interval value part for multiple unit value pairs interval form, but got invalid value: $text." }) }
         else {
             let count = std.num.parse_i64(text) catch { std.Malformed { .. } | std.Overflow => fail unsupported("INTERVAL '$text' $unit") }
             n = count.checked_mul(size) catch { std.Overflow => fail long }
