@@ -212,7 +212,7 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
         .Unary { op, of } => {
             let b = bind(of.view(), s)?
             // A text becomes a number for a minus.
-            if op == "-" && b.kind is .Text { return bind(.Unary { op: "-", of: Box.new(.Cast { of: Box.new(.Ready { what: Box.new(b.what.clone()), kind: b.kind.clone(), nullable: b.nullable }), to: .Double, lenient: false }) }, s)? }
+            if (op == "-" || op == "negative") && b.kind is .Text { return bind(.Unary { op: "-", of: Box.new(.Cast { of: Box.new(.Ready { what: Box.new(b.what.clone()), kind: b.kind.clone(), nullable: b.nullable }), to: .Double, lenient: false }) }, s)? }
             if b.kind is .Span { .. } && op != "NOT" { return Bound { what: call_of("\0spannegative", [b.what.clone()]), kind: b.kind.clone(), nullable: b.nullable } }
             let ok = b.kind is .Null || (if op == "NOT" { b.kind is .Bool } else { b.kind.is_number() })
             if !ok { fail mismatch(op, b.kind) }
@@ -271,6 +271,8 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
         },
         .Cast { of, to, lenient } => {
             let b = bind(of.view(), s)?
+            // A day with a name, which only a text that is written out can be.
+            if b.what is .Literal { value: .Text(t), .. } && (to is .Date || to is .Moment || to is .Local) { if special_day(t, to) is .Some(day) { return Bound { what: bound_only(day, s)?, kind: to.clone(), nullable: true } } }
             let nullable = b.nullable || (if lenient { !always_fits(b.kind, to) } else { may_lose(b.kind, to) })
             if s.old {
                 // A DATE is no number, and Spark says so with NULL.
@@ -393,6 +395,17 @@ fn without_stars(args: Vec<Expr>, s: Scope) -> Vec<Expr> fails { SqlError } {
     let out: Vec<Expr> = []
     for a in args {
         let .Star(of) = a else { out.push(a.clone()); continue }
+        let (table, less) = star_of(of)
+        let known = table == ""
+        for i in 0..s.split { if s.columns[i].is_of(table) { known = true } }
+        if !known {
+            // All fields of a struct.
+            let of_struct = bind(.Name { of: "", name: table.clone() }, s) catch { SqlError { .. } => fail SqlError { class: "CANNOT_RESOLVE_STAR_EXPAND", message: "Cannot resolve `$table`.*" } }
+            let .Record(fields) = of_struct.kind else { fail SqlError { class: "CANNOT_RESOLVE_STAR_EXPAND", message: "Cannot resolve `$table`.*" } }
+            if less.len() > 0 { fail unsupported("* EXCEPT with the fields of a struct in a function") }
+            for f in fields { out.push(.Call { name: NAMED, args: [.Call { name: FIELD, args: [.Name { of: "", name: table.clone() }, .Literal { value: .Text(f.name.clone()), kind: .Text }], distinct: false }, .Literal { value: .Text(f.name.clone()), kind: .Text }], distinct: false }) }
+            continue
+        }
         for i in starred(of, s.columns[0..s.split].to_vec())? {
             let from = if s.columns[i].of.starts_with(BEHIND) { s.columns[i].of[BEHIND.len()..s.columns[i].of.len()].clone() } else { s.columns[i].of.clone() }
             for j in 0..s.split { if i != j && same_name(s.columns[i].name, s.columns[j].name) && s.columns[j].is_of(from) { fail unsupported("* in a function where two columns have one name") } }
@@ -671,7 +684,7 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
             if name == "count" && args.len() == 1 && !distinct && args[0] == Expr.Star("") { return "count(1)" }
             if name == PYTHON { let own: Vec<str> = []; for i in 4..args.len() { let label = match label_of(args[i]) { .Some(l) => "$l => ", .None => "" }; own.push("$label${shown(unlabelled(args[i]), s)?}") }; return "${is_text(args[2]) ?? ""}(${std.text.join(own, ", ")})" }
             let parts: Vec<str> = []
-            for a in args { if a is .Star(_) { for x in without_stars([a.clone()], s)? { if x is .Name { name: own, .. } { parts.push(own.clone()) } } } else { parts.push(shown(a, s)?) } }
+            for a in args { if a is .Star(table_of_star) { for x in without_stars([a.clone()], s)? { if x is .Name { name: own, .. } { parts.push(own.clone()) } else if x is .Call { args: pair, .. } { let own = is_text(pair[1]) ?? ""; parts.push("$table_of_star.$own AS $own") } } } else { parts.push(shown(a, s)?) } }
             // It is written in the zone of the session, which nobody knows here.
             if name == "\0at" { fail unsupported("this item without an alias") }
             // Spark keeps the word where the answer is known before it looks.

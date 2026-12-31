@@ -99,6 +99,20 @@ priv fn must_be_bool(b: Bound, what: str) fails { SqlError } {
     if !(b.kind is .Bool || b.kind is .Null) { fail SqlError { class: "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN", message: "$what must be a BOOLEAN, not ${b.kind}" } }
 }
 
+/// Whether an end of the frame around this number is beyond `most`, the largest of the column's type. Spark works it out in that type.
+priv fn leaves_type(x: i64, most: i64, f: Frame, down: bool) -> bool {
+    for end in [f.from.clone(), f.to.clone()] {
+        let .Some(n) = end else { continue }
+        if n > most || n < -most - 1 { return true }
+        let at = if down { x - n } else { x + n }
+        if at > most || at < -most - 1 { return true }
+    }
+    false
+}
+
+/// The largest number of the types whose frames can leave them: a BIGINT is checked elsewhere.
+priv fn most_of(t: Type) -> Option<i64> { match t { .Tiny => .Some(127), .Small => .Some(32767), .Int => .Some(2147483647), _ => .None } }
+
 priv struct Key { down: bool, nulls_first: bool }
 
 /// NULL equals NULL here: that is how rows are grouped and ordered.
@@ -418,7 +432,8 @@ priv fn argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlE
 priv const GROUPS: str = "\0group"
 
 /// What GROUP BY needs to rewrite expressions over rows into expressions over groups.
-priv struct Grouping { scope: Scope, keys: Vec<Expr>, calls: Vec<Expr>, columns: Vec<Column>, reads: Vec<Expr>, sets: Vec<Vec<u64>> = [], rows: Table = Table { columns: [], cols: [], count: 0 } }
+/// `width`: how many columns the rows have that `keys` and `reads` are bound to.
+priv struct Grouping { scope: Scope, width: u64, keys: Vec<Expr>, calls: Vec<Expr>, columns: Vec<Column>, reads: Vec<Expr>, sets: Vec<Vec<u64>> = [], rows: Table = Table { columns: [], cols: [], count: 0 } }
 
 /// What is said about a column without what Spark notes for itself. Tables and files do not keep that.
 fn kept_notes(notes: str) -> str {
@@ -466,7 +481,8 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
     if e is .Call { name: "\0filter", args, .. } { if args[0] is .Call { name, args: own, distinct } {
         if name == "first" || name == "last" || name == "first_value" || name == "last_value" || name == "any_value" { fail unsupported("$name with FILTER") }
         let less: Vec<Expr> = []
-        for a in own { less.push(.Case { whens: [When { on: args[1].clone(), then: if a == Expr.Star("") { .Literal { value: .Whole(1), kind: .Int } } else { a.clone() } }], other: Box.new(.Literal { value: .Null, kind: .Null }), style: .If }) }
+        // What is the same for all rows stays, as the 0.5 of a percentile.
+        for a in own { if less.len() > 0 && names_nothing(a) { less.push(a.clone()); continue }; less.push(.Case { whens: [When { on: args[1].clone(), then: if a == Expr.Star("") { .Literal { value: .Whole(1), kind: .Int } } else { a.clone() } }], other: Box.new(.Literal { value: .Null, kind: .Null }), style: .If }) }
         return over_groups(.Call { name: name.clone(), args: less, distinct }, mut g, outputs)?
     } }
     if e is .Call { name, args, .. } { if name == "grouping" || name == "grouping_id" {
@@ -531,7 +547,8 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
             .Case { whens: out, other: Box.new(over_groups(other.view(), mut g, outputs)?), style }
         },
         .Window { name, args, partition, order, frame } => {
-            let a = all_over_groups(args, mut g, outputs)?
+            // The rows that `count(*)` counts are groups here.
+            let a = if args.len() == 1 && args[0] == Expr.Star("") { args.clone() } else { all_over_groups(args, mut g, outputs)? }
             let p = all_over_groups(partition, mut g, outputs)?
             let o: Vec<Order> = []
             for x in order { o.push(Order { by: over_groups(x.by, mut g, outputs)?, down: x.down, nulls_first: x.nulls_first }) }
@@ -549,8 +566,25 @@ priv fn all_over_groups(list: Vec<Expr>, mut g: Grouping, outputs: Vec<str>) -> 
     out
 }
 
+/// Whether it is the same for every row.
+priv fn names_nothing(e: Expr) -> bool {
+    match e {
+        .Literal { .. } | .Known { .. } => true,
+        .Unary { of, .. } | .Cast { of, .. } => names_nothing(of.view()),
+        .Binary { left, right, .. } => names_nothing(left.view()) && names_nothing(right.view()),
+        .Call { args, .. } => { for a in args { if !names_nothing(a) { return false } }; !has_chance(e) },
+        _ => false,
+    }
+}
+
 fn aggregates_in(e: Expr) -> bool {
     match e {
+        .Window { args, partition, order, .. } => {
+            for a in args { if aggregates_in(a) { return true } }
+            for a in partition { if aggregates_in(a) { return true } }
+            for o in order { if aggregates_in(o.by) { return true } }
+            false
+        },
         .Call { name, args, distinct: _ } => { if is_aggregate(name) { return true }; for a in args { if aggregates_in(a) { return true } }; false },
         .Unary { op: _, of } => aggregates_in(of.view()),
         .IsNull { of, negated: _ } => aggregates_in(of.view()),
@@ -626,8 +660,8 @@ priv fn group_rows(g: Grouping, cols: Vec<Col>, n: u64, mut m: Memory, mut born:
                 // How many values of a group are in one partition.
                 let open = unsupported("the order of a collect_set as large as this")
                 let read: Vec<u64> = []
-                for k in g.keys { columns_in(k, mut read) }
-                for x in g.reads { columns_in(x, mut read) }
+                for k in g.keys { real_columns_in(k, g.width, mut read) }
+                for x in g.reads { real_columns_in(x, g.width, mut read) }
                 let (plain, apart) = (true, false)
                 for x in g.calls { if x is .Call { name: other, distinct: once, .. } { if !no_matter_how_often(other) { if once { apart = true } else { plain = false } } } }
                 // Where the rows are shows only once the session has told how many cores there are.
@@ -861,11 +895,14 @@ priv fn number_rows(w: Win, scope: Scope, cols: Vec<Col>, n: u64, stay: bool, lo
                 if keys.len() != groups + 1 { fail if keys.len() == groups { SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_WITHOUT_ORDER", message: "A range window frame cannot be used in an unordered window specification." } } else { SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_MULTI_ORDER", message: "A range window frame with value boundaries cannot be used in a window specification with multiple order by expressions." } } }
                 let down = keys[groups].down
                 if f.unit > 0 && f.unit < 20 { fail unsupported("a frame over a range of months") }
+                let most = most_of(bind(w.order[0].by, scope)?.kind)
                 // NULL is equal to NULL here, and to nothing else.
                 let own: Vec<Option<f64>> = []
                 for i in from..to {
                     own.push(match shown[groups].at(places[i]) {
                         .Null => .None,
+                        .Date(x) if x > 100000000 || x < -100000000 => fail unsupported("a range over dates as far away as these"),
+                        .Whole(x) if most is .Some(top) && leaves_type(x, top, f, down) => fail unsupported("a range that ends beyond the type of its column"),
                         .Date(x) if f.unit > 0 => .Some(if down { -(x * DAY).to_f64() } else { (x * DAY).to_f64() }),
                         .Moment(x) if f.unit > 0 => { if x > 9007199254740992 || x < -9007199254740992 { fail unsupported("a range over times as far away as these") }; .Some(if down { -x.to_f64() } else { x.to_f64() }) },
                         _ if f.unit > 0 => fail SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE", message: "The data type used in the order specification does not support the data type which is used in the range frame." },
@@ -1170,7 +1207,7 @@ fn join_asking(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<s
     if asks.len() == 0 { return join_with_python(a, b, kind, on, using, r, views, mut m)? }
     let a = a.clone()
     let b = b.clone()
-    let what: Option<Expr> = if on is .Some(e) { .Some(changed(answered_on(e, mut a, mut b, views)?, .Queries(copies(views)))?) } else { .None }
+    let what: Option<Expr> = if on is .Some(e) { .Some(changed(answered_on(e, mut a, mut b, views)?, .Queries(nearest(views)))?) } else { .None }
     let t = join_with_python(a, b, kind, what, using, r, views, mut m)?
     let columns: Vec<Column> = []
     let cols: Vec<Col> = []
@@ -1410,7 +1447,7 @@ priv fn join_all(given: Table, other: Table, kind: Joining, on: Option<Expr>, us
     let homes: Parts = .Unknown
     // How large Spark takes the sides for decides which of them stays where it is.
     let used_by: Vec<u64> = []
-    if check is .Some(t) { columns_in(t, mut used_by) }
+    if check is .Some(t) { real_columns_in(t, a.columns.len() + b.columns.len(), mut used_by) }
     let (own, far): (Vec<u64>, Vec<u64>) = ([], [])
     for i in used_by { if i < a.columns.len() { own.push(i) } else { far.push(i - a.columns.len()) } }
     let twice: Vec<str> = []
@@ -1772,7 +1809,7 @@ priv fn left_by(what: Expr, input: Table, q: Select, sorting: Vec<Order>, mut m:
     let cols: Vec<Col> = []
     input.gather(kept, [], Reads.of(q, sorting, false), mut cols)
     let asked: Vec<u64> = []
-    columns_in(what, mut asked)
+    real_columns_in(what, input.columns.len(), mut asked)
     Table { columns: input.columns.clone(), cols, count: kept.len(), loose: input.loose, parts: parts_left(input, kept, .Some(asked)), bytes: input.bytes.clone() }
 }
 
@@ -1843,7 +1880,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         if over.len() > 0 { fail SqlError { class: "_LEGACY_ERROR_TEMP_1034", message: "It is not allowed to use window functions inside WHERE clause." } }
     }
     let reads = Reads.of(q, sorting, true)
-    let queries: Change = .Queries(if reads.queries { copies(views) } else { [] })
+    let queries: Change = .Queries(if reads.queries { nearest(views) } else { [] })
     let chance = if q.filter is .Some(f) { has_chance(f) } else { false }
     for i in q.items { chance = chance || has_chance(i.what) }
     for o in sorting { if has_chance(o.by) { chance = true } }
@@ -1919,7 +1956,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             less.filter = .None
             let rest = input.pick(kept, input.loose)
             let on: Vec<u64> = []
-            columns_in(b.what, mut on)
+            real_columns_in(b.what, wide.columns.len(), mut on)
             let many = on.len()
             on.retain { i => i < before }
             rest.parts = parts_left(input, kept, .Some(on.clone()))
@@ -2003,6 +2040,9 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             let known = false
             for i in 0..before { if input.columns[i].is_of(table) { known = true } }
             if known { for i in starred(of, input.columns[0..before].to_vec())? { items.push(.At(i)); names.push(input.columns[i].name.clone()) }; continue }
+            // Without a table there is nothing to choose.
+            if table == "" && q.source is .Nothing { for v in views { if v.name == OUTER { for c in v.table.columns { if c.of != VARIABLES { known = true } } } } }
+            if known { continue }
             if table == "" { fail SqlError { class: "INVALID_USAGE_OF_STAR_OR_REGEX", message: "Invalid usage of '*'" } }
             // The fields of a struct can be all that is meant.
             for i in 0..before { if same_name(input.columns[i].name, table) { if input.columns[i].kind is .Record(fields) {
@@ -2012,6 +2052,15 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
                 let own = ""
                 for l in less { own.push("\0$l") }
                 for k in starred(own, shape)? { renamed.push(items.len()); items.push(.Call { name: ITEM, args: [.At(i), .Literal { value: .Text(fields[k].name.clone()), kind: .Text }], distinct: false }); names.push(fields[k].name.clone()) }
+            } } }
+            // The columns of the row around the query.
+            if !known { for v in views { if v.name == OUTER {
+                let row = v.table.own_row(0)
+                let theirs: Vec<Column> = []
+                let cells: Vec<Value> = []
+                for i in 0..row.len() { if v.table.columns[i].of != VARIABLES { theirs.push(v.table.columns[i].clone()); cells.push(row[i].clone()) } }
+                for c in theirs { if c.is_of(table) { known = true } }
+                if known { for i in starred(of, theirs)? { renamed.push(items.len()); items.push(.Known { value: cells[i].clone(), kind: theirs[i].kind.clone(), nullable: theirs[i].nullable }); names.push(theirs[i].name.clone()) } }
             } } }
             if !known { fail SqlError { class: "CANNOT_RESOLVE_STAR_EXPAND", message: "Cannot resolve `$table`.*" } }
             continue
@@ -2094,7 +2143,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     for e in sorts { if aggregates_in(e) { grouped = true } }
     if grouped {
         let scope = Scope.of(input.columns, m.zone.old)
-        let g = Grouping { scope, keys: [], calls: [], columns: [], reads: [] }
+        let g = Grouping { width: scope.columns.len(), scope, keys: [], calls: [], columns: [], reads: [] }
         let group = q.group.clone()
         // A column of this name comes first.
         if group.len() == 1 && group[0] == Expr.Star("\0all") { for c in input.columns { if same_name(c.name, "all") { group = [.Name { of: "", name: "all" }]; break } } }
@@ -2106,6 +2155,8 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             if by is .Name { of, name } {
                 if of == "" && (try { let _ = bind(by, g.scope)?; false } catch { SqlError { .. } => true }) { for i in 0..names.len() { if same_name(names[i], name) { by = items[i].clone(); break } } }
             }
+            // Also inside of an expression.
+            if !(by is .Name { .. } || by is .At(_)) && (try { let _ = bind(by, g.scope)?; false } catch { x => x.class.starts_with("UNRESOLVED_COLUMN") }) { by = changed(by, .Items { names: names.clone(), items: items.clone(), known: input.columns.clone() })? }
             if aggregates_in(by) { fail SqlError { class: "GROUP_BY_AGGREGATE", message: "Aggregate functions are not allowed in GROUP BY" } }
             let b = bind(by, g.scope)?
             if has_variant(b.kind) { fail SqlError { class: "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE", message: "The expression cannot be used as a grouping expression because its data type \"${sql_name(b.kind)}\" is not an orderable data type." } }
@@ -2141,7 +2192,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
                 let keys: Vec<Expr> = []
                 let id: i64 = 0
                 for i in 0..g.keys.len() { id = id * 2; if set.contains(i) { keys.push(g.keys[i].clone()) } else { id += 1; keys.push(.Literal { value: .Null, kind: .Null }) } }
-                let one = Grouping { scope: Scope.of([], m.zone.old), keys, calls: g.calls.clone(), columns: g.columns.clone(), reads: g.reads.clone(), rows: g.rows.clone() }
+                let one = Grouping { scope: Scope.of([], m.zone.old), width: g.width, keys, calls: g.calls.clone(), columns: g.columns.clone(), reads: g.reads.clone(), rows: g.rows.clone() }
                 let first: Vec<u64> = []
                 let (some, n) = group_rows(one, input.cols, input.count, mut m, mut first, mut group_of)?
                 for x in first { born.push(x) }
@@ -2175,10 +2226,10 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     let numbers: Vec<Numbered> = []
     // Spark sorts the rows for a window and leaves them so. Several windows of one kind share a sort; with different ones nobody should count on it.
     let line: Option<Vec<u64>> = .None
-    if windows.len() > 0 && !input.loose {
+    if windows.len() > 0 {
         let same = true
         for w in windows { if w.partition != windows[0].partition || w.order != windows[0].order { same = false } }
-        for w in windows { numbers.push(number_late(w, Scope.of(input.columns, m.zone.old), input.cols, input.count, same, false, mut m)?) }
+        for w in windows { numbers.push(number_late(w, Scope.of(input.columns, m.zone.old), input.cols, input.count, same, input.loose, mut m)?) }
         for n in numbers { if n.line.len() > 0 && line is .None { line = .Some(n.line.clone()) } }
         if same && line is .None {
             let by: Vec<Col> = []
@@ -2235,8 +2286,8 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         let kept = kept_by(b.what, side_by_side(input.cols, out), count, mut m)?
         sifted_late = true
         let on: Vec<u64> = []
-        columns_in(b.what, mut on)
-        for i in on { if i >= firm && i < wide.len() || i >= wide.len() && { let under: Vec<u64> = []; columns_in(made[i - wide.len()], mut under); let any = false; for k in under { any = any || k >= firm }; any } { sifted_hard = true } }
+        real_columns_in(b.what, wide.len() + made.len(), mut on)
+        for i in on { if i >= firm && i < wide.len() || i >= wide.len() && { let under: Vec<u64> = []; real_columns_in(made[i - wide.len()], wide.len(), mut under); let any = false; for k in under { any = any || k >= firm }; any } { sifted_hard = true } }
         input.cols = picked(input.cols, kept)
         out = picked(out, kept)
         count = kept.len()
@@ -2259,11 +2310,11 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         let own: Vec<bool> = []
         for i in 0..wide.len() { own.push(i >= firm) }
         let hard: Vec<bool> = []
-        for e in made { let on: Vec<u64> = []; columns_in(e, mut on); let any = has_chance(e); for i in on { any = any || own[i] }; hard.push(any) }
+        for e in made { let on: Vec<u64> = []; real_columns_in(e, own.len(), mut on); let any = has_chance(e); for i in on { any = any || own[i] }; hard.push(any) }
         if grouped && firm == 0 || sifted_hard { .Known([]) } else { .Gathered(Gathered { hard, windows: windows.len() > 0, below: if grouped && windows.len() > 0 || sifted_late { .None } else if grouped { below } else { rows_below(input, line, m) } }) }
     } else if input.parts is .Gathered(_) || input.parts is .Joined(_) {
         let each: Vec<(Vec<u64>, bool)> = []
-        for e in made { let on: Vec<u64> = []; columns_in(e, mut on); each.push((on, has_chance(e))) }
+        for e in made { let on: Vec<u64> = []; real_columns_in(e, wide.len(), mut on); each.push((on, has_chance(e))) }
         parts_shown(input.parts, each)
     } else { input.parts.clone() }
     if order.len() > 0 {

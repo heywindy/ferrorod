@@ -618,6 +618,7 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
             let to = whole_of(a[1])
             let step = if a.len() == 3 { whole_of(a[2]) } else if from <= to { 1 } else { -1 }
             if (step == 0 && from != to) || (step > 0 && from > to) || (step < 0 && from < to) { fail SqlError { class: "INTERNAL_ERROR", message: "Illegal sequence boundaries: $from to $to by $step" } }
+            if step != 0 { check_count(from, to, step)? }
             let out: Vec<Value> = []
             let n = from
             loop { out.push(.Whole(n)); if step == 0 { break }; n = n.checked_add(step) catch { std.Overflow => break }; if (step > 0 && n > to) || (step < 0 && n < to) { break } }
@@ -772,7 +773,7 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
         "date_add" | "dateadd" => .Date(small(days_in(a[0]) + whole_of(a[1]))?),
         "date_sub" => .Date(small(days_in(a[0]) - whole_of(a[1]))?),
         "datediff" | "date_diff" => .Whole(days_in(a[0]) - days_in(a[1])),
-        "add_months" => .Date(add_months(days_in(a[0]), whole_of(a[1]))),
+        "add_months" => .Date(small(add_months(days_in(a[0]), small(whole_of(a[1]))?))?),
         "last_day" => { let d = day_of(days_in(a[0])); .Date(days_of(d.year, d.month, month_length(d.year, d.month))) },
         "make_date" => {
             let y = whole_of(a[0])
@@ -782,10 +783,10 @@ fn call_more(name: str, a: Vec<Value>, mut m: Memory) -> Value fails { SqlError 
             .Date(days_of(y, mo, d))
         },
         "trunc" => match text_of(a[1]).upper() {
-            "YEAR" | "YYYY" | "YY" | "QUARTER" | "MONTH" | "MM" | "MON" | "WEEK" => match truncated(days_in(a[0]) * DAY, text_of(a[1])) { .Some(t) => .Date(floor_div(t, DAY)), .None => .Null },
+            "YEAR" | "YYYY" | "YY" | "QUARTER" | "MONTH" | "MM" | "MON" | "WEEK" => match first_day(days_in(a[0]), text_of(a[1])) { .Some(d) => .Date(small(d)?), .None => .Null },
             _ => .Null,
         },
-        "date_trunc" => match truncated(micros_in(a[1]), text_of(a[0])) { .Some(t) => .Moment(t), .None => .Null },
+        "date_trunc" => match truncated(micros_in(a[1]), text_of(a[0]))? { .Some(t) => .Moment(t), .None => .Null },
         "date_format" => .Text(formatted(micros_in(a[0]), text_of(a[1]))?),
         "sqrt" => .Double(as_double(a[0]).sqrt()),
         "sign" | "signum" => { let d = as_double(a[0]); .Double(if d > 0.0 { 1.0 } else if d < 0.0 { -1.0 } else { d }) },
@@ -849,10 +850,10 @@ fn cast_more(v: Value, to: Type) -> Value fails { SqlError } {
     }
     match to {
         .Text => { if v is .Bytes(b) { return .Text(std.bytes.to_str(b.view_of()) ?? (fail unsupported("a BINARY that is not UTF-8 as a text"))) }; .Text(written(v, "null")) },
-        .Local => match v { .Moment(_) => v.clone(), .Date(d) => .Moment(d * DAY), _ => fail no },
+        .Local => match v { .Moment(_) => v.clone(), .Date(d) => .Moment(days_in_micros(d)?), _ => fail no },
         .Binary | .Tiny | .Small => fail no,
         .Date => match v { .Date(_) => v.clone(), .Moment(t) => .Date(floor_div(t, DAY)), _ => fail no },
-        .Moment => match v { .Moment(_) => v.clone(), .Date(d) => .Moment(d * DAY), .Whole(n) => .Moment(n.checked_mul(1000000) catch { std.Overflow => if n < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 } }),
+        .Moment => match v { .Moment(_) => v.clone(), .Date(d) => .Moment(days_in_micros(d)?), .Whole(n) => .Moment(n.checked_mul(1000000) catch { std.Overflow => if n < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 } }),
             .Decimal { .. } | .Big { .. } => { let (units, scale) = java_times(v, 1000000)?; .Moment((units.div(big_power(scale)) catch { std.DivByZero => fail no }).to_i64_wrapping()) }
             .Double(d) => { if d.is_nan() || d - d != 0.0 { fail SqlError { class: "CAST_INVALID_INPUT", message: "The value ${java_double(d)} of the type \"DOUBLE\" cannot be cast to \"TIMESTAMP\" because it is malformed" } }; .Moment((d * 1000000.0).to_i64()) }
             _ => fail no },

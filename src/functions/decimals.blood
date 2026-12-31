@@ -22,9 +22,10 @@ priv fn times(a: i64, b: i64) -> i64 fails { TooWide } { a.checked_mul(b) catch 
 fn divided(a: i64, b: i64) -> i64 {
     let q = a / b
     let r = a % b
-    let far = if r < 0 { -r } else { r }
-    let half = if b < 0 { -b } else { b }
-    if far >= half - far { if (a < 0) == (b < 0) { q + 1 } else { q - 1 } } else { q }
+    // Below zero, because the lowest number has no opposite.
+    let far = if r < 0 { r } else { -r }
+    let half = if b < 0 { b } else { -b }
+    if far <= half - far { if (a < 0) == (b < 0) { q + 1 } else { q - 1 } } else { q }
 }
 
 priv fn shifted_to(units: i64, from: i64, to: i64) -> i64 fails { TooWide } { if to >= from { times(units, ten(to - from)?)? } else if from - to > 18 { 0 } else { divided(units, ten(from - to)?) } }

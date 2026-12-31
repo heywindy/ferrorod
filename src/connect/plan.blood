@@ -2,7 +2,8 @@
 namespace ferrorod
 
 /// What is known while a plan is worked out: the columns of every DataFrame in it by the number of its plan.
-priv struct Planner { known: Map<i64, Vec<Column>>, again: Again, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None, steps: Vec<Step> = [], from: Option<u64> = .None, trees: Vec<Text_read> = [], under: Under = Under {}, bytes: Vec<u8> = [], classic: bool = false }
+/// `sure`: the step of which the bytes were already found in the plan, where now only its number is.
+priv struct Planner { sure: Option<u64> = .None, known: Map<i64, Vec<Column>>, again: Again, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None, steps: Vec<Step> = [], from: Option<u64> = .None, trees: Vec<Text_read> = [], under: Under = Under {}, bytes: Vec<u8> = [], classic: bool = false }
 
 /// DataFrames that stand in one plan more than once, as in a join with itself. Their columns have other numbers each time.
 priv struct Again {
@@ -159,9 +160,9 @@ priv fn views_then(r: spark.connect.Relation, views: Vec<View>) -> Option<Vec<Vi
     .Some(out)
 }
 
-/// The columns of a plan. If the next plan can start from it, it is a step more.
-fn columns_after(r: spark.connect.Relation, made: Vec<u8>, views: Vec<View>, mut steps: Vec<Step>, mut trees: Vec<Text_read>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Planner { known: Map.new(), again: Again {}, next: 1, classic: is_handed(views), zone: Memory.of(views).zone, steps: std.mem.replace(mut steps, []), trees: std.mem.replace(mut trees, []), bytes: made.clone() }
+/// The columns of a plan. If the next plan can start from it, it is a step more. `made`: its bytes. `sure`: see `Planner`.
+fn columns_after(r: spark.connect.Relation, made: Vec<u8>, views: Vec<View>, mut steps: Vec<Step>, mut trees: Vec<Text_read>, sure: Option<u64> = .None) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { sure, known: Map.new(), again: Again {}, next: 1, classic: is_handed(views), zone: Memory.of(views).zone, steps: std.mem.replace(mut steps, []), trees: std.mem.replace(mut trees, []), bytes: made.clone() }
     let done: std.Result<Table, SqlError> = try { .Ok(p.table(r, views)?.sound()?) } catch { e => .Err(e) }
     steps = std.mem.replace(mut p.steps, [])
     trees = std.mem.replace(mut p.trees, [])
@@ -195,7 +196,7 @@ priv fn Planner.step(mut p: Planner, r: spark.connect.Relation) -> Option<Table>
     while at > 0 {
         at -= 1
         if p.steps[at].id != id { continue }
-        if !is_near_start(p.bytes.view_of(), p.steps[at].of.view_of()) && p.steps[at].of != r.encode() { return .None }
+        if p.sure != .Some(at) && !is_near_start(p.bytes.view_of(), p.steps[at].of.view_of()) && p.steps[at].of != r.encode() { return .None }
         p.asked = .None
         p.from = .Some(at)
         p.again = p.steps[at].again.copied()

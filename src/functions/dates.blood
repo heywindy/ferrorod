@@ -187,24 +187,31 @@ fn read_moment(text: str) -> Option<(i64, Option<i64>)> fails { SqlError } {
     .Some((out.checked_add(((h * 60 + m) * 60 + sec) * 1000000 + part) catch { std.Overflow => return .None }, own))
 }
 
-/// The start of the year, quarter, month, week, day, hour, minute or second.
-pub fn truncated(micros: i64, unit: str) -> Option<i64> {
-    let days = floor_div(micros, DAY)
+/// The first day of the year, quarter, month or week.
+pub fn first_day(days: i64, unit: str) -> Option<i64> {
     let d = day_of(days)
-    let rest = floor_mod(micros, DAY)
     .Some(match unit.upper() {
-        "YEAR" | "YYYY" | "YY" => days_of(d.year, 1, 1) * DAY,
-        "QUARTER" => days_of(d.year, (d.month - 1) / 3 * 3 + 1, 1) * DAY,
-        "MONTH" | "MM" | "MON" => days_of(d.year, d.month, 1) * DAY,
-        "WEEK" => (days - weekday(days)) * DAY,
-        "DAY" | "DD" => days * DAY,
-        "HOUR" => days * DAY + rest - rest % 3600000000,
-        "MINUTE" => days * DAY + rest - rest % 60000000,
-        "SECOND" => days * DAY + rest - rest % 1000000,
-        "MILLISECOND" => days * DAY + rest - rest % 1000,
-        "MICROSECOND" => micros,
+        "YEAR" | "YYYY" | "YY" => days_of(d.year, 1, 1),
+        "QUARTER" => days_of(d.year, (d.month - 1) / 3 * 3 + 1, 1),
+        "MONTH" | "MM" | "MON" => days_of(d.year, d.month, 1),
+        "WEEK" => days - weekday(days),
         _ => return .None,
     })
+}
+
+/// The start of the year, quarter, month, week, day, hour, minute or second.
+pub fn truncated(micros: i64, unit: str) -> Option<i64> fails { SqlError } {
+    if first_day(floor_div(micros, DAY), unit) is .Some(day) { return .Some(days_in_micros(day)?) }
+    let size: i64 = match unit.upper() {
+        "DAY" | "DD" => DAY,
+        "HOUR" => 3600000000,
+        "MINUTE" => 60000000,
+        "SECOND" => 1000000,
+        "MILLISECOND" => 1000,
+        "MICROSECOND" => 1,
+        _ => return .None,
+    }
+    .Some(later(micros, -floor_mod(micros, size))?)
 }
 
 priv const MONTH_NAMES: str = "January February March April May June July August September October November December"

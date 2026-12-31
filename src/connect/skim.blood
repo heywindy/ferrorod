@@ -1,0 +1,130 @@
+/// A question about the columns of a DataFrame that is made from one that is known. Its bytes contain those of the known one, however
+/// long that has become, so only what is new is read: the known one is left out, and its number stands for it.
+namespace ferrorod
+
+/// `whole`: the plan as it came. `short`: the same without what is known. `at`: the step that is known.
+priv struct Skimmed { whole: Vec<u8>, short: Vec<u8>, at: u64 }
+
+/// Relations of which the field 1 is the DataFrame that they start from.
+priv fn starts_from_one(number: u64) -> bool {
+    match number { 3 | 4 | 5 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 23 | 24 | 25 | 26 | 27 => true, _ => false }
+}
+
+/// Where a field with bytes is: its tag, its value and its end.
+priv struct Place_of { from: u64, value: u64, to: u64 }
+
+/// The last field with this number, as a reader takes it.
+priv fn skim_field(data: [u8], number: u64) -> Option<Place_of> fails { Broken } {
+    let at: u64 = 0
+    let found: Option<Place_of> = .None
+    while at < data.len {
+        let from = at
+        let tag = varint(data, mut at)?
+        let end = end_of(data, tag, at)?
+        if tag >> 3 == number {
+            // Twice the same field would have to be put together.
+            if tag & 7 != 2 || !(found is .None) { return .None }
+            let value = at
+            let _ = varint(data, mut value)?
+            found = .Some(Place_of { from, value, to: end })
+        }
+        at = end
+    }
+    found
+}
+
+priv fn skim_id(relation: [u8]) -> Option<u64> fails { Broken } {
+    let .Some(c) = skim_field(relation, 1)? else { return .None }
+    let common = relation[c.value..c.to]
+    let at: u64 = 0
+    while at < common.len {
+        let tag = varint(common, mut at)?
+        let end = end_of(common, tag, at)?
+        if tag == 16 { return .Some(varint(common, mut at)?) }
+        at = end
+    }
+    .None
+}
+
+/// The field that says what a relation does.
+priv fn skim_deed(relation: [u8]) -> Option<(u64, Place_of)> fails { Broken } {
+    let at: u64 = 0
+    let found: Option<(u64, Place_of)> = .None
+    while at < relation.len {
+        let from = at
+        let tag = varint(relation, mut at)?
+        let end = end_of(relation, tag, at)?
+        if tag >> 3 != 1 {
+            if tag & 7 != 2 || !(found is .None) { return .None }
+            let value = at
+            let _ = varint(relation, mut value)?
+            found = .Some((tag >> 3, Place_of { from, value, to: end }))
+        }
+        at = end
+    }
+    found
+}
+
+priv fn skim_put(data: [u8], p: Place_of, number: u64, by: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len - (p.to - p.from) + by.len + 12)
+    out.push_bytes(data[0..p.from])
+    put_bytes(mut out, number, by)
+    out.push_bytes(data[p.to..data.len])
+    out.into_vec()
+}
+
+/// `None` when nothing in it is known within a few steps.
+priv fn skim_short(relation: [u8], steps: Vec<Step>, deep: u64) -> Option<(Vec<u8>, u64)> fails { Broken } {
+    let .Some(id) = skim_id(relation)? else { return .None }
+    if id > 9223372036854775807 { return .None }
+    let at = steps.len()
+    while at > 0 {
+        at -= 1
+        if steps[at].id != id.to_i64() { continue }
+        if !std.bytes.eq(steps[at].of.view_of(), relation) { return .None }
+        let common = std.bytes.Bytes.new()
+        put_varint(mut common, 16)
+        put_varint(mut common, id)
+        let out = std.bytes.Bytes.new()
+        put_bytes(mut out, 1, common.view_of())
+        return .Some((out.into_vec(), at))
+    }
+    if deep == 0 { return .None }
+    let .Some((number, body)) = skim_deed(relation)? else { return .None }
+    if !starts_from_one(number) { return .None }
+    let inner = relation[body.value..body.to]
+    let .Some(input) = skim_field(inner, 1)? else { return .None }
+    let .Some((less, k)) = skim_short(inner[input.value..input.to], steps, deep - 1)? else { return .None }
+    .Some((skim_put(relation, body, number, skim_put(inner, input, 1, less.view_of()).view_of()), k))
+}
+
+/// Reads a question for a schema this way.
+fn Service.skimmed(s: Service, request: [u8]) -> Option<Skimmed> {
+    if s.steps.len() == 0 || s.has_stale() { return .None }
+    try {
+        let schema = inside(request, 4)?
+        let whole = inside(inside(schema, 1)?, 1)?
+        if whole.len == 0 { return .None }
+        let .Some((short, at)) = skim_short(whole, s.steps, 4)? else { return .None }
+        .Some(Skimmed { whole: whole.to_vec(), short, at })
+    } catch { Broken { .. } => .None }
+}
+
+/// The answer from what is known, or `None` when the whole question has to be read.
+fn Service.quick(mut s: Service, q: Skimmed) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if q.at >= s.steps.len() { return .None }
+    let t: Table = if std.bytes.eq(q.whole.view_of(), s.steps[q.at].of.view_of()) {
+        let known = Table.of(s.steps[q.at].columns.clone(), [], false)
+        keep_notes(mut known)
+        known
+    } else {
+        let r = spark.connect.Relation.decode(q.short.view_of(), DEEP) catch { proto.Error { .. } => return .None }
+        let text = if s.views.len() > 8 { lower_text(q.short.view_of()) } else { "" }
+        let views = without_rows(s.views, false, text)
+        let made = try { columns_after(r, q.whole, views, mut s.steps, mut s.trees, .Some(q.at))? } catch { SqlError { .. } => return .None }
+        if s.steps.len() >= STEPS { s.steps = [] }
+        made
+    }
+    let result: spark.connect.AnalyzePlanResponse_Result = .Schema(spark.connect.AnalyzePlanResponse_Schema { schema: .Some(schema_of(t)) })
+    .Some(spark.connect.AnalyzePlanResponse { result: .Some(result) }.encode())
+}

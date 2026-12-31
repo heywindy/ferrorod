@@ -1,0 +1,112 @@
+/// `FROM sales.orders JOIN sales.lines ON sales.orders.id = sales.lines.id`: a column may be named with the database of its table.
+/// The words are changed before anything is read, so that it holds in every clause and in the queries inside.
+namespace ferrorod
+
+priv fn homes_word(t: Token) -> Option<str> { match t { .Word(w) => .Some(w.clone()), .Name(n) => .Some(n.clone()), _ => .None } }
+
+priv fn is_point(all: Vec<Token>, i: u64) -> bool { i < all.len() && all[i] == Token.Sign(".") }
+
+/// The parts of the name that starts at this place: `a.b.c`.
+priv fn homes_words(all: Vec<Token>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < all.len() {
+        let .Some(p) = homes_word(all[i]) else { return out }
+        out.push(p)
+        if !is_point(all, i + 1) { return out }
+        i += 2
+    }
+    out
+}
+
+/// A table that is named with its database, and has no other name in the query.
+struct Homed { at: u64, parts: Vec<str>, called: str }
+
+priv fn homed_in(all: Vec<Token>) -> Vec<Homed> {
+    let found: Vec<Homed> = []
+    // For every open parenthesis: whether this is a query, and whether tables come here.
+    let asks: Vec<bool> = [false]
+    let tables: Vec<bool> = [false]
+    for i in 0..all.len() {
+        let top = asks.len() - 1
+        let opens = false
+        match all[i] {
+            .Sign(s) => {
+                if s == "(" { asks.push(false); tables.push(tables[top] && i > 0 && !(homes_word(all[i - 1]) is .Some(_) && !starts_table(all[i - 1]))) }
+                if s == ")" && top > 0 { asks.truncate(top); tables.truncate(top) }
+                opens = (s == "," && tables[top]) || (s == "(" && tables[top + 1])
+            },
+            .Word(w) => {
+                if is_word(w, "SELECT") { asks[top] = true; tables[top] = false }
+                else if is_word(w, "FROM") { if asks[top] || i == 0 || top == 0 { tables[top] = true; opens = true } }
+                else if is_word(w, "JOIN") || is_word(w, "INTO") || is_word(w, "UPDATE") || (is_word(w, "USING") && !(i + 1 < all.len() && all[i + 1] == Token.Sign("("))) { opens = true }
+                else if ["ON", "WHERE", "GROUP", "ORDER", "HAVING", "SET", "WHEN", "WINDOW", "QUALIFY", "LIMIT", "VIEW"].to_vec().contains(w.upper()) { tables[top] = false }
+            },
+            _ => (),
+        }
+        if !opens { continue }
+        let parts = homes_words(all, i + 1)
+        if parts.len() < 2 || parts.len() > 3 { continue }
+        let after = i + 2 * parts.len()
+        // With another name this one is gone.
+        let named = after < all.len() && (match all[after] { .Name(_) => true, .Word(w) => is_word(w, "AS") || !(is_reserved(w) || ["SET", "WHEN", "VALUES", "SELECT", "VERSION", "TIMESTAMP", "WINDOW", "REPLACE", "BY"].to_vec().contains(w.upper())), .Sign(s) => s == "(" || s == ".", _ => false })
+        if !named { found.push(Homed { at: i + 1, parts: parts.clone(), called: "" }) }
+    }
+    found
+}
+
+priv fn starts_table(t: Token) -> bool { match t { .Word(w) => is_word(w, "FROM") || is_word(w, "JOIN") || is_word(w, "USING"), _ => false } }
+
+/// Two tables of one name in different databases are told apart by a name that nobody writes.
+fn without_homes(move all: Vec<Token>) -> Vec<Token> {
+    let points: u64 = 0
+    for t in all { if t == Token.Sign(".") { points += 1 } }
+    if points < 2 { return all }
+    let found = homed_in(all)
+    if found.len() == 0 { return all }
+    let double = false
+    for i in 0..found.len() {
+        let last = found[i].parts[found[i].parts.len() - 1].clone()
+        found[i].called = last.clone()
+        for j in 0..found.len() {
+            let other = found[j].parts[found[j].parts.len() - 1].clone()
+            if i != j && same_name(other, last) && std.text.join(found[i].parts, ".").lower() != std.text.join(found[j].parts, ".").lower() { found[i].called = std.text.join(found[i].parts, "\u{2}").lower(); double = true }
+        }
+    }
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let here: Option<u64> = .None
+        for k in 0..found.len() { if found[k].at == i { here = .Some(k) } }
+        if here is .Some(k) {
+            let many = 2 * found[k].parts.len() - 1
+            for t in all[i..i + many] { out.push(t.clone()) }
+            if found[k].called.contains("\u{2}") { out.push(.Word("AS")); out.push(.Name(found[k].called.clone())) }
+            i += many
+            continue
+        }
+        let done = false
+        if homes_word(all[i]) is .Some(_) && is_point(all, i + 1) && !(i > 0 && is_point(all, i - 1)) {
+            let parts = homes_words(all, i)
+            // `a.b.*` ends with a point.
+            let many = 2 * parts.len()
+            let star = i + many <= all.len() && is_point(all, i + many - 1)
+            // The catalog may stand before either of them.
+            let ahead: u64 = if parts.len() > 2 && same_name(parts[0], "spark_catalog") { 1 } else { 0 }
+            for f in found {
+                let own: u64 = if f.parts.len() == 3 && same_name(f.parts[0], "spark_catalog") { 1 } else { 0 }
+                if f.parts.len() == 3 && own == 0 && ahead == 1 { continue }
+                let n = f.parts.len() - own + ahead
+                if done || parts.len() + (if star { 1u64 } else { 0u64 }) <= n { continue }
+                let same = true
+                for k in 0..n - ahead { if !same_name(parts[k + ahead], f.parts[k + own]) { same = false } }
+                if !same { continue }
+                out.push(.Name(f.called.clone()))
+                i += 2 * n - 1
+                done = true
+            }
+        }
+        if !done { out.push(all[i].clone()); i += 1 }
+    }
+    out
+}

@@ -1,0 +1,40 @@
+/// `CREATE TEMP VIEW v (a INT) USING csv OPTIONS (path '…', header 'true')`: a view of files, the same as one of `spark.read`.
+namespace ferrorod
+
+/// From `USING` on, which is the next word.
+fn Parser.view_of_files(mut p: Parser, name: str, global: bool, replace: bool, columns: Vec<Column>) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    p.need_word("USING")?
+    let form = p.whole_name()?.lower()
+    if form != "csv" && form != "json" && form != "parquet" && form != "text" { fail unsupported("a view made with USING ${form.replace("\0", ".")}") }
+    for c in columns { if c.notes != "" { fail unsupported("COMMENT of a column of a temporary view") } }
+    let options: Vec<spark.connect.Read_DataSource_OptionsEntry> = []
+    let paths: Vec<str> = []
+    let keys: Vec<str> = []
+    if p.word("OPTIONS") {
+        p.need_sign("(")?
+        loop {
+            let key = if p.peek() is .Text(_) { p.text()? } else { p.whole_name()?.replace("\0", ".") }
+            if keys.contains(key) { fail SqlError { class: "DUPLICATE_KEY", message: "Found duplicate keys `$key`." } }
+            keys.push(key.clone())
+            let _ = p.sign("=")
+            let value = match p.peek() {
+                .Text(t) | .Number(t) => t.clone(),
+                .Word(t) if t.lower() == "true" || t.lower() == "false" => t.lower(),
+                _ => fail p.wrong(),
+            }
+            p.at += 1
+            if key.lower() == "path" { paths.push(place_named(value)?) } else { options.push(spark.connect.Read_DataSource_OptionsEntry { key, value }) }
+            if !p.sign(",") { break }
+        }
+        p.need_sign(")")?
+    }
+    let schema: Vec<str> = []
+    for c in columns { schema.push("`${c.name.replace("`", "``")}` ${sql_name(c.kind)}") }
+    let ddl: Option<str> = if schema.len() == 0 { .None } else { .Some(std.text.join(schema, ", ")) }
+    if paths.len() == 0 {
+        // Files of nowhere: no rows, and nothing that says what the columns are.
+        if ddl is .None { fail SqlError { class: "UNABLE_TO_INFER_SCHEMA", message: "Unable to infer schema for ${if form == "parquet" { "Parquet" } else { form.upper() }}. It must be specified manually." } }
+        return .FileView { name: name.clone(), global, replace, of: spark.connect.Relation { rel_type: .Some(.LocalRelation(spark.connect.LocalRelation { schema: ddl })) } }
+    }
+    .FileView { name: name.clone(), global, replace, of: spark.connect.Relation { rel_type: .Some(.Read(spark.connect.Read { read_type: .Some(.DataSource(spark.connect.Read_DataSource { format: .Some(form), schema: ddl, paths, options })) })) } }
+}
