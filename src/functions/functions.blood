@@ -92,6 +92,425 @@ priv fn with_field(what: Expr, kind: Type, path: Vec<str>, new: Option<Bound>) -
     Bound { what: out, kind: .Record(left), nullable: true }
 }
 
+priv fn wrong_number(name: str, n: u64) -> SqlError { SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` does not take $n parameters" } }
+priv fn not_these(name: str) -> SqlError { unsupported("$name with these arguments") }
+/// What a list has in it, and whether NULL can be there. `Null` for all that is not a list.
+priv fn elements_of(t: Type) -> (Type, bool) { if t is .List { of, nulls } { (of.view().to_owned(), nulls) } else { (.Null, false) } }
+priv fn refuse_if(bad: bool, name: str) fails { SqlError } { if bad { fail not_these(name) } }
+
+/// A struct with one more field, another one, or one less.
+priv fn bind_with_field(raw: Vec<Expr>, s: Scope) -> Bound fails { SqlError } {
+    let of = bind(raw[0], s)?
+    let path = (is_text(raw[1]) ?? "").split("\0")
+    let new: Option<Bound> = if raw.len() == 3 { .Some(bind(raw[2], s)?) } else { .None }
+    let made = with_field(of.what, of.kind, path, new)?
+    Bound { what: made.what, kind: made.kind, nullable: of.nullable }
+}
+
+/// `struct` and `named_struct`. `raw`: the arguments without their names.
+priv fn bind_struct(name: str, args: Vec<Expr>, raw: Vec<Expr>, s: Scope) -> Bound fails { SqlError } {
+    let whats: Vec<Expr> = []
+    let fields: Vec<Field> = []
+    if name == "named_struct" && args.len() % 2 != 0 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `named_struct` requires 2n (n > 0) parameters" } }
+    let i: u64 = 0
+    while i < args.len() {
+        let at = if name == "struct" { i } else { i + 1 }
+        let label = if name == "named_struct" { is_text(args[i]) ?? (fail unsupported("a field without a fixed name")) }
+            else if args[i] is .Call { name: "\0as", args: pair, .. } { is_text(pair[1]) ?? "" }
+            else if raw[i] is .Name { name: own, .. } { own.clone() } else if raw[i] is .Attr { name: own, .. } { own.clone() } else { "col${i + 1}" }
+        let x = bind(raw[at], s)?
+        fields.push(Field { name: label, kind: x.kind.clone(), nullable: x.nullable })
+        whats.push(x.what)
+        i = at + 1
+    }
+    Bound { what: call_of("struct", whats), kind: .Record(fields), nullable: false }
+}
+
+/// `lpad` and `rpad` of BINARY.
+priv fn bind_filled_bytes(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    let list = whats.clone()
+    if n > 3 || !b[1].kind.is_whole() { fail unsupported("$name with these arguments") }
+    if n == 3 { if !(b[2].kind is .Binary) { fail unsupported("$name with these arguments") } } else { list.push(.Literal { value: .Bytes([0]), kind: .Binary }) }
+    Bound { what: call_of(name, list), kind: .Binary, nullable: any }
+}
+
+/// What some functions of texts do with BINARY, and `bin` with a number that is not whole. None for all others.
+priv fn bind_on_bytes(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Option<Bound> fails { SqlError } {
+    let n = b.len()
+    if name == "left" && n == 2 { if b[0].kind is .Binary { if !b[1].kind.is_whole() { fail unsupported("left with these arguments") }; return .Some(Bound { what: call_of("substring", [whats[0].clone(), .Literal { value: .Whole(1), kind: .Int }, whats[1].clone()]), kind: .Binary, nullable: any }) } }
+    if name == "overlay" && (n == 3 || n == 4) { if b[0].kind is .Binary && b[1].kind is .Binary {
+        if !b[2].kind.is_whole() || (n == 4 && !b[3].kind.is_whole()) { fail unsupported("overlay with these arguments") }
+        return .Some(Bound { what: call_of(name, whats), kind: .Binary, nullable: any })
+    } }
+    if name == "bin" && n == 1 { if b[0].kind.is_number() && !b[0].kind.is_whole() { return .Some(Bound { what: call_of(name, [.Cast { of: Box.new(whats[0].clone()), to: .Long, lenient: false }]), kind: .Text, nullable: true }) } }
+    if (name == "lpad" || name == "rpad") && n > 1 { if b[0].kind is .Binary { return .Some(bind_filled_bytes(name, b, whats, any)?) } }
+    .None
+}
+
+/// A function whose arguments and result have fixed types.
+priv fn bind_shaped(name: str, f: Shape, b: Vec<Bound>, any: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    let open = any
+    if n < f.least || n > f.args.len() { fail wrong_number(name, n) }
+    let list: Vec<Expr> = []
+    // A text that is no date fails, but Spark counts it as a value that may be missing.
+    for i in 0..n { if may_lose(b[i].kind, f.args[i]) { open = true }; list.push(if b[i].kind is .Binary && i == 0 && reads_bytes(name) { b[i].what.clone() } else { given(b[i], f.args[i], name)? }) }
+    Bound { what: call_of(name, list), kind: f.gives.clone(), nullable: open || f.open }
+}
+
+/// `array`, and the rows of `stack`.
+priv fn bind_array(name: str, b: Vec<Bound>, any: bool, s: Scope) -> Bound fails { SqlError } {
+    let kind: Type = .Null
+    for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's (\"${sql_name(kind)}\" or \"${sql_name(x.kind)}\")." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } }, s.old)? }
+    let list: Vec<Expr> = []
+    let open = any
+    for x in b { if time_lost(x.kind, kind) { open = true }; list.push(widened(x, kind)) }
+    Bound { what: call_of("array", list), kind: list_of(kind, open), nullable: false }
+}
+
+/// `xs[i]` of a list, a map or a struct.
+priv fn bind_item(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>, own: bool, of: Type, s: Scope) -> Bound fails { SqlError } {
+    let n = b.len()
+    if b[0].kind is .Map { key, value, .. } {
+        if wider(key.view(), b[1].kind)? != key.view().to_owned() { fail not_these(name) }
+        return Bound { what: call_of("\0key", whats), kind: value.view().to_owned(), nullable: true }
+    }
+    if b[0].kind is .Record(_) { let label = is_text(args[1]) ?? (fail not_these(name)); return field_of(b[0], label)? }
+    if !own || !b[1].kind.is_whole() { fail not_these(name) }
+    Bound { what: call_of(name, whats), kind: of.clone(), nullable: if n == 2 && !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 0, s)? } }
+}
+
+/// `element_at` of a map.
+priv fn bind_element_of_map(name: str, b: Vec<Bound>, whats: Vec<Expr>) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n != 2 { fail wrong_number(name, n) }
+    let .Map { key, value, .. } = b[0].kind else { fail not_these(name) }
+    if text_read(key.view(), b[1].kind) { fail SqlError { class: "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES", message: "Input to `element_at` should have been \"MAP\" followed by a value with same key type." } }
+    if wider(key.view(), b[1].kind)? != key.view().to_owned() { fail not_these(name) }
+    Bound { what: call_of("\0key", whats), kind: value.view().to_owned(), nullable: true }
+}
+
+/// `element_at` of a list.
+priv fn bind_element(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>, own: bool, of: Type, s: Scope) -> Bound fails { SqlError } {
+    let n = b.len()
+    if own && n == 2 { if b[1].kind is .Long { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The second parameter requires the \"INT\" type, however it has the type \"BIGINT\"." } } }
+    if !own || n != 2 || !b[1].kind.is_whole() { fail not_these(name) }
+    Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of.clone(), nullable: if !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 1, s)? } }
+}
+
+/// `map`: keys and values in turns.
+priv fn bind_map(name: str, b: Vec<Bound>, s: Scope) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n % 2 != 0 { fail wrong_number(name, n) }
+    let key: Type = .Null
+    let value: Type = .Null
+    let holes_in_values = false
+    for i in 0..n { if i % 2 == 0 { key = wider_or(key, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_KEY_DIFF_TYPES", message: "The given keys of function `map` should all be the same type, but they are [\"${sql_name(key)}\", \"${sql_name(b[i].kind)}\"]." }, s.old)? } else { value = wider_or(value, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES", message: "The given values of function `map` should all be the same type, but they are [\"${sql_name(value)}\", \"${sql_name(b[i].kind)}\"]." }, s.old)?; if b[i].nullable { holes_in_values = true } } }
+    let list: Vec<Expr> = []
+    for i in 0..n { if i % 2 == 1 && time_lost(b[i].kind, value) { holes_in_values = true }; list.push(widened(b[i], if i % 2 == 0 { key } else { value })) }
+    Bound { what: call_of("map", list), kind: .Map { key: Box.new(key), value: Box.new(value), nulls: holes_in_values }, nullable: false }
+}
+
+/// The keys of a map, its values, or both.
+priv fn bind_sides_of_map(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let .Map { key, value, nulls } = b[0].kind else { fail not_these(name) }
+    let inner: Type = match name { "map_keys" => list_of(key.view(), true), "map_values" => list_of(value.view(), true), _ => list_of(.Record([Field { name: "key", kind: key.view().to_owned(), nullable: false }, Field { name: "value", kind: value.view().to_owned(), nullable: nulls }]), false) }
+    Bound { what: call_of(name, whats), kind: inner, nullable: any }
+}
+
+/// `map_contains_key`.
+priv fn bind_map_contains_key(name: str, b: Vec<Bound>, whats: Vec<Expr>) -> Bound fails { SqlError } {
+    let n = b.len()
+    let .Map { key, .. } = b[0].kind else { fail not_these(name) }
+    if n != 2 || wider(key.view(), b[1].kind)? != key.view().to_owned() { fail not_these(name) }
+    Bound { what: call_of(name, whats), kind: .Bool, nullable: true }
+}
+
+/// `map_from_arrays`.
+priv fn bind_map_from_arrays(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool, own: bool, of: Type) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n != 2 { fail wrong_number(name, n) }
+    if b[0].kind is .Null || b[1].kind is .Null { if !(b[0].kind is .Null && b[1].kind is .Null) { fail not_these(name) }; return Bound { what: .Literal { value: .Null, kind: .Null }, kind: .Map { key: Box.new(.Null), value: Box.new(.Null), nulls: true }, nullable: true } }
+    let .List { of: value, nulls } = b[1].kind else { fail not_these(name) }
+    if !own { fail not_these(name) }
+    Bound { what: call_of(name, whats), kind: .Map { key: Box.new(of.clone()), value: Box.new(value.view().to_owned()), nulls }, nullable: any }
+}
+
+/// `map_from_entries`.
+priv fn bind_map_from_entries(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool, of: Type, holes: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    let .Record(f) = of else { fail not_these(name) }
+    if n != 1 || f.len() != 2 { fail not_these(name) }
+    Bound { what: call_of(name, whats), kind: .Map { key: Box.new(f[0].kind.clone()), value: Box.new(f[1].kind.clone()), nulls: f[1].nullable }, nullable: any || holes }
+}
+
+/// `map_concat`.
+priv fn bind_map_concat(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let kind = b[0].kind.clone()
+    for x in b { if !(x.kind is .Map { .. }) || !same_shape(kind, x.kind) { fail not_these(name) }; kind = wider(kind, x.kind)? }
+    Bound { what: call_of(name, whats), kind, nullable: any }
+}
+
+/// `try_divide` of DOUBLE.
+priv fn bind_try_divide(name: str, b: Vec<Bound>) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n != 2 || !(b[0].kind.is_number() || b[0].kind is .Null) || !(b[1].kind.is_number() || b[1].kind is .Null) || b[0].kind is .Decimal { .. } || b[1].kind is .Decimal { .. } { fail not_these(name) }
+    Bound { what: call_of(name, [given(b[0], .Double, name)?, given(b[1], .Double, name)?]), kind: .Double, nullable: true }
+}
+
+/// `log` with a base or without.
+priv fn bind_log(name: str, b: Vec<Bound>) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n == 1 { return Bound { what: call_of("ln", [given(b[0], .Double, name)?]), kind: .Double, nullable: true } }
+    if n != 2 { fail wrong_number(name, n) }
+    Bound { what: call_of(name, [given(b[0], .Double, name)?, given(b[1], .Double, name)?]), kind: .Double, nullable: true }
+}
+
+/// `array_contains`.
+priv fn bind_array_contains(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool, own: bool, of: Type, holes: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if !own || n != 2 { fail not_these(name) }
+    if (of is .Text) != (b[1].kind is .Text) && !(of is .Null || b[1].kind is .Null) { fail SqlError { class: "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES", message: "Input to `$name` should have been \"ARRAY\" followed by a value with same element type." } }
+    let both = wider(of, b[1].kind)?
+    if both != of || b[1].kind is .Null { fail not_these(name) }
+    Bound { what: call_of(name, [whats[0].clone(), widened(b[1], both)]), kind: .Bool, nullable: any || holes }
+}
+
+/// `array_position`.
+priv fn bind_array_position(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool, own: bool, of: Type) -> Bound fails { SqlError } {
+    let n = b.len()
+    if own && n == 2 && text_read(of, b[1].kind) { fail SqlError { class: "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES", message: "Input to `$name` should have been \"ARRAY\" followed by a value with same element type." } }
+    if !own || n != 2 || wider(of, b[1].kind)? != of { fail not_these(name) }
+    Bound { what: call_of(name, [whats[0].clone(), widened(b[1], of)]), kind: .Long, nullable: any }
+}
+
+/// `array_join` of texts.
+priv fn bind_array_join(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool, own: bool, of: Type) -> Bound fails { SqlError } {
+    let n = b.len()
+    refuse_if(!own || n < 2 || n > 3 || !(of is .Text) || !(b[1].kind is .Text) || (n == 3 && !(b[2].kind is .Text)), name)?
+    Bound { what: call_of(name, whats), kind: .Text, nullable: any }
+}
+
+/// `flatten`.
+priv fn bind_flatten(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool, of: Type, holes: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    let .List { of: deep, nulls } = of else { fail not_these(name) }
+    if n != 1 { fail not_these(name) }
+    Bound { what: call_of(name, whats), kind: list_of(deep.view(), nulls), nullable: any || holes }
+}
+
+/// What two lists have together, or one without the other.
+priv fn bind_two_lists(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool, own: bool, of: Type, holes: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if own && n == 2 { if b[1].kind is .List { of: other, .. } { if text_read(of, other.view()) { fail SqlError { class: "DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES", message: "Input to function `$name` should have been two \"ARRAY\" with same element type." } } } }
+    if !own || n != 2 || !same_shape(b[0].kind, b[1].kind) { fail not_these(name) }
+    let more = if b[1].kind is .List { nulls, .. } { nulls } else { false }
+    Bound { what: call_of(name, whats), kind: list_of(of, match name { "array_union" => holes || more, "array_intersect" => holes && more, _ => holes }), nullable: any }
+}
+
+/// `reverse` of a list or a text.
+priv fn bind_reverse(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool, own: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if own && n == 1 { Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } } else { if n != 1 { fail not_these(name) }; Bound { what: call_of(name, [given(b[0], .Text, name)?]), kind: .Text, nullable: any } }
+}
+
+/// `concat` of lists.
+priv fn bind_concat_of_lists(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let kind = b[0].kind.clone()
+    for x in b { if !(x.kind is .List { .. }) || !same_shape(kind, x.kind) { fail not_these(name) }; kind = wider(kind, x.kind)? }
+    Bound { what: call_of(name, whats), kind, nullable: any }
+}
+
+/// `sequence` of whole numbers.
+priv fn bind_sequence(name: str, b: Vec<Bound>, any: bool, s: Scope) -> Bound fails { SqlError } {
+    let n = b.len()
+    let open = any
+    if n < 2 || n > 3 { fail not_these(name) }
+    let kind = b[0].kind.clone()
+    // A STRING beside whole numbers is read as BIGINT.
+    for x in b { kind = wider(kind, x.kind, true, s.old)? }
+    if !kind.is_whole() { fail not_these(name) }
+    let list: Vec<Expr> = []
+    for x in b { if time_lost(x.kind, kind) { open = true }; list.push(widened(x, kind)) }
+    Bound { what: call_of(name, list), kind: list_of(kind, false), nullable: open }
+}
+
+/// `to_json`.
+priv fn bind_to_json(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>, own: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n > 2 || !(own || b[0].kind is .Record(_) || b[0].kind is .Map { .. } || b[0].kind is .Variant) { fail not_these(name) }
+    let nulls = false
+    if n == 2 {
+        if args[1] is .Call { name: "map", args: o, .. } && o.len() == 2 && is_text(o[0]) == .Some("ignoreNullFields") && is_text(o[1]) is .Some(yes) { nulls = yes.lower() == "false" } else { fail unsupported("these options of to_json") }
+    }
+    Bound { what: call_of(name, [whats[0].clone(), .Literal { value: if nulls { .Bool(true) } else { .Null }, kind: b[0].kind.clone() }]), kind: .Text, nullable: true }
+}
+
+/// `to_date`, also with a pattern.
+priv fn bind_to_date(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n == 2 {
+        if !(b[0].kind is .Text) { fail not_these(name) }
+        if !(b[1].kind is .Text) { fail not_these(name) }
+        let form = is_text(args[1]) ?? ""
+        if form != "" { check_pattern(form)? }
+        return Bound { what: call_of("\0plain", [.Cast { of: Box.new(call_of("\0readday", whats)), to: .Date, lenient: false }]), kind: .Date, nullable: any }
+    } else if n != 1 { fail not_these(name) }
+    Bound { what: given(b[0], .Date, name)?, kind: .Date, nullable: any || (n == 1 && may_lose(b[0].kind, .Date)) }
+}
+
+/// `to_timestamp`, also with a pattern.
+priv fn bind_to_timestamp(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n == 2 {
+        if !(b[0].kind is .Text) { fail not_these(name) }
+        if !(b[1].kind is .Text) { fail not_these(name) }
+        return Bound { what: call_of("\0read", whats), kind: .Moment, nullable: any }
+    } else if n != 1 { fail not_these(name) }
+    if b[0].kind.is_whole() { return Bound { what: .Cast { of: Box.new(whats[0].clone()), to: .Moment, lenient: false }, kind: .Moment, nullable: any } }
+    Bound { what: given(b[0], .Moment, name)?, kind: .Moment, nullable: any || (n == 1 && may_lose(b[0].kind, .Moment)) }
+}
+
+/// `concat_ws` of texts and lists of texts.
+priv fn bind_concat_ws(name: str, b: Vec<Bound>) -> Bound fails { SqlError } {
+    let list: Vec<Expr> = []
+    for x in b { if x.kind is .List { of: deep, .. } { if !(deep.view() is .Text) { fail not_these(name) }; list.push(x.what.clone()) } else { list.push(given(x, .Text, name)?) } }
+    Bound { what: call_of(name, list), kind: .Text, nullable: b[0].nullable }
+}
+
+/// `ceil` and `floor` of DECIMAL, or with a number of digits.
+priv fn bind_cut(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n == 1 { if b[0].kind is .Decimal { precision, scale } {
+        if scale == 0 { return Bound { what: whats[0].clone(), kind: b[0].kind.clone(), nullable: true } }
+        return Bound { what: call_of(if name == "floor" { "\0floor" } else { "\0ceil" }, [whats[0].clone(), .Literal { value: .Whole(0), kind: .Int }]), kind: .Decimal { precision: precision - scale + 1, scale: 0 }, nullable: true }
+    } }
+    let digits = number_of(args[1]) ?? (fail not_these(name))
+    let d = if b[0].kind is .Double { (30i64, 15i64) } else if b[0].kind is .Float { (14i64, 7i64) } else { digits_of(b[0].kind) }
+    if digits < -18 { fail not_these(name) }
+    Bound { what: call_of(if name == "floor" { "\0floor" } else { "\0ceil" }, [whats[0].clone(), .Literal { value: .Whole(if digits > d.1 { d.1 } else { digits }), kind: .Int }]), kind: scaled(d.0, d.1, digits), nullable: true }
+}
+
+/// `pmod` where a side is a text or NULL.
+priv fn bind_pmod_of_others(name: str, b: Vec<Bound>, s: Scope) -> Bound fails { SqlError } {
+    if s.old && (b[0].kind is .Text || b[1].kind is .Text) { fail not_these(name) }
+    let (l, r) = sides_of(name, b[0], b[1], s.old)?
+    let sides = [l, r]
+    for i in 0u64..2 {
+        let other = sides[1 - i].kind.clone()
+        if !other.is_number() { continue }
+        // A text is a number as large as there is beside another one.
+        if sides[i].kind is .Text { let to: Type = if other.is_whole() { .Long } else { .Double }; sides[i] = Bound { what: .Cast { of: Box.new(sides[i].what.clone()), to: to.clone(), lenient: false }, kind: to, nullable: true } }
+        if sides[i].kind is .Null { sides[i] = Bound { what: .Literal { value: .Null, kind: other.clone() }, kind: other, nullable: true } }
+    }
+    if !sides[0].kind.is_number() || !sides[1].kind.is_number() { fail not_these(name) }
+    let own: Vec<Expr> = []
+    for x in sides { own.push(.Ready { what: Box.new(x.what.clone()), kind: x.kind.clone(), nullable: x.nullable }) }
+    bind(call_of(name, own), s)?
+}
+
+/// `pmod`.
+priv fn bind_pmod(name: str, b: Vec<Bound>, whats: Vec<Expr>, s: Scope) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n != 2 { fail not_these(name) }
+    if !b[0].kind.is_number() || !b[1].kind.is_number() { return bind_pmod_of_others(name, b, s)? }
+    if b[0].kind.is_float() || b[1].kind.is_float() { let kind: Type = if b[0].kind == b[1].kind { b[0].kind.clone() } else { if s.old { fail not_these(name) }; .Double }; return Bound { what: call_of(name, [widened(b[0], kind), widened(b[1], kind)]), kind, nullable: true } }
+    if b[0].kind is .Decimal { .. } || b[1].kind is .Decimal { .. } {
+        let (x, y) = (digits_of(b[0].kind), digits_of(b[1].kind))
+        let kind = decimal_result("%", x.0, x.1, y.0, y.1)
+        return Bound { what: .Cast { of: Box.new(call_of("\0pmod", [whats[0].clone(), whats[1].clone(), .Literal { value: .Null, kind: kind.clone() }])), to: kind.clone(), lenient: false }, kind, nullable: true }
+    }
+    Bound { what: call_of(name, whats), kind: wider(b[0].kind, b[1].kind)?, nullable: true }
+}
+
+/// `nanvl`.
+priv fn bind_nanvl(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n != 2 || !(b[0].kind.is_number() || b[0].kind is .Null) || !(b[1].kind.is_number() || b[1].kind is .Null) { fail not_these(name) }
+    if b[0].kind is .Float && b[1].kind is .Float { return Bound { what: call_of(name, whats), kind: .Float, nullable: any } }
+    Bound { what: call_of(name, [given(b[0], .Double, name)?, given(b[1], .Double, name)?]), kind: .Double, nullable: any }
+}
+
+/// `round` of DECIMAL, or with a number of digits.
+priv fn bind_round(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n > 2 || !b[0].kind.is_number() { fail not_these(name) }
+    let digits: i64 = 0
+    if n == 2 { if args[1] is .Literal { value: .Whole(d), .. } { digits = d + 0 } else if args[1] is .Unary { op: "-", of: inner } { if inner.view() is .Literal { value: .Whole(d), .. } { digits = -d } else { fail not_these(name) } } else { fail not_these(name) } }
+    let kind = b[0].kind.clone()
+    if b[0].kind is .Decimal { precision, scale } {
+        if digits < 0 { return Bound { what: call_of("\0round", [whats[0].clone(), .Literal { value: .Whole(digits), kind: .Int }]), kind: scaled(precision, scale, digits), nullable: true } }
+        let s = if digits < scale { digits } else { scale }
+        kind = .Decimal { precision: if precision - scale + s + 1 > 38 { 38 } else { precision - scale + s + 1 }, scale: s }
+        digits = s
+    }
+    let most: i64 = match kind { .Tiny => 127, .Small => 32767, .Int => 2147483647, _ => 9223372036854775807 }
+    Bound { what: call_of("\0round", [whats[0].clone(), .Literal { value: .Whole(digits), kind: .Int }, .Literal { value: .Whole(most), kind: .Long }]), kind, nullable: true }
+}
+
+/// The functions of lists and maps, and some more that need a look at their arguments. None: not one of these.
+priv fn bind_by_name(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>, any: bool, s: Scope) -> Option<Bound> fails { SqlError } {
+    let n = b.len()
+    if n == 0 && name != "array" && name != "map" && name != "create_map" { fail wrong_number(name, n) }
+    let own = b.len() > 0 && b[0].kind is .List { .. }
+    let (of, holes) = if b.len() > 0 { elements_of(b[0].kind) } else { (Type.Null, false) }
+    let done: Bound = match name {
+        "array" | "\0rows of stack" => bind_array(name, b, any, s)?,
+        "\0field" => {
+            let label = is_text(args[1]) ?? ""
+            field_of(b[0], label)?
+        },
+        "\0item" => bind_item(name, args, b, whats, own, of, s)?,
+        "element_at" if b[0].kind is .Map { .. } => bind_element_of_map(name, b, whats)?,
+        "element_at" => bind_element(name, args, b, whats, own, of, s)?,
+        "get" => { refuse_if(!own || n != 2 || !b[1].kind.is_whole(), name)?; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of, nullable: item_may_miss(args, 0, s)? } },
+        "size" | "cardinality" if b[0].kind is .Map { .. } => Bound { what: call_of("size", whats), kind: .Int, nullable: any },
+        "map" | "create_map" => bind_map(name, b, s)?,
+        "map_keys" | "map_values" | "map_entries" => bind_sides_of_map(name, b, whats, any)?,
+        "map_contains_key" => bind_map_contains_key(name, b, whats)?,
+        "map_from_arrays" => bind_map_from_arrays(name, b, whats, any, own, of)?,
+        "map_from_entries" => bind_map_from_entries(name, b, whats, any, of, holes)?,
+        "map_concat" => bind_map_concat(name, b, whats, any)?,
+        "try_divide" => bind_try_divide(name, b)?,
+        "log" => bind_log(name, b)?,
+        "size" | "cardinality" | "array_size" => { refuse_if(!own || n != 1, name)?; Bound { what: call_of("size", whats), kind: .Int, nullable: any } },
+        "array_contains" => bind_array_contains(name, b, whats, any, own, of, holes)?,
+        "array_position" => bind_array_position(name, b, whats, any, own, of)?,
+        "sort_array" => { refuse_if(!own || n > 2 || (n == 2 && !(b[1].kind is .Bool)), name)?; Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } },
+        "array_sort" | "array_distinct" => { refuse_if(!own || n != 1, name)?; Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } },
+        "array_join" => bind_array_join(name, b, whats, any, own, of)?,
+        "array_max" | "array_min" => { refuse_if(!own || n != 1, name)?; Bound { what: call_of(name, whats), kind: of, nullable: true } },
+        "slice" => { refuse_if(!own || n != 3 || !b[1].kind.is_whole() || !b[2].kind.is_whole(), name)?; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?, given(b[2], .Int, name)?]), kind: b[0].kind.clone(), nullable: any } },
+        "flatten" => bind_flatten(name, b, whats, any, of, holes)?,
+        "array_union" | "array_intersect" | "array_except" => bind_two_lists(name, b, whats, any, own, of, holes)?,
+        "reverse" => bind_reverse(name, b, whats, any, own)?,
+        "concat" if !own => return .None,
+        "concat" => bind_concat_of_lists(name, b, whats, any)?,
+        "sequence" => bind_sequence(name, b, any, s)?,
+        "to_json" => bind_to_json(name, args, b, whats, own)?,
+        "to_date" => bind_to_date(name, args, b, whats, any)?,
+        "to_timestamp" => bind_to_timestamp(name, b, whats, any)?,
+        "concat_ws" => bind_concat_ws(name, b)?,
+        "nvl" | "ifnull" => { if n != 2 { fail wrong_number(name, n) }; return .Some(bind(call_of("coalesce", args), s)?) },
+        "nvl2" => {
+            if n != 3 { fail wrong_number(name, n) }
+            return .Some(bind(.Case { whens: [When { on: .IsNull { of: Box.new(args[0].clone()), negated: true }, then: args[1].clone() }], other: Box.new(args[2].clone()), style: .Else }, s)?)
+        },
+        "mod" => { if n != 2 { fail wrong_number(name, n) }; return .Some(bind(binary("%", args[0].clone(), args[1].clone()), s)?) },
+        "ceil" | "ceiling" | "floor" if !b[0].kind.is_number() || (n != 2 && !(n == 1 && b[0].kind is .Decimal { .. })) => return .None,
+        "ceil" | "ceiling" | "floor" => bind_cut(name, args, b, whats)?,
+        "pmod" => bind_pmod(name, b, whats, s)?,
+        "typeof" => Bound { what: .Literal { value: .Text(simple_name(b[0].kind)), kind: .Text }, kind: .Text, nullable: false },
+        "isnan" => { if n != 1 || !(b[0].kind is .Double) { fail not_these(name) }; Bound { what: call_of(name, whats), kind: .Bool, nullable: false } },
+        "nanvl" => bind_nanvl(name, b, whats, any)?,
+        "round" if n == 1 && b[0].kind.is_number() && !(b[0].kind is .Decimal { .. }) => return .None,
+        "round" => bind_round(name, args, b, whats)?,
+        _ => return .None,
+    }
+    .Some(done)
+}
+
 /// Binds a function of this file. `None` when it is not one.
 fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlError } {
     let b: Vec<Bound> = []
@@ -99,30 +518,9 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
     let whats: Vec<Expr> = []
     let raw: Vec<Expr> = []
     for a in args { if a is .Call { name: "\0as", args: pair, .. } { raw.push(pair[0].clone()) } else { raw.push(a.clone()) } }
-    if name == "\0fields" {
-        let of = bind(raw[0], s)?
-        let path = (is_text(raw[1]) ?? "").split("\0")
-        let new: Option<Bound> = if raw.len() == 3 { .Some(bind(raw[2], s)?) } else { .None }
-        let made = with_field(of.what, of.kind, path, new)?
-        return .Some(Bound { what: made.what, kind: made.kind, nullable: of.nullable })
-    }
+    if name == "\0fields" { return .Some(bind_with_field(raw, s)?) }
     if name == "struct" { for a in raw { if a is .Star(_) { return bind_more(name, without_stars(args, s)?, s)? } } }
-    if name == "struct" || name == "named_struct" {
-        let fields: Vec<Field> = []
-        if name == "named_struct" && args.len() % 2 != 0 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `named_struct` requires 2n (n > 0) parameters" } }
-        let i: u64 = 0
-        while i < args.len() {
-            let at = if name == "struct" { i } else { i + 1 }
-            let label = if name == "named_struct" { is_text(args[i]) ?? (fail unsupported("a field without a fixed name")) }
-                else if args[i] is .Call { name: "\0as", args: pair, .. } { is_text(pair[1]) ?? "" }
-                else if raw[i] is .Name { name: own, .. } { own.clone() } else if raw[i] is .Attr { name: own, .. } { own.clone() } else { "col${i + 1}" }
-            let x = bind(raw[at], s)?
-            fields.push(Field { name: label, kind: x.kind.clone(), nullable: x.nullable })
-            whats.push(x.what)
-            i = at + 1
-        }
-        return .Some(Bound { what: call_of("struct", whats), kind: .Record(fields), nullable: false })
-    }
+    if name == "struct" || name == "named_struct" { return .Some(bind_struct(name, args, raw, s)?) }
     if is_cast(name) && args.len() == 1 { return .Some(bind(.Cast { of: Box.new(args[0].clone()), to: parse_kind(name)?, lenient: false }, s)?) }
     let form = shape_of(name)
     if form is .None && name != "\0rows of stack" && !is_of_lists(name) && !is_extra(name) && !is_folding(name) && !is_wire(name) && !is_variant_call(name) && !is_clock(name) { return .None }
@@ -138,250 +536,14 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
     }
     let n = b.len()
     if is_clock(name) { return .Some(bind_clock(name, args, b, any, s)?) }
-    let wrong = SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` does not take $n parameters" }
     if name == "mask" && n == 0 { fail SqlError { class: "REQUIRED_PARAMETER_NOT_FOUND", message: "Cannot invoke routine `mask` because the parameter named `str` is required, but the routine call did not supply a value." } }
-    if name == "left" && n == 2 { if b[0].kind is .Binary { if !b[1].kind.is_whole() { fail unsupported("left with these arguments") }; return .Some(Bound { what: call_of("substring", [whats[0].clone(), .Literal { value: .Whole(1), kind: .Int }, whats[1].clone()]), kind: .Binary, nullable: any }) } }
-    if name == "overlay" && (n == 3 || n == 4) { if b[0].kind is .Binary && b[1].kind is .Binary {
-        if !b[2].kind.is_whole() || (n == 4 && !b[3].kind.is_whole()) { fail unsupported("overlay with these arguments") }
-        return .Some(Bound { what: call_of(name, whats), kind: .Binary, nullable: any })
-    } }
-    if name == "bin" && n == 1 { if b[0].kind.is_number() && !b[0].kind.is_whole() { return .Some(Bound { what: call_of(name, [.Cast { of: Box.new(whats[0].clone()), to: .Long, lenient: false }]), kind: .Text, nullable: true }) } }
-    if (name == "lpad" || name == "rpad") && n > 1 { if b[0].kind is .Binary {
-        if n > 3 || !b[1].kind.is_whole() { fail unsupported("$name with these arguments") }
-        if n == 3 { if !(b[2].kind is .Binary) { fail unsupported("$name with these arguments") } } else { whats.push(.Literal { value: .Bytes([0]), kind: .Binary }) }
-        return .Some(Bound { what: call_of(name, whats), kind: .Binary, nullable: any })
-    } }
-    if form is .Some(f) {
-        if n < f.least || n > f.args.len() { fail wrong }
-        let list: Vec<Expr> = []
-        // A text that is no date fails, but Spark counts it as a value that may be missing.
-        for i in 0..n { if may_lose(b[i].kind, f.args[i]) { any = true }; list.push(if b[i].kind is .Binary && i == 0 && reads_bytes(name) { b[i].what.clone() } else { given(b[i], f.args[i], name)? }) }
-        return .Some(Bound { what: call_of(name, list), kind: f.gives.clone(), nullable: any || f.open })
-    }
+    let of_bytes = bind_on_bytes(name, b, whats, any)?
+    if of_bytes is .Some(_) { return of_bytes }
+    if form is .Some(f) { return .Some(bind_shaped(name, f, b, any)?) }
     if is_variant_call(name) { return .Some(bind_variant(name, args, b)?) }
     if is_wire(name) { return .Some(bind_wire(name, args, b, any, s)?) }
     if is_extra(name) { return .Some(bind_extra(name, args, b, any, s)?) }
-    if n == 0 && name != "array" && name != "map" && name != "create_map" { fail wrong }
-    let own = b.len() > 0 && b[0].kind is .List { .. }
-    let of: Type = if own { if b[0].kind is .List { of, .. } { of.view().to_owned() } else { .Null } } else { .Null }
-    let holes = if own { if b[0].kind is .List { nulls, .. } { nulls } else { false } } else { false }
-    let bare = unsupported("$name with these arguments")
-    let done: Bound = match name {
-        "array" | "\0rows of stack" => {
-            let kind: Type = .Null
-            for x in b { kind = wider_or(kind, x.kind, name == "array", if name == "array" { SqlError { class: "DATATYPE_MISMATCH.DATA_DIFF_TYPES", message: "Input to `array` should all be the same type, but it's (\"${sql_name(kind)}\" or \"${sql_name(x.kind)}\")." } } else { SqlError { class: "DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES", message: "The data type of a column of `stack` is not the same in all rows." } }, s.old)? }
-            let list: Vec<Expr> = []
-            let open = any
-            for x in b { if time_lost(x.kind, kind) { open = true }; list.push(widened(x, kind)) }
-            Bound { what: call_of("array", list), kind: list_of(kind, open), nullable: false }
-        },
-        "\0field" => {
-            let label = is_text(args[1]) ?? ""
-            field_of(b[0], label)?
-        },
-        "\0item" => {
-            if b[0].kind is .Map { key, value, .. } {
-                if wider(key.view(), b[1].kind)? != key.view().to_owned() { fail bare }
-                return .Some(Bound { what: call_of("\0key", whats), kind: value.view().to_owned(), nullable: true })
-            }
-            if b[0].kind is .Record(_) { let label = is_text(args[1]) ?? (fail bare); return .Some(field_of(b[0], label)?) }
-            if !own || !b[1].kind.is_whole() { fail bare }
-            Bound { what: call_of(name, whats), kind: of, nullable: if n == 2 && !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 0, s)? } }
-        },
-        "element_at" if b[0].kind is .Map { .. } => { if n != 2 { fail wrong }; let .Map { key, value, .. } = b[0].kind else { fail bare }; if text_read(key.view(), b[1].kind) { fail SqlError { class: "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES", message: "Input to `element_at` should have been \"MAP\" followed by a value with same key type." } }; if wider(key.view(), b[1].kind)? != key.view().to_owned() { fail bare }; Bound { what: call_of("\0key", whats), kind: value.view().to_owned(), nullable: true } },
-        "element_at" => { if own && n == 2 { if b[1].kind is .Long { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The second parameter requires the \"INT\" type, however it has the type \"BIGINT\"." } } }; if !own || n != 2 || !b[1].kind.is_whole() { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of, nullable: if !needs_no_row(b[1].what) { list_has_nulls(b[0].kind) } else { item_may_miss(args, 1, s)? } } },
-        "get" => { if !own || n != 2 || !b[1].kind.is_whole() { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?]), kind: of, nullable: item_may_miss(args, 0, s)? } },
-        "size" | "cardinality" if b[0].kind is .Map { .. } => Bound { what: call_of("size", whats), kind: .Int, nullable: any },
-        "map" | "create_map" => {
-            if n % 2 != 0 { fail wrong }
-            let key: Type = .Null
-            let value: Type = .Null
-            let holes_in_values = false
-            for i in 0..n { if i % 2 == 0 { key = wider_or(key, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_KEY_DIFF_TYPES", message: "The given keys of function `map` should all be the same type, but they are [\"${sql_name(key)}\", \"${sql_name(b[i].kind)}\"]." }, s.old)? } else { value = wider_or(value, b[i].kind, true, SqlError { class: "DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES", message: "The given values of function `map` should all be the same type, but they are [\"${sql_name(value)}\", \"${sql_name(b[i].kind)}\"]." }, s.old)?; if b[i].nullable { holes_in_values = true } } }
-            let list: Vec<Expr> = []
-            for i in 0..n { if i % 2 == 1 && time_lost(b[i].kind, value) { holes_in_values = true }; list.push(widened(b[i], if i % 2 == 0 { key } else { value })) }
-            Bound { what: call_of("map", list), kind: .Map { key: Box.new(key), value: Box.new(value), nulls: holes_in_values }, nullable: false }
-        },
-        "map_keys" | "map_values" | "map_entries" => {
-            let .Map { key, value, nulls } = b[0].kind else { fail bare }
-            let inner: Type = match name { "map_keys" => list_of(key.view(), true), "map_values" => list_of(value.view(), true), _ => list_of(.Record([Field { name: "key", kind: key.view().to_owned(), nullable: false }, Field { name: "value", kind: value.view().to_owned(), nullable: nulls }]), false) }
-            Bound { what: call_of(name, whats), kind: inner, nullable: any }
-        },
-        "map_contains_key" => {
-            let .Map { key, .. } = b[0].kind else { fail bare }
-            if n != 2 || wider(key.view(), b[1].kind)? != key.view().to_owned() { fail bare }
-            Bound { what: call_of(name, whats), kind: .Bool, nullable: true }
-        },
-        "map_from_arrays" => {
-            if n != 2 { fail wrong }
-            if b[0].kind is .Null || b[1].kind is .Null { if !(b[0].kind is .Null && b[1].kind is .Null) { fail bare }; return .Some(Bound { what: .Literal { value: .Null, kind: .Null }, kind: .Map { key: Box.new(.Null), value: Box.new(.Null), nulls: true }, nullable: true }) }
-            let .List { of: value, nulls } = b[1].kind else { fail bare }
-            if !own { fail bare }
-            Bound { what: call_of(name, whats), kind: .Map { key: Box.new(of), value: Box.new(value.view().to_owned()), nulls }, nullable: any }
-        },
-        "map_from_entries" => {
-            let .Record(f) = of else { fail bare }
-            if n != 1 || f.len() != 2 { fail bare }
-            Bound { what: call_of(name, whats), kind: .Map { key: Box.new(f[0].kind.clone()), value: Box.new(f[1].kind.clone()), nulls: f[1].nullable }, nullable: any || holes }
-        },
-        "map_concat" => {
-            let kind = b[0].kind.clone()
-            for x in b { if !(x.kind is .Map { .. }) || !same_shape(kind, x.kind) { fail bare }; kind = wider(kind, x.kind)? }
-            Bound { what: call_of(name, whats), kind, nullable: any }
-        },
-
-        "try_divide" => {
-            if n != 2 || !(b[0].kind.is_number() || b[0].kind is .Null) || !(b[1].kind.is_number() || b[1].kind is .Null) || b[0].kind is .Decimal { .. } || b[1].kind is .Decimal { .. } { fail bare }
-            Bound { what: call_of(name, [given(b[0], .Double, name)?, given(b[1], .Double, name)?]), kind: .Double, nullable: true }
-        },
-        "log" => {
-            if n == 1 { return .Some(Bound { what: call_of("ln", [given(b[0], .Double, name)?]), kind: .Double, nullable: true }) }
-            if n != 2 { fail wrong }
-            Bound { what: call_of(name, [given(b[0], .Double, name)?, given(b[1], .Double, name)?]), kind: .Double, nullable: true }
-        },
-        "size" | "cardinality" | "array_size" => { if !own || n != 1 { fail bare }; Bound { what: call_of("size", whats), kind: .Int, nullable: any } },
-        "array_contains" => {
-            if !own || n != 2 { fail bare }
-            if (of is .Text) != (b[1].kind is .Text) && !(of is .Null || b[1].kind is .Null) { fail SqlError { class: "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES", message: "Input to `$name` should have been \"ARRAY\" followed by a value with same element type." } }
-            let both = wider(of, b[1].kind)?
-            if both != of || b[1].kind is .Null { fail bare }
-            Bound { what: call_of(name, [whats[0].clone(), widened(b[1], both)]), kind: .Bool, nullable: any || holes }
-        },
-        "array_position" if own && n == 2 && text_read(of, b[1].kind) => fail SqlError { class: "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES", message: "Input to `$name` should have been \"ARRAY\" followed by a value with same element type." },
-        "array_position" => { if !own || n != 2 || wider(of, b[1].kind)? != of { fail bare }; Bound { what: call_of(name, [whats[0].clone(), widened(b[1], of)]), kind: .Long, nullable: any } },
-        "sort_array" => { if !own || n > 2 || (n == 2 && !(b[1].kind is .Bool)) { fail bare }; Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } },
-        "array_sort" | "array_distinct" => { if !own || n != 1 { fail bare }; Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } },
-        "array_join" => { if !own || n < 2 || n > 3 || !(of is .Text) || !(b[1].kind is .Text) || (n == 3 && !(b[2].kind is .Text)) { fail bare }; Bound { what: call_of(name, whats), kind: .Text, nullable: any } },
-        "array_max" | "array_min" => { if !own || n != 1 { fail bare }; Bound { what: call_of(name, whats), kind: of, nullable: true } },
-        "slice" => { if !own || n != 3 || !b[1].kind.is_whole() || !b[2].kind.is_whole() { fail bare }; Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?, given(b[2], .Int, name)?]), kind: b[0].kind.clone(), nullable: any } },
-        "flatten" => {
-            let .List { of: deep, nulls } = of else { fail bare }
-            if n != 1 { fail bare }
-            Bound { what: call_of(name, whats), kind: list_of(deep.view(), nulls), nullable: any || holes }
-        },
-        "array_union" | "array_intersect" | "array_except" => {
-            if own && n == 2 { if b[1].kind is .List { of: other, .. } { if text_read(of, other.view()) { fail SqlError { class: "DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES", message: "Input to function `$name` should have been two \"ARRAY\" with same element type." } } } }
-            if !own || n != 2 || !same_shape(b[0].kind, b[1].kind) { fail bare }
-            let more = if b[1].kind is .List { nulls, .. } { nulls } else { false }
-            Bound { what: call_of(name, whats), kind: list_of(of, match name { "array_union" => holes || more, "array_intersect" => holes && more, _ => holes }), nullable: any }
-        },
-        "reverse" => if own && n == 1 { Bound { what: call_of(name, whats), kind: b[0].kind.clone(), nullable: any } } else { if n != 1 { fail bare }; Bound { what: call_of(name, [given(b[0], .Text, name)?]), kind: .Text, nullable: any } },
-        "concat" => {
-            if !own { return .None }
-            let kind = b[0].kind.clone()
-            for x in b { if !(x.kind is .List { .. }) || !same_shape(kind, x.kind) { fail bare }; kind = wider(kind, x.kind)? }
-            Bound { what: call_of(name, whats), kind, nullable: any }
-        },
-        "sequence" => {
-            if n < 2 || n > 3 { fail bare }
-            let kind = b[0].kind.clone()
-            // A STRING beside whole numbers is read as BIGINT.
-            for x in b { kind = wider(kind, x.kind, true, s.old)? }
-            if !kind.is_whole() { fail bare }
-            let list: Vec<Expr> = []
-            for x in b { if time_lost(x.kind, kind) { any = true }; list.push(widened(x, kind)) }
-            Bound { what: call_of(name, list), kind: list_of(kind, false), nullable: any }
-        },
-        "to_json" => {
-            if n > 2 || !(own || b[0].kind is .Record(_) || b[0].kind is .Map { .. } || b[0].kind is .Variant) { fail bare }
-            let nulls = false
-            if n == 2 {
-                if args[1] is .Call { name: "map", args: o, .. } && o.len() == 2 && is_text(o[0]) == .Some("ignoreNullFields") && is_text(o[1]) is .Some(yes) { nulls = yes.lower() == "false" } else { fail unsupported("these options of to_json") }
-            }
-            Bound { what: call_of(name, [whats[0].clone(), .Literal { value: if nulls { .Bool(true) } else { .Null }, kind: b[0].kind.clone() }]), kind: .Text, nullable: true }
-        },
-        "to_date" => {
-            if n == 2 {
-                if !(b[0].kind is .Text) { fail bare }
-                if !(b[1].kind is .Text) { fail bare }
-                let form = is_text(args[1]) ?? ""
-                if form != "" { check_pattern(form)? }
-                return .Some(Bound { what: call_of("\0plain", [.Cast { of: Box.new(call_of("\0readday", whats)), to: .Date, lenient: false }]), kind: .Date, nullable: any })
-            } else if n != 1 { fail bare }
-            Bound { what: given(b[0], .Date, name)?, kind: .Date, nullable: any || (n == 1 && may_lose(b[0].kind, .Date)) }
-        },
-        "to_timestamp" => {
-            if n == 2 {
-                if !(b[0].kind is .Text) { fail bare }
-                if !(b[1].kind is .Text) { fail bare }
-                if true { return .Some(Bound { what: call_of("\0read", whats), kind: .Moment, nullable: any }) }
-            } else if n != 1 { fail bare }
-            if b[0].kind.is_whole() { return .Some(Bound { what: .Cast { of: Box.new(whats[0].clone()), to: .Moment, lenient: false }, kind: .Moment, nullable: any }) }
-            Bound { what: given(b[0], .Moment, name)?, kind: .Moment, nullable: any || (n == 1 && may_lose(b[0].kind, .Moment)) }
-        },
-        "concat_ws" => {
-            let list: Vec<Expr> = []
-            for x in b { if x.kind is .List { of: deep, .. } { if !(deep.view() is .Text) { fail bare }; list.push(x.what.clone()) } else { list.push(given(x, .Text, name)?) } }
-            Bound { what: call_of(name, list), kind: .Text, nullable: b[0].nullable }
-        },
-        "nvl" | "ifnull" => { if n != 2 { fail wrong }; return .Some(bind(call_of("coalesce", args), s)?) },
-        "nvl2" => {
-            if n != 3 { fail wrong }
-            return .Some(bind(.Case { whens: [When { on: .IsNull { of: Box.new(args[0].clone()), negated: true }, then: args[1].clone() }], other: Box.new(args[2].clone()), style: .Else }, s)?)
-        },
-        "mod" => { if n != 2 { fail wrong }; return .Some(bind(binary("%", args[0].clone(), args[1].clone()), s)?) },
-        "ceil" | "ceiling" | "floor" => {
-            if n == 1 { if b[0].kind is .Decimal { precision, scale } {
-                if scale == 0 { return .Some(Bound { what: whats[0].clone(), kind: b[0].kind.clone(), nullable: true }) }
-                return .Some(Bound { what: call_of(if name == "floor" { "\0floor" } else { "\0ceil" }, [whats[0].clone(), .Literal { value: .Whole(0), kind: .Int }]), kind: .Decimal { precision: precision - scale + 1, scale: 0 }, nullable: true })
-            } }
-            if n != 2 || !b[0].kind.is_number() { return .None }
-            let digits = number_of(args[1]) ?? (fail bare)
-            let d = if b[0].kind is .Double { (30i64, 15i64) } else if b[0].kind is .Float { (14i64, 7i64) } else { digits_of(b[0].kind) }
-            if digits < -18 { fail bare }
-            Bound { what: call_of(if name == "floor" { "\0floor" } else { "\0ceil" }, [whats[0].clone(), .Literal { value: .Whole(if digits > d.1 { d.1 } else { digits }), kind: .Int }]), kind: scaled(d.0, d.1, digits), nullable: true }
-        },
-        "pmod" => {
-            if n != 2 { fail bare }
-            if !b[0].kind.is_number() || !b[1].kind.is_number() {
-                if s.old && (b[0].kind is .Text || b[1].kind is .Text) { fail bare }
-                let (l, r) = sides_of(name, b[0], b[1], s.old)?
-                let sides = [l, r]
-                for i in 0u64..2 {
-                    let other = sides[1 - i].kind.clone()
-                    if !other.is_number() { continue }
-                    // A text is a number as large as there is beside another one.
-                    if sides[i].kind is .Text { let to: Type = if other.is_whole() { .Long } else { .Double }; sides[i] = Bound { what: .Cast { of: Box.new(sides[i].what.clone()), to: to.clone(), lenient: false }, kind: to, nullable: true } }
-                    if sides[i].kind is .Null { sides[i] = Bound { what: .Literal { value: .Null, kind: other.clone() }, kind: other, nullable: true } }
-                }
-                if !sides[0].kind.is_number() || !sides[1].kind.is_number() { fail bare }
-                let own: Vec<Expr> = []
-                for x in sides { own.push(.Ready { what: Box.new(x.what.clone()), kind: x.kind.clone(), nullable: x.nullable }) }
-                return .Some(bind(call_of(name, own), s)?)
-            }
-            if b[0].kind.is_float() || b[1].kind.is_float() { let kind: Type = if b[0].kind == b[1].kind { b[0].kind.clone() } else { if s.old { fail bare }; .Double }; return .Some(Bound { what: call_of(name, [widened(b[0], kind), widened(b[1], kind)]), kind, nullable: true }) }
-            if b[0].kind is .Decimal { .. } || b[1].kind is .Decimal { .. } {
-                let (x, y) = (digits_of(b[0].kind), digits_of(b[1].kind))
-                let kind = decimal_result("%", x.0, x.1, y.0, y.1)
-                return .Some(Bound { what: .Cast { of: Box.new(call_of("\0pmod", [whats[0].clone(), whats[1].clone(), .Literal { value: .Null, kind: kind.clone() }])), to: kind.clone(), lenient: false }, kind, nullable: true })
-            }
-            Bound { what: call_of(name, whats), kind: wider(b[0].kind, b[1].kind)?, nullable: true }
-        },
-        "typeof" => Bound { what: .Literal { value: .Text(simple_name(b[0].kind)), kind: .Text }, kind: .Text, nullable: false },
-        "isnan" => { if n != 1 || !(b[0].kind is .Double) { fail bare }; Bound { what: call_of(name, whats), kind: .Bool, nullable: false } },
-        "nanvl" => {
-            if n != 2 || !(b[0].kind.is_number() || b[0].kind is .Null) || !(b[1].kind.is_number() || b[1].kind is .Null) { fail bare }
-            if b[0].kind is .Float && b[1].kind is .Float { return .Some(Bound { what: call_of(name, whats), kind: .Float, nullable: any }) }
-            Bound { what: call_of(name, [given(b[0], .Double, name)?, given(b[1], .Double, name)?]), kind: .Double, nullable: any }
-        },
-        "round" => {
-            if n > 2 || !b[0].kind.is_number() { fail bare }
-            if n == 1 && !(b[0].kind is .Decimal { .. }) { return .None }
-            let digits: i64 = 0
-            if n == 2 { if args[1] is .Literal { value: .Whole(d), .. } { digits = d + 0 } else if args[1] is .Unary { op: "-", of: inner } { if inner.view() is .Literal { value: .Whole(d), .. } { digits = -d } else { fail bare } } else { fail bare } }
-            let kind = b[0].kind.clone()
-            if b[0].kind is .Decimal { precision, scale } {
-                if digits < 0 { return .Some(Bound { what: call_of("\0round", [whats[0].clone(), .Literal { value: .Whole(digits), kind: .Int }]), kind: scaled(precision, scale, digits), nullable: true }) }
-                let s = if digits < scale { digits } else { scale }
-                kind = .Decimal { precision: if precision - scale + s + 1 > 38 { 38 } else { precision - scale + s + 1 }, scale: s }
-                digits = s
-            }
-            let most: i64 = match kind { .Tiny => 127, .Small => 32767, .Int => 2147483647, _ => 9223372036854775807 }
-            Bound { what: call_of("\0round", [whats[0].clone(), .Literal { value: .Whole(digits), kind: .Int }, .Literal { value: .Whole(most), kind: .Long }]), kind, nullable: true }
-        },
-        _ => return .None,
-    }
-    .Some(done)
+    bind_by_name(name, args, b, whats, any, s)?
 }
 
 /// `transform(list, x -> ...)` and its kin. The arguments of the lambda are columns after all others.
