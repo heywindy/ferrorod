@@ -4,6 +4,9 @@ namespace ferrorod
 pub struct Service {
     views: Vec<View>,
     last: Option<Known>,
+    /// Plans of which the columns are known, for as long as nothing changes.
+    steps: Vec<Step> = [],
+    trees: Vec<Text_read> = [],
     /// The current database.
     here: str,
     folders: Vec<str>,
@@ -56,16 +59,22 @@ priv fn Service.settle(mut s: Service, r: spark.connect.Relation, rows: bool) ne
     if !s.classic { bare.common = .None } else { s.remember(r) }
     let of = bare.encode()
     if s.last is .Some(k) { if k.of == of && (k.rows || !rows) { return } }
-    s.last = .None
+    s.unsettle(false)
     if !rows {
         let (table, wrong, only) = s.planned(r)?
         s.last = .Some(Known { of, rows: !only, table, wrong })
         return
     }
-    check_views(r, s.views)?
-    let (table, noted, wrong) = tried_out(r, s.views)?
+    check_views(r, s.views, mut s.trees)?
+    let (table, noted, wrong) = tried_out(r, s.views, mut s.trees)?
     s.last = .Some(Known { of, rows: true, table, noted, wrong })
 }
+
+/// What was worked out last does not hold any more. `all`: something changed, and nothing that was worked out does.
+fn Service.unsettle(mut s: Service, all: bool = true) { s.last = .None; if all { s.steps = [] } }
+
+/// How many plans are remembered.
+const STEPS: u64 = 1024
 
 /// Notes which DataFrame is made while the views are what they are now.
 priv fn Service.remember(mut s: Service, r: spark.connect.Relation) {
@@ -93,7 +102,7 @@ pub fn Service.let_go(mut s: Service, client: str) {
 
 /// Takes a view away. Those who were made from it go on with it.
 fn Service.retire(mut s: Service, name: str) {
-    s.last = .None
+    s.unsettle()
     if s.classic {
         let past: Vec<View> = []
         for v in s.views { if v.home == "" && same_name(v.name, name) {
@@ -191,7 +200,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 if v.is_global {
                     let name = v.name.lower()
                     if !v.replace && s.there("global_temp", name) { fail SqlError { class: "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create the temporary view `${v.name}` because it already exists." } }
-                    check_views(input, s.views)?
+                    check_views(input, s.views, mut s.trees)?
                     let table = table_of(input, s.views, true)?
                     s.keep_global(name, table)
                     return []
@@ -214,7 +223,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
             .Some(.WriteOperation(o)) => { s.save(o)?; return [] },
             .Some(.CheckpointCommand(c)) => {
                 let .Some(r) = c.relation else { fail unsupported("a checkpoint of nothing") }
-                check_views(r, s.views)?
+                check_views(r, s.views, mut s.trees)?
                 let table = table_of(r, s.views)?
                 s.kept += 1
                 s.born += 1
@@ -300,7 +309,7 @@ fn setting(name: str) -> Option<str> {
 /// Files are read again for every question, because they may be other ones by then.
 pub fn Service.lay(mut s: Service, name: str, move table: Table) { s.views.push(View { name: "$NEEDS_FILE\0$name", table, home: NEEDS_FILE }) }
 pub fn Service.has_function(s: Service, name: str) -> bool { for v in s.views { if v.home == FUNCTION && v.name == "$FUNCTION${name.lower()}" { return true } }; false }
-fn Service.forget_function(mut s: Service, name: str) { s.last = .None; s.hide(FUNCTION, "$FUNCTION${name.lower()}") }
+fn Service.forget_function(mut s: Service, name: str) { s.unsettle(); s.hide(FUNCTION, "$FUNCTION${name.lower()}") }
 
 /// What the session has found out about the world outside.
 pub fn Service.learn_world(mut s: Service, rows: Vec<Vec<Value>>) {
@@ -317,8 +326,8 @@ fn world_of(rows: Vec<Vec<Value>>) -> View {
 pub fn Service.lift(mut s: Service) {
     for v in s.views {
         if v.home != NEEDS_FILE { continue }
-        if v.name != WORLD { s.last = .None; continue }
-        for i in 0..v.table.count { if text_of(v.table.cols[0].at(i)) == "now" { s.last = .None } }
+        if v.name != WORLD { s.unsettle(); continue }
+        for i in 0..v.table.count { if text_of(v.table.cols[0].at(i)) == "now" { s.unsettle() } }
     }
     s.views.retain { v => v.home != NEEDS_FILE }
 }

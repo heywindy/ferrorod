@@ -33,6 +33,21 @@ pub struct Wrong { pub row: u64, pub class: str, pub message: str }
 /// Fails if there is such a row.
 fn Col.sound(c: Col) fails { SqlError } { if c.wrong.len() > 0 { fail SqlError { class: c.wrong[0].class.clone(), message: c.wrong[0].message.clone() } } }
 
+/// The columns when somebody takes some of these rows and nobody knows which. A column with one value everywhere stays as it is, and the others fail once they are read.
+fn left_open(cols: Vec<Col>, count: u64, what: str) -> Vec<Col> {
+    let out: Vec<Col> = []
+    for c in cols {
+        let alike = c.wrong.len() == 0
+        if alike && !(c.cells is .Unread(_)) { for i in 1..count { if c.is_hole(i) != c.is_hole(0) || !c.is_hole(i) && !same(c.at(i), c.at(0)) { alike = false; break } } }
+        if alike { out.push(c.clone()); continue }
+        let e = unsupported(what)
+        let wrong: Vec<Wrong> = Vec.with_capacity(count)
+        for i in 0..count { wrong.push(Wrong { row: i, class: e.class.clone(), message: e.message.clone() }) }
+        out.push(Col { cells: .Any(Vec.filled(count, .Null)), holes: [], wrong })
+    }
+    out
+}
+
 /// The table, for those who read all of it.
 fn Table.sound(move t: Table) -> Table fails { SqlError } { for c in t.cols { c.sound()? }; t }
 
@@ -168,17 +183,18 @@ pub fn Table.row(t: Table, i: u64) -> Vec<Value> fails { SqlError } {
 /// The same for tables of our own, such as what a session knows.
 fn Table.own_row(t: Table, i: u64) -> Vec<Value> { let r: Vec<Value> = Vec.with_capacity(t.cols.len()); for c in t.cols { r.push(c.at(i)) }; r }
 pub fn Table.rows(t: Table) -> Vec<Vec<Value>> fails { SqlError } { let out: Vec<Vec<Value>> = Vec.with_capacity(t.count); for i in 0..t.count { out.push(t.row(i)?) }; out }
-pub fn Table.pick(t: Table, places: [u64], loose: bool) -> Table needs { std.tasks.Tasks } { Table { columns: t.columns.clone(), cols: picked(t.cols, places), count: places.len(), loose } }
+pub fn Table.pick(t: Table, places: [u64], loose: bool) -> Table needs { std.tasks.Tasks } { Table { columns: t.columns.clone(), cols: picked(t.cols, places), count: places.len(), loose, bytes: t.bytes.clone() } }
 fn picked(cols: Vec<Col>, places: [u64]) -> Vec<Col> needs { std.tasks.Tasks } { let out: Vec<Col> = []; pick_into(cols, places, mut out); out }
 fn pick_into(cols: Vec<Col>, places: [u64], mut out: Vec<Col>) needs { std.tasks.Tasks } { for c in cols { out.push(c.pick(places)) } }
 
 /// What a query names, before anybody knows what the names mean. What is not named need not be copied.
 /// `sift`: conditions that the rows have to meet later anyway. A join that reads a cell gone wrong asks them first, as Spark does.
+/// `later`: the names that count after a step that has to give everything.
 /// `own`: a column of a certain DataFrame is among them, which can be a key that USING hides.
-struct Reads { all: bool = false, queries: bool = false, names: Vec<str> = [], own: bool = false, sift: Vec<Expr> = [] }
+struct Reads { all: bool = false, queries: bool = false, names: Vec<str> = [], own: bool = false, sift: Vec<Expr> = [], later: Option<Vec<str>> = .None }
 
 fn Reads.has(r: Reads, name: str) -> bool { if r.all || r.queries { return true }; let n = name.lower(); for x in r.names { if x == n { return true } }; false }
-fn Reads.again(r: Reads) -> Reads { Reads { all: r.all, queries: r.queries, names: r.names.clone(), own: r.own, sift: r.sift.clone() } }
+fn Reads.again(r: Reads) -> Reads { Reads { all: r.all, queries: r.queries, names: r.names.clone(), own: r.own, sift: r.sift.clone(), later: r.later.clone() } }
 /// The same for a step that counts rows, or gives its columns other names: no row may go before it.
 fn Reads.unsifted(r: Reads) -> Reads { let x = r.again(); x.sift = []; x }
 fn Reads.everything() -> Reads { Reads { all: true } }
@@ -488,7 +504,7 @@ fn Table.gather(t: Table, places: [u64], there: [bool], r: Reads, mut out: Vec<C
 fn Table.only(t: Table, columns: Vec<Column>, r: Reads) -> Table {
     let cols: Vec<Col> = []
     for i in 0..columns.len() { cols.push(if r.has(columns[i].name) { t.cols[i].clone() } else { Col { cells: .Unread(t.count), holes: [] } }) }
-    Table { columns: columns.clone(), cols, count: t.count, loose: t.loose, parts: t.parts.clone(), behind: t.behind.clone(), behind_cols: t.behind_cols.clone() }
+    Table { columns: columns.clone(), cols, count: t.count, loose: t.loose, parts: t.parts.clone(), bytes: t.bytes.clone(), behind: t.behind.clone(), behind_cols: t.behind_cols.clone() }
 }
 
 /// The rows for which a condition is true.

@@ -483,3 +483,59 @@ s.sql('drop table hi1')
 s.sql('create table hi1 (a int) using parquet')
 s.sql('describe history hi1')
 s.sql('drop table hi1')
+
+s.sql("create table de1 (a int, B string, c int) using delta partitioned by (b, a) comment 'hey' tblproperties ('k' = 'v')")
+s.sql('describe detail de1').schema.simpleString()
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+[len(r.id) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql("insert into de1 values (1, 'x', 2)")
+(lambda r: (r.id == i.id, r.createdAt == i.createdAt))(s.sql('describe detail de1').collect()[0])
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql("alter table de1 set tblproperties ('z' = 'w')")
+(lambda r: (r.id == i.id, r.createdAt == i.createdAt))(s.sql('describe detail de1').collect()[0])
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql("comment on table de1 is 'you'")
+(lambda r: (r.id == i.id, r.createdAt == i.createdAt))(s.sql('describe detail de1').collect()[0])
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql('alter table de1 add columns (d int)')
+(lambda r: (r.id == i.id, r.createdAt == i.createdAt))(s.sql('describe detail de1').collect()[0])
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql("select 1 a, 'q' b, 3 c, 4 e").write.format('delta').mode('overwrite').option('overwriteSchema', 'true').saveAsTable('de1')
+(lambda r: (r.id == i.id, r.createdAt == i.createdAt))(s.sql('describe detail de1').collect()[0])
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql('delete from de1')
+(lambda r: (r.id == i.id, r.createdAt == i.createdAt))(s.sql('describe detail de1').collect()[0])
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql("select 1 a, 'q' b, 5 f").write.format('delta').mode('overwrite').option('overwriteSchema', 'true').partitionBy('f').saveAsTable('de1')
+[(r.format, r.partitionColumns, r.clusteringColumns, r.properties) for r in s.sql('describe detail de1').collect()]
+s.sql("select 2 a, 'q' b, 5 f").write.format('delta').mode('overwrite').option('overwriteSchema', 'true').partitionBy('a').saveAsTable('de1')
+[(r.format, r.partitionColumns, r.clusteringColumns, r.properties) for r in s.sql('describe detail de1').collect()]
+s.sql('select * from de1')
+[r.operationParameters['partitionBy'] for r in s.sql('describe history de1 limit 2').collect()]
+s.sql('drop table de1')
+s.sql("create table de1 (a int, b int) using delta partitioned by (b) comment 'hey'")
+i = s.sql('describe detail de1').collect()[0]
+s.sql('create or replace table de1 (a int) using delta cluster by (a)')
+(lambda r: (r.id == i.id, r.createdAt == i.createdAt))(s.sql('describe detail de1').collect()[0])
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql('create or replace table de1 using delta as select 1 a')
+(lambda r: (r.id == i.id, r.createdAt == i.createdAt))(s.sql('describe detail de1').collect()[0])
+[(r.format, r.name, r.description, r.partitionColumns, r.clusteringColumns, r.properties, r.createdAt <= r.lastModified) for r in s.sql('describe detail de1').collect()]
+i = s.sql('describe detail de1').collect()[0]
+s.sql('drop table de1')
+s.sql('create table de1 (a int) using delta')
+(lambda r: r.id == i.id)(s.sql('desc detail de1').collect()[0])
+s.sql('drop table de1')
+s.sql('describe detail de_none')
+s.sql('create temporary view de2 as select 1 a')
+s.sql('describe detail de2')
+s.sql('drop view de2')
+s.sql('select * from (describe detail de1)')

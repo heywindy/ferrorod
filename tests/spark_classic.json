@@ -1,5 +1,5 @@
 {
-"program": "\nimport json, sys, datetime, decimal\nfrom pyspark.sql import SparkSession, DataFrame, Column, Row, Window, functions as F, types as T\nfrom pyspark.sql.functions import col, udf, pandas_udf\nfrom pyspark.errors import AnalysisException, PySparkException\n\nout = []\ndef ask(name, f):\n    try:\n        v = f()\n        if isinstance(v, DataFrame): v = [v.schema.simpleString(), sorted(map(repr, v.collect()))]\n        out.append([name, \"is\", repr(v)])\n    except Exception as e:\n        kind = e.getErrorClass() if hasattr(e, \"getErrorClass\") else \"\"\n        out.append([name, \"fails\", type(e).__name__, (kind or \"\").split(\".\")[0], str(e)[:150] if \"UNSUPPORTED_FEATURE\" in str(e) else \"\"])\n\n@udf(T.IntegerType())\ndef twice(x): return x * 2\nbuilder = SparkSession.builder.master(\"local[1]\").appName(\"unit\").config(\"spark.sql.shuffle.partitions\", \"1\").config(\"spark.ui.enabled\", \"false\").config(\"spark.sql.session.timeZone\", \"UTC\").config(\"spark.driver.memory\", \"1g\").config(\"spark.sql.warehouse.dir\", \"/tmp/no-such-warehouse\").config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\ns = builder.getOrCreate()\ns.sparkContext.setLogLevel(\"ERROR\")\ndf = s.createDataFrame([(1, \"a\", 1.5), (2, \"b\", None), (3, None, 2.5)], [\"id\", \"name\", \"v\"])\nask(\"early\", lambda: df.select((F.col(\"id\") + 1).alias(\"x\")))\nask(\"isinstance\", lambda: (isinstance(df, DataFrame), isinstance(F.col(\"a\"), Column), isinstance(s, SparkSession)))\nask(\"same session\", lambda: builder.getOrCreate() is s or SparkSession.getActiveSession() is not None)\nask(\"udf\", lambda: df.select(twice(\"id\")))\nask(\"conf\", lambda: (s.conf.get(\"spark.sql.shuffle.partitions\"), s.conf.get(\"spark.sql.session.timeZone\")))\nask(\"app\", lambda: (s.sparkContext.appName, s.sparkContext.master))\nask(\"version\", lambda: s.version.split(\".\")[0])\nask(\"fixed settings\", lambda: (s.conf.get(\"spark.sql.extensions\"), s.conf.get(\"spark.sql.warehouse.dir\").replace(\"file:\", \"\")))\nask(\"fixed later\", lambda: s.conf.set(\"spark.sql.extensions\", \"x\"))\nask(\"driver memory\", lambda: s.conf.get(\"spark.driver.memory\"))\ndef lazy():\n    try: df.select(\"nope\")\n    except AnalysisException as e: return \"at once \" + e.getErrorClass()\n    return \"late\"\nask(\"mistake\", lazy)\ndef lazy2():\n    try: df.where(\"id + \")\n    except Exception as e: return \"at once \" + type(e).__name__\n    return \"late\"\nask(\"mistake in text\", lazy2)\ndef lazy3():\n    d = df.withColumn(\"q\", F.col(\"name\") / 0)\n    try: d.collect()\n    except Exception as e: return \"when asked \" + type(e).__name__ + \" \" + str(e.getErrorClass())\nask(\"mistake in rows\", lazy3)\nask(\"no table\", lambda: s.table(\"no_such\"))\nask(\"sql\", lambda: s.sql(\"SELECT nope FROM range(1)\"))\nask(\"union\", lambda: df.union(df.select(\"id\")))\ndf.createOrReplaceTempView(\"v\")\nask(\"view\", lambda: s.sql(\"SELECT count(*) c FROM v\"))\nheld = s.table(\"v\")\ndf.where(\"id = 1\").createOrReplaceTempView(\"v\")\nask(\"view held\", lambda: held.count())\nchanged = s.sql(\"SELECT id, id * 10 AS big FROM v\")\nchanged.createOrReplaceTempView(\"v\")\nask(\"view of itself\", lambda: changed)\nask(\"view of itself now\", lambda: s.table(\"v\"))\nfor i in range(3):\n    more = s.sql(\"SELECT id + 1 AS id, big FROM v\")\n    more.createOrReplaceTempView(\"v\")\nask(\"view in a loop\", lambda: more)\nask(\"view in a loop, on\", lambda: more.where(\"id > 0\").union(s.table(\"v\")).union(held.selectExpr(\"id\", \"0\")))\ns.catalog.dropTempView(\"v\")\nask(\"view dropped\", lambda: more)\nask(\"no view\", lambda: s.table(\"v\"))\ndf.createOrReplaceTempView(\"v\")\nask(\"view again\", lambda: s.table(\"v\"))\ns.udf.register(\"thrice\", lambda x: x * 3, \"int\")\nask(\"registered\", lambda: s.sql(\"SELECT thrice(id) t FROM v\"))\nask(\"window\", lambda: df.withColumn(\"r\", F.row_number().over(Window.orderBy(F.desc(\"id\")))))\nask(\"group\", lambda: df.groupBy(\"name\").agg(F.sum(\"v\").alias(\"t\")))\nask(\"pandas\", lambda: df.toPandas().to_dict(\"list\")[\"id\"])\nask(\"from pandas\", lambda: s.createDataFrame(df.toPandas()[[\"id\"]]))\nask(\"cache\", lambda: df.cache().count())\nask(\"broadcast\", lambda: df.join(F.broadcast(df.select(\"id\")), \"id\"))\nask(\"columns\", lambda: (df.columns, df.dtypes))\nask(\"first\", lambda: df.orderBy(\"id\").first())\nask(\"new session\", lambda: s.newSession().sql(\"SELECT 1 a\"))\nask(\"new session views\", lambda: s.newSession().catalog.tableExists(\"v\"))\nask(\"partitions\", lambda: s.range(3).coalesce(1).count())\nask(\"types\", lambda: s.createDataFrame([(decimal.Decimal(\"1.10\"), datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3))], T.StructType([T.StructField(\"d\", T.DecimalType(38, 6)), T.StructField(\"e\", T.DateType(), False), T.StructField(\"f\", T.TimestampType())])))\nask(\"numbers of rows\", lambda: s.range(5).select(F.monotonically_increasing_id().alias(\"m\"), F.spark_partition_id().alias(\"p\")))\nask(\"numbers of made rows\", lambda: df.select(\"id\", F.monotonically_increasing_id().alias(\"m\")))\nask(\"drawn\", lambda: s.range(4).select(F.rand(1).alias(\"r\"), F.randn(2).alias(\"n\")))\nask(\"sample\", lambda: s.range(40).sample(0.3, 5))\nask(\"split\", lambda: [d.count() for d in s.range(40).randomSplit([0.5, 0.5], 3)])\nask(\"numbers after a group\", lambda: s.range(5).groupBy((F.col(\"id\") % 3).alias(\"k\")).count().withColumn(\"m\", F.monotonically_increasing_id()))\nask(\"equal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertDataFrameEqual(df, df))\nask(\"unequal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertDataFrameEqual(df, df.limit(1)))\nask(\"schema equal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertSchemaEqual(df.schema, df.schema))\n# A plan with many steps is nested deeper than protobuf reads.\ndef deep():\n    d = s.range(3)\n    for _ in range(70): d = d.selectExpr(\"id\")\n    return d\nask(\"deep checkpoint\", lambda: (deep().localCheckpoint().count(), deep().localCheckpoint(False).count()))\nask(\"deep sql\", lambda: s.sql(\"select max(id) as m from {d}\", d=deep()).collect())\nask(\"deep subquery\", lambda: s.range(3).where(F.col(\"id\") == deep().where(\"id = 1\").scalar()).collect())\n# A DataFrame has the views of the time when it was made, for as long as the program has the DataFrame.\nimport gc\ndef lives():\n    seen = []\n    s.range(1).createOrReplaceTempView(\"lv\")\n    first, by_text = s.table(\"lv\"), s.sql(\"select id + 10 as id from lv\")\n    first.filter(\"id < 5\").createOrReplaceTempView(\"over\"); s.table(\"over\").collect()\n    for n in range(2, 30):\n        s.range(n).createOrReplaceTempView(\"lv\"); s.table(\"lv\").count(); s.sql(\"select count(*) from lv\").collect()\n    gc.collect(); s.range(1).count()\n    seen.append([first.count(), by_text.count(), s.table(\"over\").count(), s.table(\"lv\").count()])\n    kept = first.select(\"id\"); del first, by_text; gc.collect(); s.range(1).count()\n    s.range(3).createOrReplaceTempView(\"lv\")\n    seen.append([kept.count(), s.table(\"over\").count(), s.table(\"lv\").count()])\n    return seen\nask(\"views of a DataFrame that lives on\", lives)\ndef written_below():\n    # A DataFrame that is collected again itself has its old rows with a JVM, so this asks another one.\n    # Views over views over a table show what the table holds now, also those that were read before.\n    seen = []\n    s.sql(\"drop table if exists below\"); s.sql(\"create table below (id int) using parquet\"); s.sql(\"insert into below values (1)\")\n    s.sql(\"drop table if exists other\"); s.sql(\"create table other (id int) using parquet\")\n    s.table(\"below\").createOrReplaceTempView(\"v0\")\n    for n in range(3): s.table(\"v%d\" % n).withColumn(\"c%d\" % n, F.col(\"id\") + n).createOrReplaceTempView(\"v%d\" % (n + 1))\n    d = s.table(\"v2\"); d.collect()\n    seen.append(s.table(\"v3\").collect())\n    s.sql(\"insert into other values (7)\"); seen.append(s.table(\"v3\").collect())\n    s.sql(\"insert into below values (2)\"); seen.append(sorted(s.table(\"v3\").collect())); seen.append(sorted(d.select(\"*\").collect()))\n    s.range(1).createOrReplaceTempView(\"v0\"); seen.append(sorted(s.table(\"v3\").collect())); seen.append(sorted(d.select(\"*\").collect()))\n    s.sql(\"drop table below\"); s.sql(\"drop table other\")\n    return seen\nask(\"a table below views that were read\", written_below)\n# A column that fails, and that nobody reads, fails nothing.\ndef unread():\n    bad = s.createDataFrame([(1, \"7\"), (2, \"z\")], \"k int, v string\").withColumn(\"n\", F.expr(\"cast(v as int)\")).withColumn(\"p\", F.expr(\"parse_json(v)\"))\n    bad.createOrReplaceTempView(\"bad\")\n    said = lambda f: sorted(map(repr, f().collect()))\n    seen = [said(lambda: bad.select(\"k\")), said(lambda: bad.drop(\"n\", \"p\")), said(lambda: bad.filter(\"k = 1\").select(\"n\")), said(lambda: s.sql(\"select k from bad\")),\n        said(lambda: bad.groupBy(\"k\").agg(F.max(\"v\"))), said(lambda: bad.join(df, bad.k == df.id).select(\"k\", \"name\")), bad.count(),\n        said(lambda: bad.withColumn(\"r\", F.row_number().over(Window.partitionBy(\"k\").orderBy(\"v\"))).filter(\"r = 1\").select(\"k\", \"v\"))]\n    for f in (lambda: bad.select(\"n\"), lambda: bad.select(\"p\"), lambda: bad, lambda: bad.filter(\"n = 7\").select(\"k\"), lambda: bad.localCheckpoint()):\n        try: f().collect(); seen.append(\"fine\")\n        except Exception: seen.append(\"fails\")\n    return seen\nask(\"columns that nobody reads\", unread)\ns.stop()\ns = builder.getOrCreate()\nask(\"after stop\", lambda: s.range(2))\nask(\"view after stop\", lambda: s.catalog.tableExists(\"v\"))\ns.stop()\nfor master, more in [(\"local[3]\", {}), (\"local\", {}), (\"local[2]\", {\"spark.default.parallelism\": \"4\"}), (\"local[2, 3]\", {})]:\n    b = SparkSession.builder\n    b._options.clear()\n    b = b.master(master).config(\"spark.ui.enabled\", \"false\")\n    for k, v in more.items(): b = b.config(k, v)\n    s = b.getOrCreate()\n    ask(\"parts with \" + master, lambda: s.range(9).select(\"id\", F.spark_partition_id().alias(\"p\"), F.rand(1).alias(\"r\")))\n    s.stop()\njson.dump(out, open(sys.argv[1], \"w\"))\n",
+"program": "\nimport json, sys, datetime, decimal\nfrom pyspark.sql import SparkSession, DataFrame, Column, Row, Window, functions as F, types as T\nfrom pyspark.sql.functions import col, udf, pandas_udf\nfrom pyspark.errors import AnalysisException, PySparkException\n\nout = []\ndef ask(name, f):\n    try:\n        v = f()\n        if isinstance(v, DataFrame): v = [v.schema.simpleString(), sorted(map(repr, v.collect()))]\n        out.append([name, \"is\", repr(v)])\n    except Exception as e:\n        kind = e.getErrorClass() if hasattr(e, \"getErrorClass\") else \"\"\n        out.append([name, \"fails\", type(e).__name__, (kind or \"\").split(\".\")[0], str(e)[:150] if \"UNSUPPORTED_FEATURE\" in str(e) else \"\"])\n\n@udf(T.IntegerType())\ndef twice(x): return x * 2\nbuilder = SparkSession.builder.master(\"local[1]\").appName(\"unit\").config(\"spark.sql.shuffle.partitions\", \"1\").config(\"spark.ui.enabled\", \"false\").config(\"spark.sql.session.timeZone\", \"UTC\").config(\"spark.driver.memory\", \"1g\").config(\"spark.sql.warehouse.dir\", \"/tmp/no-such-warehouse\").config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\ns = builder.getOrCreate()\ns.sparkContext.setLogLevel(\"ERROR\")\ndf = s.createDataFrame([(1, \"a\", 1.5), (2, \"b\", None), (3, None, 2.5)], [\"id\", \"name\", \"v\"])\nask(\"early\", lambda: df.select((F.col(\"id\") + 1).alias(\"x\")))\nask(\"isinstance\", lambda: (isinstance(df, DataFrame), isinstance(F.col(\"a\"), Column), isinstance(s, SparkSession)))\nask(\"same session\", lambda: builder.getOrCreate() is s or SparkSession.getActiveSession() is not None)\nask(\"udf\", lambda: df.select(twice(\"id\")))\nask(\"conf\", lambda: (s.conf.get(\"spark.sql.shuffle.partitions\"), s.conf.get(\"spark.sql.session.timeZone\")))\nask(\"app\", lambda: (s.sparkContext.appName, s.sparkContext.master))\nask(\"version\", lambda: s.version.split(\".\")[0])\nask(\"fixed settings\", lambda: (s.conf.get(\"spark.sql.extensions\"), s.conf.get(\"spark.sql.warehouse.dir\").replace(\"file:\", \"\")))\nask(\"fixed later\", lambda: s.conf.set(\"spark.sql.extensions\", \"x\"))\nask(\"driver memory\", lambda: s.conf.get(\"spark.driver.memory\"))\ndef lazy():\n    try: df.select(\"nope\")\n    except AnalysisException as e: return \"at once \" + e.getErrorClass()\n    return \"late\"\nask(\"mistake\", lazy)\ndef lazy2():\n    try: df.where(\"id + \")\n    except Exception as e: return \"at once \" + type(e).__name__\n    return \"late\"\nask(\"mistake in text\", lazy2)\ndef lazy3():\n    d = df.withColumn(\"q\", F.col(\"name\") / 0)\n    try: d.collect()\n    except Exception as e: return \"when asked \" + type(e).__name__ + \" \" + str(e.getErrorClass())\nask(\"mistake in rows\", lazy3)\nask(\"no table\", lambda: s.table(\"no_such\"))\nask(\"sql\", lambda: s.sql(\"SELECT nope FROM range(1)\"))\nask(\"union\", lambda: df.union(df.select(\"id\")))\ndf.createOrReplaceTempView(\"v\")\nask(\"view\", lambda: s.sql(\"SELECT count(*) c FROM v\"))\nheld = s.table(\"v\")\ndf.where(\"id = 1\").createOrReplaceTempView(\"v\")\nask(\"view held\", lambda: held.count())\nchanged = s.sql(\"SELECT id, id * 10 AS big FROM v\")\nchanged.createOrReplaceTempView(\"v\")\nask(\"view of itself\", lambda: changed)\nask(\"view of itself now\", lambda: s.table(\"v\"))\nfor i in range(3):\n    more = s.sql(\"SELECT id + 1 AS id, big FROM v\")\n    more.createOrReplaceTempView(\"v\")\nask(\"view in a loop\", lambda: more)\nask(\"view in a loop, on\", lambda: more.where(\"id > 0\").union(s.table(\"v\")).union(held.selectExpr(\"id\", \"0\")))\ns.catalog.dropTempView(\"v\")\nask(\"view dropped\", lambda: more)\nask(\"no view\", lambda: s.table(\"v\"))\ndf.createOrReplaceTempView(\"v\")\nask(\"view again\", lambda: s.table(\"v\"))\ns.udf.register(\"thrice\", lambda x: x * 3, \"int\")\nask(\"registered\", lambda: s.sql(\"SELECT thrice(id) t FROM v\"))\nask(\"window\", lambda: df.withColumn(\"r\", F.row_number().over(Window.orderBy(F.desc(\"id\")))))\nask(\"group\", lambda: df.groupBy(\"name\").agg(F.sum(\"v\").alias(\"t\")))\nask(\"pandas\", lambda: df.toPandas().to_dict(\"list\")[\"id\"])\nask(\"from pandas\", lambda: s.createDataFrame(df.toPandas()[[\"id\"]]))\nask(\"cache\", lambda: df.cache().count())\nask(\"broadcast\", lambda: df.join(F.broadcast(df.select(\"id\")), \"id\"))\nask(\"columns\", lambda: (df.columns, df.dtypes))\nask(\"first\", lambda: df.orderBy(\"id\").first())\nask(\"new session\", lambda: s.newSession().sql(\"SELECT 1 a\"))\nask(\"new session views\", lambda: s.newSession().catalog.tableExists(\"v\"))\nask(\"partitions\", lambda: s.range(3).coalesce(1).count())\nask(\"types\", lambda: s.createDataFrame([(decimal.Decimal(\"1.10\"), datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3))], T.StructType([T.StructField(\"d\", T.DecimalType(38, 6)), T.StructField(\"e\", T.DateType(), False), T.StructField(\"f\", T.TimestampType())])))\nask(\"numbers of rows\", lambda: s.range(5).select(F.monotonically_increasing_id().alias(\"m\"), F.spark_partition_id().alias(\"p\")))\nask(\"numbers of made rows\", lambda: df.select(\"id\", F.monotonically_increasing_id().alias(\"m\")))\nask(\"drawn\", lambda: s.range(4).select(F.rand(1).alias(\"r\"), F.randn(2).alias(\"n\")))\nask(\"sample\", lambda: s.range(40).sample(0.3, 5))\nask(\"split\", lambda: [d.count() for d in s.range(40).randomSplit([0.5, 0.5], 3)])\nask(\"numbers after a group\", lambda: s.range(5).groupBy((F.col(\"id\") % 3).alias(\"k\")).count().withColumn(\"m\", F.monotonically_increasing_id()))\nask(\"equal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertDataFrameEqual(df, df))\nask(\"unequal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertDataFrameEqual(df, df.limit(1)))\nask(\"schema equal\", lambda: __import__(\"pyspark.testing\", fromlist=[\"x\"]).assertSchemaEqual(df.schema, df.schema))\n# A plan with many steps is nested deeper than protobuf reads.\ndef deep():\n    d = s.range(3)\n    for _ in range(70): d = d.selectExpr(\"id\")\n    return d\nask(\"deep checkpoint\", lambda: (deep().localCheckpoint().count(), deep().localCheckpoint(False).count()))\nask(\"deep sql\", lambda: s.sql(\"select max(id) as m from {d}\", d=deep()).collect())\nask(\"deep subquery\", lambda: s.range(3).where(F.col(\"id\") == deep().where(\"id = 1\").scalar()).collect())\n# A DataFrame has the views of the time when it was made, for as long as the program has the DataFrame.\nimport gc\ndef lives():\n    seen = []\n    s.range(1).createOrReplaceTempView(\"lv\")\n    first, by_text = s.table(\"lv\"), s.sql(\"select id + 10 as id from lv\")\n    first.filter(\"id < 5\").createOrReplaceTempView(\"over\"); s.table(\"over\").collect()\n    for n in range(2, 30):\n        s.range(n).createOrReplaceTempView(\"lv\"); s.table(\"lv\").count(); s.sql(\"select count(*) from lv\").collect()\n    gc.collect(); s.range(1).count()\n    seen.append([first.count(), by_text.count(), s.table(\"over\").count(), s.table(\"lv\").count()])\n    kept = first.select(\"id\"); del first, by_text; gc.collect(); s.range(1).count()\n    s.range(3).createOrReplaceTempView(\"lv\")\n    seen.append([kept.count(), s.table(\"over\").count(), s.table(\"lv\").count()])\n    return seen\nask(\"views of a DataFrame that lives on\", lives)\ndef written_below():\n    # A DataFrame that is collected again itself has its old rows with a JVM, so this asks another one.\n    # Views over views over a table show what the table holds now, also those that were read before.\n    seen = []\n    s.sql(\"drop table if exists below\"); s.sql(\"create table below (id int) using parquet\"); s.sql(\"insert into below values (1)\")\n    s.sql(\"drop table if exists other\"); s.sql(\"create table other (id int) using parquet\")\n    s.table(\"below\").createOrReplaceTempView(\"v0\")\n    for n in range(3): s.table(\"v%d\" % n).withColumn(\"c%d\" % n, F.col(\"id\") + n).createOrReplaceTempView(\"v%d\" % (n + 1))\n    d = s.table(\"v2\"); d.collect()\n    seen.append(s.table(\"v3\").collect())\n    s.sql(\"insert into other values (7)\"); seen.append(s.table(\"v3\").collect())\n    s.sql(\"insert into below values (2)\"); seen.append(sorted(s.table(\"v3\").collect())); seen.append(sorted(d.select(\"*\").collect()))\n    s.range(1).createOrReplaceTempView(\"v0\"); seen.append(sorted(s.table(\"v3\").collect())); seen.append(sorted(d.select(\"*\").collect()))\n    s.sql(\"drop table below\"); s.sql(\"drop table other\")\n    return seen\nask(\"a table below views that were read\", written_below)\n# A DataFrame is made from the one before it, and between the two something changes.\ndef types(d): return [(f.name, f.dataType.simpleString(), f.nullable) for f in d.schema.fields]\ndef steps(what, change):\n    s.sql(\"select 1 a, 'x' b\").createOrReplaceTempView(\"sv\")\n    d = s.table(\"sv\"); e = d.filter(F.col(\"a\") > 0).withColumn(\"c\", F.col(\"a\") / 2)\n    ask(what + \": before\", lambda: types(e))\n    change()\n    ask(what + \": the old one goes on\", lambda: types(e.withColumn(\"e\", F.col(\"a\") + 1)))\n    ask(what + \": its rows\", lambda: e.withColumn(\"e\", F.col(\"a\") + 1).collect())\n    ask(what + \": a new one\", lambda: types(s.table(\"sv\").withColumn(\"c\", F.col(\"a\") * 2)))\n    ask(what + \": both\", lambda: types(e.join(s.table(\"sv\").select(F.col(\"a\").alias(\"k\")), F.col(\"k\") == e.a, \"left\").select(e.a, e.c, \"k\")))\n    ask(what + \": columns of earlier ones\", lambda: types(e.filter(d.a > 0).select(d.a, e.c, d.b)))\nsteps(\"view replaced\", lambda: s.sql(\"select 1.5D a, 2 b, 3 z\").createOrReplaceTempView(\"sv\"))\nsteps(\"view replaced by SQL\", lambda: s.sql(\"create or replace temp view sv as select 7L a, 'y' b\"))\nsteps(\"view dropped and made\", lambda: (s.catalog.dropTempView(\"sv\"), s.sql(\"select date'2024-01-01' b, 5 a\").createOrReplaceTempView(\"sv\")))\nsteps(\"precision\", lambda: s.conf.set(\"spark.sql.decimalOperations.allowPrecisionLoss\", \"true\"))\nsteps(\"case\", lambda: s.conf.set(\"spark.sql.caseSensitive\", \"true\"))\nask(\"case: other letters\", lambda: types(s.table(\"sv\").select(\"A\")))\ns.conf.set(\"spark.sql.caseSensitive\", \"false\")\nask(\"case: other letters again\", lambda: types(s.table(\"sv\").select(\"A\")))\nb = s.range(3).withColumn(\"x\", F.col(\"id\") * 2)\nleft, right = b.filter(\"x > 0\"), b.withColumn(\"y\", F.lit(\"q\"))\nask(\"two ways from one\", lambda: (types(left.join(right, \"id\")), types(left.withColumn(\"y\", F.lit(1))), types(right.drop(\"x\")), types(left)))\nask(\"a wrong step, then a good one\", lambda: types(left.select(\"nothing\")))\nask(\"a good one after it\", lambda: types(left.select(\"x\", left.id)))\n# A setting under which Spark gives an old wrong answer on purpose, and one that says what holds anyway.\nfor flag in (\"true\", \"false\"):\n    s.conf.set(\"spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled\", flag)\n    ask(\"old count bug \" + flag, lambda: s.sql(\"select x from values (0), (1) t(x) where exists (select count(*) from values (0) o(a) where a = x)\"))\n# `*` and SET beside a query that uses columns from around it.\ns.sql(\"select * from values (0, 1), (1, 2) t(x, y)\").createOrReplaceTempView(\"st\"); s.sql(\"select * from values (1, 10), (1, 11), (2, 5) o(a, b)\").createOrReplaceTempView(\"so\")\nfor q in (\"table st |> set y = (select max(a) from so where x = a)\", \"table st |> set y = (select max(a) from so where x = a), x = x + 1\", \"table st |> set x = 9, y = (select max(b) from so where a = x)\", \"table st |> extend (select max(b) from so where x = a) z\",\n    \"select * except (y), (select max(b) from so where a = x) q from st\", \"select *, (select max(b) from so where a = x) q from st\", \"select st.*, 1 + (select max(b) from so where a = x) q from st where y > (select min(a) from so where a <= x + 1)\", \"table st |> drop y |> extend (select max(b) from so where a = x) q |> where q > 1\"): ask(q, lambda: s.sql(q))\n# Of several rows that are the best the last one counts, and nobody minds an open order that nobody reads.\nm = s.createDataFrame([(\"a\", \"x\", 1), (\"b\", \"z\", 2), (\"b\", \"w\", 2), (\"c\", \"p\", None), (\"c\", \"q\", None), (\"d\", \"r\", None), (\"d\", \"s\", 3)], \"g string, v string, n int\")\nm.createOrReplaceTempView(\"m\")\nm.join(m.select(\"g\"), \"g\").createOrReplaceTempView(\"mj\")\nfor q in (\"select g, max_by(v, n) r from m group by g having count(*) = 1\", \"select g, max_by(v, n) r, min_by(v, n) q from m group by g\", \"select max_by(v, n) r, min_by(v, n) q from m\", \"select g, v, max_by(v, n) over (partition by g) r from m\",\n    \"select g, max_by(v, n) r from (select distinct * from m) group by g having count(*) = 1\", \"select g, count(*) c from (select g, max_by(v, n) r from m group by g) group by g\", \"select g, max_by(v, struct(n, 1)) r from m group by g\", \"select g, max_by(v, n) filter (where v <> 'w') r from m group by g\",\n    \"select k % 3 g, max_by(k, k % 7) a, min_by(k, k % 7) b from range(100) t(k) group by 1\", \"select k, max_by(k, k % 7) over (order by k rows between 3 preceding and current row) r from range(20) t(k)\",\n    \"select count(*) c from (select * from mj limit 2)\", \"select o from (select g, 1 o from mj limit 2)\", \"select * from (select g, 1 o from mj limit 2) where o = 2\", \"select (select 1 from mj limit 1) x\", \"select g from mj where exists (select 1 from mj limit 1) and g = 'a'\"): ask(q, lambda: s.sql(q))\nnone = m.where(\"n > 9\")\nfor name, d in {\"join\": m.join(m.select(\"g\"), \"g\"), \"group\": m.groupBy(\"g\").count(), \"distinct\": m.distinct(), \"union\": m.union(m).distinct(), \"duplicates\": m.dropDuplicates([\"g\"]), \"empty group\": none.groupBy(\"g\").count(), \"empty join\": none.join(m, \"g\"), \"except\": m.exceptAll(none), \"intersect\": m.intersect(m)}.items():\n    ask(\"isEmpty of \" + name, lambda: (d.isEmpty(), d.limit(2).count(), d.limit(100).count(), d.select(F.lit(1).alias(\"o\")).take(2), d.offset(1).count()))\n# A column that fails, and that nobody reads, fails nothing.\ndef unread():\n    bad = s.createDataFrame([(1, \"7\"), (2, \"z\")], \"k int, v string\").withColumn(\"n\", F.expr(\"cast(v as int)\")).withColumn(\"p\", F.expr(\"parse_json(v)\"))\n    bad.createOrReplaceTempView(\"bad\")\n    said = lambda f: sorted(map(repr, f().collect()))\n    seen = [said(lambda: bad.select(\"k\")), said(lambda: bad.drop(\"n\", \"p\")), said(lambda: bad.filter(\"k = 1\").select(\"n\")), said(lambda: s.sql(\"select k from bad\")),\n        said(lambda: bad.groupBy(\"k\").agg(F.max(\"v\"))), said(lambda: bad.join(df, bad.k == df.id).select(\"k\", \"name\")), bad.count(),\n        said(lambda: bad.withColumn(\"r\", F.row_number().over(Window.partitionBy(\"k\").orderBy(\"v\"))).filter(\"r = 1\").select(\"k\", \"v\"))]\n    for f in (lambda: bad.select(\"n\"), lambda: bad.select(\"p\"), lambda: bad, lambda: bad.filter(\"n = 7\").select(\"k\"), lambda: bad.localCheckpoint()):\n        try: f().collect(); seen.append(\"fine\")\n        except Exception: seen.append(\"fails\")\n    return seen\nask(\"columns that nobody reads\", unread)\ns.stop()\ns = builder.getOrCreate()\nask(\"after stop\", lambda: s.range(2))\nask(\"view after stop\", lambda: s.catalog.tableExists(\"v\"))\ns.stop()\nfor master, more in [(\"local[3]\", {}), (\"local\", {}), (\"local[2]\", {\"spark.default.parallelism\": \"4\"}), (\"local[2, 3]\", {})]:\n    b = SparkSession.builder\n    b._options.clear()\n    b = b.master(master).config(\"spark.ui.enabled\", \"false\")\n    for k, v in more.items(): b = b.config(k, v)\n    s = b.getOrCreate()\n    ask(\"parts with \" + master, lambda: s.range(9).select(\"id\", F.spark_partition_id().alias(\"p\"), F.rand(1).alias(\"r\")))\n    s.stop()\njson.dump(out, open(sys.argv[1], \"w\"))\n",
 "answers": [
 [
 "early",
@@ -274,6 +274,355 @@
 "a table below views that were read",
 "is",
 "[[Row(id=1, c0=1, c1=2, c2=3)], [Row(id=1, c0=1, c1=2, c2=3)], [Row(id=1, c0=1, c1=2, c2=3), Row(id=2, c0=2, c1=3, c2=4)], [Row(id=1, c0=1, c1=2), Row(id=2, c0=2, c1=3)], [Row(id=1, c0=1, c1=2, c2=3), Row(id=2, c0=2, c1=3, c2=4)], [Row(id=1, c0=1, c1=2), Row(id=2, c0=2, c1=3)]]"
+],
+[
+"view replaced: before",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True)]"
+],
+[
+"view replaced: the old one goes on",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True), ('e', 'int', False)]"
+],
+[
+"view replaced: its rows",
+"is",
+"[Row(a=1, b='x', c=0.5, e=2)]"
+],
+[
+"view replaced: a new one",
+"is",
+"[('a', 'double', False), ('b', 'int', False), ('z', 'int', False), ('c', 'double', False)]"
+],
+[
+"view replaced: both",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('k', 'double', True)]"
+],
+[
+"view replaced: columns of earlier ones",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('b', 'string', False)]"
+],
+[
+"view replaced by SQL: before",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True)]"
+],
+[
+"view replaced by SQL: the old one goes on",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True), ('e', 'int', False)]"
+],
+[
+"view replaced by SQL: its rows",
+"is",
+"[Row(a=1, b='x', c=0.5, e=2)]"
+],
+[
+"view replaced by SQL: a new one",
+"is",
+"[('a', 'bigint', False), ('b', 'string', False), ('c', 'bigint', False)]"
+],
+[
+"view replaced by SQL: both",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('k', 'bigint', True)]"
+],
+[
+"view replaced by SQL: columns of earlier ones",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('b', 'string', False)]"
+],
+[
+"view dropped and made: before",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True)]"
+],
+[
+"view dropped and made: the old one goes on",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True), ('e', 'int', False)]"
+],
+[
+"view dropped and made: its rows",
+"is",
+"[Row(a=1, b='x', c=0.5, e=2)]"
+],
+[
+"view dropped and made: a new one",
+"is",
+"[('b', 'date', False), ('a', 'int', False), ('c', 'int', False)]"
+],
+[
+"view dropped and made: both",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('k', 'int', True)]"
+],
+[
+"view dropped and made: columns of earlier ones",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('b', 'string', False)]"
+],
+[
+"precision: before",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True)]"
+],
+[
+"precision: the old one goes on",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True), ('e', 'int', False)]"
+],
+[
+"precision: its rows",
+"is",
+"[Row(a=1, b='x', c=0.5, e=2)]"
+],
+[
+"precision: a new one",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'int', False)]"
+],
+[
+"precision: both",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('k', 'int', True)]"
+],
+[
+"precision: columns of earlier ones",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('b', 'string', False)]"
+],
+[
+"case: before",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True)]"
+],
+[
+"case: the old one goes on",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'double', True), ('e', 'int', False)]"
+],
+[
+"case: its rows",
+"is",
+"[Row(a=1, b='x', c=0.5, e=2)]"
+],
+[
+"case: a new one",
+"is",
+"[('a', 'int', False), ('b', 'string', False), ('c', 'int', False)]"
+],
+[
+"case: both",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('k', 'int', True)]"
+],
+[
+"case: columns of earlier ones",
+"is",
+"[('a', 'int', False), ('c', 'double', True), ('b', 'string', False)]"
+],
+[
+"case: other letters",
+"fails",
+"AnalysisException",
+"UNRESOLVED_COLUMN",
+""
+],
+[
+"case: other letters again",
+"is",
+"[('A', 'int', False)]"
+],
+[
+"two ways from one",
+"is",
+"([('id', 'bigint', False), ('x', 'bigint', False), ('x', 'bigint', False), ('y', 'string', False)], [('id', 'bigint', False), ('x', 'bigint', False), ('y', 'int', False)], [('id', 'bigint', False), ('y', 'string', False)], [('id', 'bigint', False), ('x', 'bigint', False)])"
+],
+[
+"a wrong step, then a good one",
+"fails",
+"AnalysisException",
+"UNRESOLVED_COLUMN",
+""
+],
+[
+"a good one after it",
+"is",
+"[('x', 'bigint', False), ('id', 'bigint', False)]"
+],
+[
+"old count bug true",
+"is",
+"['struct<x:int>', ['Row(x=0)']]"
+],
+[
+"old count bug false",
+"is",
+"['struct<x:int>', ['Row(x=0)', 'Row(x=1)']]"
+],
+[
+"table st |> set y = (select max(a) from so where x = a)",
+"is",
+"['struct<x:int,y:int>', ['Row(x=0, y=None)', 'Row(x=1, y=1)']]"
+],
+[
+"table st |> set y = (select max(a) from so where x = a), x = x + 1",
+"is",
+"['struct<x:int,y:int>', ['Row(x=1, y=None)', 'Row(x=2, y=1)']]"
+],
+[
+"table st |> set x = 9, y = (select max(b) from so where a = x)",
+"is",
+"['struct<x:int,y:int>', ['Row(x=9, y=None)', 'Row(x=9, y=None)']]"
+],
+[
+"table st |> extend (select max(b) from so where x = a) z",
+"is",
+"['struct<x:int,y:int,z:int>', ['Row(x=0, y=1, z=None)', 'Row(x=1, y=2, z=11)']]"
+],
+[
+"select * except (y), (select max(b) from so where a = x) q from st",
+"is",
+"['struct<x:int,q:int>', ['Row(x=0, q=None)', 'Row(x=1, q=11)']]"
+],
+[
+"select *, (select max(b) from so where a = x) q from st",
+"is",
+"['struct<x:int,y:int,q:int>', ['Row(x=0, y=1, q=None)', 'Row(x=1, y=2, q=11)']]"
+],
+[
+"select st.*, 1 + (select max(b) from so where a = x) q from st where y > (select min(a) from so where a <= x + 1)",
+"is",
+"['struct<x:int,y:int,q:int>', ['Row(x=1, y=2, q=12)']]"
+],
+[
+"table st |> drop y |> extend (select max(b) from so where a = x) q |> where q > 1",
+"is",
+"['struct<x:int,q:int>', ['Row(x=1, q=11)']]"
+],
+[
+"select g, max_by(v, n) r from m group by g having count(*) = 1",
+"is",
+"['struct<g:string,r:string>', [\"Row(g='a', r='x')\"]]"
+],
+[
+"select g, max_by(v, n) r, min_by(v, n) q from m group by g",
+"is",
+"['struct<g:string,r:string,q:string>', [\"Row(g='a', r='x', q='x')\", \"Row(g='b', r='w', q='w')\", \"Row(g='c', r=None, q=None)\", \"Row(g='d', r='s', q='s')\"]]"
+],
+[
+"select max_by(v, n) r, min_by(v, n) q from m",
+"is",
+"['struct<r:string,q:string>', [\"Row(r='s', q='x')\"]]"
+],
+[
+"select g, v, max_by(v, n) over (partition by g) r from m",
+"is",
+"['struct<g:string,v:string,r:string>', [\"Row(g='a', v='x', r='x')\", \"Row(g='b', v='w', r='w')\", \"Row(g='b', v='z', r='w')\", \"Row(g='c', v='p', r=None)\", \"Row(g='c', v='q', r=None)\", \"Row(g='d', v='r', r='s')\", \"Row(g='d', v='s', r='s')\"]]"
+],
+[
+"select g, max_by(v, n) r from (select distinct * from m) group by g having count(*) = 1",
+"is",
+"['struct<g:string,r:string>', [\"Row(g='a', r='x')\"]]"
+],
+[
+"select g, count(*) c from (select g, max_by(v, n) r from m group by g) group by g",
+"is",
+"['struct<g:string,c:bigint>', [\"Row(g='a', c=1)\", \"Row(g='b', c=1)\", \"Row(g='c', c=1)\", \"Row(g='d', c=1)\"]]"
+],
+[
+"select g, max_by(v, struct(n, 1)) r from m group by g",
+"is",
+"['struct<g:string,r:string>', [\"Row(g='a', r='x')\", \"Row(g='b', r='w')\", \"Row(g='c', r='q')\", \"Row(g='d', r='s')\"]]"
+],
+[
+"select g, max_by(v, n) filter (where v <> 'w') r from m group by g",
+"is",
+"['struct<g:string,r:string>', [\"Row(g='a', r='x')\", \"Row(g='b', r='z')\", \"Row(g='c', r=None)\", \"Row(g='d', r='s')\"]]"
+],
+[
+"select k % 3 g, max_by(k, k % 7) a, min_by(k, k % 7) b from range(100) t(k) group by 1",
+"is",
+"['struct<g:bigint,a:bigint,b:bigint>', ['Row(g=0, a=90, b=84)', 'Row(g=1, a=97, b=91)', 'Row(g=2, a=83, b=98)']]"
+],
+[
+"select k, max_by(k, k % 7) over (order by k rows between 3 preceding and current row) r from range(20) t(k)",
+"is",
+"['struct<k:bigint,r:bigint>', ['Row(k=0, r=0)', 'Row(k=1, r=1)', 'Row(k=10, r=10)', 'Row(k=11, r=11)', 'Row(k=12, r=12)', 'Row(k=13, r=13)', 'Row(k=14, r=13)', 'Row(k=15, r=13)', 'Row(k=16, r=13)', 'Row(k=17, r=17)', 'Row(k=18, r=18)', 'Row(k=19, r=19)', 'Row(k=2, r=2)', 'Row(k=3, r=3)', 'Row(k=4, r=4)', 'Row(k=5, r=5)', 'Row(k=6, r=6)', 'Row(k=7, r=6)', 'Row(k=8, r=6)', 'Row(k=9, r=6)']]"
+],
+[
+"select count(*) c from (select * from mj limit 2)",
+"is",
+"['struct<c:bigint>', ['Row(c=2)']]"
+],
+[
+"select o from (select g, 1 o from mj limit 2)",
+"is",
+"['struct<o:int>', ['Row(o=1)', 'Row(o=1)']]"
+],
+[
+"select * from (select g, 1 o from mj limit 2) where o = 2",
+"is",
+"['struct<g:string,o:int>', []]"
+],
+[
+"select (select 1 from mj limit 1) x",
+"is",
+"['struct<x:int>', ['Row(x=1)']]"
+],
+[
+"select g from mj where exists (select 1 from mj limit 1) and g = 'a'",
+"is",
+"['struct<g:string>', [\"Row(g='a')\"]]"
+],
+[
+"isEmpty of join",
+"is",
+"(False, 2, 13, [Row(o=1), Row(o=1)], 12)"
+],
+[
+"isEmpty of group",
+"is",
+"(False, 2, 4, [Row(o=1), Row(o=1)], 3)"
+],
+[
+"isEmpty of distinct",
+"is",
+"(False, 2, 7, [Row(o=1), Row(o=1)], 6)"
+],
+[
+"isEmpty of union",
+"is",
+"(False, 2, 7, [Row(o=1), Row(o=1)], 6)"
+],
+[
+"isEmpty of duplicates",
+"is",
+"(False, 2, 4, [Row(o=1), Row(o=1)], 3)"
+],
+[
+"isEmpty of empty group",
+"is",
+"(True, 0, 0, [], 0)"
+],
+[
+"isEmpty of empty join",
+"is",
+"(True, 0, 0, [], 0)"
+],
+[
+"isEmpty of except",
+"is",
+"(False, 2, 7, [Row(o=1), Row(o=1)], 6)"
+],
+[
+"isEmpty of intersect",
+"is",
+"(False, 2, 7, [Row(o=1), Row(o=1)], 6)"
 ],
 [
 "columns that nobody reads",

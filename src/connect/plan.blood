@@ -2,7 +2,27 @@
 namespace ferrorod
 
 /// What is known while a plan is worked out: the columns of every DataFrame in it by the number of its plan.
-priv struct Planner { known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None }
+priv struct Planner { known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64, zone: Zone, apart: Vec<(i64, spark.connect.Relation)> = [], noted: Vec<Noted> = [], asked: Option<Reads> = .None, steps: Vec<Step> = [], from: Option<u64> = .None, trees: Vec<Text_read> = [] }
+
+/// A query that was read from its text. A view is asked for its columns, for what it needs and for its rows, and is read once for all of that.
+struct Text_read { text: str, there: bool, of: Select }
+
+/// How many of them are kept.
+priv const TREES: u64 = 64
+
+fn keep_tree(mut trees: Vec<Text_read>, move tree: Text_read) { if trees.len() >= TREES { trees = [] }; trees.push(tree) }
+
+/// Where the query with this text stands among those that were read.
+priv fn Planner.tree(mut p: Planner, text: str, there: bool) -> u64 needs { std.tasks.Tasks } fails { SqlError } {
+    let at = p.trees.len()
+    while at > 0 { at -= 1; if p.trees[at].there == there && p.trees[at].text == text { return at } }
+    keep_tree(mut p.trees, Text_read { text: text.clone(), there, of: parse(text, there)? })
+    p.trees.len() - 1
+}
+
+/// A plan of which the columns are known, and what the planner knew after it. A program makes a DataFrame from the one before it, and with this
+/// only the new step is worked out.
+struct Step { id: i64, of: Vec<u8>, columns: Vec<Column>, from: Option<u64>, known: Map<i64, Vec<Column>>, twice: Vec<i64>, next: u64 }
 
 /// What observe() saw.
 struct Noted { name: str, columns: Vec<Column>, row: Vec<Value> }
@@ -11,9 +31,11 @@ struct Noted { name: str, columns: Vec<Column>, row: Vec<Value> }
 pub const LAZY: str = "\0plan\0"
 
 /// The table, and what was observed on the way.
-fn work_out(r: spark.connect.Relation, views: Vec<View>, late: bool = false) -> (Table, Vec<Noted>) needs { std.tasks.Tasks } fails { SqlError } {
-    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone }
-    let t = p.table(r, views)?
+fn work_out(r: spark.connect.Relation, views: Vec<View>, mut trees: Vec<Text_read>, late: bool = false) -> (Table, Vec<Noted>) needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone, trees: std.mem.replace(mut trees, []) }
+    let done: std.Result<Table, SqlError> = try { .Ok(p.table(r, views)?) } catch { e => .Err(e) }
+    trees = std.mem.replace(mut p.trees, [])
+    let t = match done { .Ok(t) => t, .Err(e) => fail e }
     if !late { t = t.sound()? }
     keep_notes(mut t)
     let noted: Vec<Noted> = []
@@ -58,23 +80,23 @@ fn without_rows(views: Vec<View>, asking: bool, text: str = "") -> Vec<View> {
 }
 
 /// Fails with the name of a view that has to be worked out before this can be. Otherwise much would be done twice.
-fn check_views(r: spark.connect.Relation, views: Vec<View>) needs { std.tasks.Tasks } fails { SqlError } {
+fn check_views(r: spark.connect.Relation, views: Vec<View>, mut trees: Vec<Text_read>) needs { std.tasks.Tasks } fails { SqlError } {
     let any = false
     for v in views { if v.waits { any = true } }
     if !any { return }
-    let first: Option<SqlError> = try { let _ = table_of(r, without_rows(views, true, if views.len() > 8 { lower_text(r.encode().view_of()) } else { "" }))?; .None } catch { e => .Some(e) }
+    let first: Option<SqlError> = try { let _ = work_out(r, without_rows(views, true, if views.len() > 8 { lower_text(r.encode().view_of()) } else { "" }), mut trees)?; .None } catch { e => .Some(e) }
     if first is .Some(e) { if e.class == NEEDS_VIEW || e.class == NEEDS_FILE { fail e.clone() } }
 }
 
 /// The same, and what goes wrong when somebody reads the rows. A mistake in the question itself fails at once.
-fn tried_out(r: spark.connect.Relation, views: Vec<View>, late: bool = false) -> (Table, Vec<Noted>, Option<(str, str)>) needs { std.tasks.Tasks } fails { SqlError } {
-    let done: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, views, late)?) } catch { e => .Err(e) }
+fn tried_out(r: spark.connect.Relation, views: Vec<View>, mut trees: Vec<Text_read>, late: bool = false) -> (Table, Vec<Noted>, Option<(str, str)>) needs { std.tasks.Tasks } fails { SqlError } {
+    let done: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, views, mut trees, late)?) } catch { e => .Err(e) }
     match done {
         .Ok(x) => (x.0, x.1, .None),
         .Err(e) => {
             // What is missing here is said at once, and so is what the session has to find out first.
             if e.class.starts_with("\0") || e.class.starts_with("UNSUPPORTED_FEATURE") { fail e }
-            let dry: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, without_rows(views, false))?) } catch { x => .Err(x) }
+            let dry: std.Result<(Table, Vec<Noted>), SqlError> = try { .Ok(work_out(r, without_rows(views, false), mut trees)?) } catch { x => .Err(x) }
             match dry {
                 .Ok(x) => (x.0, x.1, .Some((e.class.clone(), e.message.clone()))),
                 .Err(x) => if x.class.starts_with("UNSUPPORTED_FEATURE") || x.class.starts_with("\0") { fail e } else { fail x },
@@ -113,11 +135,59 @@ priv fn views_then(r: spark.connect.Relation, views: Vec<View>) -> Option<Vec<Vi
     .Some(out)
 }
 
+/// The columns of a plan. If the next plan can start from it, it is a step more.
+fn columns_after(r: spark.connect.Relation, views: Vec<View>, mut steps: Vec<Step>, mut trees: Vec<Text_read>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Planner { known: Map.new(), twice: [], next: 1, zone: Memory.of(views).zone, steps: std.mem.replace(mut steps, []), trees: std.mem.replace(mut trees, []) }
+    let done: std.Result<Table, SqlError> = try { .Ok(p.table(r, views)?.sound()?) } catch { e => .Err(e) }
+    steps = std.mem.replace(mut p.steps, [])
+    trees = std.mem.replace(mut p.trees, [])
+    let t = match done { .Ok(t) => t, .Err(e) => fail e }
+    // What stands apart from the plan or is observed is not in the columns.
+    if p.apart.len() == 0 && p.noted.len() == 0 && r.common is .Some(c) { if c.plan_id is .Some(id) {
+        steps.push(Step { id: id + 0, of: r.encode(), columns: t.columns.clone(), from: p.from, known: std.mem.replace(mut p.known, Map.new()), twice: p.twice.clone(), next: p.next })
+    } }
+    keep_notes(mut t)
+    t
+}
+
+/// The columns of this plan if it is the first that is asked and was worked out before.
+priv fn Planner.step(mut p: Planner, r: spark.connect.Relation) -> Option<Table> {
+    if p.steps.len() == 0 || p.next != 1 || p.known.len() > 0 || p.apart.len() > 0 { return .None }
+    let .Some(c) = r.common else { return .None }
+    let .Some(id) = c.plan_id else { return .None }
+    let at = p.steps.len()
+    while at > 0 {
+        at -= 1
+        if p.steps[at].id != id { continue }
+        if p.steps[at].of != r.encode() { return .None }
+        p.asked = .None
+        p.from = .Some(at)
+        p.twice = p.steps[at].twice.clone()
+        p.next = p.steps[at].next
+        let t = Table.of(p.steps[at].columns.clone(), [], false)
+        t.parts = .Known([0])
+        return .Some(t)
+    }
+    .None
+}
+
+/// The columns of an earlier plan, also of those before the step from which this one starts.
+priv fn Planner.columns_of_plan(p: Planner, id: i64) -> Option<Vec<Column>> {
+    if p.known.get_view(id) is .Some(c) { return .Some(c.to_owned()) }
+    let from = p.from
+    loop {
+        let .Some(at) = from else { return .None }
+        if p.steps[at].known.get_view(id) is .Some(c) { return .Some(c.to_owned()) }
+        from = p.steps[at].from
+    }
+}
+
 priv fn Planner.table(mut p: Planner, r: spark.connect.Relation, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if p.step(r) is .Some(t) { return t }
     let t = if names_tables(r) && views_then(r, views) is .Some(then) { p.made(r, then)? } else { p.made(r, views)? }
     for c in mut t.columns { if c.id == 0 { c.id = p.next; p.next += 1 } }
     if r.common is .Some(c) { if c.plan_id is .Some(id) {
-        if !(p.known.get_view(id) is .None) { p.twice.push(id) }
+        if !(p.columns_of_plan(id) is .None) { p.twice.push(id) }
         p.known.insert(id, t.columns.clone())
     } }
     t
@@ -176,10 +246,10 @@ fn query(items: Vec<Item>, move of: Table) -> Select {
 
 /// Rows `skip` to `skip + take`.
 fn some_rows(t: Table, skip: u64, take: u64) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    if t.loose && (skip > 0 || take < t.count) && take > 0 { fail unsupported("LIMIT where the order of the rows is open") }
+    let open = t.loose && (skip > 0 || take < t.count) && take > 0
     let places: Vec<u64> = []
     for i in skip..t.count { if i - skip < take { places.push(i) } }
-    let out = t.pick(places, t.loose)
+    let out = if open { Table { columns: t.columns.clone(), cols: left_open(t.cols, t.count, "LIMIT where the order of the rows is open"), count: t.count, loose: true }.pick(places, true) } else { t.pick(places, t.loose) }
     out.parts = if t.parts is .Handed { .Handed } else if t.parts is .Local { .Local } else { .Known([out.count]) }
     out
 }
@@ -218,9 +288,12 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
     match kind {
         .Sql(q) => {
             let given = p.given_in(q)?
-            run(parse(q.query, p.zone.steps.len() > 0, given, outer_of([], views))?, views, true, asked)?
+            let there = p.zone.steps.len() > 0
+            let around = outer_of([], views)
+            if given.len() == 0 && around is .None { let at = p.tree(q.query, there)?; return run(p.trees[at].of, views, true, asked)? }
+            run(parse(q.query, there, given, around)?, views, true, asked)?
         },
-        .LocalRelation(l) => { let t = local(l, views)?; t.parts = if is_handed(views) { .Handed } else { .Local }; unless_dry(t, views) },
+        .LocalRelation(l) => { let t = local(l, views)?; t.parts = if is_handed(views) { .Handed } else { .Local }; t.bytes = if is_handed(views) { weight_of_handed() } else { weight_of(t.count.to_f64()) }; unless_dry(t, views) },
         .Read(x) => {
             if x.read_type is .Some(.DataSource(f)) { if x.is_streaming || f.predicates.len() > 0 { fail unsupported("reading such a source") }; return load(file_source(if (f.format ?? "") == "" && Memory.of(views).delta { let own = f.clone(); own.format = .Some("delta"); own } else { f.clone() }), views, Reads.everything())? }
             let .Some(.NamedTable(n)) = x.read_type else { fail unsupported("reading such a source") }
@@ -236,6 +309,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
         .Range(x) => {
             let t = range_of(x.start ?? 0, x.end, x.step, "")?
             if x.num_partitions is .Some(n) { t.parts = .Known(split_evenly(t.count, n.to_i64().to_u64())) }
+            t.bytes = weight_of(t.count.to_f64() / 2.0)
             unless_dry(t, views)
         },
         .SubqueryAlias(x) => {
@@ -397,7 +471,7 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             let on: Option<Expr> = match x.view().join_condition { .Some(e) => .Some(p.expr(e)?), .None => .None }
             let m = Memory.of(views)
             let all = Reads.everything()
-            if asked is .Some(r) { all.sift = r.sift.clone() }
+            if asked is .Some(r) { all.sift = r.sift.clone(); if !r.all && !r.queries { all.later = .Some(r.names.clone()) } }
             join_asking(a, b, how, on, x.view().using_columns, all, views, mut m)?
         },
         .SetOp(x) => p.set_operation(x.view(), views, asked)?,
@@ -414,7 +488,9 @@ priv fn Planner.made(mut p: Planner, r: spark.connect.Relation, views: Vec<View>
             // The first of them stays, and without an order that could be any.
             if t.loose && kept.len() != groups_of(t.cols, t.count).first.len() { fail unsupported("dropDuplicates where the rows with equal keys differ") }
             let out = t.pick(kept, true)
-            for k in by { out.cols[k] = out.cols[k].plain() }
+            let hard: Vec<bool> = Vec.filled(t.columns.len(), true)
+            for k in by { out.cols[k] = out.cols[k].plain(); hard[k] = false }
+            out.parts = .Gathered(Gathered { hard, windows: false, below: below_groups(t, groups_of(keys, t.count).of, Memory.of(views)) })
             out
         },
         .ToDf(x) => {
@@ -797,7 +873,7 @@ priv fn Planner.expr(p: Planner, e: spark.connect.Expression) -> Expr needs { st
             let .Some(plan) = a.plan_id else { return if parts.len() == 1 { .Name { of: "", name: parts[0].clone() } } else { .Name { of: parts[0].clone(), name: parts[1].clone() } } }
             if p.twice.contains(plan) { fail unsupported("a column of a DataFrame that is used twice") }
             let name = parts[parts.len() - 1].clone()
-            let .Some(columns) = p.known.get_view(plan) else { fail SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column `$name`" } }
+            let .Some(columns) = p.columns_of_plan(plan) else { fail SqlError { class: "CANNOT_RESOLVE_DATAFRAME_COLUMN", message: "Cannot resolve dataframe column `$name`" } }
             let found: Option<u64> = .None
             for c in columns {
                 if !same_name(c.name, name) || (parts.len() == 2 && !same_name(c.of, parts[0])) { continue }

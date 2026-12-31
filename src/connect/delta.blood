@@ -333,7 +333,7 @@ priv fn one_under(a: Table, b: Table) -> Table {
     Table { columns: a.columns.clone(), cols, count, loose: count > 1 }
 }
 
-priv fn asks(e: Expr) -> bool { let r = Reads {}; r.add(e); r.queries }
+fn asks(e: Expr) -> bool { let r = Reads {}; r.add(e); r.queries }
 
 /// What SET makes of each column: the new value, or the old one.
 priv fn settings(sets: Vec<(str, Expr)>, own: Vec<Column>, first: u64) -> Vec<Expr> fails { SqlError } {
@@ -565,6 +565,33 @@ fn Service.history(s: Service, name: str, most: Option<u64>) -> Table fails { Sq
     ], rows)
 }
 
+/// DESCRIBE DETAIL. There are no files, so nothing is said about them, nor about the versions of the protocol that they would need.
+/// The id is another one once the table is made again, and only then.
+fn Service.detail(s: Service, name: str) -> Table fails { SqlError } {
+    let .Some(at) = place_of_view(s.views, name) else { fail not_found(name) }
+    let v = s.views[at]
+    if v.home == "" || v.query != "" { fail SqlError { class: "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE", message: "'DESCRIBE DETAIL' expects a table but `${v.name}` is a view." } }
+    if v.versions.len() == 0 { fail unsupported("DESCRIBE DETAIL of a table that is not of Delta") }
+    let h = std.text.to_hex(std.hash.blake3(std.bytes.of_str("${v.home}\0${v.name}\0${v.born}").view_of())[0..16].to_vec())
+    let parts: Vec<Value> = []
+    for p in v.parts { let own = p.clone(); for c in v.table.columns { if same_name(c.name, p) { own = c.name.clone() } }; parts.push(.Text(own)) }
+    let clusters: Vec<Value> = []
+    for c in clustered_by(v.about) { clusters.push(.Text(std.text.join(c, "."))) }
+    let said: Value = .Null
+    // Delta adds numbers of its own to the properties of a table whose columns have other names in the files.
+    let own: Vec<Value> = []
+    for (k, x) in v.about { if k == REMARK { said = .Text(x.clone()) } else if k != CLUSTERED { own.push(.Record([.Text(k.clone()), .Text(x.clone())])) } }
+    let names: Type = .List { of: Box.new(Type.Text), nulls: true }
+    answer_of([
+        ("format", .Text, true), ("id", .Text, true), ("name", .Text, true), ("description", .Text, true), ("location", .Text, true), ("createdAt", .Moment, true), ("lastModified", .Moment, true),
+        ("partitionColumns", names.clone(), true), ("clusteringColumns", names.clone(), true), ("numFiles", .Long, true), ("sizeInBytes", .Long, true),
+        ("properties", .Map { key: Box.new(Type.Text), value: Box.new(Type.Text), nulls: true }, true), ("minReaderVersion", .Int, true), ("minWriterVersion", .Int, true), ("tableFeatures", names, true),
+    ], [[
+        .Text("delta"), .Text("${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"), .Text("spark_catalog.${v.home}.${v.name}"), said, .Null, .Moment(v.born.div_floor(1000) * 1000), .Moment(v.versions[v.versions.len() - 1].at),
+        .List(parts), .List(clusters), .Null, .Null, if v.mapped { .Null } else { .Map(own) }, .Null, .Null, .Null,
+    ]])
+}
+
 /// When the next version is made. Delta counts milliseconds and never goes back.
 fn Service.commit_time(s: Service, at: u64) -> i64 fails { SqlError } {
     let now = Memory.of(s.views).time()?.div_floor(1000) * 1000
@@ -579,8 +606,8 @@ fn Service.commit(mut s: Service, at: u64, now: i64, table: Table, deed: Doing) 
     s.put(v)
 }
 
-/// Makes a table, or a new version with other columns.
-fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how: Making, made: str, mapped: bool = false, about: Vec<(str, str)> = []) needs { std.tasks.Tasks } fails { SqlError } {
+/// Makes a table, or a new version with other columns. `same`: it stays the table that it was, whatever it holds.
+fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how: Making, made: str, mapped: bool = false, about: Vec<(str, str)> = [], same: bool = false) needs { std.tasks.Tasks } fails { SqlError } {
     let (home, last) = s.address(name)?
     s.need_folder(home)?
     let there = s.there(home, last)
@@ -598,6 +625,8 @@ fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how:
     let about = with_clusters(about, t.columns, parts)?
     for p in parts { let found = false; for c in t.columns { if same_name(c.name, p) { found = true } }; if !found { fail unsupported("PARTITIONED BY a column that is not there") } }
     let table = Table { columns: t.columns.clone(), cols: t.cols.clone(), count: t.count, loose: t.loose || t.count > 1 }
+    table.bytes = weight_of_files(table)
+    if parts.len() == 0 { table.parts = parts_in_files(t, Memory.of(s.views)) }
     for c in mut table.columns { c.of = ""; c.kind = opened(c.kind) }
     if there {
         let at = s.table_at(name)?
@@ -607,11 +636,12 @@ fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how:
             if mapped { s.views[at].mapped = true }
             s.views[at].about = about.clone()
             let deed = deed_of_making(made, table, parts, about, s.views[at].table.count)
+            if !same { s.views[at].born = Memory.of(s.views).time()? }
             return s.commit(at, now, table, deed)
         }
     }
     let now = Memory.of(s.views).time()?.div_floor(1000) * 1000
-    s.put(View { name: last, table: copy_of(table), home: home.clone(), here: home == s.here, parts: parts.clone(), versions: [Version { at: now, deed: deed_of_making(made, table, parts, about, 0), table }], mapped, about: about.clone() })
+    s.put(View { name: last, table: copy_of(table), home: home.clone(), here: home == s.here, parts: parts.clone(), versions: [Version { at: now, deed: deed_of_making(made, table, parts, about, 0), table }], mapped, about: about.clone(), born: Memory.of(s.views).time()? })
 }
 
 /// INSERT for a table of Delta. `columns`: those that are named.
@@ -647,7 +677,19 @@ fn Service.insert_delta(mut s: Service, at: u64, rows: Table, columns: Vec<str>,
 priv fn Service.add_delta(mut s: Service, at: u64, now: i64, fresh: Table, over: bool, made: Option<str> = .None) needs { std.tasks.Tasks } {
     let deed = Doing { name: "WRITE", words: [("mode", .Some(if over { "Overwrite" } else { "Append" })), ("partitionBy", .Some("[]"))], counts: rows_written(fresh.count, if over { s.views[at].table.count } else { 0 }), blind: if over { .Some(false) } else { .None } }
     if over && !(made is .None) { deed = deed_of_making(made ?? "", fresh, [], [], s.views[at].table.count) }
-    if over { s.commit(at, now, fresh, deed) } else if fresh.count > 0 { let all = one_under(s.views[at].table, fresh); s.commit(at, now, all, deed) }
+    let m = Memory.of(s.views)
+    let split = s.views[at].parts.len() > 0
+    if over {
+        let all = copy_of(fresh)
+        all.parts = if split { .Unknown } else { parts_in_files(fresh, m) }
+        all.bytes = weight_of_files(all)
+        s.commit(at, now, all, deed)
+    } else if fresh.count > 0 {
+        let all = one_under(s.views[at].table, fresh)
+        if !split { all.parts = parts_with_more(s.views[at].table, fresh, m) }
+        all.bytes = weight_of_files(all)
+        s.commit(at, now, all, deed)
+    }
 }
 
 fn other_schema() -> SqlError { SqlError { class: "_LEGACY_ERROR_TEMP_DELTA_0007", message: "A schema mismatch detected when writing to the Delta table.\nTo enable schema migration using DataFrameWriter or DataStreamWriter, please set:\n'.option(\"mergeSchema\", \"true\")'." } }
@@ -663,12 +705,13 @@ fn Service.save_delta(mut s: Service, at: u64, rows: Table, over: bool, options:
         _ => fail unsupported("the option $k for a table of Delta"),
     } }
     let v = s.views[at]
-    if parts.len() > 0 && parts != v.parts { fail unsupported("other partitions than the table has") }
+    if !(over && fresh_schema) && parts.len() > 0 && parts != v.parts { fail unsupported("other partitions than the table has") }
     if over && fresh_schema {
         for c in v.table.columns { if !c.nullable { fail unsupported("overwriteSchema of a table with NOT NULL") } }
         let name = "${v.home}\0${v.name}"
-        let same = v.parts.clone()
-        return s.make_delta(name, rows, same, .Replace, OVER)?
+        // With another schema, the table has the partitions that are named now, or none.
+        let about = v.about.clone()
+        return s.make_delta(name, rows, parts, .Replace, OVER, false, about, true)?
     }
     let own = v.table.columns.clone()
     let what: Vec<Expr> = Vec.filled(own.len(), .Literal { value: .Null, kind: .Null })

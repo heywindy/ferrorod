@@ -7,7 +7,7 @@ out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 "$py" tests/fields.py
 blood check --all-errors </dev/null
 blood test </dev/null
-blood build ferrorod.main --release -o build/ferrorod </dev/null
+blood build ferrorod.main --release --lto full -o build/ferrorod </dev/null
 printf '{"ours": ["sh", "-c", "exec %s/build/ferrorod $PORT"]}' "$here" >"$out/servers.json"
 # The recorded answers are from a Spark with ten cores.
 export FERROROD_CORES=10 TZ=UTC PYSPARK_PYTHON="$(command -v "$py")"
@@ -18,9 +18,10 @@ run frames-old "$py" tests/frames.py "$out/servers.json" --old
 run stories-old "$py" tests/stories.py "$out/servers.json" --old
 run stories "$py" tests/stories.py "$out/servers.json"
 run classic "$py" tests/classic.py "$out/servers.json"
+run sets "$py" tests/sets.py "$out/servers.json"
 run hostile "$py" -W ignore tests/hostile.py "$here/build/ferrorod"
 run long build/ferrorod run "$py" -W ignore tests/long.py
 run suite build/ferrorod run "$py" -m pytest -q -p no:cacheprovider tests/suite
 wait
-for n in many frames frames-old stories stories-old classic hostile long suite; do grep -A2 '^WRONG' "$out/$n.txt" | cut -c1-600 || true; tail -1 "$out/$n.txt"; done
+for n in many frames frames-old stories stories-old classic sets hostile long suite; do grep -A2 '^WRONG' "$out/$n.txt" | cut -c1-600 || true; tail -1 "$out/$n.txt"; done
 if [ -s "$out/bad" ]; then for n in $(cat "$out/bad"); do echo "FAILED: $n"; tail -15 "$out/$n.err" | cut -c1-300; done; exit 1; fi

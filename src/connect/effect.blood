@@ -158,15 +158,15 @@ fn mentions(text: str, name: str) -> bool {
 
 /// Which three letters stand next to each other in a text. A session can have hundreds of views, and a search for each
 /// name in every question would take longer than the answer. Most names fail here, and the rest is searched for.
-struct Sieve { seen: Vec<bool> }
+struct Sieve { seen: Vec<u64> }
 
 fn Sieve.of(text: str) -> Sieve {
     let size: u64 = 1024
     while size < 65536 && size < text.len() * 8 { size *= 2 }
-    let seen: Vec<bool> = Vec.with_capacity(size)
-    for _ in 0..size { seen.push(false) }
+    let seen: Vec<u64> = Vec.with_capacity(size / 64)
+    for _ in 0..size / 64 { seen.push(0) }
     let at: u64 = 2
-    while at < text.len() { seen[three_letters(text, at) % size] = true; at += 1 }
+    while at < text.len() { let n = three_letters(text, at) % size; seen[n / 64] = seen[n / 64] | (1 << (n % 64)); at += 1 }
     Sieve { seen }
 }
 
@@ -180,7 +180,7 @@ fn Sieve.mentions(s: Sieve, text: str, name: str) -> bool {
     for i in 0..name.len() { if name.byte(i) >= 127 { return true } }
     // The end of a name is what differs most often.
     let at = name.len()
-    while at > 2 { if !s.seen[three_letters(name, at - 1) % s.seen.len()] { return false }; at -= 1 }
+    while at > 2 { let n = three_letters(name, at - 1) % (s.seen.len() * 64); if s.seen[n / 64] & (1 << (n % 64)) == 0 { return false }; at -= 1 }
     mentions(text, name.lower())
 }
 
