@@ -57,7 +57,7 @@ enum Statement {
     Update { name: str, alias: str, sets: Vec<(str, Expr)>, filter: Option<Expr> },
     Merge { name: str, alias: str, from: Source, on: Expr, whens: Vec<Clause> },
     MakeTable { name: str, columns: Vec<Column>, of: Option<Select>, if_new: bool, parts: Vec<str>, form: str, about: Vec<(str, str)> },
-    MakeView { name: str, replace: bool, names: Vec<str>, text: str },
+    MakeView { name: str, replace: bool, names: Vec<str>, text: str, of: Select },
     /// A view in a database, or a global one.
     KeepView { name: str, how: Making, columns: Vec<Column>, text: str, about: Vec<(str, str)> },
     ChangeView { name: str, text: str },
@@ -310,8 +310,8 @@ priv fn Parser.statement(mut p: Parser, sql: str) -> Option<Statement> needs { s
             let names: Vec<str> = []
             if p.sign("(") { loop { names.push(p.name()?); if !p.sign(",") { break } }; p.need_sign(")")? }
             if !p.word("AS") { fail bare }
-            let _ = p.select()?
-            return .Some(.MakeView { name, replace, names, text: after_as(sql) ?? (fail bare) })
+            let of = p.select()?
+            return .Some(.MakeView { name, replace, names, text: after_as(sql) ?? (fail bare), of })
         }
         if p.word("FUNCTION") {
             let if_new = p.if_word(true)?
@@ -976,8 +976,8 @@ pub fn Service.fill(mut s: Service, id: str) needs { std.tasks.Tasks } fails { S
     let .Some(v) = of else { fail unsupported("a view that is gone") }
     let r = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("a view that is gone") }
     let views = s.views_of(v)
-    check_views(r, views)?
-    let (all, _, wrong) = tried_out(r, views, true)?
+    check_views(r, views, mut s.trees)?
+    let (all, _, wrong) = tried_out(r, views, mut s.trees, true)?
     let table = if v.text { as_first(all, v.table.columns)? } else { all }
     for x in mut s.views { if x.id == v.id { x.table = copy_of(table); x.wrong = wrong.clone(); x.waits = false; if !x.needs_others() { x.sees = [] } } }
     s.sweep()
@@ -1251,7 +1251,8 @@ fn Service.obey(mut s: Service, what: Statement) -> Table needs { std.tasks.Task
             }
             s.make(name, t, parts, [], form, about, if of is .None { 0 } else { FRESH })?
         },
-        .MakeView { name, replace, names, text } => {
+        .MakeView { name, replace, names, text, of } => {
+            keep_tree(mut s.trees, Text_read { text: text.clone(), there: s.zone != "UTC", of: of.clone() })
             let r = spark.connect.Relation { rel_type: .Some(.Sql(spark.connect.SQL { query: text.clone() })) }
             if names.len() > 0 { r = spark.connect.Relation { rel_type: .Some(.ToDf(Box.new(spark.connect.ToDF { input: .Some(Box.new(r)), column_names: names.clone() }))) } }
             s.name_view(name, r, replace, true)?
@@ -1632,14 +1633,16 @@ fn Service.planned(mut s: Service, r: spark.connect.Relation) -> (Table, Option<
     let text = if s.views.len() > 8 { lower_text(r.encode().view_of()) } else { "" }
     if s.steps.len() >= STEPS { s.steps = [] }
     let steps = std.mem.replace(mut s.steps, [])
-    let done: std.Result<Table, SqlError> = try { .Ok(columns_after(r, without_rows(s.views, false, text), mut steps)?) } catch { e => .Err(e) }
+    let trees = std.mem.replace(mut s.trees, [])
+    let done: std.Result<Table, SqlError> = try { .Ok(columns_after(r, without_rows(s.views, false, text), mut steps, mut trees)?) } catch { e => .Err(e) }
     s.steps = steps
+    s.trees = trees
     match done {
         .Ok(t) => (t, .None, true),
         .Err(e) => {
             if e.class != NEEDS_ROWS { fail e }
-            check_views(r, s.views)?
-            let (t, _, wrong) = tried_out(r, s.views)?
+            check_views(r, s.views, mut s.trees)?
+            let (t, _, wrong) = tried_out(r, s.views, mut s.trees)?
             (t, wrong, false)
         },
     }
@@ -1833,7 +1836,7 @@ fn Service.save(mut s: Service, o: spark.connect.WriteOperation) needs { std.tas
     } }
     if o.clustering_columns.len() > 0 { fail unsupported("a table with options") }
     let name = full_name(t.table_name, .None)?
-    check_views(input, s.views)?
+    check_views(input, s.views, mut s.trees)?
     let rows = table_of(input, s.views)?
     let (home, last) = s.address(name)?
     let there = s.there(home, last)
@@ -1906,7 +1909,7 @@ priv fn Service.save_files(mut s: Service, o: spark.connect.WriteOperation, to: 
     let how = match o.mode { .Append => ADD, .Overwrite => REPLACE, .Ignore => SKIP, _ => NEW }
     let text = lower_text(input.encode().view_of())
     if how == REPLACE && !folder && mentions(text, to.lower()) { fail unsupported("overwriting files that may be read at the same time") }
-    check_views(input, s.views)?
+    check_views(input, s.views, mut s.trees)?
     let table = table_of(input, s.views)?
     s.writing = .Some(Writing { to: to.clone(), what, table, parts: o.partitioning_columns.clone(), how })
 }

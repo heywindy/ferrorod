@@ -55,10 +55,9 @@ priv fn take_windows(e: Expr, mut found: Vec<Win>) -> Expr fails { SqlError } {
             // The one frame that these functions have.
             let usual = frame == (Option<Frame>.Some(Frame { rows: true, from: .None, to: .Some(0) }))
             let moves = name == "lag" || name == "lead"
-            let sums: Vec<str> = ["count", "sum", "min", "max", "avg", "mean", "first", "last", "first_value", "last_value", "collect_set", "collect_list", "count_if", "bool_and", "bool_or", "max_by", "min_by", "first\0", "last\0", "first_value\0", "last_value\0", "nth_value", "stddev", "avg", "bit_and", "bit_or", "bit_xor", "product", "try_avg", "try_sum", "array_agg", "listagg", "string_agg", "mode", "corr", "covar_pop", "covar_samp"]
             if frame is .Some(f) { if (ranks && !usual) || moves { fail unsupported("this frame in OVER") } }
             if name.starts_with(NO_ROUTINE) { fail no_function(name) }
-            if !ranks && !moves && !sums.contains(name) { fail unsupported("$name with OVER") }
+            if !ranks && !moves && !has_window_form(name) { fail unsupported("$name with OVER") }
             let free = name == "rank" || name == "dense_rank" || name == "percent_rank"
             if ranks && !free && args.len() > (if name == "ntile" { 1 } else { 0 }) { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "`$name` takes no arguments" } }
             if order.len() == 0 && name == "nth_value" { fail SqlError { class: "_LEGACY_ERROR_TEMP_1037", message: "Window function nth_value() requires window to be ordered, please add ORDER BY clause." } }
@@ -277,7 +276,13 @@ priv fn in_ways(a: Value, b: Value) -> std.Ordering {
     .Equal
 }
 
-priv fn is_moment(name: str) -> bool { let n: Vec<str> = ["stddev", "stddev_samp", "std", "stddev_pop", "variance", "var_samp", "var_pop", "skewness", "kurtosis", "median"]; n.contains(name) }
+priv fn is_moment(name: str) -> bool {
+    match name {
+        "stddev" | "stddev_samp" | "std" | "stddev_pop" | "variance" | "var_samp" | "var_pop" | "skewness" | "kurtosis" |
+        "median" => true,
+        _ => false,
+    }
+}
 
 /// How many numbers there are, their mean, and how far they are from it, squared and so on, as Spark adds them up.
 priv struct Moments { n: f64, mean: f64, m2: f64, m3: f64, m4: f64 }
@@ -483,7 +488,7 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
         return .Cast { of: Box.new(.Binary { op: "-", left: Box.new(high), right: Box.new(rest) }), to: .Tiny, lenient: false }
     } }
     if e is .Call { name, args, distinct } {
-        if aggregates().contains(name) {
+        if is_aggregate(name) {
             if name == "count" && (distinct || args.len() > 1) { for x in args { if x is .Star(_) { return over_groups(.Call { name: name.clone(), args: without_stars(args, g.scope)?, distinct }, mut g, outputs)? } } }
             for i in 0..g.calls.len() { if g.calls[i] == e { return .Name { of: GROUPS, name: "${g.keys.len() + i}" } } }
             let a = argument(name, args, g.scope)?
@@ -546,7 +551,7 @@ priv fn all_over_groups(list: Vec<Expr>, mut g: Grouping, outputs: Vec<str>) -> 
 
 fn aggregates_in(e: Expr) -> bool {
     match e {
-        .Call { name, args, distinct: _ } => { if aggregates().contains(name) { return true }; for a in args { if aggregates_in(a) { return true } }; false },
+        .Call { name, args, distinct: _ } => { if is_aggregate(name) { return true }; for a in args { if aggregates_in(a) { return true } }; false },
         .Unary { op: _, of } => aggregates_in(of.view()),
         .IsNull { of, negated: _ } => aggregates_in(of.view()),
         .Cast { of, to: _, lenient: _ } => aggregates_in(of.view()),
@@ -1667,7 +1672,7 @@ priv fn may_wait(e: Expr) -> bool {
         .Name { .. } | .Attr { .. } | .At(_) | .Literal { .. } | .Known { .. } => true,
         .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => may_wait(of.view()),
         .Binary { left, right, .. } => may_wait(left.view()) && may_wait(right.view()),
-        .Call { name, args, .. } => { if name.starts_with("\0") || is_generator(name) || aggregates().contains(name) { return false }; for a in args { if !may_wait(a) { return false } }; true },
+        .Call { name, args, .. } => { if name.starts_with("\0") || is_generator(name) || is_aggregate(name) { return false }; for a in args { if !may_wait(a) { return false } }; true },
         .Case { whens, other, .. } => { for w in whens { if !may_wait(w.on) || !may_wait(w.then) { return false } }; may_wait(other.view()) },
         .In { of, list } => { for a in list { if !may_wait(a) { return false } }; may_wait(of.view()) },
         _ => false,
@@ -1951,7 +1956,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     }
     let waiting: Option<Expr> = .None
     if q.filter is .Some(f) {
-        let b = bind(changed(f, queries)?, Scope.of(input.columns, m.zone.old))?
+        let b = bind(if reads.queries { changed(f, queries)? } else { f.clone() }, Scope.of(input.columns, m.zone.old))?
         must_be_bool(b, "WHERE")?
         // Large groups may be made and filtered in one go.
         if input.count >= MANY && only_groups(q) { waiting = .Some(b.what) } else { input = left_by(b.what, input, q, sorting, mut m)? }
@@ -1977,6 +1982,8 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
         } }
     }
     let at_item: u64 = 0
+    // What the names of the items can mean.
+    let here = Scope.of(input.columns, m.zone.old)
     let windows: Vec<Win> = []
     let items: Vec<Expr> = []
     let names: Vec<str> = []
@@ -2019,7 +2026,7 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             continue
         } }
         let place: Option<u64> = if item.what is .At(i) { .Some(i + 0) } else { .None }
-        names.push(match item.name { .Some(n) => n.clone(), .None => match place { .Some(i) => input.columns[i].name.clone(), .None => title(if item.what is .Name { .. } { item.what.clone() } else if m.zone.steps.len() == 0 && has_times(item.what) { with_times(item.what, mut m)? } else { changed(item.what, .Naming { names: names.clone(), known: input.columns.clone() })? }, Scope.of(input.columns, m.zone.old))? } })
+        names.push(match item.name { .Some(n) => n.clone(), .None => match place { .Some(i) => input.columns[i].name.clone(), .None => title(if item.what is .Name { .. } { item.what.clone() } else if m.zone.steps.len() == 0 && has_times(item.what) { with_times(item.what, mut m)? } else { changed(item.what, .Naming { names: names.clone(), known: input.columns.clone() })? }, here)? } })
         if !(item.name is .None) { renamed.push(items.len()) }
         if item.made_up || item.name is .None && is_made_up(item.what) { unnamed.push(items.len()) }
         items.push(item.what.clone())
@@ -2029,16 +2036,18 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
     let origins: Vec<Option<u64>> = []
     for i in 0..items.len() {
         let from: Option<u64> = .None
-        if !renamed.contains(i) && (items[i] is .At(_) || items[i] is .Name { .. } || items[i] is .Attr { .. }) { try { if bound_only(items[i], Scope.of(input.columns, m.zone.old))? is .At(c) { from = .Some(c + 0) } } catch { SqlError { .. } => () } }
+        if !renamed.contains(i) && (items[i] is .At(_) || items[i] is .Name { .. } || items[i] is .Attr { .. }) { try { if bound_only(items[i], here)? is .At(c) { from = .Some(c + 0) } } catch { SqlError { .. } => () } }
         origins.push(from)
     }
     // An item can use the names of those before it.
+    let earlier: Map<str, bool> = Map.new()
     for i in 0..items.len() {
-        items[i] = changed(items[i], queries)?
+        if reads.queries { items[i] = changed(items[i], queries)? }
         let own = Reads {}
         own.add(items[i])
         let may = own.queries
-        for n in own.names { for k in 0..i { if same_name(n, names[k]) { may = true } } }
+        for n in own.names { may = may || !(earlier.get_view(n) is .None) }
+        earlier.insert(names[i].lower(), true)
         if !may { continue }
         let before_it: Change = .Earlier { names: names[0..i].to_vec(), items: items[0..i].to_vec(), known: input.columns.clone() }
         items[i] = changed(items[i], before_it)?
@@ -2060,13 +2069,13 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
             let same: Vec<u64> = []
             for i in 0..names.len() { if same_name(names[i], name) { same.push(i) } }
             if same.len() > 1 { try {
-                let first = bound_only(items[same[0]], Scope.of(input.columns, m.zone.old))?
+                let first = bound_only(items[same[0]], here)?
                 let one = first is .At(_)
-                for i in same { if bound_only(items[i], Scope.of(input.columns, m.zone.old))? != first { one = false } }
+                for i in same { if bound_only(items[i], here)? != first { one = false } }
                 if one { by = .At(same[0]) }
             } catch { SqlError { .. } => () } }
         }
-        sorts.push(changed(by, queries)?)
+        sorts.push(if reads.queries { changed(by, queries)? } else { by })
     }
     let having: Option<Expr> = match q.having { .Some(h) => .Some(changed(h, queries)?), .None => .None }
     let asked_last: Option<Expr> = q.qualify.clone()
@@ -2180,8 +2189,9 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
 
     let columns: Vec<Column> = []
     let made: Vec<Expr> = []
+    let across = Scope.of(wide, m.zone.old)
     for i in 0..items.len() {
-        let b = bind(items[i], Scope.of(wide, m.zone.old))?
+        let b = bind(items[i], across)?
         // What is only passed on keeps what is said about it, also under another name.
         // `a.b` can be a field of `a`, whose cast has no name of its own.
         let deep = if !renamed.contains(i) && items[i] is .Cast { of, .. } { if of.view() is .Name { of: table, .. } { table != "" && (if b.what is .Cast { of: own, .. } { !(own.view() is .At(_)) } else { !(b.what is .At(_)) }) } else { false } } else { false }
@@ -2296,12 +2306,17 @@ priv fn run_over(q: Select, move given: Table, views: Vec<View>, sorting: Vec<Or
 priv fn side_by_side(a: Vec<Col>, b: Vec<Col>) -> Vec<Col> { let out = a.clone(); for c in b { out.push(c.clone()) }; out }
 
 /// True for functions that give the same for every order of a list.
-priv fn any_order(name: str) -> bool { let names: Vec<str> = ["sort_array", "array_sort", "size", "array_size", "cardinality", "array_contains", "array_max", "array_min"]; names.contains(name) }
+priv fn any_order(name: str) -> bool {
+    match name {
+        "sort_array" | "array_sort" | "size" | "array_size" | "cardinality" | "array_contains" | "array_max" | "array_min" => true,
+        _ => false,
+    }
+}
 
 /// Everything that is drawn is inside of an aggregate.
 priv fn drawn_inside(e: Expr) -> bool {
     match e {
-        .Call { name, args, .. } => { if aggregates().contains(name) { return true }; if is_chance(name) { return false }; for a in args { if !drawn_inside(a) { return false } }; true },
+        .Call { name, args, .. } => { if is_aggregate(name) { return true }; if is_chance(name) { return false }; for a in args { if !drawn_inside(a) { return false } }; true },
         .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => drawn_inside(of.view()),
         .Binary { left, right, .. } => drawn_inside(left.view()) && drawn_inside(right.view()),
         _ => !has_chance(e),
@@ -2377,4 +2392,15 @@ fn sifted(a: Table, b: Table, without: bool, all: bool, zone: Zone) -> Table nee
 fn no_maps(columns: Vec<Column>) fails { SqlError } {
     for c in columns { if has_variant(c.kind) { fail SqlError { class: "UNSUPPORTED_FEATURE.SET_OPERATION_ON_VARIANT_TYPE", message: "[UNSUPPORTED_FEATURE.SET_OPERATION_ON_VARIANT_TYPE] The feature is not supported: Cannot have VARIANT type columns in DataFrame which calls set operations (INTERSECT, EXCEPT, etc.), but the type of column `${c.name}` is \"${sql_name(c.kind)}\"." } } }
     for c in columns { if has_map(c.kind) { fail SqlError { class: "UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE", message: "[UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE] The feature is not supported: Cannot have MAP type columns in DataFrame which calls set operations (INTERSECT, EXCEPT, etc.), but the type of column `${c.name}` is ${sql_name(c.kind)}." } } }
+}
+
+/// Aggregates that are also there with OVER.
+priv fn has_window_form(name: str) -> bool {
+    match name {
+        "count" | "sum" | "min" | "max" | "avg" | "mean" | "first" | "last" | "first_value" |
+        "last_value" | "collect_set" | "collect_list" | "count_if" | "bool_and" | "bool_or" | "max_by" | "min_by" | "first\0" |
+        "last\0" | "first_value\0" | "last_value\0" | "nth_value" | "stddev" | "bit_and" | "bit_or" | "bit_xor" | "product" |
+        "try_avg" | "try_sum" | "array_agg" | "listagg" | "string_agg" | "mode" | "corr" | "covar_pop" | "covar_samp" => true,
+        _ => false,
+    }
 }

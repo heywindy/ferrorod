@@ -10,6 +10,8 @@
 - `df.isEmpty()`, `df.limit(n).count()` and the like after a join, a group, DISTINCT or UNION. LIMIT without an order is refused only for columns that somebody reads and that differ between the rows.
 - Each DataFrame made from another one is about three times faster (2.4 to 0.7 ms with 40 to 50 columns). PySpark was asked for the types twice for each, and each time the
   whole chain was worked out again. Now it is once, and only the new step.
+- Views on views and MERGE take about half the time (47 to 24 ms for eight views of 40 columns and two MERGE). The text of a view was read four times and now is once, and planning a query no longer
+  copies its columns for every item.
 - A query that uses a column from around it and has no alias is named after that column, `scalarsubquery(a)`, as in Spark. With several such columns it is refused.
 - **Wrong before:** `|> SET y = (…)` with a query that uses columns from around it gave one more column.
 - **Wrong before:** `spark.sql.optimizer.decorrelate…` and the `Legacy` settings of the optimizer, with which Spark gives other answers, were taken and did nothing. Now such queries are refused.

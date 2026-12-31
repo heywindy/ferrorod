@@ -14,22 +14,23 @@ fn Column.is_of(c: Column, of: str) -> bool {
 }
 
 fn Scope.find(s: Scope, of: str, name: str) -> u64 fails { SqlError } {
-    let shown = if of == "" { "`$name`" } else { "`$of`.`$name`" }
     for part in 0u64..2 {
         let from = if part == 0 { 0 } else { s.split }
         let to = if part == 0 { s.split } else { s.columns.len() }
         let found: Option<u64> = .None
         for i in from..to {
             if !same_name(s.columns[i].name, name) || !s.columns[i].is_of(of) { continue }
-            if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference $shown is ambiguous" } }
+            if found is .Some(_) { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference ${whole_name(of, name)} is ambiguous" } }
             found = .Some(i)
         }
         if found is .Some(i) { return i }
     }
     let known = false
     for c in s.columns { if c.of != LAMBDA { known = true } }
-    fail SqlError { class: if known { "UNRESOLVED_COLUMN.WITH_SUGGESTION" } else { "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION" }, message: "A column, variable, or function parameter with name $shown cannot be resolved" }
+    fail SqlError { class: if known { "UNRESOLVED_COLUMN.WITH_SUGGESTION" } else { "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION" }, message: "A column, variable, or function parameter with name ${whole_name(of, name)} cannot be resolved" }
 }
+
+priv fn whole_name(of: str, name: str) -> str { if of == "" { "`$name`" } else { "`$of`.`$name`" } }
 
 /// The place of the column with this id.
 priv fn Scope.find_id(s: Scope, id: u64, name: str) -> u64 fails { SqlError } {
@@ -290,7 +291,7 @@ priv fn bound(e: Expr, s: Scope) -> Bound fails { SqlError } {
         .Call { name, args, distinct } => {
             if name.starts_with(NO_ROUTINE) { fail no_function(name) }
             if name == PYTHON { if args[1] is .Literal { kind, .. } { for i in 4..args.len() { let _ = bind(unlabelled(args[i]), s)? }; return Bound { what: e.clone(), kind: kind.clone(), nullable: true } } }
-            if aggregates().contains(name) { fail SqlError { class: "INVALID_AGGREGATE", message: "$name is not allowed here" } }
+            if is_aggregate(name) { fail SqlError { class: "INVALID_AGGREGATE", message: "$name is not allowed here" } }
             if distinct { fail unsupported("DISTINCT in $name") }
             if name == FOUND || name == MAYBE {
                 let b = bind(args[0], s)?
@@ -440,7 +441,13 @@ priv fn beside_text(kind: Type) -> Type fails { SqlError } {
     match kind { .Int | .Long | .Small | .Tiny => .Long, .Double | .Float | .Decimal { .. } => .Double, .Date | .Moment | .Local | .Bool | .Binary => kind.clone(), _ => fail unsupported("mixing STRING and ${sql_name(kind)} without a cast") }
 }
 
-priv fn takes_text(name: str) -> bool { let n: Vec<str> = ["upper", "lower", "length", "trim", "ltrim", "rtrim", "like", "rlike", "contains", "startswith", "endswith", "substring", "substr", "regexp_extract", "regexp_replace"]; n.contains(name) }
+priv fn takes_text(name: str) -> bool {
+    match name {
+        "upper" | "lower" | "length" | "trim" | "ltrim" | "rtrim" | "like" | "rlike" | "contains" |
+        "startswith" | "endswith" | "substring" | "substr" | "regexp_extract" | "regexp_replace" => true,
+        _ => false,
+    }
+}
 
 /// How an aggregate over sorted values is written.
 priv fn within(name: str, args: Vec<Expr>, parts: Vec<str>) -> Option<str> {
@@ -461,7 +468,19 @@ priv fn within(name: str, args: Vec<Expr>, parts: Vec<str>) -> Option<str> {
     .None
 }
 
-priv fn aggregates() -> Vec<str> { ["percentile_cont", "percentile_disc", "schema_of_variant_agg", "percentile", "percentile_approx", "approx_percentile", "approx_count_distinct", "histogram_numeric", "count_min_sketch", "bitmap_construct_agg", "bitmap_or_agg", "count", "sum", "min", "max", "avg", "mean", "count_if", "any_value", "first", "last", "bool_and", "bool_or", "collect_list", "collect_set", "collect_set_any", "collect_list_any", "every", "some", "any", "first_value", "last_value", "max_by", "min_by", "first\0", "last\0", "first_value\0", "last_value\0", "any_value\0", "stddev", "stddev_samp", "std", "stddev_pop", "variance", "var_samp", "var_pop", "skewness", "kurtosis", "median", "corr", "covar_pop", "covar_samp", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2", "bit_and", "bit_or", "bit_xor", "product", "try_avg", "try_sum", "array_agg", "listagg", "string_agg", "mode"] }
+fn is_aggregate(name: str) -> bool {
+    match name {
+        "percentile_cont" | "percentile_disc" | "schema_of_variant_agg" | "percentile" | "percentile_approx" | "approx_percentile" | "approx_count_distinct" | "histogram_numeric" | "count_min_sketch" |
+        "bitmap_construct_agg" | "bitmap_or_agg" | "count" | "sum" | "min" | "max" | "avg" | "mean" | "count_if" |
+        "any_value" | "first" | "last" | "bool_and" | "bool_or" | "collect_list" | "collect_set" | "collect_set_any" | "collect_list_any" |
+        "every" | "some" | "any" | "first_value" | "last_value" | "max_by" | "min_by" | "first\0" | "last\0" |
+        "first_value\0" | "last_value\0" | "any_value\0" | "stddev" | "stddev_samp" | "std" | "stddev_pop" | "variance" | "var_samp" |
+        "var_pop" | "skewness" | "kurtosis" | "median" | "corr" | "covar_pop" | "covar_samp" | "regr_count" | "regr_avgx" |
+        "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_slope" | "regr_intercept" | "regr_r2" | "bit_and" | "bit_or" |
+        "bit_xor" | "product" | "try_avg" | "try_sum" | "array_agg" | "listagg" | "string_agg" | "mode" => true,
+        _ => false,
+    }
+}
 
 /// The type of an aggregate over values of `kind`.
 priv fn type_of_aggregate(name: str, kind: Type) -> Type fails { SqlError } {
@@ -684,7 +703,7 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
             // These have arguments that nobody has to give.
             if (name == "regexp_replace" && parts.len() == 3) { parts.push("1") }
             if (name == "round" && parts.len() == 1) { parts.push("0") }
-            let called = if ["floor", "ceil", "sqrt", "log", "log10", "log2", "log1p", "exp", "expm1", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "atan2", "cbrt", "power"].to_vec().contains(name) { name.upper() } else { name.clone() }
+            let called = if has_loud_name(name) { name.upper() } else { name.clone() }
             "$called(${if distinct { "DISTINCT " } else { "" }}${std.text.join(parts, ", ")})"
         },
         .Window { name, args, partition, order, frame } => {
@@ -716,3 +735,13 @@ priv fn shown(e: Expr, s: Scope) -> str fails { SqlError } {
 
 pub fn sql_name(t: Type) -> str { match t { .Null => "VOID", .Bool => "BOOLEAN", .Tiny => "TINYINT", .Small => "SMALLINT", .Binary => "BINARY", .Local => "TIMESTAMP_NTZ", .Variant => "VARIANT", .Int => "INT", .Long => "BIGINT", .Double => "DOUBLE", .Float => "FLOAT", .Map { key, value, .. } => "MAP<${sql_name(key.view())}, ${sql_name(value.view())}>", .Text => "STRING", .Date => "DATE", .Moment => "TIMESTAMP", .Decimal { precision, scale } => "DECIMAL($precision,$scale)", .Span { from, to } => "INTERVAL ${span_type_text(from, to)}", .Calendar => "INTERVAL", .List { of, .. } => "ARRAY<${sql_name(of.view())}>",
     .Record(fields) => { let p: Vec<str> = []; for f in fields { p.push("${f.name}: ${sql_name(f.kind)}${if f.nullable { "" } else { " NOT NULL" }}") }; "STRUCT<${std.text.join(p, ", ")}>" } } }
+
+/// Functions whose names Spark shows in capital letters.
+priv fn has_loud_name(name: str) -> bool {
+    match name {
+        "floor" | "ceil" | "sqrt" | "log" | "log10" | "log2" | "log1p" | "exp" | "expm1" |
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" |
+        "atan2" | "cbrt" | "power" => true,
+        _ => false,
+    }
+}

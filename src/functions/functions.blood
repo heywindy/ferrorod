@@ -123,11 +123,9 @@ fn bind_more(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails { SqlE
         }
         return .Some(Bound { what: call_of("struct", whats), kind: .Record(fields), nullable: false })
     }
-    let lists: Vec<str> = ["array", ITEM, FIELD, "size", "cardinality", "array_size", "array_contains", "sort_array", "array_sort", "array_distinct", "array_join", "array_max", "array_min", "slice", "flatten", "array_union", "array_intersect", "array_except", "array_position",
-        "element_at", "get", "sequence", "to_json", "to_date", "date", "to_timestamp", "timestamp", "concat_ws", "nvl", "ifnull", "nvl2", "ceil", "ceiling", "floor", "pmod", "mod", "typeof", "round", "reverse", "concat", "isnan", "nanvl", "map", "create_map", "map_keys", "map_values", "map_entries", "map_from_arrays", "map_from_entries", "map_contains_key", "map_concat", "\0+shift", "\0-shift", "transform", "filter", "exists", "forall", "try_divide", "to_unix_timestamp", "unix_timestamp", "version", "log"]
     if is_cast(name) && args.len() == 1 { return .Some(bind(.Cast { of: Box.new(args[0].clone()), to: parse_kind(name)?, lenient: false }, s)?) }
     let form = shape_of(name)
-    if form is .None && name != "\0rows of stack" && !lists.contains(name) && !is_extra(name) && !is_folding(name) && !is_wire(name) && !is_variant_call(name) && !is_clock(name) { return .None }
+    if form is .None && name != "\0rows of stack" && !is_of_lists(name) && !is_extra(name) && !is_folding(name) && !is_wire(name) && !is_variant_call(name) && !is_clock(name) { return .None }
     if is_folding(name) && !(name == "array_sort" && args.len() < 2) { return .Some(bind_folding(name, args, s)?) }
     if name == "transform" || name == "filter" || name == "exists" || name == "forall" { return .Some(bind_lambda(name, args, s)?) }
     if name == "version" { fail unsupported("version()") }
@@ -441,7 +439,13 @@ fn item_may_miss(args: Vec<Expr>, first: i64, s: Scope) -> bool fails { SqlError
 }
 
 /// `date(x)` and its like are casts.
-fn is_cast(name: str) -> bool { let n: Vec<str> = ["date", "timestamp", "int", "bigint", "double", "string", "boolean", "decimal", "float", "tinyint", "smallint", "binary"]; n.contains(name) }
+fn is_cast(name: str) -> bool {
+    match name {
+        "date" | "timestamp" | "int" | "bigint" | "double" | "string" | "boolean" | "decimal" | "float" |
+        "tinyint" | "smallint" | "binary" => true,
+        _ => false,
+    }
+}
 
 /// A field of a struct by its name.
 fn field_of(b: Bound, label: str) -> Bound fails { SqlError } {
@@ -988,4 +992,18 @@ fn no_function(name: str) -> SqlError {
     if parts.len() == 3 && parts[0] != "spark_catalog" { return SqlError { class: "REQUIRES_SINGLE_PART_NAMESPACE", message: "spark_catalog requires a single-part namespace, but got `${parts[0]}`.`${parts[1]}`." } }
     let own = name[NO_ROUTINE.len()..name.len()].clone().replace("\0", "`.`")
     SqlError { class: "UNRESOLVED_ROUTINE", message: "Cannot resolve routine `$own` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]." }
+}
+
+/// Functions of lists, maps and structs, and others whose types are found here.
+priv fn is_of_lists(name: str) -> bool {
+    match name {
+        "\0item" | "\0field" | "array" | "size" | "cardinality" | "array_size" | "array_contains" | "sort_array" | "array_sort" |
+        "array_distinct" | "array_join" | "array_max" | "array_min" | "slice" | "flatten" | "array_union" | "array_intersect" | "array_except" |
+        "array_position" | "element_at" | "get" | "sequence" | "to_json" | "to_date" | "date" | "to_timestamp" | "timestamp" |
+        "concat_ws" | "nvl" | "ifnull" | "nvl2" | "ceil" | "ceiling" | "floor" | "pmod" | "mod" |
+        "typeof" | "round" | "reverse" | "concat" | "isnan" | "nanvl" | "map" | "create_map" | "map_keys" |
+        "map_values" | "map_entries" | "map_from_arrays" | "map_from_entries" | "map_contains_key" | "map_concat" | "\0+shift" | "\0-shift" | "transform" |
+        "filter" | "exists" | "forall" | "try_divide" | "to_unix_timestamp" | "unix_timestamp" | "version" | "log" => true,
+        _ => false,
+    }
 }

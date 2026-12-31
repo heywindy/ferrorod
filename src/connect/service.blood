@@ -6,6 +6,7 @@ pub struct Service {
     last: Option<Known>,
     /// Plans of which the columns are known, for as long as nothing changes.
     steps: Vec<Step> = [],
+    trees: Vec<Text_read> = [],
     /// The current database.
     here: str,
     folders: Vec<str>,
@@ -64,8 +65,8 @@ priv fn Service.settle(mut s: Service, r: spark.connect.Relation, rows: bool) ne
         s.last = .Some(Known { of, rows: !only, table, wrong })
         return
     }
-    check_views(r, s.views)?
-    let (table, noted, wrong) = tried_out(r, s.views)?
+    check_views(r, s.views, mut s.trees)?
+    let (table, noted, wrong) = tried_out(r, s.views, mut s.trees)?
     s.last = .Some(Known { of, rows: true, table, noted, wrong })
 }
 
@@ -199,7 +200,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 if v.is_global {
                     let name = v.name.lower()
                     if !v.replace && s.there("global_temp", name) { fail SqlError { class: "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create the temporary view `${v.name}` because it already exists." } }
-                    check_views(input, s.views)?
+                    check_views(input, s.views, mut s.trees)?
                     let table = table_of(input, s.views, true)?
                     s.keep_global(name, table)
                     return []
@@ -222,7 +223,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
             .Some(.WriteOperation(o)) => { s.save(o)?; return [] },
             .Some(.CheckpointCommand(c)) => {
                 let .Some(r) = c.relation else { fail unsupported("a checkpoint of nothing") }
-                check_views(r, s.views)?
+                check_views(r, s.views, mut s.trees)?
                 let table = table_of(r, s.views)?
                 s.kept += 1
                 s.born += 1

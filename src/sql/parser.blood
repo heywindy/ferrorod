@@ -198,6 +198,11 @@ fn is_word(w: str, want: str) -> bool {
 
 /// Whether two names are the same but for capital letters.
 pub fn same_name(a: str, b: str) -> bool {
+    // Names in one table often begin alike and end differently.
+    if a.len() == b.len() && a.len() > 0 {
+        let (c, d) = (a.byte(a.len() - 1), b.byte(b.len() - 1))
+        if c < 128 && d < 128 && c != d && (c ^ d != 32 || !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z')) { return false }
+    }
     for i in 0..(if a.len() < b.len() { a.len() } else { b.len() }) {
         let (c, d) = (a.byte(i), b.byte(i))
         if c >= 128 || d >= 128 { return a.lower() == b.lower() }
@@ -397,10 +402,13 @@ fn Parser.select(mut p: Parser) -> Select needs { std.tasks.Tasks } fails { SqlE
 /// Nothing when a name may be put together from parts.
 priv fn Parser.all_words(p: Parser) -> Vec<str> {
     let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
     for t in p.tokens {
         let w = match t { .Word(w) | .Name(w) => w.lower(), _ => continue }
         if w == "identifier" { return [] }
-        if !out.contains(w) { out.push(w) }
+        if !(seen.get_view(w) is .None) { continue }
+        seen.insert(w.clone(), true)
+        out.push(w)
     }
     out
 }
@@ -1274,66 +1282,7 @@ priv fn Parser.primary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
         .Sign(_) | .End => fail p.wrong(),
         .Word(_) | .Name(_) => (),
     }
-    if p.word("NULL") { return .Literal { value: .Null, kind: .Null } }
-    if p.word("TRUE") { return .Literal { value: .Bool(true), kind: .Bool } }
-    if p.word("FALSE") { return .Literal { value: .Bool(false), kind: .Bool } }
-    for w in ["CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP", "CURRENT_USER", "SESSION_USER"] { if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] != Token.Sign("(") && p.word(w) { return .Call { name: w.lower(), args: [], distinct: false } } }
-    if p.opens("CASE") { return p.cases()? }
-    for w in ["LEFT", "RIGHT", "TIMESTAMP", "VERSION", "LIKE", "ILIKE", "RLIKE", "REGEXP"] { if p.tokens[p.at + 1] == Token.Sign("(") && p.word(w) { p.need_sign("(")?; return p.call(w.lower())? } }
-    for w in ["CAST", "TRY_CAST"] {
-        if p.tokens[p.at + 1] != Token.Sign("(") || !p.word(w) { continue }
-        p.need_sign("(")?
-        let of = p.expr()?
-        p.need_word("AS")?
-        let to = p.cast_kind()?
-        p.need_sign(")")?
-        return .Cast { of: Box.new(of), to, lenient: w == "TRY_CAST" }
-    }
-    if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] is .Text(_) && p.word("X") {
-        let .Text(t) = p.peek() else { fail p.wrong() }
-        p.at += 1
-        for i in 0..t.len() { let c = t.byte(i); if !(is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { fail SqlError { class: "INVALID_TYPED_LITERAL", message: "The value of the typed literal \"X\" is invalid: '$t'" } } }
-        return .Literal { value: call_wire("unhex", [.Text(t)])?, kind: .Binary }
-    }
-    for word in ["DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ"] {
-        let literal = p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] is .Text(_)
-        let w = if word == "TIMESTAMP_LTZ" { "TIMESTAMP" } else { word }
-        if literal && p.word(word) {
-            let .Text(t) = p.peek() else { fail p.wrong() }
-            p.at += 1
-            let bad = SqlError { class: "INVALID_TYPED_LITERAL", message: "The value of the typed literal \"$w\" is invalid: '$t'" }
-            let (clock, zone) = apart(t)
-            if zone != "" && w != "DATE" {
-                // Only a clock with seconds may have a zone.
-                let .Some((at, _)) = read_moment("$clock Z")? else { fail bad }
-                // A TIMESTAMP_NTZ takes no notice of the zone.
-                if w == "TIMESTAMP_NTZ" { return .Literal { value: .Moment(at), kind: .Local } }
-                return .Call { name: "\0at", args: [.Literal { value: .Moment(at), kind: .Moment }, .Literal { value: .Text(zone), kind: .Text }], distinct: false }
-            }
-            if w == "TIMESTAMP" && p.there {
-                let .Some((t, own)) = read_moment(t)? else { fail bad }
-                if own is .Some(far) { return .Call { name: "\0at", args: [.Literal { value: .Moment(t - far), kind: .Moment }], distinct: false } }
-                return .Call { name: "\0here", args: [.Literal { value: .Moment(t), kind: .Local }], distinct: false }
-            }
-            return if w == "DATE" { .Literal { value: .Date(parse_date(t) ?? (fail bad)), kind: .Date } } else { .Literal { value: .Moment(parse_moment(t)? ?? (fail bad)), kind: if w == "TIMESTAMP" { .Moment } else { .Local } } }
-        }
-    }
-    if p.opens("INTERVAL") { return p.interval()? }
-    if p.tokens[p.at + 1] == Token.Sign("(") && p.word("EXISTS") {
-        p.need_sign("(")?
-        if !p.at_query() { return p.call("exists")? }
-        let q = p.select()?
-        p.need_sign(")")?
-        return .Call { name: "\0exists", args: [.Query { of: Box.new(q), one: false }], distinct: false }
-    }
-    if p.identifier()? is .Some(names) {
-        if p.sign("(") { return p.call(names[names.len() - 1].lower())? }
-        // Spark gives such a column another name than one that is written plainly.
-        if p.around is .Some(.Outer { columns, .. }) && (p.peek() is .End || p.is_sign(",") || (p.peek() is .Word(w) && is_word(w, "FROM"))) {
-            for c in columns { if same_name(c.name, names[names.len() - 1]) { fail unsupported("IDENTIFIER of a variable without an alias") } }
-        }
-        return .Name { of: if names.len() > 1 { names[names.len() - 2].clone() } else { "" }, name: names[names.len() - 1].clone() }
-    }
+    if p.peek() is .Word(w) { if begins(w) { if p.begun()? is .Some(e) { return e } } }
     let first = p.name()?
     if p.sign("(") { return p.call(first.lower())? }
     if p.sign(".") {
@@ -1348,6 +1297,80 @@ priv fn Parser.primary(mut p: Parser) -> Expr needs { std.tasks.Tasks } fails { 
         return .Name { of: first, name }
     }
     .Name { of: "", name: first }
+}
+
+/// Words with which something else than a name may begin.
+priv fn begins(w: str) -> bool {
+    match w.upper() {
+        "NULL" | "TRUE" | "FALSE" | "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" | "CURRENT_USER" | "SESSION_USER" | "CASE" | "LEFT" | "RIGHT" | "TIMESTAMP" | "VERSION" | "LIKE" |
+        "ILIKE" | "RLIKE" | "REGEXP" | "CAST" | "TRY_CAST" | "X" | "DATE" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "INTERVAL" | "EXISTS" | "IDENTIFIER" => true,
+        _ => false,
+    }
+}
+
+/// What begins with one of them, or nothing when it is a name after all.
+priv fn Parser.begun(mut p: Parser) -> Option<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+    if p.word("NULL") { return .Some(.Literal { value: .Null, kind: .Null }) }
+    if p.word("TRUE") { return .Some(.Literal { value: .Bool(true), kind: .Bool }) }
+    if p.word("FALSE") { return .Some(.Literal { value: .Bool(false), kind: .Bool }) }
+    for w in ["CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP", "CURRENT_USER", "SESSION_USER"] { if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] != Token.Sign("(") && p.word(w) { return .Some(.Call { name: w.lower(), args: [], distinct: false }) } }
+    if p.opens("CASE") { return .Some(p.cases()?) }
+    for w in ["LEFT", "RIGHT", "TIMESTAMP", "VERSION", "LIKE", "ILIKE", "RLIKE", "REGEXP"] { if p.tokens[p.at + 1] == Token.Sign("(") && p.word(w) { p.need_sign("(")?; return .Some(p.call(w.lower())?) } }
+    for w in ["CAST", "TRY_CAST"] {
+        if p.tokens[p.at + 1] != Token.Sign("(") || !p.word(w) { continue }
+        p.need_sign("(")?
+        let of = p.expr()?
+        p.need_word("AS")?
+        let to = p.cast_kind()?
+        p.need_sign(")")?
+        return .Some(.Cast { of: Box.new(of), to, lenient: w == "TRY_CAST" })
+    }
+    if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] is .Text(_) && p.word("X") {
+        let .Text(t) = p.peek() else { fail p.wrong() }
+        p.at += 1
+        for i in 0..t.len() { let c = t.byte(i); if !(is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { fail SqlError { class: "INVALID_TYPED_LITERAL", message: "The value of the typed literal \"X\" is invalid: '$t'" } } }
+        return .Some(.Literal { value: call_wire("unhex", [.Text(t)])?, kind: .Binary })
+    }
+    for word in ["DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ"] {
+        let literal = p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] is .Text(_)
+        let w = if word == "TIMESTAMP_LTZ" { "TIMESTAMP" } else { word }
+        if literal && p.word(word) {
+            let .Text(t) = p.peek() else { fail p.wrong() }
+            p.at += 1
+            let bad = SqlError { class: "INVALID_TYPED_LITERAL", message: "The value of the typed literal \"$w\" is invalid: '$t'" }
+            let (clock, zone) = apart(t)
+            if zone != "" && w != "DATE" {
+                // Only a clock with seconds may have a zone.
+                let .Some((at, _)) = read_moment("$clock Z")? else { fail bad }
+                // A TIMESTAMP_NTZ takes no notice of the zone.
+                if w == "TIMESTAMP_NTZ" { return .Some(.Literal { value: .Moment(at), kind: .Local }) }
+                return .Some(.Call { name: "\0at", args: [.Literal { value: .Moment(at), kind: .Moment }, .Literal { value: .Text(zone), kind: .Text }], distinct: false })
+            }
+            if w == "TIMESTAMP" && p.there {
+                let .Some((t, own)) = read_moment(t)? else { fail bad }
+                if own is .Some(far) { return .Some(.Call { name: "\0at", args: [.Literal { value: .Moment(t - far), kind: .Moment }], distinct: false }) }
+                return .Some(.Call { name: "\0here", args: [.Literal { value: .Moment(t), kind: .Local }], distinct: false })
+            }
+            return .Some(if w == "DATE" { .Literal { value: .Date(parse_date(t) ?? (fail bad)), kind: .Date } } else { .Literal { value: .Moment(parse_moment(t)? ?? (fail bad)), kind: if w == "TIMESTAMP" { .Moment } else { .Local } } })
+        }
+    }
+    if p.opens("INTERVAL") { return .Some(p.interval()?) }
+    if p.tokens[p.at + 1] == Token.Sign("(") && p.word("EXISTS") {
+        p.need_sign("(")?
+        if !p.at_query() { return .Some(p.call("exists")?) }
+        let q = p.select()?
+        p.need_sign(")")?
+        return .Some(.Call { name: "\0exists", args: [.Query { of: Box.new(q), one: false }], distinct: false })
+    }
+    if p.identifier()? is .Some(names) {
+        if p.sign("(") { return .Some(p.call(names[names.len() - 1].lower())?) }
+        // Spark gives such a column another name than one that is written plainly.
+        if p.around is .Some(.Outer { columns, .. }) && (p.peek() is .End || p.is_sign(",") || (p.peek() is .Word(w) && is_word(w, "FROM"))) {
+            for c in columns { if same_name(c.name, names[names.len() - 1]) { fail unsupported("IDENTIFIER of a variable without an alias") } }
+        }
+        return .Some(.Name { of: if names.len() > 1 { names[names.len() - 2].clone() } else { "" }, name: names[names.len() - 1].clone() })
+    }
+    .None
 }
 
 /// The name of a routine with its schema in one text.
@@ -1437,8 +1460,8 @@ priv fn Parser.skipping(p: Parser, name: str) -> str fails { SqlError } {
 priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
     let name = given_name.clone()
     // Only after the names are bound is it a mistake.
-    let ours: Vec<str> = ["timestampadd", "timestampdiff", "if", "exists", "grouping"]
-    if !is_function(name) && !ours.contains(name) { name = "$NO_ROUTINE$name" }
+
+    if !is_function(name) && !(name == "timestampadd" || name == "timestampdiff" || name == "if" || name == "exists" || name == "grouping") { name = "$NO_ROUTINE$name" }
     let args: Vec<Expr> = []
     let distinct = false
     if name == "trim" { for w in ["BOTH", "LEADING", "TRAILING"] { if p.word(w) { if w != "BOTH" { name = if w == "LEADING" { "ltrim" } else { "rtrim" } }; if p.word("FROM") { let of = p.expr()?; p.need_sign(")")?; return .Call { name, args: [of], distinct: false } }; let chars = p.expr()?; p.need_word("FROM")?; let of = p.expr()?; p.need_sign(")")?; return .Call { name, args: [chars, of], distinct } } } }
@@ -1502,7 +1525,7 @@ priv fn Parser.call(mut p: Parser, given_name: str) -> Expr needs { std.tasks.Ta
         args = p.within_group(name, args)?
         if name == "string_agg" { name = "listagg" }
     } else if name == "percentile_cont" || name == "percentile_disc" { fail SqlError { class: "INVALID_WITHIN_GROUP_EXPRESSION.WITHIN_GROUP_MISSING", message: "Invalid function `$name` with WITHIN GROUP. WITHIN GROUP is required for the inverse distribution function." } }
-    if aggregates().contains(name) && p.word("FILTER") {
+    if is_aggregate(name) && p.word("FILTER") {
         p.need_sign("(")?
         p.need_word("WHERE")?
         let on = p.expr()?

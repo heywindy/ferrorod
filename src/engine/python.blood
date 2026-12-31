@@ -196,6 +196,9 @@ fn with_bodies(text: str, views: Vec<View>) -> str {
 
 /// The query with the functions that have a name put in, or `None` when it has none.
 fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec<Column>) -> Option<(Select, Vec<Order>)> needs { std.tasks.Tasks } fails { SqlError } {
+    let any = false
+    for v in views { if v.home == FUNCTION { any = true } }
+    if !any { return .None }
     let all: Vec<Expr> = []
     for i in q.items { all.push(i.what.clone()) }
     for f in [q.filter.clone(), q.having.clone(), q.qualify.clone()] { if f is .Some(e) { all.push(e.clone()) } }
@@ -292,7 +295,7 @@ enum Sought { Python, Folds, Windows, Lambdas, Times, Named, Calls }
 priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
     match e {
         .Call { name, args, .. } => {
-            if what is .Folds && (is_python_fold(e) || aggregates().contains(name) || name == "\0filter") { out.push(e.clone()); return }
+            if what is .Folds && (is_python_fold(e) || is_aggregate(name) || name == "\0filter") { out.push(e.clone()); return }
             if what is .Times && name == "\0at" { out.push(e.clone()); return }
             if what is .Named && name.starts_with(NO_ROUTINE) { out.push(e.clone()) }
             if what is .Calls { out.push(e.clone()); return }
