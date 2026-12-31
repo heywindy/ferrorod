@@ -454,6 +454,28 @@ priv fn assembled(s: Form, mut all: Vec<Levels>) -> Value {
 
 priv fn first_leaf(s: Form) -> u64 { match s { .One { leaf, .. } => leaf, .Group { of, .. } => first_leaf(of[0]), .Many { of, .. } => first_leaf(of.view()) } }
 
+/// Where Spark writes the types of the columns into a file.
+priv const TYPES: str = "org.apache.spark.sql.parquet.row.metadata"
+
+/// The columns with the VARIANTs that they were written from.
+priv fn known_variants(end: Thrift, mut columns: Vec<Column>, mut cols: Vec<Col>, count: u64) fails { SqlError } {
+    for pair in end.items(5) {
+        if pair.text(1) != TYPES || !pair.text(2).contains("\"variant\"") { continue }
+        for c in columns_of_json(pair.text(2))? { for i in 0..columns.len() {
+            if columns[i].name != c.name || !has_variant(c.kind) { continue }
+            if !fits_variant(columns[i].kind, c.kind) { fail unsupported("such a VARIANT in a file of Parquet") }
+            cols[i] = variants_of(cols[i], count, columns[i].kind, c.kind)?
+            columns[i].kind = opened(c.kind)
+        } }
+    }
+}
+
+priv fn variants_of(c: Col, count: u64, from: Type, to: Type) -> Col fails { SqlError } {
+    let cells: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count { cells.push(with_variants(c.at(i), from, to)?) }
+    Col.of(cells)
+}
+
 fn from_parquet(data: Vec<u8>, wanted: Option<Vec<Column>>) -> Table fails { SqlError } {
     let n = data.len()
     if n < 12 || data[n - 4..n] != b"PAR1" { fail broken("it does not end like one") }
@@ -489,6 +511,7 @@ fn from_parquet(data: Vec<u8>, wanted: Option<Vec<Column>>) -> Table fails { Sql
         }
         cols.push(Col.of(cells))
     }
+    known_variants(end, mut columns, mut cols, count)?
     let .Some(want) = wanted else { return Table { columns, cols, count } }
     // A column that the file lacks is NULL, and the others must have the type that the user says.
     let out: Vec<Col> = []
@@ -496,7 +519,7 @@ fn from_parquet(data: Vec<u8>, wanted: Option<Vec<Column>>) -> Table fails { Sql
         let found: Option<u64> = .None
         for i in 0..columns.len() { if same_name(columns[i].name, w.name) { found = .Some(i) } }
         match found {
-            .Some(i) => out.push(if columns[i].kind == w.kind { cols[i].clone() } else { column_as(cols[i], count, columns[i], w.kind)? }),
+            .Some(i) => out.push(if columns[i].kind == w.kind { cols[i].clone() } else if has_variant(w.kind) && !has_variant(columns[i].kind) && fits_variant(columns[i].kind, w.kind) { variants_of(cols[i], count, columns[i].kind, w.kind)? } else { column_as(cols[i], count, columns[i], w.kind)? }),
             .None => out.push(Col.of(Vec.filled(count, .Null))),
         }
     }
@@ -563,6 +586,7 @@ priv fn schema_into(mut w: Writer, name: str, kind: Type, nullable: bool, path: 
             let n = schema_into(mut w, "key", key.view(), false, here, d + 1, repeated + 1, mut into)?
             2 + n + schema_into(mut w, "value", value.view(), nulls, here, d + 1, repeated + 1, mut into)?
         },
+        .Variant => { w.int(5, 2); w.close(); 1 + schema_into(mut w, "value", .Binary, false, here, d, repeated, mut into)? + schema_into(mut w, "metadata", .Binary, false, here, d, repeated, mut into)? },
         .Record(fields) => {
             w.int(5, fields.len().to_i64())
             w.close()
@@ -579,6 +603,7 @@ priv fn leaves_in(kind: Type) -> u64 {
         .List { of, .. } => leaves_in(of.view()),
         .Map { key, value, .. } => leaves_in(key.view()) + leaves_in(value.view()),
         .Record(fields) => { let n: u64 = 0; for f in fields { n += leaves_in(f.kind) }; n },
+        .Variant => 2,
         _ => 1,
     }
 }
@@ -605,6 +630,12 @@ priv fn stored(v: Value, kind: Type, nullable: bool, leaf: u64, defined: u64, ag
                 stored(pair[0], key.view(), false, leaf, d + 1, a, repeated + 1, mut into)?
                 stored(pair[1], value.view(), nulls, leaf + leaves_in(key.view()), d + 1, a, repeated + 1, mut into)?
             }
+        },
+        .Variant => {
+            let .Variant(text) = v else { fail unsupported("such a value in a file of Parquet") }
+            let (value, names) = variant_bytes(text)?
+            stored(.Bytes(value), .Binary, false, leaf, d, again, repeated, mut into)?
+            stored(.Bytes(names), .Binary, false, leaf + 1, d, again, repeated, mut into)?
         },
         .Record(fields) => {
             let .Record(x) = v else { fail unsupported("such a value in a file of Parquet") }
@@ -715,6 +746,10 @@ fn to_parquet(t: Table) -> Vec<u8> fails { SqlError } {
     w.long(2, total.to_i64())
     w.long(3, t.count.to_i64())
     w.close()
+    // A file does not say itself that such a column is a VARIANT, so the types of Spark stand beside it.
+    let any = false
+    for c in t.columns { any = any || has_variant(c.kind) }
+    if any { w.list(5, 12, 1); w.open(); w.text(1, TYPES); w.text(2, json_of_columns(t.columns)); w.close() }
     w.text(6, "ferrorod")
     w.close()
     out.push_bytes(w.out.view_of())

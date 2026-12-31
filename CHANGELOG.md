@@ -1,5 +1,13 @@
 # Changes
 
+## 0.0.14
+
+- Columns of a DataFrame that is joined with itself, or with one that is made from it: `d.join(b, d.k == b.k).select(d.v, b.n)`, `d['*']`, `drop(b.k)`. Which column is meant depends on how the program
+  talks to Spark, and ferrorod follows both: under `ferrorod run` it is what a Spark with a JVM does, and over a connection it is what a Spark Connect server does. Where that Spark says that a column is
+  ambiguous, so does ferrorod.
+- A DataFrame after `localCheckpoint()` beside others. Its columns could have the numbers of other columns, and then a query was refused.
+- VARIANT in tables and files of Parquet, also inside arrays, structs and maps. Spark reads what ferrorod writes and the other way round.
+
 ## 0.0.13
 
 - `DESCRIBE DETAIL t` for tables of Delta. The `id` is another one once the table is made again. What only files could tell is NULL: the place, the number of files, bytes and the versions of the protocol.
