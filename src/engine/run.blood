@@ -2300,12 +2300,25 @@ priv fn Reads.meets_keys(mut r: Reads, equal: Vec<Expr>, side: Source) {
 priv fn joined_after_all(left: Source, right: Source, kind: Joining, sift: Vec<Expr>, views: Vec<View>) -> Joining needs { std.tasks.Tasks, Python } {
     if sift.len() == 0 || !(kind is .Left || kind is .Right || kind is .Full) || !(joins_that_fail(left) || joins_that_fail(right) || sift.any(|e| may_fail(e))) { return kind }
     let none = without_rows(views, false)
-    let a = load(left, none, Reads.everything()) catch { SqlError { .. } => return kind }
-    let b = load(right, none, Reads.everything()) catch { SqlError { .. } => return kind }
+    let .Some(all) = columns_joined(left, none) else { return kind }
+    let split = all.len()
+    let .Some(more) = columns_joined(right, none) else { return kind }
+    all.append_cloned(more)
     let m = Memory.of(views)
-    let all = a.columns.clone()
-    for c in b.columns { all.push(c.clone()) }
-    asked_of_each(kind, .None, sift, false, Scope.of(all, m.zone.old, m.zone.asks), a.columns.len(), mut m).0
+    asked_of_each(kind, .None, sift, false, Scope.of(all, m.zone.old, m.zone.asks).quietly(), split, mut m).0
+}
+
+/// The columns of a side of a join. Those of a join are the ones of its sides, and it need not be made for that: each join of a chain asks this, and would make all joins below it.
+/// `none`: views without rows.
+priv fn columns_joined(of: Source, none: Vec<View>) -> Option<Vec<Column>> needs { std.tasks.Tasks, Python } {
+    let .Join { left, right, kind, using, .. } = of else { return try { .Some(load(of, none, Reads.everything())?.columns) } catch { SqlError { .. } => .None } }
+    // What USING makes of the keys, and LATERAL of each row, only the join itself knows.
+    if using.len() > 0 || right.view() is .Each(_) { return try { .Some(load(of, none, Reads.everything())?.columns) } catch { SqlError { .. } => .None } }
+    let .Some(out) = columns_joined(left.view(), none) else { return .None }
+    if kind is .Semi || kind is .Anti { return .Some(out) }
+    let .Some(more) = columns_joined(right.view(), none) else { return .None }
+    out.append_cloned(more)
+    .Some(out)
 }
 
 /// Whether a join in here leaves NULL for a side that has no match, and the ON of it or of one below can fail.
@@ -3095,7 +3108,27 @@ priv fn gives_nothing(a: Table, b: Table, kind: Joining) -> bool {
     (kind is .Inner || kind is .Right || kind is .Semi) && b.is_gone() || !(kind is .Right || kind is .Full) && a.is_gone() || a.is_gone() && b.is_gone()
 }
 
+/// What is asked later and reads a column that comes with a later join. Every step of this join would pass over it, and each of them would look up all its names first.
+/// So of n joins below one condition on all of them, only the last one has to look at it. `None`: there is nothing of the kind.
+priv fn Reads.without_later(r: Reads, a: Table, b: Table, m: Memory) -> Option<Reads> {
+    if r.sift.len() == 0 { return .None }
+    let (parts, kept): (Vec<Expr>, Vec<Expr>) = ([], [])
+    for e in r.sift { parts_in(e, mut parts) }
+    let scope = scope_of_both(a, b, m).quietly()
+    for e in parts { if !reads_other(e, scope) { kept.push(e.clone()) } }
+    if kept.len() == parts.len() { return .None }
+    // All else that was said to this join still holds, also what `again` leaves out.
+    let out = r.clone()
+    out.sift = kept
+    .Some(out)
+}
+
 priv fn join_all(given: Table, other: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if r.without_later(given, other, m) is .Some(less) { return join_known(given, other, kind, on, using, less, mut m)? }
+    join_known(given, other, kind, on, using, r, mut m)?
+}
+
+priv fn join_known(given: Table, other: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let (out, fails) = if r.quiet is .Past { joined_past(given, other, kind, on, using, r, mut m)? } else { (join_in_memory(given, other, kind, on, using, r, mut m)?, false) }
     out.noted(given, other, kind, on, r, fails, mut m)
     out

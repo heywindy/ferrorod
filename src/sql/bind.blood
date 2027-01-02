@@ -4,7 +4,9 @@ namespace ferrorod
 /// What an expression may name. A name is looked for before `split` first, and only then after it.
 /// `old`: without ANSI, which has other rules for types.
 /// `quotes`: expressions are written as SQL that can be read again, and not as names.
-pub struct Scope { pub columns: Vec<Column>, pub split: u64, pub old: bool, pub quotes: bool = false, pub asks: Vec<Ask> = [] }
+pub struct Scope { pub columns: Vec<Column>, pub split: u64, pub old: bool, pub quotes: bool = false, pub asks: Vec<Ask> = [],
+    /// Nobody reads why a name is not there, so nothing is written about it.
+    pub quiet: bool = false }
 
 pub fn Scope.of(columns: Vec<Column>, old: bool, asks: Vec<Ask> = []) -> Scope { Scope { split: columns.len(), columns: columns.clone(), old, asks: asks.clone() } }
 
@@ -30,8 +32,12 @@ fn Scope.find(s: Scope, of: str, name: str) -> u64 fails { SqlError } {
             if found is .Some(i) { return i }
         }
     }
+    if s.quiet { fail NOT_THERE }
     fail no_column(s, of, name)
 }
+
+/// A name that is not there, for who only asks whether it is. To find the names that are like it takes longer than everything else here.
+const NOT_THERE: SqlError = SqlError { class: "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION", message: "" }
 
 fn whole_name(of: str, name: str) -> str { if of == "" { "`$name`" } else { "`$of`.`$name`" } }
 
@@ -656,6 +662,11 @@ fn bound_only(e: Expr, s: Scope) -> Expr fails { SqlError } {
     let b = bind(e, s)?
     b.what
 }
+
+/// Whether `e` reads a column that is not among these. What fails in it for another reason is not said here.
+fn reads_other(e: Expr, s: Scope) -> bool { try { let _ = bind(e, s)?; false } catch { x => x.class == NOT_THERE.class && x.message == "" } }
+
+fn Scope.quietly(s: Scope) -> Scope { let out = s.clone(); out.quiet = true; out }
 
 /// The numbers of `substring`: Spark makes an INT of each.
 priv fn places_as_int(whats: Vec<Expr>, kinds: Vec<Type>) -> Vec<Expr> fails { SqlError } {

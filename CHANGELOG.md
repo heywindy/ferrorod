@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- Faster: many outer joins with a WHERE on what they give together. Each join made all joins below it once more, only to learn their columns, so 16 joins ran 136 times instead of 16. They now take what the same
+  joins take without the WHERE and about as much again.
+- The check says why a part of it failed, whichever part it is.
+
 ## 0.0.18
 
 In short: a suite that makes many DataFrames and views runs faster and keeps less. One of 5,800 tests, which another computer ran with the version before this work and with this one, gives the same result test by test, and its three slowest files took 22 % and 27 % less time, and 9 % more. Many answers that were wrong without an error are right now, or are refused; each is named below. `FERROROD_TIES` tells which answers the SQL leaves open, and `assertDataFrameEqual` says more when it fails.
