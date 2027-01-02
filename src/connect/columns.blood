@@ -212,14 +212,35 @@ priv fn array_of_col(c: Col, kind: Type, zone: str) -> arrow.Array fails { SqlEr
 
 /// One Arrow stream with the schema and one batch, which is what a client expects.
 pub fn to_arrow(t: Table, zone: str = "UTC") -> Vec<u8> fails { SqlError } {
+    in_arrow(t, zone, false) catch { e => if e.message == NULL_IN_WHOLE { in_arrow(t, zone, true)? } else { fail e } }
+}
+
+/// The same for an answer. Spark says of some columns that they are never NULL though they can be, as of `array(1, 2)[v]` where `v` is NULL. It then reads as a value what happens to stand there.
+/// Here the NULL is given, under the schema of Spark, and it is told.
+fn Memory.answer_in_arrow(m: Memory, t: Table, zone: str) -> Vec<u8> fails { SqlError } {
+    in_arrow(t, zone, false) catch { e => {
+        if e.message != NULL_IN_WHOLE { fail e }
+        let named: Vec<str> = []
+        for i in 0..t.columns.len() { if !t.columns[i].nullable && t.cols[i].holes.any(|h| h) { named.push("`${t.columns[i].name}`") } }
+        m.told_open("a NULL in ${if named.len() == 0 { "what is inside of a column" } else { std.text.join(named, ", ") }}, of which Spark says that it has none", "what Spark reads there")?
+        in_arrow(t, zone, true)?
+    } }
+}
+
+/// What Arrow says of a NULL where the schema has none.
+const NULL_IN_WHOLE: str = "Arrow: Error.NullabilityViolation"
+
+/// `open`: NULL may be everywhere, whatever the columns say.
+priv fn in_arrow(t: Table, zone: str, open: bool) -> Vec<u8> fails { SqlError } {
     // PySpark itself has no Python value for these.
     for c in t.columns { if holds_months(c.kind) { fail unsupported("the values of a column of the type ${sql_name(c.kind)} outside of show()") } }
     let fields: Vec<arrow.Field> = []
     let arrays: Vec<arrow.Array> = []
     for i in 0..t.columns.len() {
         let c = t.columns[i]
-        fields.push(arrow.Field.new(c.name, arrow_type(c.kind, zone), c.nullable || c.kind is .Null))
-        arrays.push(array_of_col(t.cols[i], c.kind, zone)?)
+        let kind = if open { opened(c.kind) } else { c.kind.clone() }
+        fields.push(arrow.Field.new(c.name, arrow_type(kind, zone), open || c.nullable || kind is .Null))
+        arrays.push(array_of_col(t.cols[i], kind, zone)?)
     }
     try {
         let schema = arrow.Schema.new(fields)

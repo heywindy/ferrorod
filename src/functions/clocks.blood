@@ -20,8 +20,9 @@ fn bind_clock(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) ->
     for x in b { whats.push(x.what.clone()) }
     match name {
         // Only for the name of a column: grouping() is answered where the groups are made.
-        "grouping" => Bound { what: call_of(name, whats), kind: .Tiny, nullable: false },
-        "grouping_id" => Bound { what: call_of(name, whats), kind: .Long, nullable: false },
+        // Without its arguments, as one that is NULL would make a NULL of it where Spark refuses the question.
+        "grouping" => Bound { what: call_of(name, []), kind: .Tiny, nullable: false },
+        "grouping_id" => Bound { what: call_of(name, []), kind: .Long, nullable: false },
         "window_time" => bind_window_time(name, b, whats)?,
         "current_timestamp" | "now" | "localtimestamp" | "current_date" | "curdate" | "current_timezone" => bind_now(name, b.len())?,
         "\0at" | "\0known" | "\0unknown" | "\0here" => bind_marked(name, b, whats)?,

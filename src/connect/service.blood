@@ -338,7 +338,7 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 a.observed_metrics.push(spark.connect.ExecutePlanResponse_ObservedMetrics { name: n.name.clone(), values, keys })
             }
             a.schema = .Some(schema_of(k.table))
-            a.response_type = .Some(.ArrowBatch(spark.connect.ExecutePlanResponse_ArrowBatch { row_count: k.table.count.to_i64(), data: to_arrow(k.table, s.zone)?, start_offset: .Some(0) }))
+            a.response_type = .Some(.ArrowBatch(spark.connect.ExecutePlanResponse_ArrowBatch { row_count: k.table.count.to_i64(), data: Memory.of(s.views).answer_in_arrow(k.table, s.zone)?, start_offset: .Some(0) }))
         },
         .Command(c) => match c.command_type {
             .Some(.SqlCommand(q)) => {

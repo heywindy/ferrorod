@@ -4,6 +4,10 @@
 
 - Faster: many outer joins with a WHERE on what they give together. Each join made all joins below it once more, only to learn their columns, so 16 joins ran 136 times instead of 16. They now take what the same
   joins take without the WHERE and about as much again.
+- **Fixed:** `element_at(array(1, 2), i)` and `array(1, 2)[i]` with an `i` that is NULL ended in `[INTERNAL_ERROR] Arrow: Error.NullabilityViolation`. They give NULL now. Spark says that such a column is never NULL and reads there what happens to stand in memory,
+  such as the value of another row. The schema stays that of Spark, and the report of `FERROROD_TIES` tells the difference.
+- **Fixed:** `grouping()` and `grouping_id()` in a query without GROUPING SETS, CUBE or ROLLUP are refused with the error of Spark, also of a column that is NULL.
+- New test: every function is asked with arguments that are NULL.
 - The check says why a part of it failed, whichever part it is.
 
 ## 0.0.18

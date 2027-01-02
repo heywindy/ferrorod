@@ -603,7 +603,7 @@ priv fn over_groups(e: Expr, mut g: Grouping, outputs: Vec<str>) -> Expr fails {
         return over_groups(.Call { name: name.clone(), args: less, distinct }, mut g, outputs)?
     } }
     if e is .Call { name, args, .. } { if name == "grouping" || name == "grouping_id" {
-        if g.sets.len() == 0 { fail SqlError { class: "UNSUPPORTED_GROUPING_EXPRESSION", message: "grouping()/grouping_id() can only be used with GroupingSets/Cube/Rollup." } }
+        if g.sets.len() == 0 { fail NO_SETS }
         let places: Vec<u64> = []
         for a in args { let b = bound_only(a, g.scope)?; for i in 0..g.keys.len() { if g.keys[i] == b { places.push(i); break } } }
         let id: Expr = .Name { of: GROUPS, name: "\0sets" }
@@ -697,6 +697,8 @@ priv fn names_nothing(e: Expr) -> bool {
         _ => false,
     }
 }
+
+const NO_SETS: SqlError = SqlError { class: "UNSUPPORTED_GROUPING_EXPRESSION", message: "grouping()/grouping_id() can only be used with GroupingSets/Cube/Rollup." }
 
 fn aggregates_in(e: Expr) -> bool {
     match e {
