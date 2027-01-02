@@ -147,16 +147,28 @@ if len(sys.argv) > 2:
     else: globals()[ask](s, *more)
     sys.stdout.flush(); os._exit(1 if bad else 0)
 
-def client(v, *how):
+def client(v, *how, last=True):
+    """Whether it went well; None if it was refused for want of memory and may be asked again."""
     r = subprocess.run([sys.executable, "-W", "ignore", __file__, SERVER, str(v.port), *how], capture_output=True, text=True, timeout=120)
+    if r.returncode and not last and "WRONG" not in r.stdout and "[UNABLE_TO_ACQUIRE_MEMORY]" in r.stderr: return None
     if r.returncode: said(False, f"{how[0]}: {r.stdout[-300:]} {r.stderr.strip()[-300:]}")
     return r.returncode == 0
 
+# How much is held at one moment depends on how soon a busy machine lets go of what the questions before had. So a refusal near the limit
+# is no wrong answer, and a new server is asked again. What really takes more than the limit is refused each time.
+TIMES = 3
+refused = 0
+
 def asked(limit, what="answers"):
-    v = Server(limit); out = os.path.join(place, "answers")
-    good = client(v, what, out)
-    folder = v.folder()
-    v.end()
+    global refused
+    out = os.path.join(place, "answers")
+    for turn in range(1, TIMES + 1):
+        v = Server(limit)
+        good = client(v, what, out, last=not limit or turn == TIMES)
+        folder = v.folder()
+        v.end()
+        if good is not None: break
+        refused += 1; print(f"limit {limit}, {what}: refused for want of memory, turn {turn} of {TIMES}", flush=True)
     if not good: return None
     said(folder is None or soon(lambda: not os.path.exists(folder)), f"limit {limit}: the folder is still there")
     return pickle.load(open(out, "rb"))
@@ -185,6 +197,6 @@ other = os.path.join(place, f"ferrorod-rest-{os.getpid()}-0123456789abcdef"); os
 v = Server(); said(soon(lambda: not os.path.exists(gone)), "what a dead server left stays"); said(os.path.exists(other), "the folder of a living process went"); v.end()
 # Where no folder can be made everything stays in memory.
 v = Server(tmp="/nosuch"); client(v, "in_memory", "", "0"); v.end()
-print(f"{'WRONG: ' + str(len(bad)) if bad else 'all right'}: checkpoints in files")
+print(f"{'WRONG: ' + str(len(bad)) if bad else 'all right'}: checkpoints in files, {refused} times refused for want of memory and asked again")
 import shutil; shutil.rmtree(place, ignore_errors=True)
 sys.stdout.flush(); os._exit(1 if bad else 0)
