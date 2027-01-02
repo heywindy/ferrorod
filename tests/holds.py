@@ -24,6 +24,14 @@ def said(ok, what):
 def holds(s): return {k: int(n) for k, n in (x.split("=") for x in s.conf.get("ferrorod.session.holds").split())}
 
 
+def unlike(a, b): return ", ".join(f"{k} {a.get(k)} -> {b.get(k)}" for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k))
+
+
+def same_costs(s, fresh, when):
+    now = costs(s)
+    said(now == fresh, f"what a question takes out {when}: {unlike(fresh, now)}")
+
+
 def rows(d): return sorted(map(tuple, d.collect()))
 
 
@@ -152,7 +160,7 @@ def same_counts(a, b, what):
     # A server of Connect keeps the lists of its last 16 plans.
     spare = SPARE | ({"lists", "listed_files", "listed_of"} if os.environ.get("HOLDS_CONNECT") else set())
     a, b = ({k: n for k, n in x.items() if k not in spare | OF_SYSTEM} for x in (a, b))
-    said(a == b, f"{what}: {a} and now {b}")
+    said(a == b, f"{what}: {unlike(a, b)}")
 
 
 def large_functions(s, by_steps):
@@ -218,8 +226,9 @@ def given_back(s):
         new = sorted(set(open_files()) - set(before))
         print(f"files of the engine: {first}, {then} and {last}; it has {before}")
         said(last <= then, f"files of the engine after many runs: {first}, {then} and {last}, new are {new}")
-    said(b.pop("threads") <= max(a.pop("threads"), FIRST_THREADS + cores), f"threads of the engine after many runs: {a} and now {b}")
-    said(b.pop("queues") <= max(a.pop("queues"), FIRST_THREADS + cores), f"queues of the engine after many runs: {a} and now {b}")
+    for what in ("threads", "queues"):
+        first, then = a.pop(what), b.pop(what)
+        said(then <= max(first, FIRST_THREADS + cores), f"{what} of the engine after many runs: {first} and now {then}, with {FIRST_THREADS} at the start and {cores} cores")
     said(a == b, f"what the processes have after many runs: {a} and now {b}")
 
 
@@ -420,16 +429,16 @@ def main():
     fresh = costs(s)
     for by_steps in (False, True):
         large_functions(s, by_steps)
-        said(costs(s) == fresh, f"after large functions, {by_steps}: {fresh} and now {costs(s)}")
+        same_costs(s, fresh, f"after large functions, {by_steps}")
     ended(s)
     start = holds(s)
     for i in range(COUNT): made(s, i)
-    said(costs(s) == fresh, f"after much that was overwritten: {fresh} and now {costs(s)}")
+    same_costs(s, fresh, "after much that was overwritten")
     ended(s)
     same_counts(start, holds(s), "what is left when all is overwritten or dropped")
     keep, files = [], []
     grown(s, keep, files)
-    said(costs(s) == fresh, f"beside much that is held: {fresh} and now {costs(s)}")
+    same_costs(s, fresh, "beside much that is held")
     said(s.sql("SELECT count(*) FROM long_history VERSION AS OF 5").first()[0] == 5, "an old version of a long history")
     said(rows(s.table("view_7").filter("v < 9")) == [(0, 7), (1, 8)], "one view of many")
     said(rows(keep[14].filter("v < 9")) == [(0, 7), (1, 8)], "one checkpoint of many")

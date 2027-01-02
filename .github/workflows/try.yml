@@ -1,0 +1,32 @@
+name: try-holds
+on:
+  push:
+    branches: [try-holds]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The gate against tangled functions compares with main.
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install the linker
+        run: if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y clang lld; else brew install lld; fi
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL --retry 4 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install PySpark's client, which has no JVM
+        run: python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q -r tests/requirements.txt && "$RUNNER_TEMP/v/bin/pip" install -q --no-deps delta-spark==4.0.0
+      - run: sh tools/build.sh "$RUNNER_TEMP/f"
+      - run: |
+          for turn in 1 2 3 4 5 6 7 8; do for i in 1 2 3 4; do (FERROROD_PATHS=large "$RUNNER_TEMP/f" run "$RUNNER_TEMP/v/bin/python" -W ignore tests/holds.py 120 </dev/null 2>&1 | grep -E "WRONG|files of the|holds:" | cut -c1-900) & done; wait; done
