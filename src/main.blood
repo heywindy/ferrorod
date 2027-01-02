@@ -94,6 +94,7 @@ priv fn answer_one(sessions: Registry, call: u64, asked: std.sync.Mutex<Vec<u8>>
 /// call, and the message. Ends this process with that program, which holds the other end, also in the middle of an answer.
 priv fn answer_parent(sessions: Registry) needs { Machine, std.sys.Signals, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
     // A signal for the whole group, such as Ctrl-C, is for that program. What it does then, it may do with its session.
+    Machine.watched()
     let spared = std.sys.Signals.open([.Int, .Term, .Hup]) catch { std.sys.IoError { .. } => { std.sys.Process.exit(1); return } }
     let asked: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
     scope {

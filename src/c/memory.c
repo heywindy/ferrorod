@@ -2,6 +2,10 @@
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <dirent.h>
+#include <signal.h>
+#ifdef __linux__
+#include <ucontext.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -127,4 +131,32 @@ uint64_t ferrorod_files(void) {
 uint64_t ferrorod_cores(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (uint64_t)n : 1;
+}
+
+/* Linux hands a signal for the process to any thread that does not hold it back, and the library that watches signals holds them back only in the
+   thread that asks. The threads that were there before would let the process end. So the first signal that comes to such a thread makes it hold them
+   back too, and is sent again: it passes each thread once at most and then waits for who watches. A program that is started later has none of this,
+   as handlers do not go over to it. */
+#ifdef __linux__
+static void hand_on(int which, siginfo_t *info, void *context) {
+    (void)info;
+    sigset_t *held = &((ucontext_t *)context)->uc_sigmask;
+    sigaddset(held, SIGINT);
+    sigaddset(held, SIGTERM);
+    sigaddset(held, SIGHUP);
+    kill(getpid(), which);
+}
+#endif
+
+void ferrorod_watched(void) {
+#ifdef __linux__
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = hand_on;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigfillset(&a.sa_mask);
+    sigaction(SIGINT, &a, NULL);
+    sigaction(SIGTERM, &a, NULL);
+    sigaction(SIGHUP, &a, NULL);
+#endif
 }

@@ -136,7 +136,7 @@ check("checkpoints that nobody can reach let go of their rows", got == ROWS, got
 
 def too_much(spark):
     said = []
-    for text in [union(60), "SELECT count(a.t) FROM (SELECT concat('text ', id) t, id % 3 k FROM range(6000)) a JOIN (SELECT id % 3 k FROM range(6000)) b ON a.k = b.k"]:
+    for text in ["SELECT count(a.t) FROM (SELECT concat('text ', id) t, id % 3 k FROM range(6000)) a JOIN (SELECT id % 3 k FROM range(6000)) b ON a.k = b.k"]:
         try:
             said.append(str(rows(text)(spark)))
         except Exception as e:
@@ -144,11 +144,18 @@ def too_much(spark):
     return said + [spark.sql("SELECT 1 + 1").collect()[0][0]]
 
 
-(first, second, after), held, _ = serve(too_much, FERROROD_MEMORY="0.1")
+def too_long(spark):
+    try: return str(rows(union(60))(spark))
+    except Exception as e: return str(e)
+
+
+# Much less than the rows take by themselves. Near to it, the answer hangs on how many of the parts are there at once.
+first, held_first, _ = serve(too_long, FERROROD_MEMORY="0.04")
+(second, after), held, _ = serve(too_much, FERROROD_MEMORY="0.1")
 check("a UNION that is too large fails and says so", "UNABLE_TO_ACQUIRE_MEMORY" in first and re.search(r"memory for (UNION|GROUP BY|what was read)", first), first.split("\n")[0][:160])
 check("a JOIN that is too large fails and says so", "UNABLE_TO_ACQUIRE_MEMORY" in second and "memory for JOIN" in second, second.split("\n")[0][:160])
 check("the server goes on", after == 2, after)
-check("it held not much more than the limit", held < 400 * 2**20, f"{held / 2**20:.0f} MB with a limit of 102 MB")
+check("it held not much more than the limit", max(held, held_first) < 400 * 2**20, f"{held_first / 2**20:.0f} MB with a limit of 41 MB, and {held / 2**20:.0f} with 102")
 refused = subprocess.run([SERVER, "0"], env=os.environ | {"FERROROD_MEMORY": "much"}, capture_output=True, text=True, timeout=10)
 check("a limit that is no number is refused", refused.returncode == 2 and "FERROROD_MEMORY" in refused.stderr, refused.stderr.strip())
 print(f"memory: {held_many / ROWS:.0f} bytes a row, {bad} wrong")

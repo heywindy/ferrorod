@@ -63,7 +63,10 @@ SESSION = """from pyspark.sql import SparkSession
 s = SparkSession.builder.master('local[1]').getOrCreate(); s.sql('SELECT 1').collect()
 try: READY; time.sleep(15)
 except KeyboardInterrupt: print(s.sql('SELECT 7 a').collect()[0].a); s.stop(); sys.exit(5)"""
-ended("a session after an interrupt for the group", SESSION, signal.SIGINT, (5, "7"), group=True)
+# Which thread of a process hears a signal is chance, so these are asked several times.
+for _ in range(8):
+    ended("a session after an interrupt for the group", SESSION, signal.SIGINT, (5, "7"), group=True)
+    ended("an interrupt from the terminal, again", "try: READY; time.sleep(15)\nexcept KeyboardInterrupt: print('told'); sys.exit(5)", signal.SIGINT, (5, "told"), group=True)
 ended("a session after an interrupt for ferrorod alone", SESSION, signal.SIGINT, (5, "7"))
 # A program that ferrorod did not get into says so, and nobody else does.
 MAKES = "from pyspark.sql import SparkSession\nSparkSession.builder.master('local[1]').getOrCreate()"

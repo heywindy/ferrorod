@@ -200,6 +200,10 @@ def given_back(s):
     a, b = some(12), some(60)
     # The engine has a thread for each core when it needs them, and no more. Each has a queue from the first time that it waits for the network.
     cores = int(os.environ.get("FERROROD_CORES") or os.cpu_count())
+    # Where a queue is made, Linux opens a file with it that wakes it.
+    more = max(b["queues"] - a["queues"], 0)
+    said(b["files"] <= a["files"] + more, f"files of the engine after many runs: {a} and now {b}")
+    a.pop("files"); b.pop("files")
     said(b.pop("threads") <= max(a.pop("threads"), FIRST_THREADS + cores), f"threads of the engine after many runs: {a} and now {b}")
     said(b.pop("queues") <= max(a.pop("queues"), FIRST_THREADS + cores), f"queues of the engine after many runs: {a} and now {b}")
     said(a == b, f"what the processes have after many runs: {a} and now {b}")

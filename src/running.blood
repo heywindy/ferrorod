@@ -38,8 +38,9 @@ priv fn ask_guard(mut guard: std.sys.IoChild, mut ready: bool, heard: u8) -> u8 
 }
 
 /// Starts the program and waits for its end, and hands on to it a signal that asks only this process to end.
-priv fn run_through(start: std.sys.Command, how: std.sys.SpawnOptions, mut guard: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_through(start: std.sys.Command, how: std.sys.SpawnOptions, mut guard: std.sys.IoChild) -> std.sys.Exit needs { Machine, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
     let own = std.sys.Process.pid().to_u64()
+    Machine.watched()
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     let program = std.sync.Atomic.new(0u64)
     let ended = std.sync.Atomic.new(false)
@@ -84,7 +85,8 @@ priv fn end_orphan(program: u64) needs { std.sys.Clock, std.sys.Process } {
 
 /// `ferrorod guard folder`. It reads the number of the program and then a `?` for each question. The end of its input is the end of the
 /// process that asks, which ends this one itself when all is well.
-fn guard_it(folder: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+fn guard_it(folder: str) -> u8 needs { Machine, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    Machine.watched()
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch { std.sys.IoError { .. } => { return 1 } }
     std.sys.Stdio.write_out(std.bytes.of_str("r").view_of()) ?? ()
     let program: u64 = 0
@@ -102,7 +104,7 @@ fn guard_it(folder: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Proces
 }
 
 /// Starts the guard and then the program: no other process may hold the pipe to the guard. Also gives what to say at the end.
-priv fn run_guarded(own: str, folder: str, start: std.sys.Command, how: std.sys.SpawnOptions) -> (std.sys.Exit, Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_guarded(own: str, folder: str, start: std.sys.Command, how: std.sys.SpawnOptions) -> (std.sys.Exit, Vec<str>) needs { Machine, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
     let watch = std.sys.command(own)
     watch.args = ["guard", folder.clone()]
     let guard = std.sys.spawn_io(watch, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
@@ -139,7 +141,7 @@ priv fn nobody_came(folder: str, code: u8) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Runs a program of the user, and gives the code that it ends with.
-fn run_beside(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+fn run_beside(args: Vec<str>) -> u8 needs { Machine, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
     let match_rows = var("FERROROD_MATCH_ROWS", "")
     if match_rows != "" && match_rows != "1" { std.sys.Stdio.eprintln("ferrorod: FERROROD_MATCH_ROWS must be 1, not $match_rows"); return 2 }
     let mark = std.text.to_hex(std.sys.Random.bytes(8) catch { std.os.Errno { .. } => { std.sys.Stdio.eprintln("ferrorod: no random numbers"); return 1 } })
