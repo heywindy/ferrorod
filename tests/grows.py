@@ -30,6 +30,15 @@ QUESTIONS = {
     "a long list": lambda n: "SELECT k FROM v WHERE s IN (" + some(lambda i: f"'{i}'", 10 * n) + ")",
 }
 
+# A WHERE on what many joins give is asked once they all stand. To find out which of them it is about, no join may be made again: each of n joins made those below it, and so n * (n + 1) / 2 of them ran.
+# With 32 joins that was 7 times what the joins take alone, and it is 2 now. The limit is as far from one as from the other.
+JOINS = 32
+BESIDE = (2 * 7) ** 0.5
+
+
+def joined(n):
+    return "SELECT r FROM (SELECT CASE " + some(lambda i: f"WHEN s{i}.s = 'w' THEN 'r{i}'", n, " ") + " END r FROM v p " + some(lambda i: f"LEFT JOIN v s{i} ON s{i}.k = p.k", n, " ") + ")"
+
 
 def main():
     s = SparkSession.builder.master("local[1]").getOrCreate()
@@ -52,7 +61,11 @@ def main():
         bad = long > LIMIT * max(short, nothing / 4)
         wrong += bad
         print(f"{'WRONG ' if bad else ''}{name}: {short:.2f} ms with {SHORT}, {long:.2f} with {LONG}, x{long / max(short, 1e-3):.1f}")
-    print(f"{len(QUESTIONS)} kinds of questions, {wrong} grow faster than they get longer")
+    alone, asked = least(joined(JOINS)), least(joined(JOINS) + " WHERE r IS NOT NULL")
+    bad = asked > BESIDE * alone
+    wrong += bad
+    print(f"{'WRONG ' if bad else ''}{JOINS} joins: {alone:.2f} ms, and {asked:.2f} with a condition on all of them")
+    print(f"{len(QUESTIONS) + 1} kinds of questions, {wrong} grow faster than they get longer")
     return wrong > 0
 
 
