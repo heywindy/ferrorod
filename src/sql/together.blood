@@ -1,0 +1,258 @@
+/// Queries that use the row around them, answered for all rows at once.
+///
+/// `EXISTS (SELECT ... WHERE b.k = a.k)` asks the same table again for every row of `a`. A join finds the same answers in one go.
+/// It is a way to be fast and never another answer: whatever is unusual, and everything that goes wrong, gives up here,
+/// and the query is asked for each row, as always.
+namespace ferrorod
+
+/// What the queries of an expression read: the rows around, with their number behind the last column, and the table inside.
+priv struct Around { far: Table, near: Table, both: Scope }
+
+/// The name of the column with the numbers of the rows.
+const TURN: str = "\0turn"
+
+/// The rows with nothing but the columns that `used` names, and their numbers.
+fn with_turns(t: Table, used: Vec<u64>) -> Table {
+    let cols: Vec<Col> = []
+    for i in 0..t.columns.len() { cols.push(if used.contains(i) { t.cols[i].clone() } else { Col { cells: .Unread(t.count), holes: [] } }) }
+    let turns: Vec<i64> = Vec.with_capacity(t.count)
+    for i in 0..t.count { turns.push(i.to_i64()) }
+    cols.push(Col { cells: .Whole { of: turns, tag: .Whole }, holes: [] })
+    let columns = t.columns.clone()
+    columns.push(Column { of: TURN, name: "0", kind: .Long, nullable: false })
+    Table { columns, cols, count: t.count, stands: .Open(.Each) }
+}
+
+/// Whether an expression reads columns before the place `middle`, and whether it reads others.
+fn reads_of(e: Expr, middle: u64) -> (bool, bool) {
+    let on: Vec<u64> = []
+    columns_in(e, mut on)
+    let (far, near) = (false, false)
+    for i in on { if i < middle { far = true } else { near = true } }
+    (far, near)
+}
+
+/// Whether a query only chooses rows and works something out for each, or for all of them.
+fn is_simple(q: Select) -> bool {
+    if q.with.len() > 0 || q.more.len() > 0 || q.skip > 0 || !(q.limit is .None) || q.group.len() > 0 || q.sets.len() > 0 || !(q.having is .None) || !(q.qualify is .None) || q.source is .Nothing { return false }
+    let filter = q.filter ?? (return false)
+    if asks_inside(filter) || has_chance(filter) { return false }
+    for i in q.items { if i.more.len() > 0 || asks_inside(i.what) || has_chance(i.what) || windows_in(i.what) { return false } }
+    true
+}
+
+fn windows_in(e: Expr) -> bool { has_sought(e, .Windows) }
+
+/// The numbers of the rows around that have a row inside which meets `on`.
+priv fn that_meet(x: Around, on: Expr, mut m: Memory) -> Vec<bool> needs { std.tasks.Tasks } fails { SqlError } {
+    let hit: Vec<bool> = Vec.filled(x.far.count, false)
+    let kept = join(x.far, x.near, .Semi, .Some(on.clone()), [], Reads.everything(), mut m)?
+    for v in turns_of(kept, x.far.columns.len() - 1)? { hit[v] = true }
+    hit
+}
+
+fn turns_of(t: Table, at: u64) -> Vec<u64> fails { SqlError } {
+    let .Whole { of, .. } = t.cols[at].cells else { fail unsupported("rows without a number") }
+    let out: Vec<u64> = Vec.with_capacity(of.len())
+    for n in of { out.push(n.to_u64()) }
+    out
+}
+
+/// `a IN (SELECT x ...)`: true where a row is equal, NULL where one could be, and false otherwise.
+priv fn those_in(x: Around, what: Expr, item: Expr, on: Expr, mut m: Memory) -> Vec<Value> needs { std.tasks.Tasks } fails { SqlError } {
+    let meets: Expr = .In { of: Box.new(what.clone()), list: [item.clone()] }
+    let hit = that_meet(x, binary("AND", on.clone(), meets.clone()), mut m)?
+    let open: Vec<bool> = if bind(meets, x.both)?.nullable { that_meet(x, binary("AND", on.clone(), .IsNull { of: Box.new(meets.clone()), negated: false }), mut m)? } else { [] }
+    let out: Vec<Value> = Vec.with_capacity(hit.len())
+    for i in 0..hit.len() { out.push(if hit[i] { .Bool(true) } else if open.len() > 0 && open[i] { .Null } else { .Bool(false) }) }
+    out
+}
+
+/// The one value that the query finds for each row, NULL where it finds none.
+priv fn only_values(x: Around, item: Expr, on: Expr, mut m: Memory) -> Vec<Value> needs { std.tasks.Tasks } fails { SqlError } {
+    let met = join(x.far, x.near, .Inner, .Some(on.clone()), [], Reads.everything(), mut m)?
+    let c = column(bind(item, Scope.of(met.columns, m.zone.old, m.zone.asks))?.what, met.cols, met.count, mut m)?
+    c.sound()?
+    let out: Vec<Value> = Vec.filled(x.far.count, .Null)
+    let seen: Vec<bool> = Vec.filled(x.far.count, false)
+    let k: u64 = 0
+    for i in turns_of(met, x.far.columns.len() - 1)? {
+        if seen[i] { fail unsupported("several rows for one") }
+        seen[i] = true
+        out[i] = c.at(k)
+        k += 1
+    }
+    out
+}
+
+/// What the query works out of all its rows with one key, as Spark does it: it groups them by the key, and joins the groups.
+priv fn folded_values(x: Around, q: Select, parts: Vec<Expr>, views: Vec<View>, mut met: Vec<Groups_met>, mut m: Memory) -> Vec<Value> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let middle = x.far.columns.len()
+    let one = own_select(q)
+    one.filter = .None
+    one.items = []
+    let on: Vec<Expr> = []
+    for p in parts {
+        if !reads_of(p, middle).0 { one.filter = .Some(both_of(one.filter, inward(p, middle))); continue }
+        let .Binary { op: "=", left, right } = p else { fail unsupported("this condition") }
+        let (a, b) = (left.view().to_owned(), right.view().to_owned())
+        if reads_of(a, middle).0 { let c = a.clone(); a = b.clone(); b = c }
+        if reads_of(a, middle).0 || reads_of(b, middle).1 || bind(a, x.both)?.kind != bind(b, x.both)?.kind { fail unsupported("this condition") }
+        on.push(binary("=", b, .At(middle + one.items.len())))
+        one.group.push(inward(a, middle))
+        one.items.push(Item { what: inward(a, middle), name: .Some("\0key${one.items.len()}") })
+    }
+    if on.len() == 0 { fail unsupported("this condition") }
+    let keys = on.len()
+    one.items.push(Item { what: q.items[0].what.clone(), name: .Some("\0value") })
+    one.source = .Given(copy_of(x.near))
+    let groups = run(one, nearest(views))?
+    groups.cols[keys].sound()?
+    let empty = of_no_rows(x, q, views)?
+    let meets = on[0].clone()
+    for e in on[1..on.len()] { meets = binary("AND", meets, e.clone()) }
+    let pairs = join(x.far, groups, .Inner, .Some(meets.clone()), [], Reads.everything(), mut m)?
+    let out: Vec<Value> = Vec.filled(x.far.count, empty)
+    let c = pairs.cols[middle + keys].clone()
+    let k: u64 = 0
+    for i in turns_of(pairs, middle - 1)? { out[i] = c.at(k); k += 1 }
+    met.push(Groups_met { groups, on: meets })
+    out
+}
+
+/// The same expression over the table inside alone.
+fn inward(e: Expr, middle: u64) -> Expr {
+    match e {
+        .At(i) => .At(i - middle),
+        .Unary { op, of } => .Unary { op: op.clone(), of: Box.new(inward(of.view(), middle)) },
+        .Binary { op, left, right } => .Binary { op: op.clone(), left: Box.new(inward(left.view(), middle)), right: Box.new(inward(right.view(), middle)) },
+        .IsNull { of, negated } => .IsNull { of: Box.new(inward(of.view(), middle)), negated },
+        .Cast { of, to, lenient } => .Cast { of: Box.new(inward(of.view(), middle)), to: to.clone(), lenient },
+        .Call { name, args, distinct } => { let out: Vec<Expr> = []; for a in args { out.push(inward(a, middle)) }; .Call { name: name.clone(), args: out, distinct } },
+        .In { of, list } => { let out: Vec<Expr> = []; for a in list { out.push(inward(a, middle)) }; .In { of: Box.new(inward(of.view(), middle)), list: out } },
+        .Case { whens, other, style } => { let out: Vec<When> = []; for w in whens { out.push(When { on: inward(w.on, middle), then: inward(w.then, middle) }) }; .Case { whens: out, other: Box.new(inward(other.view(), middle)), style } },
+        _ => e.clone(),
+    }
+}
+
+priv const MIXED: str = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY."
+
+/// Spark takes no aggregate of both the row around and those inside, and nothing of the row around beside an aggregate.
+priv fn refuse_mixed(item: Expr, middle: u64) fails { SqlError } {
+    if !reads_of(item, middle).0 { return }
+    let calls = sought(item, .Calls)
+    for c in calls { if c is .Call { name, .. } { if is_aggregate(name) && reads_of(c, middle).0 && reads_of(c, middle).1 {
+        fail SqlError { class: "${MIXED}AGGREGATE_FUNCTION_MIXED_OUTER_LOCAL_REFERENCES", message: "Unsupported subquery expression: Found an aggregate function in a correlated predicate that has both outer and local references, which is not supported." }
+    } } }
+    fail SqlError { class: "${MIXED}CORRELATED_REFERENCE", message: "Unsupported subquery expression: Expressions referencing the outer query are not supported outside of WHERE/HAVING clauses." }
+}
+
+/// `ORDER BY ... LIMIT` for each row, with `a column inside = something made of the row around`: Spark 4.0 takes the first rows there
+/// before it asks the condition, so its answer is another one than SQL says.
+fn refuse_first_rows(q: Select, t: Table, views: Vec<View>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if q.limit is .None { return }
+    let filter = q.filter ?? (return)
+    let near: Option<Table> = try { .Some(load(q.source, views, Reads.everything())?) } catch { SqlError { .. } => .None }
+    let .Some(own) = near else { return }
+    let all: Vec<Expr> = []
+    parts_in(filter, mut all)
+    for e in all { if e is .Binary { op: "<=>", .. } { fail unsupported("LIMIT in a query for each row with <=>: Spark 4.0 takes its rows in no order there") } }
+    let pairs: Vec<(Expr, Expr)> = []
+    equal_parts(filter, mut pairs)
+    for p in pairs { for turn in 0u64..2 {
+        let (a, b) = if turn == 0 { (p.0.clone(), p.1.clone()) } else { (p.1.clone(), p.0.clone()) }
+        if !(a is .Name { .. }) { continue }
+        let odd = try {
+            let x = bind(a, Scope.of(own.columns, false))?
+            let inside = try { let _ = bind(b, Scope.of(own.columns, false))?; true } catch { e => !is_missing(e) }
+            let y = bind(b, Scope.of(t.columns, false))?
+            !inside && x.what is .At(_) && (!(y.what is .At(_)) || x.kind != y.kind)
+        } catch { SqlError { .. } => false }
+        if odd { fail unsupported("LIMIT in a query for each row where a column is compared with an expression of the row around: Spark 4.0 gives wrong rows there") }
+    } }
+}
+
+/// What needs no row is worked out even where nobody looks at it, and can go wrong.
+priv fn constants_of(items: Vec<Item>, place: Change, both: Scope, mut m: Memory) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    for i in items {
+        if i.what is .Star(_) || aggregates_in(i.what) { continue }
+        let e = changed(i.what, place)?
+        let on: Vec<u64> = []
+        columns_in(e, mut on)
+        if on.len() == 0 { column(bind(e, both)?.what, [], 1, mut m)?.sound()? }
+    }
+}
+
+/// The answers of the query in `asked` for every row of `t`.
+priv fn found_together(asked: Expr, q: Select, t: Table, views: Vec<View>, mut met: Vec<Groups_met>, mut m: Memory) -> Vec<Value> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    // Only what the query names, and only rows that can meet its condition. A name that is not from there does no harm.
+    let named = own_select(q)
+    // EXISTS only wants to know whether there is a row: a `*` in it reads nothing.
+    if asked is .Call { .. } { let items: Vec<Item> = []; for i in q.items { if !(i.what is .Star(_)) { items.push(i.clone()) } }; named.items = items }
+    let reads = Reads.of(named, [], true)
+    // What it asks for stands in `q`, and the other side of an IN is of the row around.
+    if asked is .In { of, .. } { reads.add(of.view()) }
+    if q.filter is .Some(f) { reads.sift = [f.clone()] }
+    let near = load(q.source, views, reads)?
+    if near.behind.len() > 0 { fail unsupported("hidden keys") }
+    let far = with_turns(t, [])
+    let middle = far.columns.len()
+    let all = far.columns.clone()
+    for c in near.columns { all.push(c.clone()) }
+    let place: Change = .Placed { near: near.columns.clone(), far: t.columns.clone(), middle }
+    let on = changed(factored(q.filter ?? (fail unsupported("a query without a condition"))), place)?
+    let item: Expr = .Literal { value: .Null, kind: .Null }
+    let folds = false
+    for i in q.items { folds = folds || aggregates_in(i.what) }
+    let is_there = asked is .Call { .. }
+    if folds && (is_there || asked is .In { .. }) { fail unsupported("an aggregate for each row") }
+    if !is_there {
+        if q.items.len() != 1 || q.items[0].what is .Star(_) { fail unsupported("several columns") }
+        item = changed(q.items[0].what, place)?
+        if folds { refuse_mixed(item, middle)?; if tells_parts(item) { fail unsupported("an aggregate that depends on partitions") } }
+    }
+    if is_there { constants_of(q.items, place, Scope { columns: all.clone(), split: middle, old: m.zone.old, asks: m.zone.asks.clone() }, mut m)? }
+    let what: Expr = if asked is .In { of, .. } { changed(of.view(), .Placed { near: [], far: t.columns.clone(), middle })? } else { .Literal { value: .Null, kind: .Null } }
+    let used: Vec<u64> = []
+    for e in [on.clone(), item.clone(), what.clone()] { columns_in(e, mut used) }
+    let x = Around { far: with_turns(t, used), near, both: Scope { columns: all, split: middle, old: m.zone.old, asks: m.zone.asks.clone() } }
+    must_be_bool(bind(on, x.both)?, on, x.both)?
+    if is_there { let out: Vec<Value> = Vec.with_capacity(t.count); for h in that_meet(x, on, mut m)? { out.push(.Bool(h)) }; return out }
+    if asked is .In { .. } { return those_in(x, what, item, on, mut m)? }
+    if !folds { if q.distinct { fail unsupported("DISTINCT for each row") }; return only_values(x, item, on, mut m)? }
+    let parts: Vec<Expr> = []
+    parts_in(on, mut parts)
+    folded_values(x, q, parts, views, mut met, mut m) catch { SqlError { .. } => folded_by_row(x, q, item, on, views, mut m)? }
+}
+
+/// The same for any condition: all pairs of rows that meet, grouped by the row around.
+priv fn folded_by_row(x: Around, q: Select, item: Expr, on: Expr, views: Vec<View>, mut m: Memory) -> Vec<Value> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let turn = x.far.columns.len() - 1
+    let one = own_select(q)
+    one.filter = .None
+    one.group = [.At(turn)]
+    one.items = [Item { what: .At(turn), name: .Some("\0key") }, Item { what: item.clone(), name: .Some("\0value") }]
+    one.source = .Given(join(x.far, x.near, .Inner, .Some(on.clone()), [], Reads.everything(), mut m)?)
+    let groups = run(one, nearest(views))?
+    groups.cols[1].sound()?
+    let out: Vec<Value> = Vec.filled(x.far.count, of_no_rows(x, q, views)?)
+    let k: u64 = 0
+    for i in turns_of(groups, 0)? { out[i] = groups.cols[1].at(k); k += 1 }
+    out
+}
+
+/// Without a row there is a value too, such as the 0 of count.
+priv fn of_no_rows(x: Around, q: Select, views: Vec<View>) -> Value needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let none = own_select(q)
+    none.filter = .None
+    none.source = .Given(x.near.pick([], x.near.stands))
+    run(none, nearest(views))?.cols[0].at(0)
+}
+
+/// The same, or None when each row has to ask for itself. `met`: takes in the groups that the rows were joined with.
+fn together(asked: Expr, q: Select, t: Table, views: Vec<View>, mut met: Vec<Groups_met>) -> Option<Vec<Value>> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if t.count == 0 || !is_simple(q) { return .None }
+    let m = Memory.of(views)
+    // Each row is asked for itself then, and says what is wrong.
+    try { .Some(found_together(asked, q, t, views, mut met, mut m)?) } catch { e => if e.class.starts_with(MIXED) || e.class == NEEDS_WITH || e.class == NEEDS_VIEW { fail e } else { .None } }
+}

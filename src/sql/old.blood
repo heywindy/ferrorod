@@ -27,6 +27,7 @@ fn bind_old(name: str, args: Vec<Expr>, distinct: bool, s: Scope) -> Option<Boun
         return .Some(Bound { what: call_of("coalesce", [call_of("size", [b.what.clone()]), none]), kind: .Int, nullable: false })
     }
     if name == "parse_url" || name == "conv" || name == "url_decode" { fail unsupported("$name without ANSI") }
+    // The call is bound as it stands then, and has the error.
     let first = bind(args[0], s) catch { SqlError { .. } => return .None }
     let new = args.clone()
     let changed = false
@@ -46,6 +47,7 @@ fn bind_old(name: str, args: Vec<Expr>, distinct: bool, s: Scope) -> Option<Boun
 /// Whether such a call has a value all the same, as Spark can tell from how it is written.
 fn is_sure(name: str, args: Vec<Expr>, s: Scope) -> bool {
     if args.len() == 0 { return false }
+    // The call itself has the error.
     let first = bind(args[0], s) catch { SqlError { .. } => return false }
     if name == "to_timestamp" || name == "to_date" { return args.len() == 1 && !(first.kind is .Text) && !first.nullable }
     if name != ITEM && name != "element_at" { return false }

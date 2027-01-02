@@ -1,0 +1,139 @@
+/// Which files Spark writes for some rows, and in which order it reads files. The laws are in spec/Files.lean.
+namespace ferrorod
+
+/// What a file of ours does not tell of those that Spark would have written. Each says all that the ones before it say.
+@derive(Eq)
+pub enum Doubt {
+    Nothing,
+    /// Text has the same size everywhere, and Parquet is packed in another way here. So nobody knows where it stands among others.
+    Size,
+    /// The order of its rows is open.
+    Rows,
+    /// It holds what Spark would have written as several files, which come in order of their sizes.
+    Several,
+}
+
+/// The files for a table: of which partition each is, and how many of the rows, which are in line. `doubt` holds for each of them.
+pub struct Files_to_write { pub of: Vec<(u64, u64)>, pub doubt: Doubt }
+
+/// Spark writes a file for each partition with rows, and one for the first in any case.
+fn lots_of(t: Table, parquet: bool, m: Memory) -> Files_to_write fails { SqlError } {
+    // Windows that nobody reads are left out, and then the rows are where they were.
+    let left_out = if t.parts is .Gathered(g) { g.windows && !g.hard.any(|h| h) } else { false }
+    let parts: Vec<u64> = if left_out { [] } else if scanned(t, m)? is .Some(p) { p.clone() } else { [] }
+    let of: Vec<(u64, u64)> = []
+    let (sum, full): (u64, u64) = (0, 0)
+    for p in 0..parts.len() { if parts[p] > 0 || p == 0 { of.push((p, parts[p])) }; sum += parts[p]; if parts[p] > 0 { full += 1 } }
+    let known = of.len() > 0 && sum == t.count
+    // Columns that stand in files themselves are put into one file, one after the other.
+    let far = !(t.far is .None)
+    let doubt: Doubt = if t.count <= 1 { .Nothing } else if t.stands is .Open(.Files(_)) || far && known && full > 1 { .Several } else if t.stands.is_open() || !known || full > 1 && t.parts is .Mixed(_) { .Rows } else if parquet { .Size } else { .Nothing }
+    Files_to_write { of: if known && !far { of } else { [(0, t.count)] }, doubt }
+}
+
+/// The same for a file with all rows of a table that stands as Spark would have it in files.
+fn doubt_of_rows(t: Table) -> Doubt { if t.stands is .Open(.Files(_)) { .Several } else if t.stands is .Sure { .Size } else { .Rows } }
+
+/// A file that was read: its bytes, its rows, and what is not known of it. `packed`: Spark would have packed the same rows in another way, so that its size is not that of Spark.
+pub struct Opened { pub size: u64, pub rows: u64, pub doubt: Doubt, pub packed: bool }
+
+/// spark.sql.files.maxPartitionBytes
+const MOST_AT_ONCE: u64 = 134217728
+
+/// How many bytes Spark reads at most as one piece (`largest`). Empty files are not there.
+priv fn largest_piece(files: Vec<Opened>, cores: u64) -> u64 {
+    let total: u64 = 0
+    for f in files { if f.size > 0 { total += f.size + TO_OPEN } }
+    let each = total / cores
+    if each > MOST_AT_ONCE { MOST_AT_ONCE } else if each > TO_OPEN { each } else { TO_OPEN }
+}
+
+/// Which files are in each partition (`fill`), while none of them is cut.
+priv fn files_packed(files: Vec<Opened>, most: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let now: Vec<u64> = []
+    let full: u64 = 0
+    for i in 0..files.len() {
+        let n = files[i].size
+        if n == 0 { continue }
+        if full + n > most && now.len() > 0 { out.push(now.clone()); now = []; full = 0 }
+        now.push(i)
+        full += n + TO_OPEN
+    }
+    if now.len() > 0 { out.push(now) }
+    out
+}
+
+/// A table whose rows are those of `files`, one after the other, the largest first: whether that is the order of Spark, and in which partitions the rows are.
+/// Files of different sizes have one order only (`apart_law`), and a single one is read from its begin to its end (`one_file_in_line`).
+fn Table.of_files(mut t: Table, files: Vec<Opened>, m: Memory) {
+    let cores = m.cores ?? 1
+    let most = largest_piece(files, cores)
+    let (many, last, before): (u64, u64, u64) = (0, 0, 0)
+    let (differ, equal, doubted, rows_open, several, cut) = (false, false, false, false, false, false)
+    let at: u64 = 0
+    for f in files {
+        cut = cut || f.size > most
+        if f.rows == 0 { continue }
+        many += 1
+        // Of files with the same rows nobody sees which one comes first (`same_rows_hide`).
+        let same = many > 1 && f.rows == before && t.repeats(at - before, at, f.rows)
+        equal = equal || f.size == last && !same
+        last = f.size
+        differ = differ || many > 1 && !same
+        at += f.rows
+        before = f.rows
+        doubted = doubted || !(f.doubt is .Nothing)
+        rows_open = rows_open || f.doubt is .Rows || f.doubt is .Several
+        several = several || f.doubt is .Several
+    }
+    // Files of one size come as the folder lists them (`listed` in tests/disk.py). A list in Blood is sorted by name, which is another order (`equal_sizes_show`).
+    let open = many > 1 && (equal || doubted && differ)
+    t.stands = if t.count > 1 && (open || several) { .Open(.Files("")) } else { Stands.of(t.count > 1 && (rows_open || many > 1 && cut), .Stored) }
+    t.bytes = weight_of_opened(t, files)
+    t.bytes.zeros = zeros_of_files(files)
+    t.parts = if cut || rows_open { .Unknown } else { parts_of_files(files, files_packed(files, most), cores, doubted, open, t.count, m) }
+}
+
+/// Whether the `n` rows from `b` on are surely those from `a` on. What nobody has read yet is not sure.
+priv fn Table.repeats(t: Table, a: u64, b: u64, n: u64) -> bool {
+    if t.cols.any(|c| c.cells is .Unread(_)) { return false }
+    for i in 0..n { for c in t.cols { if !same_bits(c.at(a + i), c.at(b + i)) { return false } } }
+    true
+}
+
+priv fn parts_of_files(files: Vec<Opened>, of: Vec<Vec<u64>>, cores: u64, doubted: bool, open: bool, count: u64, m: Memory) -> Parts {
+    // How Spark packs Parquet is not known, but that is the same while every file is far from what it costs to open one.
+    if doubted { for f in files { if f.size * 3 + 65536 > TO_OPEN { return .Unknown } }; if files.len() > cores && cores > 1 { return .Unknown } }
+    let sizes: Vec<u64> = []
+    for p in of { let n: u64 = 0; for i in p { n += files[i].rows }; sizes.push(n) }
+    if !open { return .Counted { sizes, dealt: false } }
+    if count > m.followed() { return .Mixed(sizes) }
+    let own: Vec<u64> = Vec.with_capacity(count)
+    for p in 0..sizes.len() { for _ in 0..sizes[p] { own.push(p) } }
+    .Homes { ways: [own], dealt: false }
+}
+
+/// The part of the name of a file of ours that all files of one `write` have, and no others: `part-00000-<this>-c000.csv`.
+fn mark_in_name(name: str) -> str { if name.len() > 28 && name.starts_with("part-") { name[11..27].clone() } else { "" } }
+
+/// What is not known of the files that this session wrote: `of` by the mark in their names, and `at` the marks of each place. Files that were written over are gone.
+pub struct Doubts { of: Map<str, Doubt> = Map.new(), at: Map<str, Vec<str>> = Map.new() }
+
+pub fn Doubts.note(mut d: Doubts, mark: str, x: Writing) {
+    let place = bare_path(x.to) catch { SqlError { .. } => x.to.clone() }
+    if x.how == REPLACE { if move d.at.remove(place) is .Some(old) { for m in old { let _ = d.of.remove(m) } } }
+    if mark == "" || x.lots.doubt is .Nothing { return }
+    d.of.insert(mark.clone(), x.lots.doubt.clone())
+    d.at.push_entry(place, mark.clone())
+}
+
+/// The same for a file of a folder of Delta, which has the other ones of it still.
+pub fn Doubts.keep(mut d: Doubts, place: str, mark: str, doubt: Doubt) {
+    if mark == "" || doubt is .Nothing { return }
+    d.of.insert(mark.clone(), doubt.clone())
+    d.at.push_entry(bare_path(place) catch { SqlError { .. } => place.clone() }, mark.clone())
+}
+
+pub fn Doubts.len(d: Doubts) -> u64 { d.of.len() }
+fn Doubts.about(d: Doubts, mark: str) -> Doubt { d.of.get(mark) ?? .Nothing }

@@ -1,0 +1,175 @@
+/// DECIMAL for whole columns, as long as the units fit into 64 bits, and sums of DOUBLE that are worked out in pieces.
+/// As everywhere in the fast ways: what is unusual gives up, and is worked out row by row.
+namespace ferrorod
+
+/// The digits that a DOUBLE holds without loss.
+const EXACT: i64 = 9007199254740992
+
+/// Ten to the power `n`, if it fits.
+priv fn tens(n: i64) -> Option<i64> { try { .Some(ten(n)?) } catch { TooWide {} => .None } }
+
+/// The units of a column of whole numbers or DECIMAL, and their scale.
+priv fn units_in(c: Col) -> Option<([i64], i64)> from { c } {
+    match c.cells { .Whole { of, tag: .Whole } => .Some((of[0..of.len()], 0)), .Whole { of, tag: .Units(scale) } => .Some((of[0..of.len()], scale)), _ => .None }
+}
+
+/// No number of the column is farther from zero than this.
+priv fn farthest(v: [i64]) -> u64 {
+    let all: u64 = 0
+    // The bits of all of them together are never less than the largest, and at most twice as much.
+    for x in v { all = all | (x ^ (x >> 63)).to_u64() }
+    all + 1
+}
+
+/// The units with another scale. Rounds half away from zero, as `divided` does.
+priv fn units_moved(v: [i64], from: i64, to: i64) -> Option<Vec<i64>> {
+    if to == from { return .Some(v.to_vec()) }
+    let out: Vec<i64> = Vec.filled(v.len(), 0)
+    if to > from {
+        let .Some(by) = tens(to - from) else { return .None }
+        if farthest(v) > 9223372036854775807u64 / by.to_u64() { return .None }
+        for i in 0..v.len() { out[i] = v[i].wrapping_mul(by) }
+        return .Some(out)
+    }
+    let .Some(by) = tens(from - to) else { return .None }
+    for i in 0..v.len() { out[i] = divided(v[i], by) }
+    .Some(out)
+}
+
+/// Whether all of them have at most so many digits. NULL does not count, so the answer may be too strict.
+priv fn have_digits(v: [i64], precision: i64) -> bool {
+    if precision > 18 { return true }
+    let most = tens(precision) ?? 0
+    if farthest(v) < most.to_u64() { return true }
+    let off = false
+    for x in v { off = off || x >= most || x <= -most }
+    !off
+}
+
+/// A column of numbers as a DECIMAL.
+priv fn units_as(c: Col, precision: i64, scale: i64) -> Option<Col> {
+    let .Some((v, from)) = units_in(c) else { return .None }
+    let .Some(out) = units_moved(v, from, scale) else { return .None }
+    if !have_digits(out, precision) { return .None }
+    .Some(Col { cells: .Whole { of: out, tag: .Units(scale) }, holes: c.holes.clone() })
+}
+
+/// Each `x` times `by` through its `y`. False: it does not fit, or there is a zero.
+priv fn units_divided(x: [i64], y: [i64], by: i64, holes: [bool], mut out: [i64]) -> bool {
+    if farthest(x) > 9223372036854775807u64 / by.to_u64() { return false }
+    for i in 0..out.len() {
+        // Behind NULL there may be a zero.
+        if y[i] == 0 { if holes.len() > 0 && holes[i] { continue }; return false }
+        out[i] = divided(x[i].wrapping_mul(by), y[i])
+    }
+    true
+}
+
+/// `+`, `-`, `*` and `/` of two columns in the type that Spark gives the answer.
+priv fn units_operated(op: str, a: Col, b: Col, precision: i64, scale: i64) -> Option<Col> {
+    let .Some((x, s1)) = units_in(a) else { return .None }
+    let .Some((y, s2)) = units_in(b) else { return .None }
+    let holes = either_hole(a, b)
+    let n = x.len()
+    let out: Vec<i64> = Vec.filled(n, 0)
+    if op == "*" {
+        if s1 + s2 != scale || farthest(x) > 9223372036854775807u64 / farthest(y) { return .None }
+        let z = y[0..n]
+        for i in 0..n { out[i] = x[i].wrapping_mul(z[i]) }
+    } else if op == "+" || op == "-" {
+        let s = if s1 > s2 { s1 } else { s2 }
+        if s != scale { return .None }
+        let .Some(p) = units_moved(x, s1, s) else { return .None }
+        let .Some(q) = units_moved(y, s2, s) else { return .None }
+        if farthest(p) > 4611686018427387903 || farthest(q) > 4611686018427387903 { return .None }
+        if op == "+" { for i in 0..n { out[i] = p[i].wrapping_add(q[i]) } } else { for i in 0..n { out[i] = p[i].wrapping_sub(q[i]) } }
+    } else if op == "/" {
+        let .Some(by) = tens(scale + s2 - s1) else { return .None }
+        if !units_divided(x, y, by, holes, mut out) { return .None }
+    } else { return .None }
+    if !have_digits(out, precision) { return .None }
+    .Some(Col { cells: .Whole { of: out, tag: .Units(scale) }, holes })
+}
+
+/// DECIMAL as DOUBLE. With so few digits one division gives the nearest DOUBLE.
+priv fn units_as_doubles(v: [i64], scale: i64) -> Option<Vec<f64>> {
+    if scale < 0 || scale > 18 || farthest(v) > EXACT.to_u64() { return .None }
+    let by = (tens(scale) ?? 1).to_f64()
+    let out: Vec<f64> = Vec.filled(v.len(), 0.0)
+    for i in 0..v.len() { out[i] = v[i].to_f64() / by }
+    .Some(out)
+}
+
+/// Compares numbers with different digits behind the point.
+priv fn units_compared(op: str, a: Col, b: Col) -> Option<Cells> {
+    let .Some((x, s1)) = units_in(a) else { return .None }
+    let .Some((y, s2)) = units_in(b) else { return .None }
+    let s = if s1 > s2 { s1 } else { s2 }
+    let .Some(p) = units_moved(x, s1, s) else { return .None }
+    let .Some(q) = units_moved(y, s2, s) else { return .None }
+    both_numbers(op, p, q)
+}
+
+/// The same beside one number that is written out.
+priv fn units_beside(op: str, a: Col, value: Value) -> Option<Cells> needs { std.tasks.Tasks } {
+    let .Some((x, s1)) = units_in(a) else { return .None }
+    let (k, s2): (i64, i64) = match value { .Whole(n) => (n + 0, 0), .Decimal { units, scale } => (units + 0, scale + 0), _ => return .None }
+    if wanted(op) is .None || a.cells is .Whole { tag: .Whole, .. } && s2 == 0 { return .None }
+    let s = if s1 > s2 { s1 } else { s2 }
+    let far = shifted_to(k, s2, s) catch { TooWide {} => return .None }
+    if s == s1 { return with_number(op, x, far) }
+    let .Some(p) = units_moved(x, s1, s) else { return .None }
+    with_number(op, p, far)
+}
+
+// ---- sums ----
+
+/// A sum that can need more than 64 bits, from the sums of the upper and of the lower 32 bits.
+priv fn sum_value(high: i64, low: i64, scale: i64) -> Value {
+    let top = high + (low >> 32)
+    let rest = low & 4294967295
+    if top >= -2147483648 && top <= 2147483647 { return .Decimal { units: (top << 32) | rest, scale } }
+    decimal_of(std.bigint.BigInt.from_i64(top).mul(std.bigint.BigInt.from_i64(4294967296)).add(std.bigint.BigInt.from_i64(rest)), scale)
+}
+
+/// The sums of every group, from those of the upper and of the lower 32 bits. No group may have more than 2^31 rows.
+priv fn halves_put_together(move highs: Vec<i64>, lows: Vec<i64>, scale: i64, move holes: Vec<bool>) -> Col {
+    let out = highs
+    let small = true
+    for g in 0..out.len() { let top = out[g] + (lows[g] >> 32); small = small && top >= -2147483648 && top <= 2147483647 }
+    if small {
+        for g in 0..out.len() { out[g] = ((out[g] + (lows[g] >> 32)) << 32) | (lows[g] & 4294967295) }
+        return Col { cells: .Whole { of: out, tag: .Units(scale) }, holes }
+    }
+    let large: Vec<Value> = Vec.with_capacity(out.len())
+    for g in 0..out.len() { large.push(if holes.len() > 0 && holes[g] { .Null } else { sum_value(out[g], lows[g], scale) }) }
+    Col { cells: .Any(large), holes: [] }
+}
+
+/// The means of DECIMAL from the sums and how many there are.
+priv fn units_mean(sums: Col, counts: [i64], kind: Type) -> Option<Col> {
+    let .Decimal { precision, scale } = kind else { return .None }
+    let out: Vec<Value> = Vec.with_capacity(counts.len())
+    for g in 0..counts.len() {
+        if counts[g] == 0 || sums.is_hole(g) { out.push(.Null); continue }
+        out.push(try { decimal_operate("/", sums.at(g), .Whole(counts[g]), precision, scale)? } catch { SqlError { .. } => return .None })
+    }
+    .Some(Col.of(out))
+}
+
+test "decimals by column are those of one value" { provide { std.tasks.PoolTasks } {
+    let a: Vec<Value> = [.Decimal { units: 12345, scale: 2 }, .Null, .Decimal { units: -5, scale: 2 }, .Decimal { units: 999, scale: 2 }]
+    let b: Vec<Value> = [.Decimal { units: 7, scale: 1 }, .Decimal { units: 1, scale: 1 }, .Decimal { units: -30, scale: 1 }, .Null]
+    for op in ["+", "-", "*", "/"] {
+        let s = if op == "*" { 3 } else if op == "/" { 6 } else { 2 }
+        let .Some(c) = units_operated(op, Col.of(a.clone()), Col.of(b.clone()), 18, s) else { assert false; return }
+        for i in 0..4 { let want = if a[i] is .Null || b[i] is .Null { Value.Null } else { decimal_operate(op, a[i], b[i], 18, s)? }; assert c.at(i) == want }
+    }
+    let .Some(narrow) = units_as(Col.of(a.clone()), 5, 1) else { assert false; return }
+    assert narrow.at(0) == Value.Decimal { units: 1235, scale: 1 } && narrow.at(2) == Value.Decimal { units: -1, scale: 1 }
+    assert units_as(Col.of(a.clone()), 2, 1) is .None
+    // The sum has more than 64 bits.
+    let most = 9223372036854775807
+    let .Some(sum) = totals("sum", Col.of([.Decimal { units: most, scale: 2 }, .Decimal { units: most, scale: 2 }, .Decimal { units: -3, scale: 2 }]), [0, 0, 1], 2, .Decimal { precision: 29, scale: 2 }) else { assert false; return }
+    assert sum.at(1) == Value.Decimal { units: -3, scale: 2 } && written(sum.at(0), "") == "184467440737095516.14"
+} }

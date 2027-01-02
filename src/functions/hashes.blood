@@ -1,0 +1,120 @@
+/// The hashes of `hash` and `xxhash64`: Murmur3 with 32 bits and xxHash with 64, over values as Spark lays them out.
+namespace ferrorod
+
+priv const M1: u32 = 0xcc9e2d51
+priv const M2: u32 = 0x1b873593
+priv fn turn32(x: u32, by: u32) -> u32 { (x << by) | (x >> (32 - by)) }
+@overflow(wrap)
+fn mix32(h: u32, k: u32) -> u32 { let x = h ^ (turn32(k * M1, 15) * M2); turn32(x, 13) * 5 + 0xe6546b64 }
+@overflow(wrap)
+fn mix_last(h: u32, k: u32) -> u32 { h ^ (turn32(k * M1, 15) * M2) }
+@overflow(wrap)
+fn last32(h: u32, long: u32) -> u32 { let x = h ^ long; x = (x ^ (x >> 16)) * 0x85ebca6b; x = (x ^ (x >> 13)) * 0xc2b2ae35; x ^ (x >> 16) }
+fn low32(n: u64) -> u32 { (n & 4294967295).to_u32() }
+
+/// The hash of some bytes.
+fn murmur_of_bytes(b: [u8], h: u32) -> u32 {
+    let i: u64 = 0
+    let x = h + 0
+    while i + 4 <= b.len() { x = mix32(x, b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)); i += 4 }
+    // What is left goes in byte by byte, each with its sign.
+    while i < b.len() { x = mix32(x, if b[i] > 127 { b[i].to_u32() | 0xffffff00 } else { b[i].to_u32() }); i += 1 }
+    last32(x, low32(b.len()))
+}
+
+/// The hash of a value as hash() chains it. Every type has its own way.
+fn murmur_of(v: Value, kind: str, h: u32) -> u32 fails { SqlError } {
+    match v {
+        .Null => h,
+        .Bool(b) => last32(mix32(h, if b { 1 } else { 0 }), 4),
+        .Date(n) => last32(mix32(h, low32(n.to_u64())), 4),
+        .Whole(n) => if kind == "BIGINT" { let x = n.to_u64(); last32(mix32(mix32(h, low32(x)), low32(x >> 32)), 8) } else { last32(mix32(h, low32(n.to_u64())), 4) },
+        .Moment(n) => { let x = n.to_u64(); last32(mix32(mix32(h, low32(x)), low32(x >> 32)), 8) },
+        .Decimal { units, .. } => { let x = units.to_u64(); last32(mix32(mix32(h, low32(x)), low32(x >> 32)), 8) },
+        .Double(d) => if kind == "FLOAT" { last32(mix32(h, (if d == 0.0 { 0.0f32 } else { d.to_f32() }).to_bits()), 4) } else { let x = (if d == 0.0 { 0.0 } else { d }).to_bits(); last32(mix32(mix32(h, low32(x)), low32(x >> 32)), 8) },
+        .Text(_) | .Bytes(_) => {
+            let b = bytes_in(v)
+            murmur_of_bytes(b, h)
+        },
+        .List(x) => { let .List { of, .. } = parse_kind(kind)? else { return h }; let r = h + 0; for i in x { r = murmur_of(i, sql_name(of.view()), r)? }; r },
+        .Record(x) => { let .Record(f) = parse_kind(kind)? else { return h }; let r = h + 0; for i in 0..x.len() { r = murmur_of(x[i], sql_name(f[i].kind), r)? }; r },
+        .Map(_) => fail unsupported("the hash of a map"),
+        .Span { .. } | .Calendar => fail unsupported("the hash of an interval"),
+        .Variant(_) => fail unsupported("the hash of a VARIANT"),
+        .Big { .. } => fail too_large(),
+    }
+}
+
+/// The same for all rows of some columns at once: what `murmur_of` gives for each, with no value made for it. Nothing where a column is of a kind that only `murmur_of` knows.
+fn murmurs_of(cols: [Col], kinds: [Column], n: u64) -> Option<Vec<u32>> {
+    let out: Vec<u32> = Vec.filled(n, 42)
+    for k in 0..cols.len() {
+        let long = match kinds[k].kind { .Long | .Double | .Moment | .Local => true, .Decimal { precision, .. } => if precision > 18 { return .None } else { true }, .Tiny | .Small | .Int | .Date | .Float | .Bool | .Text => false, _ => return .None }
+        if cols[k].wrong.len() > 0 || !murmur_column(cols[k], long, mut out) { return .None }
+    }
+    .Some(out)
+}
+
+priv fn murmur_word(x: u64, long: bool, h: u32) -> u32 { let low = mix32(h, low32(x)); if long { last32(mix32(low, low32(x >> 32)), 8) } else { last32(low, 4) } }
+
+priv fn murmur_column(c: Col, long: bool, mut out: Vec<u32>) -> bool {
+    match c.cells {
+        .Whole { of, .. } => for i in 0..of.len() { if !c.is_hole(i) { out[i] = murmur_word(of[i].to_u64(), long, out[i]) } },
+        .Double(of) => for i in 0..of.len() { if !c.is_hole(i) { let d = if of[i] == 0.0 { 0.0 } else { of[i] }; out[i] = murmur_word(if long { d.to_bits() } else { d.to_f32().to_bits().to_u64() }, long, out[i]) } },
+        .Flag(of) => for i in 0..of.len() { if !c.is_hole(i) { out[i] = murmur_word(if of[i] { 1 } else { 0 }, false, out[i]) } },
+        .Text { bytes, ends } => for i in 0..ends.len() { if !c.is_hole(i) { out[i] = murmur_of_bytes(text_at(bytes, ends, i), out[i]) } },
+        _ => return false,
+    }
+    true
+}
+
+priv const P1: u64 = 0x9E3779B185EBCA87
+priv const P2: u64 = 0xC2B2AE3D27D4EB4F
+priv const P3: u64 = 0x165667B19E3779F9
+priv const P4: u64 = 0x85EBCA77C2B2AE63
+priv const P5: u64 = 0x27D4EB2F165667C5
+priv fn turn64(x: u64, by: u64) -> u64 { (x << by) | (x >> (64 - by)) }
+@overflow(wrap)
+priv fn last64(h: u64) -> u64 { let x = (h ^ (h >> 33)) * P2; x = (x ^ (x >> 29)) * P3; x ^ (x >> 32) }
+@overflow(wrap)
+priv fn xx_long(n: u64, seed: u64) -> u64 { let h = seed + P5 + 8; h = h ^ (turn64(n * P2, 31) * P1); last64(turn64(h, 27) * P1 + P4) }
+@overflow(wrap)
+priv fn xx_int(n: u64, seed: u64) -> u64 { let h = seed + P5 + 4; h = h ^ ((n & 4294967295) * P1); last64(turn64(h, 23) * P2 + P3) }
+priv fn word_at(b: Vec<u8>, at: u64, n: u64) -> u64 { let x: u64 = 0; for i in 0..n { x = x | (b[at + i].to_u64() << (8 * i)) }; x }
+
+@overflow(wrap)
+priv fn xx_bytes(b: Vec<u8>, seed: u64) -> u64 {
+    let n = b.len()
+    let i: u64 = 0
+    let h: u64 = seed + P5
+    if n >= 32 {
+        let v: [u64; 4] = [seed + P1 + P2, seed + P2, seed + 0, seed - P1]
+        while i + 32 <= n { for k in 0u64..4 { v[k] = turn64(v[k] + word_at(b, i + 8 * k, 8) * P2, 31) * P1 }; i += 32 }
+        h = turn64(v[0], 1) + turn64(v[1], 7) + turn64(v[2], 12) + turn64(v[3], 18)
+        for k in 0u64..4 { h = (h ^ (turn64(v[k] * P2, 31) * P1)) * P1 + P4 }
+    }
+    h = h + n
+    while i + 8 <= n { h = turn64(h ^ (turn64(word_at(b, i, 8) * P2, 31) * P1), 27) * P1 + P4; i += 8 }
+    if i + 4 <= n { h = turn64(h ^ (word_at(b, i, 4) * P1), 23) * P2 + P3; i += 4 }
+    while i < n { h = turn64(h ^ (b[i].to_u64() * P5), 11) * P1; i += 1 }
+    last64(h)
+}
+
+fn xx_of(v: Value, kind: str, h: u64) -> u64 fails { SqlError } {
+    match v {
+        .Null => h,
+        .Bool(b) => xx_int(if b { 1 } else { 0 }, h),
+        .Date(n) => xx_int(n.to_u64(), h),
+        .Whole(n) => if kind == "BIGINT" { xx_long(n.to_u64(), h) } else { xx_int(n.to_u64(), h) },
+        .Moment(n) => xx_long(n.to_u64(), h),
+        .Decimal { units, .. } => xx_long(units.to_u64(), h),
+        .Double(d) => if kind == "FLOAT" { xx_int((if d == 0.0 { 0.0f32 } else { d.to_f32() }).to_bits().to_u64(), h) } else { xx_long((if d == 0.0 { 0.0 } else { d }).to_bits(), h) },
+        .Text(_) | .Bytes(_) => xx_bytes(bytes_in(v), h),
+        .List(x) => { let .List { of, .. } = parse_kind(kind)? else { return h }; let r = h + 0; for i in x { r = xx_of(i, sql_name(of.view()), r)? }; r },
+        .Record(x) => { let .Record(f) = parse_kind(kind)? else { return h }; let r = h + 0; for i in 0..x.len() { r = xx_of(x[i], sql_name(f[i].kind), r)? }; r },
+        .Map(_) => fail unsupported("the hash of a map"),
+        .Span { .. } | .Calendar => fail unsupported("the hash of an interval"),
+        .Variant(_) => fail unsupported("the hash of a VARIANT"),
+        .Big { .. } => fail too_large(),
+    }
+}

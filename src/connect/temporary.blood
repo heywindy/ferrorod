@@ -1,0 +1,62 @@
+/// Temporary tables of Databricks: tables of Delta that only one session has, and that go with it. They go before a table of the same name.
+///
+/// What its manual does not say is refused: https://docs.databricks.com/aws/en/tables/temporary-tables
+namespace ferrorod
+
+/// The schema that they are in. No name in SQL can mean it.
+const TEMPORARY: str = "\u{3}temporary"
+
+fn is_temporary_table(views: Vec<View>, name: str) -> bool {
+    if name.contains("\0") { return false }
+    for v in views { if v.home == TEMPORARY && same_name(v.name, name) { return true } }
+    false
+}
+
+/// The name for a command that changes a table which is there.
+fn Service.meant(s: Service, name: str) -> str { if is_temporary_table(s.views, name) { "$TEMPORARY\0$name" } else { name.clone() } }
+
+/// CREATE TEMPORARY TABLE, from the word TABLE on.
+fn Parser.new_temporary_table(mut p: Parser, replace: bool) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if p.if_word(true)? { fail unsupported("CREATE TEMPORARY TABLE IF NOT EXISTS") }
+    let name = p.whole_name()?
+    if name.contains("\0") { fail unsupported("a temporary table with a schema in its name") }
+    let columns: Vec<Column> = []
+    if p.sign("(") { columns = p.new_columns()?; p.need_sign(")")? }
+    if p.peek() is .Word(w) && !is_word(w, "AS") && !is_word(w, "SELECT") && !is_word(w, "WITH") && !is_word(w, "VALUES") { fail unsupported("${w.upper()} of a temporary table") }
+    let of: Option<Select> = .None
+    if p.word("AS") || !(p.peek() is .End || p.is_sign(";")) { if columns.len() > 0 { fail other_command() }; of = .Some(p.select()?) }
+    if of is .None && columns.len() == 0 { fail unsupported("a temporary table without columns") }
+    .MakeDelta { name: "$TEMPORARY\0$name", columns, of, parts: [], how: if replace { .OrReplace } else { .New }, mapped: false, about: p.about.clone() }
+}
+
+/// They share their names with the temporary views.
+fn Service.may_be_temporary(s: Service, name: str, how: Making) fails { SqlError } {
+    let last = name.split("\0")[1].clone()
+    let there = SqlError { class: "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS", message: "Cannot create the temporary view `$last` because it already exists." }
+    for v in s.views { if v.home == "" && same_name(v.name, last) { fail there } }
+    if how == Making.New && is_temporary_table(s.views, last) { fail there }
+}
+
+/// DROP TEMPORARY TABLE.
+fn Service.drop_temporary(mut s: Service, name: str, if_there: bool) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if !is_temporary_table(s.views, name) { if if_there { return }; fail not_found(name) }
+    s.views.retain { v => !(v.home == TEMPORARY && same_name(v.name, name)) }
+    s.changed(name.lower())
+}
+
+/// Refuses what they cannot do on Databricks, or what nobody has seen there.
+fn Service.refuse_temporary(s: Service, what: Statement) fails { SqlError } {
+    let (name, told) = match what {
+        .Recall { name, .. } | .Rule { name, .. } | .AllowNull { name, .. } | .Without { name, .. } | .About { name, .. } | .Remark { name, .. } | .More { name, .. } | .RenameView { name, .. } => (name.clone(), "ALTER TABLE of a temporary table"),
+        .Vacuum { name, .. } => (name.clone(), "VACUUM of a temporary table"),
+        .Optimize { name, .. } => (name.clone(), "OPTIMIZE of a temporary table"),
+        .Restore { name, .. } => (name.clone(), "RESTORE of a temporary table"),
+        .Empty(name) => (name.clone(), "TRUNCATE of a temporary table"),
+        .Drop { name, view, .. } => (name.clone(), if view { "DROP VIEW of a temporary table" } else { "DROP TABLE of a temporary table, which is DROP TEMPORARY TABLE" }),
+        _ => return,
+    }
+    if is_temporary_table(s.views, name) { fail unsupported(told) }
+}
+
+/// SHOW TABLES says nothing that anybody has seen about them.
+fn Service.has_no_temporary(mut s: Service, what: str) fails { SqlError } { s.lay_marked("h$TEMPORARY"); for v in s.views { if v.home == TEMPORARY { fail unsupported("$what beside a temporary table") } } }

@@ -1,0 +1,297 @@
+/// OPTIMIZE and RESTORE: which files or rows of a table of Delta they are about, and what the history says of them.
+///
+/// A folder has files, and `Chore` says what to do with them. A table in memory has none: its rows and its versions are as in Spark,
+/// what the answer would tell of files is NULL, and where a version depends on how many files Spark would have, the command is refused.
+namespace ferrorod
+
+/// What the disk has to do before a command can go on.
+const NEEDS_CHORE: str = "\0chore"
+
+/// Delta reads its own commands. What it cannot read it hands to Spark, which does not know their first word.
+fn Parser.of_delta(mut p: Parser, word: str) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let first = SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${match p.tokens[p.at - 1] { .Word(w) => w.clone(), _ => word.clone() }}'" }
+    let s = try { if word == "OPTIMIZE" { p.after_optimize()? } else { p.after_restore()? } } catch { e => fail if e.class == "PARSE_SYNTAX_ERROR" { first } else { e } }
+    if !(p.peek() is .End || p.is_sign(";")) { fail first }
+    s
+}
+
+/// What follows OPTIMIZE.
+priv fn Parser.after_optimize(mut p: Parser) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let name = p.table_or_path()?
+    if p.word("FULL") { fail SqlError { class: "DELTA_OPTIMIZE_FULL_NOT_SUPPORTED", message: "OPTIMIZE FULL is only supported for clustered tables with non-empty clustering columns." } }
+    let place: Vec<Expr> = []
+    if p.word("WHERE") { place.push(p.expr()?) }
+    let order: Vec<str> = []
+    if p.word("ZORDER") {
+        p.need_word("BY")?
+        let open = p.sign("(")
+        loop { order.push(p.whole_name()?.replace("\0", ".")); if !p.sign(",") { break } }
+        if open { p.need_sign(")")? }
+    }
+    .Optimize { name, place, order }
+}
+
+/// ``delta.`/a/path` ``, or the path as a text.
+priv fn Parser.table_or_path(mut p: Parser) -> str needs { std.tasks.Tasks, Python } fails { SqlError } { if p.peek() is .Text(_) { "delta\0${p.text()?}" } else { p.whole_name()? } }
+
+/// What follows RESTORE.
+priv fn Parser.after_restore(mut p: Parser) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let _ = p.word("TABLE")
+    let name = p.table_or_path()?
+    let _ = p.word("TO")
+    let time = p.word("TIMESTAMP")
+    if !time { p.need_word("VERSION")? }
+    p.need_word("AS")?
+    p.need_word("OF")?
+    if time { return .Restore { name, version: .None, time: p.text()? } }
+    let .Number(n) = p.peek() else { fail p.wrong() }
+    p.at += 1
+    .Restore { name, version: .Some(std.num.parse_i64(n) catch { std.Malformed { .. } | std.Overflow => fail p.wrong() }), time: "" }
+}
+
+/// A condition as Spark writes it before it has looked at the columns. The history keeps this text.
+priv fn condition_unread(e: Expr) -> str fails { SqlError } {
+    match e {
+        .Name { of: "", name } => "'$name",
+        .Literal { value: .Null, .. } => "null",
+        .Literal { value: .Text(t), .. } => t.clone(),
+        .Literal { value, kind } if kind is .Int || kind is .Long || kind is .Small || kind is .Tiny || kind is .Bool || kind is .Date || kind is .Decimal { .. } => written(value, ""),
+        .Unary { op, of } if is_word(op, "NOT") => "NOT ${condition_unread(of.view())?}",
+        .Unary { op: "-", of } => if of.view() is .Literal { .. } { "-${condition_unread(of.view())?}" } else { fail unsupported("such a condition in OPTIMIZE") },
+        .Binary { op, left, right } => {
+            let (a, b) = (condition_unread(left.view())?, condition_unread(right.view())?)
+            if op == "<>" || op == "!=" { return "NOT ($a = $b)" }
+            if !["=", "<=>", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "AND", "OR"].to_vec().contains(op.upper()) { fail unsupported("such a condition in OPTIMIZE") }
+            "($a ${op.upper()} $b)"
+        },
+        .IsNull { of, negated } => "${if negated { "isnotnull" } else { "isnull" }}(${condition_unread(of.view())?})",
+        .In { of, list } => { let all: Vec<str> = []; for x in list { all.push(condition_unread(x)?) }; "${condition_unread(of.view())?} IN (${std.text.join(all, ",")})" },
+        .Call { name, args, distinct: false } if name.lower() == "like" && args.len() == 2 => "${condition_unread(args[0])?} LIKE ${condition_unread(args[1])?}",
+        .Call { name, args, distinct: false } => { let all: Vec<str> = []; for x in args { all.push(condition_unread(x)?) }; "'$name(${std.text.join(all, ", ")})" },
+        _ => fail unsupported("such a condition in OPTIMIZE"),
+    }
+}
+
+/// Only what divides the table can say which files are meant.
+priv fn View.only_partitions(v: View, place: Vec<Expr>) fails { SqlError } {
+    for e in place {
+        if asks(e) { fail SqlError { class: "DELTA_UNSUPPORTED_SUBQUERY_IN_PARTITION_PREDICATES", message: "Subquery is not supported in partition predicates." } }
+        let read: Vec<(str, Expr)> = []
+        read_by(e, v.table.columns, mut read)
+        for (name, _) in read {
+            let there = false
+            for p in v.parts { if same_name(p, name) { there = true } }
+            if !there { fail SqlError { class: "DELTA_NON_PARTITION_COLUMN_REFERENCE", message: "Predicate references non-partition column '$name'. Only the partition columns may be referenced: [${std.text.join(v.parts, ", ")}]" } }
+        }
+    }
+}
+
+priv fn View.can_be_ordered(v: View, order: Vec<str>) fails { SqlError } {
+    for name in order {
+        for p in v.parts { if same_name(p, name) { fail SqlError { class: "DELTA_ZORDERING_ON_PARTITION_COLUMN", message: "$name is a partition column. Z-Ordering can only be performed on data columns" } } }
+        let there = false
+        for c in v.table.columns { if same_name(c.name, name) { there = true; if c.kind is .Map { .. } || c.kind is .List { .. } || c.kind is .Record(_) { fail unsupported("ZORDER BY a column of type ${sql_name(c.kind)}") } } }
+        if !there { fail if name.contains(".") { unsupported("ZORDER BY a field of a struct") } else { SqlError { class: "DELTA_ZORDERING_COLUMN_DOES_NOT_EXIST", message: "Z-Ordering column $name does not exist in data schema." } } }
+    }
+}
+
+priv fn all_hold(place: Vec<Expr>) -> Option<Expr> {
+    let all: Option<Expr> = .None
+    for e in place { all = match all { .Some(a) => .Some(.Binary { op: "AND", left: Box.new(a.clone()), right: Box.new(e.clone()) }), .None => .Some(e.clone()) } }
+    all
+}
+
+/// The files of a folder that a condition about partitions means.
+priv fn View.files_where(v: View, place: Vec<Expr>, views: Vec<View>) -> Vec<str> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let names: Vec<str> = []
+    let rows: Vec<Vec<Value>> = []
+    for (path, values) in files_told(v.said(PIECES) ?? "") { names.push(path.clone()); rows.push(values.clone()) }
+    if place.len() == 0 || names.len() == 0 { return names }
+    let texts: Vec<Column> = []
+    let own: Vec<Column> = []
+    let casts: Vec<Expr> = []
+    for p in v.parts { for c in v.table.columns { if same_name(c.name, p) {
+        casts.push(.Cast { of: Box.new(.At(own.len())), to: c.kind.clone(), lenient: false })
+        own.push(Column { of: "", name: c.name.clone(), kind: c.kind.clone(), nullable: true })
+        texts.push(Column { of: "", name: c.name.clone(), kind: .Text, nullable: true })
+    } } }
+    let values = worked_out(Table.of(texts, rows, .Sure), casts, views)?
+    values.columns = own
+    let (yes, _) = sorted_out(values, all_hold(place), views)?
+    let out: Vec<str> = []
+    for i in yes { out.push(names[i].clone()) }
+    out
+}
+
+/// The first row of each piece of work that is still there as it was written, the last piece first. And whether the first of them was OPTIMIZE.
+priv fn View.pieces_of_work(v: View) -> (Vec<u64>, bool) {
+    let from: Vec<u64> = []
+    let n = v.versions.len() - 1
+    loop {
+        let d = v.versions[n].deed
+        let adds = d.name == "WRITE" && d.words.len() > 0 && d.words[0].1 == .Some("Append")
+        if n == 0 || !(only_says(d.name) || adds) { from.push(0); return (from, d.name == "OPTIMIZE" && d.words[0].1 == .Some("[]")) }
+        if adds { from.push(v.versions[n - 1].table.count + 0) }
+        n -= 1
+    }
+}
+
+/// Whether the rows of one piece of work went to several places when they were written, which makes several files. `None`: some did, or nobody knows.
+priv fn View.is_spread(v: View) -> Option<bool> {
+    let .Homes { ways, .. } = v.table.parts else { return .None }
+    if ways.len() == 0 { return .None }
+    let many: u64 = 0
+    for w in ways { for h in w { if h != w[0] { many += 1; break } } }
+    if many == 0 { .Some(false) } else if many == ways.len() { .Some(true) } else { .None }
+}
+
+/// In how many partitions Spark would find files to put together among these rows of a table in memory. `None`: only Spark knows.
+/// The second number is one for sure: there are at least so many.
+///
+/// Every command that adds rows makes a file at least, and one row is never in two. So two such commands leave two files in a partition
+/// that both of them wrote to, and OPTIMIZE leaves one in each.
+priv fn View.small_files(v: View, keys: Vec<Col>, chosen: Vec<bool>) -> (Option<u64>, u64) needs { std.tasks.Tasks } {
+    let g = groups_of(keys, v.table.count)
+    let (from, one) = v.pieces_of_work()
+    let sizes: Vec<Vec<u64>> = Vec.filled(g.first.len(), Vec.filled(from.len(), 0))
+    for r in 0..v.table.count {
+        if keys.len() > 0 && !chosen[r] { continue }
+        for k in 0..from.len() { if r >= from[k] { sizes[g.of[r]][k] += 1; break } }
+    }
+    let (sure, open): (u64, u64) = (0, 0)
+    for s in sizes {
+        let (work, unsure): (u64, bool) = (0, false)
+        for k in 0..s.len() { if s[k] > 0 { work += 1 }; if s[k] > 1 && !(one && k == s.len() - 1) { unsure = true } }
+        if work > 1 { sure += 1 } else if unsure { open += 1 }
+    }
+    if open == 0 { return (.Some(sure), sure) }
+    // Where the rows went when they were written tells the rest.
+    let spread: Option<bool> = if keys.len() > 0 { .None } else { v.is_spread() }
+    if spread is .Some(s) { return (.Some(if s { 1 } else { 0 }), if s { 1 } else { 0 }) }
+    (.None, sure)
+}
+
+/// What the answer says of a table without files. `made`: how many files Spark would write, which is one in each partition.
+priv fn no_files(t: Table, made: Option<u64>) -> Value {
+    let all: Vec<Value> = Vec.filled(22, .Null)
+    if made is .Some(n) {
+        for i in [0u64, 4, 7] { all[i] = .Whole(n.to_i64()) }
+        if n == 0 { all[1] = .Whole(0); all[2] = sizes_told([]); all[3] = sizes_told([]) }
+    }
+    all[8] = .Whole(1)
+    all[11] = .Bool(false)
+    let columns = leaves_of(t.columns)
+    all[20] = .Whole(columns.to_i64())
+    all[21] = .Whole((if columns < INDEXED { columns } else { INDEXED }).to_i64())
+    .Record(all)
+}
+
+/// OPTIMIZE. The same rows, and a version that says so if any file had to be made.
+fn Service.optimize(mut s: Service, name: str, place: Vec<Expr>, order: Vec<str>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if s.finished is .Some(t) { return copy_of(t) }
+    let at = s.files_named(name, "OPTIMIZE")?
+    let v = s.views[at]
+    v.only_partitions(place)?
+    v.can_be_ordered(order)?
+    if clustered_by(v.about).len() > 0 { fail unsupported("OPTIMIZE of a table with CLUSTER BY") }
+    let said: Vec<str> = []
+    for e in place { said.push(quoted(condition_unread(e)?)) }
+    let by: Vec<str> = []
+    for o in order { by.push(quoted(o)) }
+    let words: Vec<(str, Option<str>)> = [("predicate", .Some("[${std.text.join(said, ",")}]")), ("zOrderBy", .Some("[${std.text.join(by, ",")}]")), ("clusterBy", .Some("[]")), ("auto", .Some("false"))]
+    if v.home == FOLDER {
+        s.chore = .Some(.Compact { path: v.name.clone(), version: v.versions.len() - 1, files: v.files_where(place, s.views)?, order: order.clone(), words })
+        fail SqlError { class: NEEDS_CHORE, message: "" }
+    }
+    v.whole_history()?
+    let keys: Vec<Col> = []
+    for p in v.parts { for i in 0..v.table.columns.len() { if same_name(v.table.columns[i].name, p) { keys.push(v.table.cols[i].clone()) } } }
+    let chosen: Vec<bool> = Vec.filled(v.table.count, place.len() == 0)
+    if all_hold(place) is .Some(e) { let (yes, _) = sorted_out(v.table, .Some(e), s.views)?; for r in yes { chosen[r] = true } }
+    let (made, surely) = v.small_files(keys, chosen)
+    if order.len() > 0 {
+        let some: Vec<u64> = []
+        for i in 0..chosen.len() { if chosen[i] { some.push(i) } }
+        let g = groups_of(picked(keys, some), some.len())
+        surely = if some.len() == 0 { 0 } else if keys.len() == 0 { 1 } else { g.first.len() }
+        made = .Some(surely)
+    }
+    if made is .None && surely == 0 { fail unsupported("OPTIMIZE of a table in memory of which only Spark knows in how many files it is") }
+    let t = copy_of(v.table)
+    let where_it_is = s.place_of_table(at)
+    if surely > 0 {
+        if order.len() > 0 { t = in_order_of(t, order)? }
+        if keys.len() == 0 { t.parts = .Homes { ways: [Vec.filled(t.count, 0)], dealt: false } }
+        s.commit(at, s.commit_time(at)?, t, Doing { name: "OPTIMIZE", words, blind: .Some(false) })
+    }
+    answer_of_optimize(where_it_is, no_files(t, made))?
+}
+
+/// The table of Delta that a command about its files means.
+priv fn Service.files_named(s: Service, name: str, what: str) -> u64 fails { SqlError } {
+    let only = SqlError { class: "DELTA_ONLY_OPERATION", message: "$what is only supported for Delta tables." }
+    if folder_of(s.views, name) is .Some(path) { return folder_at(s.views, path, false)? ?? (fail not_a_folder(path)) }
+    let .Some(i) = place_of_view(s.views, name) else { fail not_found(name) }
+    let v = s.views[i]
+    if v.query != "" || v.home == "" || v.home == "global_temp" { fail if what == "RESTORE" { only } else { SqlError { class: "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE", message: "'$what' expects a table but `${v.name}` is a view." } } }
+    if v.versions.len() == 0 { fail only }
+    s.table_at(name)?
+}
+
+priv fn moment_shown(m: i64, views: Vec<View>) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    text_of(worked_out(Table.of([Column { of: "", name: "t", kind: .Moment, nullable: true }], [[.Moment(m)]], .Sure), [.Cast { of: Box.new(.At(0)), to: .Text, lenient: false }], views)?.cols[0].at(0))
+}
+
+/// The version that was there at a time, and that time as the history tells it.
+priv fn View.version_at(v: View, time: str, views: Vec<View>) -> (u64, str) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let bad = SqlError { class: "DELTA_TIMESTAMP_INVALID", message: "The provided timestamp ('$time') cannot be converted to a valid timestamp." }
+    let as_time: Expr = .Cast { of: Box.new(.At(0)), to: .Moment, lenient: true }
+    let .Moment(m) = worked_out(Table.of([Column { of: "", name: "t", kind: .Text, nullable: true }], [[.Text(time.clone())]], .Sure), [as_time], views)?.cols[0].at(0) else { fail bad }
+    let last = v.versions.len() - 1
+    if m > v.versions[last].at { fail SqlError { class: "DELTA_CANNOT_RESTORE_TIMESTAMP_GREATER", message: "Cannot restore table to timestamp (${moment_shown(m, views)?}) as it is after the latest version available. Please use a timestamp before (${moment_shown(v.versions[last].at, views)?})" } }
+    if m < v.versions[0].at { fail SqlError { class: "DELTA_CANNOT_RESTORE_TIMESTAMP_EARLIER", message: "Cannot restore table to timestamp (${moment_shown(m, views)?}) as it is before the earliest version available. Please use a timestamp after (${moment_shown(v.versions[0].at, views)?})." } }
+    let k = last
+    while v.versions[k].at > m { k -= 1 }
+    (k, moment_shown(m, views)?)
+}
+
+/// What a version says about a table besides its columns and rows. A table in memory does not keep that for old versions.
+priv fn changes_the_rest(deed: str) -> bool { deed.contains("TBLPROPERTIES") || deed.contains("CONSTRAINT") || deed.contains("REPLACE TABLE") || deed.contains("CLUSTER") }
+
+/// RESTORE. The rows and columns of an older version, in a new one.
+fn Service.restore(mut s: Service, name: str, version: Option<i64>, time: str) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if s.finished is .Some(t) { return copy_of(t) }
+    let at = s.files_named(name, "RESTORE")?
+    let v = s.views[at]
+    v.whole_history()?
+    let last = v.versions.len() - 1
+    let words: Vec<(str, Option<str>)> = []
+    let to: u64 = 0
+    if version is .Some(n) {
+        if n < 0 || n.to_u64() > last { fail SqlError { class: "DELTA_CANNOT_RESTORE_TABLE_VERSION", message: "Cannot restore table to version $n. Available versions: [0, $last]." } }
+        to = n.to_u64()
+        words = [("version", .Some("$n")), ("timestamp", .None)]
+    } else {
+        let (k, shown) = v.version_at(time, s.views)?
+        to = k
+        words = [("version", .None), ("timestamp", .Some(shown))]
+    }
+    // Then there is nothing to do, and nothing to tell.
+    if to == last { let t = answer_of_restore(.None); return Table.of(t.columns.clone(), [], .Sure) }
+    if v.home == FOLDER {
+        s.chore = .Some(.Restore { path: v.name.clone(), version: last, to, words })
+        fail SqlError { class: NEEDS_CHORE, message: "" }
+    }
+    for i in to + 1..last + 1 { if changes_the_rest(v.versions[i].deed.name) { fail unsupported("RESTORE of a table in memory to a version from before ${v.versions[i].deed.name}") } }
+    let old = v.version_kept(to)?
+    s.commit(at, s.commit_time(at)?, old, Doing { name: "RESTORE", words, blind: .Some(false) })
+    answer_of_restore(.None)
+}
+
+test "conditions are written as Spark reads them first" {
+    provide { std.tasks.PoolTasks, NoPython } {
+        for (sql, said) in [("k = 0", "('k = 0)"), ("a <> 1 and b in (1, 2)", "(NOT ('a = 1) AND 'b IN (1,2))"), ("d is null or not k = 1", "(isnull('d) OR NOT ('k = 1))")] {
+            assert condition_unread(parse_item(sql, false)?.what)? == said
+        }
+    }
+}

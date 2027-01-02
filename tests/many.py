@@ -18,5 +18,5 @@ try:
     at = time.time()
     with ThreadPoolExecutor(n) as pool: good = sum(pool.map(work, range(n)))
     print(f"{good} of {n} sessions right, {n * 21} queries in {time.time() - at:.2f} s, {footprint(p):.1f} MB")
-finally: os.killpg(p.pid, signal.SIGKILL)
+finally: os.killpg(p.pid, signal.SIGKILL); p.wait()
 sys.stdout.flush(); os._exit(good != n)  # The client would go on calling servers that are gone.

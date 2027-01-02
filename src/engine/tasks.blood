@@ -1,0 +1,277 @@
+/// In which order the tasks of Spark take the rows of a GROUP BY. spec/Tasks.lean has the law, and the names of theorems here are from there.
+///
+/// A task keeps its groups in a map. With an aggregate that collects, it does so only until it has met so many: the rows that are left are then
+/// sorted, folded by themselves, and what the map had is joined behind them. That happens in each partition and once more after the exchange, so a
+/// group is not alone (`neighbours_show`). With few groups nothing of this is seen (`few_groups`), and never in counts (`no_task_shows`).
+namespace ferrorod
+
+/// What begins with a stretch of rows: the next partition, the half of the last task that had been in its map, and the half of a partition that had.
+/// What a map had is joined to what came before it, even if that is nothing.
+const NEXT: u8 = 1
+const HALF: u8 = 2
+const HAD: u8 = 4
+/// The first stretch of a group.
+const NEW_GROUP: u8 = 8
+
+/// The rows in stretches. `deep`: what begins with each; empty when they are partitions. `line`: the rows group after group as the tasks take them,
+/// which the stretches cut; empty when the rows are taken as they lie.
+struct Turns { sizes: Vec<u64>, deep: Vec<u8> = [], line: Queue = Queue { rows: [], ends: [] } }
+
+fn Turns.begins(t: Turns, k: u64) -> u8 { if t.deep.len() == 0 { NEXT } else { t.deep[k] } }
+
+/// How many rows are joined as one each time: a partition, or all that the map of the last task had. A set is as large as the largest of these needs it.
+fn Turns.joined_pieces(t: Turns) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let had = false
+    for k in 0..t.sizes.len() {
+        let d = t.begins(k)
+        had = d & HALF != 0 || had && d & NEW_GROUP == 0
+        if d & HALF != 0 || d & NEXT != 0 && !had { out.push(t.sizes[k] + 0) } else { let last = out.len() - 1; out[last] += t.sizes[k] }
+    }
+    out
+}
+
+/// Where stretch `k` ends. `stops`: where each begins, and `all`: where the last one ends.
+fn stretch_end(stops: Vec<u64>, k: u64, all: u64) -> u64 { if k + 1 < stops.len() { stops[k + 1] } else { all } }
+
+/// Stands for no stretch: the state of a group without rows.
+const NOTHING: u64 = 0xffffffffffffffff
+
+/// The states of the stretches of one group, put together as the tasks do it.
+fn in_turns<S: std.Storable>(deep: [u8], fold: u64 -> S, join: (move S, S) -> S) -> S {
+    let all = fold(NOTHING)
+    let own = fold(NOTHING)
+    let half = fold(NOTHING)
+    let had = false
+    for k in 0..deep.len() {
+        if deep[k] & NEXT != 0 && k > 0 {
+            if had { half = join(half, own) } else { all = join(all, own) }
+            own = fold(NOTHING)
+        }
+        had = had || deep[k] & HALF != 0
+        own = if deep[k] & HAD != 0 { join(own, fold(k)) } else { fold(k) }
+    }
+    if had { join(all, join(half, own)) } else { join(all, own) }
+}
+
+/// The groups as Spark gives them, or nothing where that is not known. `turns`: how its tasks take the rows, if it is not as they lie.
+/// `moved`: the groups for which it is not, and `open`: those of which the order is not known. `tasks`: how many give them. `guess`: this is how they come if
+/// one task reads them all, and nobody can say whether one does. The first of them are the same then as long as the first task has them.
+struct Group_line { groups: Option<Vec<u64>> = .None, tasks: Tasks = .Unknown, turns: Option<Turns> = .None, moved: Vec<bool> = [], open: Vec<bool> = [], guess: bool = false }
+
+/// Whether the order of the groups is that of Spark.
+fn Group_line.stands(l: Group_line, m: Memory) -> Stands { if l.guess { m.unknown(.Shared) } else { .Sure } }
+
+/// How Spark takes the rows of a query in. `limit`: how many groups a map has room for, 0 when all rows are sorted at once.
+/// `hole`: the group of NULL, where the rows are sorted by one number. `rank`: of each group by its keys.
+struct Taking { limit: u64, hole: Option<u64>, rank: Vec<u64> }
+
+/// What one task does with what comes. `order`: in which it takes it in, where the first `late` were left when the map was full. `line`: its groups as it gives them on.
+priv struct Task { order: Vec<u64>, late: u64, line: Vec<u64>, turned: bool }
+
+/// `of`: the group of each that comes. `last`: for each group the last task that had it, which is told apart by `side`.
+priv fn Taking.task(w: Taking, of: [u64], side: u64, mut last: Vec<u64>) -> Task {
+    let line: Vec<u64> = []
+    let turn: Option<u64> = if w.limit == 0 && of.len() > 0 { .Some(0) } else { .None }
+    for i in 0..of.len() {
+        if last[of[i]] != side { last[of[i]] = side + 0; line.push(of[i] + 0) }
+        if turn is .None && line.len() >= w.limit && i + 1 < of.len() { turn = .Some(i + 1) }
+    }
+    let .Some(from) = turn else { return Task { order: in_places(of.len()), late: 0, line, turned: false } }
+    line.sort_by(|a, b| if w.rank[a] < w.rank[b] { .Less } else if a == b { .Equal } else { .Greater })
+    let order: Vec<u64> = Vec.with_capacity(of.len())
+    if w.hole is .Some(null) { let nulls: Vec<bool> = []; for g in of { nulls.push(g == null) }; order = holes_first(from, nulls) } else { for i in from..of.len() { order.push(i) } }
+    for i in 0..from { order.push(i) }
+    Task { order, late: of.len() - from, line, turned: true }
+}
+
+/// Spark collects the NULLs in front of the others: each takes the place of the first other row, which goes to the end.
+/// `from`: the first of these rows.
+fn holes_first(from: u64, null: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(null.len() - from)
+    let holes: u64 = 0
+    for i in from..null.len() {
+        out.push(i)
+        if null[i] { let last = out.len() - 1; let x = out[holes] + 0; out[holes] = i; out[last] = x; holes += 1 }
+    }
+    out
+}
+
+/// What a partition sends of one group: its rows from `from` on in `Sent.rows`, first those that came late. `turned`: the others had been in a map.
+priv struct Bundle { group: u64, from: u64, late: u64, early: u64, turned: bool }
+
+priv struct Sent { rows: Vec<u64>, all: Vec<Bundle>, open: Vec<bool> }
+
+/// What the partitions send, one after the other: each its groups by where they go, and then as it gives them on.
+priv fn Taking.sent(w: Taking, of: Vec<u64>, parts: Vec<u64>, homes: Vec<u64>) -> Sent {
+    let s = Sent { rows: Vec.with_capacity(of.len()), all: [], open: Vec.filled(homes.len(), false) }
+    let (last, place): (Vec<u64>, Vec<u64>) = (Vec.filled(homes.len(), 0), Vec.filled(homes.len(), 0))
+    let (at, side) = (0u64, 0u64)
+    for n in parts {
+        side += 1
+        let t = w.task(of[at..at + n], side, mut last)
+        let first = s.all.len()
+        for g in t.line { place[g] = s.all.len() - first; s.all.push(Bundle { group: g + 0, from: 0, late: 0, early: 0, turned: t.turned }) }
+        for i in 0..n { let k = first + place[of[at + t.order[i]]]; if i < t.late { s.all[k].late += 1 } else { s.all[k].early += 1 } }
+        let next: Vec<u64> = []
+        let sum = at + 0
+        for k in first..s.all.len() { s.all[k].from = sum; next.push(sum); sum += s.all[k].late + s.all[k].early }
+        for _ in 0..n { s.rows.push(0) }
+        for r in t.order { let k = place[of[at + r]]; s.rows[next[k]] = at + r; next[k] += 1 }
+        // So many rows Spark may not sort in one go, and NULLs move others in each of them.
+        if t.late > MOST_MOVED && !(w.hole is .None) { for k in first..s.all.len() { if s.all[k].late > 1 { s.open[s.all[k].group] = true } } }
+        let own = s.all[first..].to_vec()
+        own.sort_by(|a, b| if homes[a.group] < homes[b.group] || homes[a.group] == homes[b.group] && place[a.group] < place[b.group] { .Less } else if a.group == b.group { .Equal } else { .Greater })
+        for k in 0..own.len() { s.all[first + k] = own[k] }
+        at += n
+    }
+    s
+}
+
+/// The groups and their rows after both sides of the exchange. `homes`: to which part each group goes; nothing when that is not known. `how`: who takes them there.
+fn Taking.lined_up(w: Taking, of: Vec<u64>, parts: Vec<u64>, homes: Option<Vec<u64>>, count: u64, how: Reading) -> Group_line {
+    let to = homes ?? Vec.filled(count, 0)
+    let s = w.sent(of, parts, to)
+    let out = Group_line { open: s.open.clone(), moved: Vec.filled(count, false) }
+    let own: Vec<Vec<(u64, bool)>> = []
+    for _ in 0..count { own.push([]) }
+    if homes is .None || how is .Open {
+        for k in 0..s.all.len() { own[s.all[k].group].push((k, false)) }
+        // Sorted at once, equal rows stay as they came, unless a NULL moves them.
+        let unknown = if w.limit == 0 { !(w.hole is .None) } else { count >= w.limit }
+        for g in 0..count { if unknown && own[g].len() > 1 && w.hole != .Some(g) { out.open[g] = true } }
+    } else { out.groups = .Some(w.taken(s.all, to, how is .Apart, mut own)) }
+    s.laid_down(own, mut out)
+    out
+}
+
+/// The groups in the order in which the last tasks give them. `own`: the bundles of each group in turn, and whether its task had them in its map.
+/// `each`: there is a task for each part that somebody goes to, as `to` says of a group.
+priv fn Taking.taken(w: Taking, all: Vec<Bundle>, to: Vec<u64>, each: bool, mut own: Vec<Vec<(u64, bool)>>) -> Vec<u64> {
+    let comes = in_places(all.len())
+    if each { comes.sort_by(|a, b| { let (x, y) = (to[all[a].group], to[all[b].group]); if x < y || x == y && a < b { .Less } else if a == b { .Equal } else { .Greater } }) }
+    let (line, last): (Vec<u64>, Vec<u64>) = ([], Vec.filled(own.len(), 0))
+    let (a, side) = (0u64, 0u64)
+    while a < comes.len() {
+        let here: Vec<u64> = []
+        for k in comes[a..] { if each && to[all[k].group] != to[all[comes[a]].group] { break }; here.push(all[k].group + 0) }
+        side += 1
+        let t = w.task(here, side, mut last)
+        for i in 0..t.order.len() { let k = comes[a + t.order[i]]; own[all[k].group].push((k + 0, t.turned && i >= t.late)) }
+        line.append_copy(t.line)
+        a += here.len()
+    }
+    line
+}
+
+/// The rows group after group, cut into stretches.
+priv fn Sent.laid_down(s: Sent, own: Vec<Vec<(u64, bool)>>, mut out: Group_line) {
+    let t = Turns { sizes: [] }
+    let rows: Vec<u64> = Vec.with_capacity(s.rows.len())
+    let any = false
+    for g in 0..own.len() {
+        let was = false
+        let begin = rows.len()
+        for (k, had) in own[g] {
+            let b = s.all[k]
+            let next = (if had && !was { NEXT | HALF } else { NEXT }) | (if rows.len() == begin { NEW_GROUP } else { 0 })
+            was = had
+            t.add(b, next)
+            if was || b.turned && b.early > 0 { out.moved[g] = true }
+            for r in s.rows[b.from..b.from + b.late + b.early] { rows.push(r + 0) }
+        }
+        for i in begin + 1..rows.len() { if rows[i] < rows[i - 1] { out.moved[g] = true; break } }
+        t.line.ends.push(rows.len())
+        any = any || out.moved[g]
+    }
+    if !any { return }
+    t.line.rows = rows
+    out.turns = .Some(t)
+}
+
+/// The stretches of one bundle. `next`: what begins with it.
+priv fn Turns.add(mut t: Turns, b: Bundle, next: u8) {
+    if b.late > 0 { t.sizes.push(b.late + 0); t.deep.push(next) }
+    if b.early > 0 { t.sizes.push(b.early + 0); t.deep.push(if b.late > 0 { HAD } else if b.turned { next | HAD } else { next }) }
+}
+
+/// How Spark keeps the states of a query. `collects`: one of them grows, so that Spark keeps all in a map of objects. `large`: one has no fixed
+/// size, and without such a map Spark sorts. `wide`: a DECIMAL that needs more than 64 bits, which the small table does not take. `once`: what a
+/// DISTINCT reads. `known`: nothing else is in it.
+struct Kept_for { collects: bool = false, wide: bool = false, large: bool = false, known: bool = true, once: Option<Vec<Expr>> = .None }
+
+/// The aggregates of which the state grows with the rows.
+fn is_collecting(name: str) -> bool {
+    for x in ["collect_", "array_agg", "listagg", "string_agg", "mode", "median", "percentile", "approx_percentile", "histogram_numeric", "count_min_sketch", "hll_", "schema_of_variant_agg"] { if name.starts_with(x) { return true } }
+    false
+}
+
+/// The aggregates that give one or more of the values as they are. A sum of equal numbers still depends on where it is cut.
+fn hands_on(name: str) -> bool {
+    match name { "first" | "first_value" | "any_value" | "last" | "last_value" | "listagg" | "string_agg" | "collect_list" | "collect_set" | "array_agg" => true, _ => name.ends_with("\0") }
+}
+
+/// Whether equal values of this type are the same value. 0.0 and -0.0 are equal and are not.
+fn is_exact(kind: Type) -> bool {
+    match kind { .Bool | .Tiny | .Small | .Int | .Long | .Text | .Binary | .Date | .Moment | .Local | .Decimal { .. } => true, _ => false }
+}
+
+/// Whether the order of its rows shows in an aggregate. For `max_by` it does only where several rows are the best.
+fn shows_turns(name: str, kind: Type) -> bool {
+    match name {
+        "first" | "first_value" | "any_value" | "last" | "last_value" | "listagg" | "string_agg" | "approx_percentile" | "percentile_approx" | "histogram_numeric" => true,
+        "collect_list" | "collect_set" | "array_agg" => true,
+        "median" | "percentile" | "percentile_cont" | "percentile_disc" | "mode" | "max" | "min" | "max_by" | "min_by" => false,
+        _ => kind is .Double || name.ends_with("\0"),
+    }
+}
+
+/// Whether the order of its rows may show in an aggregate of values of which nobody knows the type yet: `max_by` shows it where several rows are the best, and a sum in the last digits of a DOUBLE.
+fn may_show_turns(name: str) -> bool {
+    match name {
+        "count" | "count_if" | "max" | "min" | "bool_or" | "some" | "any" | "bool_and" | "every" | "bit_and" | "bit_or" | "bit_xor" | "approx_count_distinct" | "regr_count" | "grouping" | "grouping_id" => false,
+        "median" | "percentile" | "percentile_cont" | "percentile_disc" => false,
+        _ => true,
+    }
+}
+
+/// Whether nothing but the last digits of a DOUBLE shows in which order it got its rows.
+fn is_bits(name: str) -> bool { shows_turns(name, .Double) && !shows_turns(name, .Long) }
+
+/// Whether it is a plain sum of DOUBLE, or that divided by how many there are.
+fn adds_up(name: str) -> bool { name == "sum" || name == "avg" || name == "mean" || name == "try_sum" || name == "try_avg" }
+
+/// The groups whose numbers add up without any rounding, so that each order gives the same sum (spec/Open.lean, `exact_sum_is_settled`): all are multiples of one power of two, and together
+/// less than 2^53 of it. Then each part of the sum is such a multiple too, and a DOUBLE holds it exactly.
+fn exact_sums(c: Col, of: Vec<u64>, count: u64) -> Vec<bool> {
+    let (fine, unit, total): (Vec<bool>, Vec<f64>, Vec<f64>) = (Vec.filled(count, true), Vec.filled(count, 0.0), Vec.filled(count, 0.0))
+    for i in 0..c.len() {
+        let k = of[i]
+        let x: f64 = match c.at(i) { .Null => continue, .Whole(whole) => { if whole >= EXACT || whole <= -EXACT { fine[k] = false }; whole.to_f64() }, .Double(d) => d + 0.0, _ => { fine[k] = false; continue } }
+        if x == 0.0 { continue }
+        if x < 0.0 { x = -x }
+        if !(x < 1.0e300) || x < 1.0e-290 { fine[k] = false; continue }
+        let bits = x.to_bits()
+        // Without its lowest digit that is not zero: the difference is that digit.
+        let low = if bits & 0xfffffffffffff == 0 { x } else { x - f64.from_bits(bits & (bits - 1)) }
+        if unit[k] == 0.0 || low < unit[k] { unit[k] = low }
+        total[k] += x
+    }
+    for k in 0..count { if total[k] >= unit[k] * EXACT.to_f64() { fine[k] = false } }
+    fine
+}
+
+test "a sum is exact when its numbers have one unit" {
+    let of: fn(Vec<f64>) -> bool = { v => let n = v.len(); exact_sums(Col { cells: .Double(v.clone()), holes: [] }, Vec.filled(n, 0), 1)[0] }
+    assert of([1.5, 2.25, -100.0, 0.0]) && of([1.0e20, 2.0e20])
+    assert !of([0.1, 0.2, 0.3]) && !of([1.0e20, 1.0]) && !of([9007199254740992.0, 1.0])
+}
+
+/// Whether the order does not show in an aggregate as soon as all that it reads in a group is one value, and whether it passes over NULL.
+fn settled_by_agreeing(name: str) -> Option<bool> {
+    match name {
+        "first" | "first_value" | "any_value" | "last" | "last_value" => .Some(false),
+        "listagg" | "string_agg" | "collect_list" | "collect_set" | "array_agg" | "approx_percentile" | "percentile_approx" => .Some(true),
+        _ => if name.ends_with("\0") { .Some(true) } else { .None },
+    }
+}

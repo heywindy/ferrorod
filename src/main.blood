@@ -1,8 +1,9 @@
 namespace ferrorod
 
-const VERSION: str = "0.0.17"
+const VERSION: str = "0.0.18"
 const USAGE: str = "usage: ferrorod [port]
        ferrorod run program [argument ...]
+       ferrorod --version | --licenses
 
 A Spark Connect server for tests, without a JVM. The port is 15002 unless you give one.
 With `run`, sessions of PySpark in that program that have a master are of ferrorod,
@@ -10,111 +11,241 @@ one server for each process: ferrorod run pytest tests
 
   FERROROD_PYTHON=program    the Python for functions of the user (PYSPARK_PYTHON, python3)
   FERROROD_CORES=number      into how many parts rows are divided, as with local[number] (all cores)
+  FERROROD_MEMORY=gigabytes  what questions may take, as 6 or 0.5; 0 for no limit, and no checkpoints in files (three quarters of the machine)
+  FERROROD_PATHS=large       for tests: every table goes the way of a large one, or of a small one with `small`
+  FERROROD_TIES=file         a line for each place that shows an order for which there is no rule yet, `-` for the errors, %p for the process
+  FERROROD_TIES_FAIL=1       and such an answer is refused; =rows,bits: also all rows in such an order, and the last digits of sums
+  FERROROD_TIES_LUCK=1       and a line for each answer that the question leaves open, also where the order of Spark is known; =rows,digits,error,unknown: without order alone
+  FERROROD_TIES_KNOWN=file   places that were looked at, which are passed over: lines of the report, each with a \"reason\"
+  FERROROD_SHUFFLE=number    another order at each such place
+  FERROROD_MATCH_ROWS=1      assertDataFrameEqual passes when each row has a partner within the tolerance, and the end of `run` tells where
+  FERROROD_DIALECT=databricks
+                             SQL as on Databricks, also where Spark refuses it
+  FERROROD_CATALOGS=a,b      the names of its catalogs
 
 What it can do, and how to record what it cannot from a real Spark:
 https://github.com/heywindy/ferrorod/blob/main/docs/support.md
 https://github.com/heywindy/ferrorod/blob/main/docs/recording.md"
 
-priv fn var(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? other.clone() }
+/// So much that was freed may stay with this process: it will be asked for again soon.
+priv const UNUSED: u64 = 268435456
+
+/// Writes down again and again what this process holds. While nothing changes it looks less often.
+priv fn watch_memory(room: u64) needs { Machine, std.sys.Clock } {
+    let last: u64 = 0
+    while true {
+        let (footprint, in_use) = (Machine.footprint(), Machine.in_use())
+        let most = std.hot.try_with_box(room) { r: Room => r.most + 0 } ?? 0
+        // What was freed and not given back is only in the footprint. It stops no question, but others on this machine could need it.
+        if footprint > in_use && (most > 0 && footprint > most || footprint - in_use > UNUSED) { Machine.trim(); footprint = Machine.footprint() }
+        let held = if in_use > 0 { in_use } else { footprint }
+        // Somebody may be reading it.
+        for _ in 0..100 { if (std.hot.try_with_box_mut(room) { mut r: Room => { r.held = held; r.footprint = footprint; r.in_use = in_use; r.looked += 1 } }) is .Some(_) { break } }
+        std.sys.Clock.sleep(std.time.millis(if held == last { 100 } else { 20 }))
+        last = held
+    }
+}
+
+fn var(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? other.clone() }
 
 /// What was asked for goes to the output, where `| less` finds it.
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) ?? () }
 
-/// Starts the program and waits for its end, and hands on to it a signal that asks this process to end. So neither the program nor the folder stays behind.
-priv fn run_through(start: std.sys.Command, how: std.sys.SpawnOptions) -> std.sys.Exit needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
-    let own = std.sys.Process.pid().to_u64()
-    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
-    let program = std.sync.Atomic.new(0u64)
-    let ended = std.sync.Atomic.new(false)
-    let end = scope {
-        let waits: std.tasks.Task<std.sys.Exit, std.sys.IoError> = fork {
-            // A signal of its own ends the wait below; it goes no further, as `ended` is looked at first.
-            defer { ended.store(true, .Release); std.sys.Process.kill(own, 1) ?? () }
-            let child = std.sys.spawn_io(start, how)?
-            program.store(child.pid().to_u64(), .Release)
-            child.wait()?
-        }
-        while !ended.load(.Acquire) {
-            let came = std.sys.Signals.wait(watcher, .None) ?? .None
-            if ended.load(.Acquire) { break }
-            // It may have come before the program was there.
-            while program.load(.Acquire) == 0 && !ended.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
-            if ended.load(.Acquire) { break }
-            let to = program.load(.Acquire)
-            // Of an interrupt the terminal tells the program itself.
-            if came == .Some(.Term) { std.sys.Process.kill(to, 15) ?? () } else if came == .Some(.Hup) { std.sys.Process.kill(to, 1) ?? () }
-        }
-        waits.join()
+/// Reads what the parent writes until `got` has `want` bytes. False at the end of it.
+priv fn read_parent(mut got: std.bytes.Bytes, want: u64) -> bool needs { std.sys.Stdio } {
+    while got.len() < want {
+        if (std.sys.Stdio.read_in(mut got) catch { std.sys.IoError { .. } => 0 }) == 0 { return false }
     }
-    std.sys.Signals.close(move watcher) ?? ()
-    end?
+    true
 }
 
-/// Runs a program of the user with a file beside it that changes PySpark. See python/beside.py.
-priv fn run_beside(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
-    let mark = std.text.to_hex(std.sys.Random.bytes(8) catch { _ => { std.sys.Stdio.eprintln("ferrorod: no random numbers"); return 1 } })
-    let folder = "${var("TMPDIR", "/tmp")}/ferrorod-$mark"
-    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ferrorod: where this program is cannot be found"); return 1 } }
-    try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write("$folder/sitecustomize.py", std.bytes.of_str(BESIDE))? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ferrorod: cannot write to $folder"); return 1 } }
-    defer { std.sys.Fs.remove_tree(folder) ?? () }
-    let paths = var("PYTHONPATH", "")
-    // `env` adds to what is there.
-    let start = std.sys.command("env")
-    start.args = ["FERROROD_PROGRAM=$own", "PYTHONPATH=$folder${if paths == "" { "" } else { ":$paths" }}"]
-    for a in args { start.args.push(a.clone()) }
-    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
-    let end = try { run_through(start, how)? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: ${kind.message()}"); return 1 } }
-    match end { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
+/// The calls that come through the pipe, by their numbers in python/beside.py.
+priv const CALLS: [str; 4] = ["AnalyzePlan", "ExecutePlan", "Config", "FetchErrorDetails"]
+
+/// The codes of gRPC in the order of their numbers.
+priv const CODES: [grpc.Code; 17] = [.Ok, .Cancelled, .Unknown, .InvalidArgument, .DeadlineExceeded, .NotFound, .AlreadyExists, .PermissionDenied, .ResourceExhausted, .FailedPrecondition, .Aborted, .OutOfRange, .Unimplemented, .Internal, .Unavailable, .DataLoss, .Unauthenticated]
+
+priv fn put_size(mut out: std.bytes.Bytes, n: u64, bytes: u64 = 4) { for i in 0..bytes { out.push_byte(((n >> (8 * i)) & 255).to_u8()) } }
+
+/// Writes an answer to the parent: its length in 8 bytes, as all rows together can be more than 4 GB, the code, and then each message with its
+/// length. For an error these are what it says
+/// and its details.
+priv fn tell_parent(a: Answer) needs { std.sys.Stdio, std.sys.Process } {
+    let code: u64 = 2
+    for i in 0..17 { if CODES[i] == a.status.code { code = i } }
+    let parts: Vec<Vec<u8>> = if a.is_good() { a.payloads.clone() } else { [std.bytes.of_str(a.status.message), (a.status.details_bin ?? []).clone()] }
+    let size: u64 = 1
+    for p in parts { size += p.len() + 4 }
+    let out = std.bytes.Bytes.with_capacity(size + 8)
+    put_size(mut out, size, 8)
+    out.push_byte(code.to_u8())
+    for p in parts { put_size(mut out, p.len()); out.push_bytes(p.view_of()) }
+    // Nobody is there to hear it.
+    std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => std.sys.Process.exit(0) }
 }
 
-/// Ends this process with the one that started it, which holds the other end of the input.
-priv fn end_with_parent() needs { std.sys.Stdio, std.sys.Process } {
-    let some = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut some) catch { std.sys.IoError { .. } => 0 }) > 0 { some.clear() }
-    std.sys.Process.exit(0)
+/// Answers the question that waits in `asked`.
+priv fn answer_one(sessions: Registry, call: u64, asked: std.sync.Mutex<Vec<u8>>) needs { Machine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+    let question = asked.with { mut q => { let own = q.clone(); q = []; own } }
+    tell_parent(sessions.answer(CALLS[call], question.view_of()))
+}
+
+/// Answers what the program that started this one asks through its pipe, which takes less time than gRPC: the length, the number of the
+/// call, and the message. Ends this process with that program, which holds the other end, also in the middle of an answer.
+priv fn answer_parent(sessions: Registry) needs { Machine, std.sys.Signals, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+    // A signal for the whole group, such as Ctrl-C, is for that program. What it does then, it may do with its session.
+    let spared = std.sys.Signals.open([.Int, .Term, .Hup]) catch { std.sys.IoError { .. } => { std.sys.Process.exit(1); return } }
+    let asked: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+    scope {
+        let got = std.bytes.Bytes.new()
+        let last = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            got.clear()
+            if !read_parent(mut got, 4) { break }
+            let size: u64 = 0
+            for i in 0..4 { size |= got.view_of()[i].to_u64() << (8 * i) }
+            if !read_parent(mut got, size + 4) { break }
+            let call = got.view_of()[4].to_u64()
+            // The program says that this is the end.
+            if call >= CALLS.len { break }
+            // The next question comes only after the answer to the one before: that task is done.
+            Vec.drain_with(move last) { move t => { let _ = t.join() } }
+            last = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            asked.with { mut q => { q = got.view_of()[5..size + 4].to_vec() } }
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { answer_one(sessions, call, asked) }
+            last.push_linear(move task)
+        }
+        sessions.tell_end()
+        std.sys.Process.exit(0)
+        Vec.drain_with(move last) { move t => { let _ = t.join() } }
+    }
+    std.sys.Signals.close(move spared) ?? ()
+    let _ = std.sync.Mutex.into_inner(move asked)
+}
+
+/// What is wrong with a command that is neither a port nor `run program`.
+priv fn not_understood(args: Vec<str>) -> str {
+    let first = args[0].clone()
+    if first == "run" { return "run needs a program: ferrorod run pytest tests" }
+    if first == "--port" || first == "-p" || first.starts_with("--port=") { return "the port stands alone: ferrorod 15002" }
+    if first.starts_with("-") { return "there is no option $first" }
+    if (std.num.parse_u64(first) ?? 65536) <= 65535 { return "nothing can follow a port, and here is ${args[1]}" }
+    if !(std.bytes.of_str(first).all { b => b >= '0' && b <= '9' }) { return "$first is neither a port nor a command; to run a program: ferrorod run ${std.text.join(args.clone(), " ")}" }
+    "$first is no port: they go from 0 to 65535"
+}
+
+/// `a, b` as a list.
+priv fn names_in(list: str) -> Vec<str> { let out: Vec<str> = []; for n in list.split(",") { if n.trim() != "" { out.push(n.trim().lower()) } }; out }
+
+/// FERROROD_TIES_FAIL, FERROROD_TIES_KNOWN and FERROROD_SHUFFLE. `None`: one of them is not understood, and that was said.
+priv fn ties_asked() -> Option<(str, Vec<Known_place>, Option<i64>)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let (fail_on, listed, number) = (var("FERROROD_TIES_FAIL", ""), var("FERROROD_TIES_KNOWN", ""), var("FERROROD_SHUFFLE", ""))
+    let .Some(fails) = fails_asked(fail_on) else { std.sys.Stdio.eprintln("ferrorod: FERROROD_TIES_FAIL must be 1, rows, bits or several of these with commas, not $fail_on"); return .None }
+    let seed: Option<i64> = if number == "" { .None } else { .Some(std.num.parse_i64(number) catch { std.Malformed { .. } | std.Overflow => { std.sys.Stdio.eprintln("ferrorod: FERROROD_SHUFFLE must be a whole number, not $number"); return .None } }) }
+    if listed == "" { return .Some((fails, [], seed)) }
+    let text = std.sys.Fs.read_text(listed) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: cannot read FERROROD_TIES_KNOWN=$listed: ${kind.message()}"); return .None }, std.Malformed { .. } => { std.sys.Stdio.eprintln("ferrorod: FERROROD_TIES_KNOWN=$listed is no text"); return .None } }
+    match known_places(text) { .Ok(all) => .Some((fails, all.clone(), seed)), .Err(why) => { std.sys.Stdio.eprintln("ferrorod: FERROROD_TIES_KNOWN=$listed: $why"); .None } }
+}
+
+/// How many bytes this program may hold: what FERROROD_MEMORY says in gigabytes, or three quarters of the machine. 0 is no limit, nothing is a word that is not understood.
+priv fn memory_asked() -> Option<u64> needs { std.sys.Env, Machine } {
+    let asked = var("FERROROD_MEMORY", "")
+    if asked == "" { return .Some(Machine.memory() / 4 * 3) }
+    let own = std.num.parse_f64(asked) ?? -1.0
+    if own >= 0.0 && own < 1000000.0 { .Some((own * 1073741824.0).to_u64()) } else { .None }
+}
+
+priv fn built_from() -> str { if COMMIT == "" { "commit not known, not built with tools/build.sh" } else { COMMIT } }
+
+/// How many cores to use: what FERROROD_CORES says, or all.
+priv fn cores_asked() -> u64 needs { std.sys.Env, Machine } {
+    let asked = std.num.parse_u64(var("FERROROD_CORES", "0")) ?? 0
+    if asked == 0 { Machine.cores() } else { asked }
+}
+
+/// The place where the memory in use is written down; 0 when there is no limit.
+priv fn room_for(most: u64, way: u64) -> u64 { if most == 0 { 0 } else { std.hot.box_new_shared(Room { held: 0, most, way }) } }
+
+/// Which way every step has to go, see `Paths`. `None`: a word that is not understood.
+priv fn way_asked() -> Option<u64> needs { std.sys.Env } {
+    let word = var("FERROROD_PATHS", "")
+    if word == "" { .Some(BY_SIZE) } else if word == "large" { .Some(AS_LARGE) } else if word == "small" { .Some(AS_SMALL) } else { .None }
+}
+
+/// What `--version` and the first line of a server say while that is on.
+priv fn way_told(way: u64) -> str { if way == BY_SIZE { "" } else { ", FERROROD_PATHS=${if way == AS_LARGE { "large" } else { "small" }}: for tests, not for speed" } }
+
+/// What needs no server.
+priv fn told_at_once(args: Vec<str>, way: u64) -> bool needs { std.sys.Stdio } {
+    if args.len() == 0 { return false }
+    match args[0] {
+        "--help" | "-h" => say(USAGE),
+        "--licenses" => say(NOTICES.trim()),
+        "--version" | "-V" | "version" => say("ferrorod $VERSION (${built_from()}${way_told(way)})"),
+        _ => return false,
+    }
+    true
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, tls.Disabled, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, http.DnsLookup, tls.Disabled, std.tasks.PoolTasks, Machine } {
         let args = std.os.args()
-        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") { say(USAGE); return 0 }
-        if args.len() > 0 && args[0] == "--version" { say("ferrorod $VERSION"); return 0 }
-        if args.len() > 1 && args[0] == "run" { return run_beside(args[1..args.len()].to_vec()) }
-        let beside = args.len() == 1 && args[0] == "beside"
-        let port = if beside { 0 } else if args.len() > 0 { std.num.parse_u64(args[0]) ?? 65536 } else { 15002 }
-        if port > 65535 || args.len() > 1 { std.sys.Stdio.eprintln(USAGE); return 2 }
-        let place = Place { book: var("FERROROD_BOOK", ".ferrorod"), host: "", port: 0, engine: var("FERROROD_ENGINE", "on") != "off", python: var("FERROROD_PYTHON", var("PYSPARK_PYTHON", "python3")), classic: beside, cores: std.num.parse_u64(var("FERROROD_CORES", "0")) ?? 0 }
-        let spark = var("FERROROD_SPARK", "")
-        if spark != "" {
-            let parts = spark.split(":")
-            let to = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
-            if to == 0 || to > 65535 { std.sys.Stdio.eprintln("ferrorod: FERROROD_SPARK must be host:port, not $spark"); return 2 }
-            place.host = parts[0].clone()
-            place.port = to.to_u16()
-            std.sys.Fs.create_dir(place.book) ?? ()
-        }
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 64 }) catch {
-            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: cannot listen on port $port: ${kind.message()}"); return 1 },
-        }
-        let sessions = Registry.new(move place)
-        if beside {
-            let own = std.sys.Net.local_port(listener) ?? 0
-            std.sys.Stdio.write_out(std.bytes.of_str("$own\n").view_of()) ?? ()
-        } else { std.sys.Stdio.eprintln("ferrorod listens on sc://localhost:$port") }
-        scope {
-            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            if beside { let end: std.tasks.Task<(), std.tasks.NoError> = fork { end_with_parent() }; tasks.push_linear(move end) }
-            while true {
-                let peer = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(10)); continue } }
-                // A task may take a number with it, but not the connection itself.
-                let raw = std.os.into_raw(move peer)
-                let task: std.tasks.Task<(), std.tasks.NoError> = fork { serve(std.os.from_raw(raw), sessions) }
-                tasks.push_linear(move task)
+        let asked = way_asked()
+        let .Some(way) = asked else { std.sys.Stdio.eprintln("ferrorod: FERROROD_PATHS must be large or small, not ${var("FERROROD_PATHS", "")}"); return 2 }
+        provide { Paths(way) } {
+            if told_at_once(args, way) { return 0 }
+            if args.len() > 1 && args[0] == "run" { if way != BY_SIZE { std.sys.Stdio.eprintln("ferrorod $VERSION${way_told(way)}") }; return run_beside(args[1..args.len()].to_vec()) }
+            if args.len() == 2 && args[0] == "guard" { return guard_it(args[1]) }
+            let beside = args.len() == 1 && args[0] == "beside"
+            let port = if beside { 0 } else if args.len() > 0 { std.num.parse_u64(args[0]) ?? 65536 } else { 15002 }
+            if port > 65535 || args.len() > 1 { std.sys.Stdio.eprintln("ferrorod: ${not_understood(args)}\n\n$USAGE"); return 2 }
+            let dialect = var("FERROROD_DIALECT", "")
+            if !(dialect == "" || is_word(dialect, "SPARK") || is_word(dialect, "DATABRICKS")) { std.sys.Stdio.eprintln("ferrorod: FERROROD_DIALECT must be spark or databricks, not $dialect"); return 2 }
+            let limit = memory_asked()
+            if limit is .None { std.sys.Stdio.eprintln("ferrorod: FERROROD_MEMORY must be a number of gigabytes, not ${var("FERROROD_MEMORY", "")}"); return 2 }
+            let room = room_for(limit ?? 0, way)
+            let .Some((fails, known, seed)) = ties_asked() else { return 2 }
+            let .Some(luck) = luck_asked(var("FERROROD_TIES_LUCK", "")) else { std.sys.Stdio.eprintln("ferrorod: FERROROD_TIES_LUCK must be 1, or some of rows, order, digits, error and unknown with commas, not ${var("FERROROD_TIES_LUCK", "")}"); return 2 }
+            if luck.len() > 0 && var("FERROROD_TIES", "") == "" { std.sys.Stdio.eprintln("ferrorod: FERROROD_TIES_LUCK tells in the file that FERROROD_TIES names, or in the errors with FERROROD_TIES=-"); return 2 }
+            let place = Place { ties: var("FERROROD_TIES", "").replace("%p", "${std.sys.Process.pid()}"), ties_fail: fails, luck, known, seed, book: var("FERROROD_BOOK", ".ferrorod"), host: "", port: 0, engine: var("FERROROD_ENGINE", "on") != "off", python: var("FERROROD_PYTHON", var("PYSPARK_PYTHON", "python3")), classic: beside, cores: cores_asked(), room, owner: var("USER", ""), bricks: is_word(dialect, "DATABRICKS"), catalogs: names_in(var("FERROROD_CATALOGS", "")), zone: home_zone(var("TZ", "")), house: "file:${std.sys.cwd() ?? ""}/spark-warehouse" }
+            let spark = var("FERROROD_SPARK", "")
+            if spark != "" {
+                let parts = spark.split(":")
+                let to = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+                if to == 0 || to > 65535 { std.sys.Stdio.eprintln("ferrorod: FERROROD_SPARK must be host:port, not $spark"); return 2 }
+                place.host = parts[0].clone()
+                place.port = to.to_u16()
+                std.sys.Fs.create_dir(place.book) ?? ()
             }
-            Vec.drain_with(move tasks) { move t => { let _ = t.join() } }
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 64 }) catch {
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: cannot listen on port $port: ${kind.message()}"); return 1 },
+            }
+            let folder = folder_of_rest(room)
+            place.rest = folder.clone()
+            if way != BY_SIZE { place.rest_from = if way == AS_LARGE { 0 } else { NEVER } }
+            let sessions = Registry.new(move place)
+            if beside {
+                let own = std.sys.Net.local_port(listener) ?? 0
+                std.sys.Stdio.write_out(std.bytes.of_str("$own\n").view_of()) ?? ()
+            } else { std.sys.Stdio.eprintln("ferrorod listens on sc://localhost:$port${way_told(way)}") }
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if beside { let end: std.tasks.Task<(), std.tasks.NoError> = fork { answer_parent(sessions) }; tasks.push_linear(move end) }
+                let guard: std.tasks.Task<(), std.tasks.NoError> = fork { guard_rest(folder) }
+                tasks.push_linear(move guard)
+                if room > 0 { let watch: std.tasks.Task<(), std.tasks.NoError> = fork { watch_memory(room) }; tasks.push_linear(move watch) }
+                while true {
+                    let peer = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(10)); continue } }
+                    // A task may take a number with it, but not the connection itself.
+                    let raw = std.os.into_raw(move peer)
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { serve(std.os.from_raw(raw), sessions) }
+                    tasks.push_linear(move task)
+                }
+                Vec.drain_with(move tasks) { move t => { let _ = t.join() } }
+            }
+            sessions.close()
+            std.sys.Net.close_quiet(move listener)
+            0
         }
-        sessions.close()
-        std.sys.Net.close_quiet(move listener)
-        0
     }
 }

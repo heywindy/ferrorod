@@ -1,12 +1,15 @@
 /// Files of Parquet: what Spark, pandas and others write, and back.
 namespace ferrorod
 
+/// What a file of ours says of who wrote it.
+const WRITER: str = "ferrorod"
+
 priv fn broken(what: str) -> SqlError { SqlError { class: "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER", message: "Could not read a file of Parquet: $what" } }
 
 /// A value of the compact form of Thrift.
-priv enum Thrift { Flag(bool), Number(i64), Bytes(Vec<u8>), Items(Vec<Thrift>), Fields(Vec<(i64, Thrift)>) }
+enum Thrift { Flag(bool), Number(i64), Bytes(Vec<u8>), Items(Vec<Thrift>), Fields(Vec<(i64, Thrift)>) }
 
-priv struct Reader { data: Vec<u8>, at: u64 }
+struct Reader { data: Vec<u8>, at: u64 }
 
 priv fn Reader.byte(mut r: Reader) -> u8 fails { SqlError } {
     if r.at >= r.data.len() { fail broken("it ends too early") }
@@ -28,7 +31,7 @@ priv fn Reader.number(mut r: Reader) -> u64 fails { SqlError } {
 
 priv fn turned(n: u64) -> i64 { let half = (n >> 1).to_i64(); if n & 1 == 1 { -half - 1 } else { half } }
 
-priv fn Reader.value(mut r: Reader, kind: u8, depth: u64) -> Thrift fails { SqlError } {
+fn Reader.value(mut r: Reader, kind: u8, depth: u64) -> Thrift fails { SqlError } {
     if depth > 32 { fail broken("it is nested too deep") }
     match kind {
         1 => .Flag(true),
@@ -69,10 +72,10 @@ priv fn Reader.value(mut r: Reader, kind: u8, depth: u64) -> Thrift fails { SqlE
     }
 }
 
-priv fn Thrift.get(t: Thrift, id: i64) -> Option<Thrift> { if t is .Fields(f) { for (k, v) in f { if k == id { return .Some(v.clone()) } } }; .None }
-priv fn Thrift.n(t: Thrift, id: i64) -> Option<i64> { if t.get(id) is .Some(.Number(x)) { .Some(x) } else { .None } }
-priv fn Thrift.items(t: Thrift, id: i64) -> Vec<Thrift> { if t.get(id) is .Some(.Items(x)) { x.clone() } else { [] } }
-priv fn Thrift.text(t: Thrift, id: i64) -> str { if t.get(id) is .Some(.Bytes(b)) { std.bytes.to_str(b.view_of()) ?? "" } else { "" } }
+fn Thrift.get(t: Thrift, id: i64) -> Option<Thrift> { if t is .Fields(f) { for (k, v) in f { if k == id { return .Some(v.clone()) } } }; .None }
+fn Thrift.n(t: Thrift, id: i64) -> Option<i64> { if t.get(id) is .Some(.Number(x)) { .Some(x) } else { .None } }
+fn Thrift.items(t: Thrift, id: i64) -> Vec<Thrift> { if t.get(id) is .Some(.Items(x)) { x.clone() } else { [] } }
+fn Thrift.text(t: Thrift, id: i64) -> str { if t.get(id) is .Some(.Bytes(b)) { std.bytes.to_str(b.view_of()) ?? "" } else { "" } }
 
 /// What was packed with Snappy.
 priv fn unsnapped(data: [u8]) -> Vec<u8> fails { SqlError } {
@@ -152,7 +155,8 @@ priv fn unpacked(data: [u8], width: u64, count: u64) -> Vec<u64> fails { SqlErro
 }
 
 /// One column of the file: how to read its values and what they are.
-priv struct Leaf { path: str, physical: i64, length: i64, kind: Type, defined: u64, repeated: u64, unit: i64 }
+@derive(Eq)
+pub struct Leaf { pub path: str, pub physical: i64, pub length: i64, pub kind: Type, pub defined: u64, pub repeated: u64, pub unit: i64 }
 
 /// How the columns of the file make one column of the table.
 priv enum Form {
@@ -162,9 +166,22 @@ priv enum Form {
     Group { of: Vec<Form>, there: u64 },
 }
 
-priv struct Plan { schema: Vec<Thrift>, at: u64, leaves: Vec<Leaf> }
+struct Plan { schema: Vec<Thrift>, at: u64, leaves: Vec<Leaf> }
 
-priv fn Plan.next(mut p: Plan) -> Thrift fails { SqlError } { if p.at >= p.schema.len() { fail broken("its schema ends too early") }; p.at += 1; p.schema[p.at - 1].clone() }
+fn Plan.next(mut p: Plan) -> Thrift fails { SqlError } { if p.at >= p.schema.len() { fail broken("its schema ends too early") }; p.at += 1; p.schema[p.at - 1].clone() }
+
+/// What 32 bits stand for. `None`: something that we do not read.
+priv fn small_type(has: Vec<i64>, old: i64) -> Option<Type> {
+    if has.contains(6) || old == 6 { return .Some(.Date) }
+    match old {
+        15 => .Some(.Tiny),
+        // UINT_8 and UINT_16 have room in the next larger type, which is what Spark reads them as.
+        16 | 11 => .Some(.Small),
+        17 | 12 => .Some(.Int),
+        13 | 14 => .None,
+        _ => if has.contains(10) { .None } else { .Some(.Int) },
+    }
+}
 
 priv fn leaf_type(t: Thrift) -> (Type, i64) fails { SqlError } {
     let name = t.text(4)
@@ -180,23 +197,16 @@ priv fn leaf_type(t: Thrift) -> (Type, i64) fails { SqlError } {
     }
     match physical {
         0 => (.Bool, 0),
-        1 => {
-            if has.contains(6) || old == 6 { return (.Date, 0) }
-            if old == 15 { return (.Tiny, 0) }
-            if old == 16 { return (.Small, 0) }
-            if (has.contains(10) && old != 17) || (old >= 11 && old <= 14) { fail unsupported("the type of the column $name in a file of Parquet") }
-            (.Int, 0)
-        },
+        1 => (small_type(has, old) ?? (fail unsupported("the type of the column $name in a file of Parquet")), 0),
         2 => {
             if has.contains(8) || old == 9 || old == 10 {
                 let unit: i64 = if old == 9 { 1000 } else { 1 }
                 let utc = old == 9 || old == 10
                 if logical is .Some(l) { if l.get(8) is .Some(m) {
                     if m.get(1) is .Some(.Flag(b)) { utc = b }
-                    if m.get(2) is .Some(.Fields(u)) { for (k, _) in u { unit = if k == 1 { 1000 } else if k == 2 { 1 } else { fail unsupported("nanoseconds in a file of Parquet") } } }
+                    if m.get(2) is .Some(.Fields(u)) { for (k, _) in u { unit = if k == 1 { 1000 } else if k == 2 { 1 } else { fail SqlError { class: "PARQUET_TYPE_ILLEGAL", message: "Illegal Parquet type: INT64 (TIMESTAMP(NANOS,$utc))." } } } }
                 } }
-                if !utc { fail unsupported("the type TIMESTAMP_NTZ in a file of Parquet") }
-                return (.Moment, unit)
+                return (if utc { .Moment } else { .Local }, unit)
             }
             if has.contains(7) || has.contains(10) && old != 14 && old != 18 || old == 7 || old == 8 || old == 14 { fail unsupported("the type of the column $name in a file of Parquet") }
             (.Long, 0)
@@ -210,7 +220,7 @@ priv fn leaf_type(t: Thrift) -> (Type, i64) fails { SqlError } {
 }
 
 /// Reads one element of the schema with all below it.
-priv fn Plan.shape(mut p: Plan, path: str, defined: u64, repeated: u64) -> (str, Type, bool, Form) fails { SqlError } {
+fn Plan.shape(mut p: Plan, path: str, defined: u64, repeated: u64) -> (str, Type, bool, Form) fails { SqlError } {
     let t = p.next()?
     let name = t.text(4)
     let whole = if path == "" { name.clone() } else { "$path.$name" }
@@ -294,12 +304,19 @@ priv fn plain_values(data: [u8], l: Leaf, count: u64) -> Vec<Value> fails { SqlE
     out
 }
 
-priv fn as_kind(n: i64, l: Leaf) -> Value { match l.kind { .Date => .Date(n), .Moment => .Moment(n * l.unit), .Decimal { scale, .. } => .Decimal { units: n, scale }, _ => .Whole(n) } }
+priv fn as_kind(n: i64, l: Leaf) -> Value { match l.kind { .Date => .Date(n), .Moment | .Local => .Moment(n * l.unit), .Decimal { scale, .. } => .Decimal { units: n, scale }, _ => .Whole(n) } }
 
 priv fn bits_for(n: u64) -> u64 { let b: u64 = 0; while (1u64 << b) <= n { b += 1 }; b }
 
-priv fn squeezed_out(data: [u8], codec: i64) -> Vec<u8> fails { SqlError } {
-    match codec { 0 => data.to_vec(), 1 => unsnapped(data)?, 2 => fail unsupported("Parquet with GZIP"), 6 => fail unsupported("Parquet with ZSTD"), _ => fail unsupported("Parquet with this compression") }
+/// `most`: how long the page says that it is without the compression. Nothing longer is taken.
+priv fn squeezed_out(data: [u8], codec: i64, most: u64) -> Vec<u8> fails { SqlError } {
+    match codec {
+        0 => data.to_vec(),
+        1 => unsnapped(data)?,
+        2 => std.compress.gzip.decompress(data, most) catch { _ => fail broken("a page with GZIP cannot be read") },
+        6 => std.compress.zstd.decompress(data, most) catch { _ => fail broken("a page with ZSTD cannot be read") },
+        _ => fail unsupported("Parquet with this compression (number $codec)"),
+    }
 }
 
 priv fn read_column(file: Vec<u8>, chunk: Thrift, l: Leaf, mut into: Levels) fails { SqlError } {
@@ -308,28 +325,33 @@ priv fn read_column(file: Vec<u8>, chunk: Thrift, l: Leaf, mut into: Levels) fai
     let total = (meta.n(5) ?? 0).to_u64()
     let start = meta.n(9) ?? 0
     if meta.n(11) is .Some(d) { if d > 0 && d < start { start = d } }
-    let r = Reader { data: [], at: 0 }
     let from = start.to_u64()
     let size = (meta.n(7) ?? 0).to_u64()
     if from + size > file.len() { fail broken("a column lies outside of it") }
-    r.data = file[from..from + size].to_vec()
+    read_pages(file[from..from + size].to_vec(), codec, total, l, mut into)?
+}
+
+/// All pages of one column in one group of rows.
+fn read_pages(move data: Vec<u8>, codec: i64, total: u64, l: Leaf, mut into: Levels) fails { SqlError } {
+    let r = Reader { data, at: 0 }
     let words: Vec<Value> = []
     let seen: u64 = 0
     while seen < total {
         let head = r.value(12, 0)?
         let packed = (head.n(3) ?? 0).to_u64()
+        let most = (head.n(2) ?? 0).to_u64()
         if r.at + packed > r.data.len() { fail broken("a page is too long") }
         let body = r.data[r.at..r.at + packed].to_vec()
         r.at += packed
         match head.n(1) ?? -1 {
             2 => {
                 let .Some(d) = head.get(7) else { fail broken("a dictionary without a head") }
-                words = plain_values(squeezed_out(body.view_of(), codec)?.view_of(), l, (d.n(1) ?? 0).to_u64())?
+                words = plain_values(squeezed_out(body.view_of(), codec, most)?.view_of(), l, (d.n(1) ?? 0).to_u64())?
             },
             0 => {
                 let .Some(d) = head.get(5) else { fail broken("a page without a head") }
                 let n = (d.n(1) ?? 0).to_u64()
-                let data = squeezed_out(body.view_of(), codec)?
+                let data = squeezed_out(body.view_of(), codec, most)?
                 let at: u64 = 0
                 let levels: Vec<Vec<u64>> = []
                 for top in [l.repeated, l.defined] {
@@ -353,7 +375,7 @@ priv fn read_column(file: Vec<u8>, chunk: Thrift, l: Leaf, mut into: Levels) fai
                 let defined: Vec<u64> = if l.defined == 0 { Vec.filled(n, 0) } else { unpacked(body[long_r..long_r + long_d], bits_for(l.defined), n)? }
                 let rest = body[long_r + long_d..body.len()]
                 let plain = d.get(7) is .Some(.Flag(false))
-                let data = if plain { rest.to_vec() } else { squeezed_out(rest, codec)? }
+                let data = if plain { rest.to_vec() } else { squeezed_out(rest, codec, most)? }
                 page_values(data.view_of(), d.n(4) ?? 0, l, repeated, defined, words, mut into)?
                 seen += n
             },
@@ -512,7 +534,7 @@ fn from_parquet(data: Vec<u8>, wanted: Option<Vec<Column>>) -> Table fails { Sql
         cols.push(Col.of(cells))
     }
     known_variants(end, mut columns, mut cols, count)?
-    let .Some(want) = wanted else { return Table { columns, cols, count } }
+    let .Some(want) = wanted else { return Table { columns, cols, stands: .Sure, count } }
     // A column that the file lacks is NULL, and the others must have the type that the user says.
     let out: Vec<Col> = []
     for w in want {
@@ -523,7 +545,7 @@ fn from_parquet(data: Vec<u8>, wanted: Option<Vec<Column>>) -> Table fails { Sql
             .None => out.push(Col.of(Vec.filled(count, .Null))),
         }
     }
-    Table { columns: want.clone(), cols: out, count }
+    Table { columns: want.clone(), cols: out, stands: .Sure, count }
 }
 
 priv struct Writer { out: std.bytes.Bytes, last: Vec<i64> }
@@ -552,7 +574,7 @@ priv fn schema_into(mut w: Writer, name: str, kind: Type, nullable: bool, path: 
     let d = if nullable { defined + 1 } else { defined }
     let how: i64 = if nullable { 1 } else { 0 }
     w.open()
-    let physical: i64 = match kind { .Bool => 0, .Tiny | .Small | .Int | .Date => 1, .Long => 2, .Moment => 3, .Float => 4, .Double => 5, .Text | .Binary => 6, .Decimal { precision, .. } => if precision <= 9 { 1 } else if precision <= 18 { 2 } else { 7 }, .Null => fail unsupported("a column of the type VOID in a file of Parquet"), _ => -1 }
+    let physical: i64 = match kind { .Bool => 0, .Tiny | .Small | .Int | .Date => 1, .Long | .Local => 2, .Moment => 3, .Float => 4, .Double => 5, .Text | .Binary => 6, .Decimal { precision, .. } => if precision <= 9 { 1 } else if precision <= 18 { 2 } else { 7 }, .Null => fail unsupported("a column of the type VOID in a file of Parquet"), _ => -1 }
     if physical >= 0 {
         w.int(1, physical)
         if physical == 7 { w.int(2, 16) }
@@ -562,6 +584,8 @@ priv fn schema_into(mut w: Writer, name: str, kind: Type, nullable: bool, path: 
             .Text => { w.int(6, 0); w.field(10, 12); w.open(); w.field(1, 12); w.open(); w.close(); w.close() },
             .Tiny => w.int(6, 15),
             .Small => w.int(6, 16),
+            // In no zone, and in millionths of a second. There is no older way to say it.
+            .Local => { w.field(10, 12); w.open(); w.field(8, 12); w.open(); w.field(1, 2); w.field(2, 12); w.open(); w.field(2, 12); w.open(); w.close(); w.close(); w.close(); w.close() },
             .Date => { w.int(6, 6); w.field(10, 12); w.open(); w.field(6, 12); w.open(); w.close(); w.close() },
             .Decimal { precision, scale } => { w.int(6, 5); w.int(7, scale); w.int(8, precision); w.field(10, 12); w.open(); w.field(5, 12); w.open(); w.int(1, scale); w.int(2, precision); w.close(); w.close() },
             _ => (),
@@ -598,13 +622,30 @@ priv fn schema_into(mut w: Writer, name: str, kind: Type, nullable: bool, path: 
     }
 }
 
-priv fn leaves_in(kind: Type) -> u64 {
+fn leaves_in(kind: Type) -> u64 {
     match kind {
         .List { of, .. } => leaves_in(of.view()),
         .Map { key, value, .. } => leaves_in(key.view()) + leaves_in(value.view()),
         .Record(fields) => { let n: u64 = 0; for f in fields { n += leaves_in(f.kind) }; n },
         .Variant => 2,
         _ => 1,
+    }
+}
+
+/// Writes a value that is no list, map or struct.
+priv fn stored_alone(v: Value, kind: Type, mut into: Filled) fails { SqlError } {
+    match v {
+        .Bool(b) => into.flags.push(b),
+        .Whole(n) | .Date(n) => put_little(mut into.data, n, if into.physical == 1 { 4 } else { 8 }),
+        .Big { units, .. } => { put_large(mut into.data, units.shr(64).to_i64_wrapping()); put_large(mut into.data, units.to_i64_wrapping()) },
+        .Decimal { units, .. } if into.physical == 7 => { put_large(mut into.data, if units < 0 { -1 } else { 0 }); put_large(mut into.data, units) },
+        .Decimal { units, .. } => put_little(mut into.data, units, if into.physical == 1 { 4 } else { 8 }),
+        .Double(x) => if kind is .Float { put_little(mut into.data, x.to_f32().to_bits().to_i64(), 4) } else { put_little(mut into.data, x.to_bits().to_i64(), 8) },
+        .Moment(m) if kind is .Local => put_little(mut into.data, m, 8),
+        .Moment(m) => { let day = floor_div(m, 86400000000); put_little(mut into.data, (m - day * 86400000000) * 1000, 8); put_little(mut into.data, day + JULIAN, 4) },
+        .Text(t) => { put_little(mut into.data, t.len().to_i64(), 4); into.data.push_str(t) },
+        .Bytes(b) => { put_little(mut into.data, b.len().to_i64(), 4); into.data.push_bytes(b.view_of()) },
+        _ => fail unsupported("such a value in a file of Parquet"),
     }
 }
 
@@ -645,18 +686,7 @@ priv fn stored(v: Value, kind: Type, nullable: bool, leaf: u64, defined: u64, ag
         _ => {
             into[leaf].levels.push(d)
             into[leaf].again.push(again)
-            match v {
-                .Bool(b) => into[leaf].flags.push(b),
-                .Whole(n) | .Date(n) => put_little(mut into[leaf].data, n, if into[leaf].physical == 1 { 4 } else { 8 }),
-                .Big { units, .. } => { put_large(mut into[leaf].data, units.shr(64).to_i64_wrapping()); put_large(mut into[leaf].data, units.to_i64_wrapping()) },
-                .Decimal { units, .. } if into[leaf].physical == 7 => { put_large(mut into[leaf].data, if units < 0 { -1 } else { 0 }); put_large(mut into[leaf].data, units) },
-                .Decimal { units, .. } => put_little(mut into[leaf].data, units, if into[leaf].physical == 1 { 4 } else { 8 }),
-                .Double(x) => if kind is .Float { put_little(mut into[leaf].data, x.to_f32().to_bits().to_i64(), 4) } else { put_little(mut into[leaf].data, x.to_bits().to_i64(), 8) },
-                .Moment(m) => { let day = floor_div(m, 86400000000); put_little(mut into[leaf].data, (m - day * 86400000000) * 1000, 8); put_little(mut into[leaf].data, day + JULIAN, 4) },
-                .Text(t) => { put_little(mut into[leaf].data, t.len().to_i64(), 4); into[leaf].data.push_str(t) },
-                .Bytes(b) => { put_little(mut into[leaf].data, b.len().to_i64(), 4); into[leaf].data.push_bytes(b.view_of()) },
-                _ => fail unsupported("such a value in a file of Parquet"),
-            }
+            stored_alone(v, kind, mut into[leaf])?
         },
     }
 }
@@ -681,20 +711,30 @@ priv fn put_levels(mut b: std.bytes.Bytes, levels: Vec<u64>, top: u64) {
     b.push_bytes(w.out.view_of())
 }
 
-fn to_parquet(t: Table) -> Vec<u8> fails { SqlError } {
+/// The columns of a file: what its footer says of them, and the leaves of each. Those of column `i` begin at `first[i]`.
+struct Plan_of_file { tree: std.bytes.Bytes, nodes: u64, leaves: Vec<Filled>, first: Vec<u64> }
+
+fn plan_of_file(columns: Vec<Column>) -> Plan_of_file fails { SqlError } {
     let tree = Writer { out: std.bytes.Bytes.new(), last: [] }
-    let filled: Vec<Filled> = []
+    let leaves: Vec<Filled> = []
+    let first: Vec<u64> = []
     let nodes: u64 = 1
-    for i in 0..t.columns.len() {
-        let kind = opened(t.columns[i].kind)
-        let from = filled.len()
-        nodes += schema_into(mut tree, t.columns[i].name, kind, true, [], 0, 0, mut filled)?
-        for r in 0..t.count { stored(t.cols[i].at(r), kind, true, from, 0, 0, 0, mut filled)? }
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str("PAR1")
-    let places: Vec<(u64, u64)> = []
-    for f in filled {
+    for c in columns { first.push(leaves.len()); nodes += schema_into(mut tree, c.name, opened(c.kind), true, [], 0, 0, mut leaves)? }
+    first.push(leaves.len())
+    Plan_of_file { tree: tree.out, nodes, leaves, first }
+}
+
+/// Some rows of a leaf as they stand in the file, and how many values that are.
+struct Paged { bytes: Vec<u8>, values: u64 }
+
+/// The cells of column `i`, as one page for each of its leaves.
+fn Plan_of_file.pages(s: Plan_of_file, i: u64, kind: Type, c: Col) -> Vec<Paged> fails { SqlError } {
+    let into: Vec<Filled> = []
+    for f in s.leaves[s.first[i]..s.first[i + 1]] { into.push(Filled { path: [], physical: f.physical, defined: f.defined, repeated: f.repeated, levels: [], again: [], data: std.bytes.Bytes.new(), flags: [], kind: f.kind.clone() }) }
+    let own = opened(kind)
+    for r in 0..c.len() { stored(c.at(r), own, true, 0, 0, 0, 0, mut into)? }
+    let out: Vec<Paged> = []
+    for f in into {
         let page = std.bytes.Bytes.new()
         put_levels(mut page, f.again, f.repeated)
         put_levels(mut page, f.levels, f.defined)
@@ -702,7 +742,6 @@ fn to_parquet(t: Table) -> Vec<u8> fails { SqlError } {
             let i: u64 = 0
             while i < f.flags.len() { let b: u64 = 0; for j in 0..8 { if i + j < f.flags.len() && f.flags[i + j] { b = b | (1u64 << j) } }; page.push_byte(b.to_u8()); i += 8 }
         } else { page.push_bytes(f.data.view_of()) }
-        let at = out.len()
         let head = Writer { out: std.bytes.Bytes.new(), last: [] }
         head.open()
         head.int(1, 0)
@@ -710,51 +749,121 @@ fn to_parquet(t: Table) -> Vec<u8> fails { SqlError } {
         head.int(3, page.len().to_i64())
         head.field(5, 12); head.open(); head.int(1, f.levels.len().to_i64()); head.int(2, 0); head.int(3, 3); head.int(4, 3); head.close()
         head.close()
-        out.push_bytes(head.out.view_of())
-        out.push_bytes(page.view_of())
-        places.push((at, out.len() - at))
+        head.out.push_bytes(page.view_of())
+        out.push(Paged { bytes: head.out.into_vec(), values: f.levels.len() })
     }
+    out
+}
+
+/// The pages of all rows of a column: first those of its first leaf. `c`: these rows alone.
+fn Plan_of_file.all_pages(s: Plan_of_file, i: u64, kind: Type, c: Col) -> Vec<Vec<Paged>> needs { std.tasks.Tasks } fails { SqlError } {
+    let starts: Vec<u64> = [0]
+    let page = lot(PAGE_ROWS, c.len())
+    while starts[starts.len() - 1] + page < c.len() { starts.push(starts[starts.len() - 1] + page) }
+    s.behind_each_other(i, std.tasks.par_map_dynamic(starts, 1, |a| {
+        try { .Ok(s.pages(i, kind, if c.len() <= page { c.clone() } else { c.cut(a, if a + page < c.len() { a + page } else { c.len() }) })?) } catch { x => .Err(x) }
+    }))?
+}
+
+/// The same for the pieces `from` to `to` of a column, each with the rows of one page.
+fn Plan_of_file.pages_of_pieces(s: Plan_of_file, i: u64, kind: Type, pieces: Vec<Col>, from: u64, to: u64) -> Vec<Vec<Paged>> needs { std.tasks.Tasks } fails { SqlError } {
+    s.behind_each_other(i, std.tasks.par_map_dynamic(in_places(to - from), 1, |k| { try { .Ok(s.pages(i, kind, pieces[from + k])?) } catch { x => .Err(x) } }))?
+}
+
+priv fn Plan_of_file.behind_each_other(s: Plan_of_file, i: u64, move done: Vec<std.Result<Vec<Paged>, SqlError>>) -> Vec<Vec<Paged>> fails { SqlError } {
+    let out: Vec<Vec<Paged>> = []
+    for _ in s.first[i]..s.first[i + 1] { out.push([]) }
+    for d in move done { match move d { .Ok(pages) => { let k: u64 = 0; for p in move pages { out[k].push(p); k += 1 } }, .Err(x) => fail x } }
+    out
+}
+
+/// So many bytes of cells go into one group of rows, as with Spark: a reader has to have one group of a column in memory.
+const GROUP: u64 = 134217728
+
+/// How many rows are in one group, in whole pages, when they take `size` bytes all together.
+fn rows_in_group(size: u64, count: u64) -> u64 needs { std.tasks.Tasks } {
+    let (group, page) = (batch(GROUP), lot(PAGE_ROWS, count))
+    if count == 0 || size <= group { return if count == 0 { 1 } else { count } }
+    let n = group / (size / count + 1) / page * page
+    if n == 0 { page } else { n }
+}
+
+/// Where a leaf stands in the file, for one group of rows.
+struct Placed { at: u64, size: u64, values: u64 }
+
+/// What comes after the pages. `groups`: the rows of each and where its leaves are.
+fn Plan_of_file.footer(s: Plan_of_file, columns: Vec<Column>, groups: Vec<(u64, Vec<Placed>)>) -> Vec<u8> {
     let w = Writer { out: std.bytes.Bytes.new(), last: [] }
     w.open()
     w.int(1, 1)
-    w.list(2, 12, nodes)
-    w.open(); w.text(4, "spark_schema"); w.int(5, t.columns.len().to_i64()); w.close()
-    w.out.push_bytes(tree.out.view_of())
-    w.long(3, t.count.to_i64())
-    w.list(4, 12, 1)
-    w.open()
-    w.list(1, 12, filled.len())
-    let total: u64 = 0
-    for i in 0..filled.len() {
-        let f = filled[i]
-        let (at, size) = places[i]
-        total += size
+    w.list(2, 12, s.nodes)
+    w.open(); w.text(4, "spark_schema"); w.int(5, columns.len().to_i64()); w.close()
+    w.out.push_bytes(s.tree.view_of())
+    let count: u64 = 0
+    for g in groups { count += g.0 }
+    w.long(3, count.to_i64())
+    w.list(4, 12, groups.len())
+    for g in groups {
         w.open()
-        w.long(2, at.to_i64())
-        w.field(3, 12); w.open()
-        w.int(1, f.physical)
-        w.list(2, 5, 2); w.signed(0); w.signed(3)
-        w.list(3, 8, f.path.len()); for p in f.path { w.number(p.len()); w.out.push_str(p) }
-        w.int(4, 0)
-        w.long(5, f.levels.len().to_i64())
-        w.long(6, size.to_i64())
-        w.long(7, size.to_i64())
-        w.long(9, at.to_i64())
-        w.close()
+        w.list(1, 12, s.leaves.len())
+        let total: u64 = 0
+        for i in 0..s.leaves.len() {
+            let f = s.leaves[i]
+            let x = g.1[i]
+            total += x.size
+            w.open()
+            w.long(2, x.at.to_i64())
+            w.field(3, 12); w.open()
+            w.int(1, f.physical)
+            w.list(2, 5, 2); w.signed(0); w.signed(3)
+            w.list(3, 8, f.path.len()); for p in f.path { w.number(p.len()); w.out.push_str(p) }
+            w.int(4, 0)
+            w.long(5, x.values.to_i64())
+            w.long(6, x.size.to_i64())
+            w.long(7, x.size.to_i64())
+            w.long(9, x.at.to_i64())
+            w.close()
+            w.close()
+        }
+        w.long(2, total.to_i64())
+        w.long(3, g.0.to_i64())
         w.close()
     }
-    w.long(2, total.to_i64())
-    w.long(3, t.count.to_i64())
-    w.close()
     // A file does not say itself that such a column is a VARIANT, so the types of Spark stand beside it.
     let any = false
-    for c in t.columns { any = any || has_variant(c.kind) }
-    if any { w.list(5, 12, 1); w.open(); w.text(1, TYPES); w.text(2, json_of_columns(t.columns)); w.close() }
-    w.text(6, "ferrorod")
+    for c in columns { any = any || has_variant(c.kind) }
+    if any { w.list(5, 12, 1); w.open(); w.text(1, TYPES); w.text(2, json_of_columns(columns)); w.close() }
+    w.text(6, WRITER)
     w.close()
-    out.push_bytes(w.out.view_of())
-    put_little(mut out, w.out.len().to_i64(), 4)
+    let size = w.out.len().to_i64()
+    put_little(mut w.out, size, 4)
+    w.out.push_str("PAR1")
+    w.out.into_vec()
+}
+
+fn to_parquet(t: Table) -> Vec<u8> needs { std.tasks.Tasks } fails { SqlError } {
+    let s = plan_of_file(t.columns)?
+    let out = std.bytes.Bytes.new()
     out.push_str("PAR1")
+    let step = rows_in_group(t.held(), t.count)
+    let groups: Vec<(u64, Vec<Placed>)> = []
+    let a: u64 = 0
+    loop {
+        let b = if a + step < t.count { a + step } else { t.count }
+        let places: Vec<Placed> = []
+        for i in 0..t.columns.len() {
+            for leaf in s.all_pages(i, t.columns[i].kind, if b - a == t.count { t.cols[i].clone() } else { t.cols[i].cut(a, b) })? {
+                let at = out.len()
+                let values: u64 = 0
+                for p in leaf { out.push_bytes(p.bytes.view_of()); values += p.values }
+                places.push(Placed { at, size: out.len() - at, values })
+            }
+        }
+        groups.push((b - a, places))
+        a = b
+        if a >= t.count { break }
+    }
+    out.push_bytes(s.footer(t.columns, groups).view_of())
     out.into_vec()
 }
 
@@ -776,11 +885,14 @@ priv fn holds_whole(t: Type, digits: i64) -> bool { if t is .Decimal { precision
 
 /// A column of a file as another type. Where Spark does not read it, every row says so once somebody asks for it.
 priv fn column_as(c: Col, n: u64, own: Column, to: Type) -> Col fails { SqlError } {
+    if fits_laid(own.kind, to) { let cells: Vec<Value> = Vec.with_capacity(n); for i in 0..n { cells.push(laid_as(c.at(i), own.kind, to)) }; return Col.of(cells) }
     if widens(own.kind, to) {
         let cells: Vec<Value> = Vec.with_capacity(n)
         for i in 0..n { cells.push(cast(c.at(i), to)?) }
         return Col.of(cells)
     }
+    // The numbers are taken as they are, whatever zone is meant.
+    if own.kind is .Local && to is .Moment { return c.clone() }
     let whole = own.kind is .Int || own.kind is .Long
     let clear = (whole && (to is .Text || to is .Bool)) || (own.kind is .Long && to is .Int) || (own.kind is .Text && (to is .Int || to is .Long || to is .Double || to is .Date || to is .Moment || to is .Bool)) || (own.kind is .Double && (to is .Int || to is .Long || to is .Text))
     if !clear { fail unsupported("reading Parquet with another type than it has") }

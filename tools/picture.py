@@ -1,9 +1,12 @@
 """Runs commands and draws what they print as docs/run-light.svg and docs/run-dark.svg.
-usage: tools/picture.py 'command shown' 'command run' ['command shown' 'command run' ...]"""
+usage: tools/picture.py [--to folder] 'command shown' 'command run' ['command shown' 'command run' ...]"""
 import html, re, subprocess, sys, time
 
+given = sys.argv[1:]
+to = "docs"
+if given[0] == "--to": to, given = given[1], given[2:]
 lines = []
-for shown, run in zip(sys.argv[1::2], sys.argv[2::2]):
+for shown, run in zip(given[::2], given[1::2]):
     started = time.time()
     done = subprocess.run(run, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if done.returncode: sys.exit("%s ended with %d:\n%s" % (run, done.returncode, done.stdout[-2000:]))
@@ -18,5 +21,5 @@ for name, back, edge, ink, dim, good in (("light", "#f6f8fa", "#d0d7de", "#24292
     for i, (kind, text) in enumerate(lines):
         colour = good if " passed" in text else dim if kind == "time" else ink
         out.append('<text x="18" y="%d" fill="%s"%s>%s</text>' % (32 + 22 * i, colour, ' font-weight="600"' if kind == "ask" else "", html.escape(text)))
-    open("docs/run-%s.svg" % name, "w").write("\n".join(out + ["</g></svg>"]) + "\n")
+    open("%s/run-%s.svg" % (to, name), "w").write("\n".join(out + ["</g></svg>"]) + "\n")
 print("\n".join(t for _, t in lines))

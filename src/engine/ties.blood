@@ -1,0 +1,1166 @@
+/// Which rows LIMIT takes where a query leaves it open, and the order of groups. Spark promises neither. But as long as it is told where
+/// each row is, what it does is no chance: here are the same steps.
+namespace ferrorod
+
+/// What a later LIMIT over this table takes. Only a LIMIT that stands right above it, or above columns that are chosen from it.
+@derive(Eq)
+pub enum Takes {
+    /// The first rows.
+    First,
+    /// A sorted table. For each row: the number of its keys, which rises, and which row it was before. `sizes`: how many rows were in each partition.
+    Tied { rank: Vec<u32>, from: Vec<u32>, sizes: Vec<u64> },
+    /// A sorted table of which it is open how its equal rows came. `rank`: as above.
+    Open { rank: Vec<u32> },
+    /// A table with the number of each row in one line, made by `row_number()` without a partition. What a LIMIT or `n <= 10` leaves is found as for `Tied`.
+    /// `counted`: Spark knows beforehand how many rows there are, and with fewer than are asked for it sorts them all.
+    Numbered { rank: Vec<u32>, from: Vec<u32>, sizes: Vec<u64>, counted: bool },
+    /// Groups. For a single row Spark does not group at all, if only keys are asked for: it takes the first row that there is, which is in this group.
+    Group(u64),
+}
+
+/// Whether it is open how Spark joins for this LIMIT: the rows that it leaves of the side that stays go to less than a fifth of the parts.
+fn is_race_at_cut(t: Table, k: u64) -> bool {
+    let .Joined(j) = t.parts else { return false }
+    let .Some(fed) = j.fed else { return false }
+    if k == 0 || k >= t.count || fed.home.len() == 0 { return false }
+    let (met, full): (Vec<bool>, u64) = (Vec.filled(fed.ways, false), 0)
+    for i in 0..fed.home.len() { if fed.place[i].to_u64() < k && !met[fed.home[i]] { met[fed.home[i]] = true; full += 1 } }
+    full * 5 < fed.ways
+}
+
+/// The places of the first `k` rows of a table with such a memory. `None`: they stand in front.
+fn rows_taken(t: Table, k: u64) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    if k == 0 || k >= t.count { return .None }
+    if t.parts is .Joined(j) {
+        if t.stands.is_open() { return .None }
+        let .Some(fed) = j.fed else { return .None }
+        let there: Vec<u64> = []
+        for i in 0..fed.place.len() { if fed.place[i].to_u64() < k { there.push(i) } }
+        there.truncate(k)
+        return .Some(there)
+    }
+    let .Gathered(g) = t.parts else { return .None }
+    match g.takes {
+        .First | .Open { .. } | .Numbered { .. } => .None,
+        .Group(i) => if k == 1 && i < t.count && !g.hard.contains(true) { .Some([i + 0]) } else { .None },
+        .Tied { rank, from, sizes } => if rank.len() == t.count { .Some(top_of_table(rank, from, sizes, k)) } else { .None },
+    }
+}
+
+priv fn top_of_table(rank: Vec<u32>, from: Vec<u32>, sizes: Vec<u64>, k: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let (code, now): (Vec<u64>, Vec<u64>) = (Vec.filled(rank.len(), 0), Vec.filled(rank.len(), 0))
+    for i in 0..rank.len() { let k = from[i].to_u64(); code[k] = rank[i].to_u64(); now[k] = i }
+    let out = top_of(code, sizes, k)
+    for i in 0..out.len() { out[i] = now[out[i]] }
+    out
+}
+
+/// Spark does not number all rows when only the first `k` are asked for: it takes these first, as for ORDER BY with LIMIT, and numbers them. With equal
+/// keys they are other rows, or in another order. `None`: it makes no difference.
+fn numbered_first(t: Table, k: u64) -> Option<Table> needs { std.tasks.Tasks } fails { SqlError } {
+    let .Gathered(g) = t.parts else { return .None }
+    let .Numbered { rank, from, sizes, counted } = g.takes else { return .None }
+    if rank.len() != t.count || k == 0 || k >= t.count && counted { return .None }
+    let most = if k < t.count { k } else { t.count }
+    let tied = most < t.count && rank[most] == rank[most - 1]
+    for i in 1..most { if rank[i] == rank[i - 1] { tied = true; break } }
+    if !tied { return .None }
+    let e = unsupported("the first rows by row_number() where rows have equal keys and nobody knows which of them Spark takes. ORDER BY one column more makes it sure")
+    if sizes.len() == 0 || t.is_at_rest() { fail e }
+    let own = top_of_table(rank, from, sizes, most)
+    let moved = false
+    for i in 0..own.len() { if own[i] != i { moved = true; break } }
+    if !moved { return .None }
+    // With fewer rows than are asked for it depends on what Spark knows of their number.
+    if k >= t.count { fail e }
+    let out = t.pick(own, t.stands)
+    for c in 0..t.cols.len() {
+        if c >= g.hard.len() || !g.hard[c] || t.cols[c].cells is .Unread(_) { continue }
+        let .Whole { of, tag } = t.cols[c].cells else { fail e }
+        for i in 0..of.len() { if of[i] != i.to_i64() + 1 { fail e } }
+        let now: Vec<i64> = Vec.with_capacity(own.len())
+        for i in 0..own.len() { now.push(i.to_i64() + 1) }
+        out.cols[c] = Col { cells: .Whole { of: now, tag }, holes: [] }
+    }
+    out.parts = .Gathered(Gathered { hard: g.hard.clone(), windows: true, below: .None, tasks: .Alone, over: g.over.clone() })
+    .Some(out)
+}
+
+/// The same for a condition. Only what compares the number with a literal says how many rows are asked for.
+fn numbered_for(t: Table, e: Expr) -> Option<Table> needs { std.tasks.Tasks } fails { SqlError } {
+    let .Gathered(g) = t.parts else { return .None }
+    if !(g.takes is .Numbered { .. }) { return .None }
+    let parts: Vec<Expr> = []
+    parts_in(e, mut parts)
+    let least: Option<u64> = .None
+    for p in parts { if first_asked(p, g.hard) is .Some(k) { if least is .Some(l) { if k < l { least = .Some(k) } } else { least = .Some(k) } } }
+    if least is .Some(k) { if k <= NUMBERED { return numbered_first(t, k)? } }
+    .None
+}
+
+/// Up to this number Spark does it for a condition.
+priv const NUMBERED: u64 = 1000
+
+priv fn first_asked(e: Expr, hard: Vec<bool>) -> Option<u64> {
+    let .Binary { op, left, right } = e else { return .None }
+    let (to, of, how) = if whole_literal(right.view()) is .Some(n) { (n + 0, left.view().to_owned(), op.clone()) } else if whole_literal(left.view()) is .Some(n) { (n + 0, right.view().to_owned(), match op { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", _ => op.clone() }) } else { return .None }
+    let .At(i) = bare_of(of) else { return .None }
+    if i >= hard.len() || !hard[i] { return .None }
+    let k = match how { "<=" | "=" | "<=>" => to, "<" => to - 1, _ => return .None }
+    .Some(if k < 0 { 0 } else { k.to_u64() })
+}
+
+priv fn bare_of(e: Expr) -> Expr { if e is .Cast { of, .. } { bare_of(of.view()) } else { e.clone() } }
+
+priv fn whole_literal(e: Expr) -> Option<i64> { if bare_of(e) is .Literal { value: .Whole(n), .. } { .Some(n) } else { .None } }
+
+/// Which rows of a sorted table with open ties may stand among its first `k`, where that is not sure. Nothing: it is. `None`: it is another table.
+fn open_at_cut(t: Table, k: u64) -> Option<Vec<u64>> {
+    let .Gathered(g) = t.parts else { return .None }
+    let .Open { rank } = g.takes else { return .None }
+    if rank.len() != t.count || k > t.count { return .None }
+    let equals: Vec<u64> = []
+    if k > 0 && k < t.count { if rank[k - 1] == rank[k] { for i in 0..t.count { if rank[i] == rank[k] { equals.push(i) } } } }
+    .Some(equals)
+}
+
+/// The first `k` rows of such a table.
+fn cut_open(t: Table, k: u64, m: Memory) -> Option<Table> needs { std.tasks.Tasks } {
+    let .Some(equals) = open_at_cut(t, k) else { return .None }
+    let first = in_places(k)
+    // Which rows these are may be sure where it is open how they follow each other.
+    let tied = false
+    if t.parts is .Gathered(g) { if g.takes is .Open { rank } { for i in 1..k { tied = tied || rank[i] == rank[i - 1] } } }
+    let out = t.pick(first, if tied { m.unknown_after(.Ranged) } else { .Sure })
+    if equals.len() > 0 { for i in 0..out.cols.len() { let c = open_among(out.cols[i].clone(), t.cols[i], first, equals); out.cols[i] = c } }
+    .Some(out)
+}
+
+/// The rows that are equal to the last that a LIMIT of `most` takes, when the next one is equal too.
+fn equal_at(by: Vec<Col>, places: Vec<u64>, most: u64, count: u64) -> Vec<u64> needs { std.tasks.Tasks } { if most > 0 && most < places.len() { equal_to(by, places[most - 1], places[most], count) } else { [] } }
+
+/// All rows with the keys of row `last`, if row `next` has them too: a LIMIT cuts between the two.
+fn equal_to(by: Vec<Col>, last: u64, next: u64, n: u64) -> Vec<u64> {
+    for c in by { if !same(c.at(last), c.at(next)) { return [] } }
+    let out: Vec<u64> = []
+    for i in 0..n { let all = true; for c in by { if !same(c.at(i), c.at(last)) { all = false; break } }; if all { out.push(i) } }
+    out
+}
+
+/// `c`: the cells of `all` at `places`. Of the rows `equals` nobody knows which Spark takes.
+fn open_among(c: Col, all: Col, places: Vec<u64>, equals: Vec<u64>) -> Col {
+    let alike = true
+    let those: Map<u64, bool> = Map.new()
+    for i in equals { those.insert(i + 0, true) }
+    for i in equals { if all.is_hole(i) != all.is_hole(equals[0]) || !all.is_hole(i) && !same(all.at(i), all.at(equals[0])) { alike = false; break } }
+    if alike || c.cells is .Unread(_) { return c.clone() }
+    let out = c.plain()
+    let e = unsupported("LIMIT where rows have equal keys and nobody knows which of them Spark takes. ORDER BY one column more makes it sure")
+    for i in 0..places.len() { if those.get_view(places[i]) is .Some(_) { out.wrong.push(Wrong { row: i, class: e.class.clone(), message: e.message.clone() }) } }
+    out
+}
+
+/// Rows with equal keys in the order in which Spark's `takeOrdered` gives them: the `k` least of each partition, and then of these.
+fn top_of(code: Vec<u64>, sizes: Vec<u64>, k: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let jobs: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for n in sizes { if n > 0 { jobs.push((start + 0, n + 0)) }; start += n }
+    let best: Vec<Vec<u64>> = []
+    if code.len() < beyond(MANY) { for (from, n) in jobs { best.push(least_of(code, .None, from, n, k)) } }
+    else { best = std.tasks.par_map(jobs, |job| least_of(code, .None, job.0, job.1, k)) }
+    if best.len() == 1 { return best[0].clone() }
+    let all: Vec<u64> = []
+    for b in best { for i in b { all.push(i) } }
+    let n = all.len()
+    least_of(code, .Some(all), 0, n, k)
+}
+
+/// Guava's TopKSelector, which Spark uses: it keeps up to twice as many rows as it needs and cuts them down with a quickselect, which moves
+/// rows with equal keys around. `which`: the rows, or all from `from` on.
+priv fn least_of(code: Vec<u64>, which: Option<Vec<u64>>, from: u64, n: u64, k: u64) -> Vec<u64> {
+    let kept: Vec<u64> = Vec.with_capacity(if n < 2 * k { n } else { 2 * k })
+    let most: u64 = 0
+    for i in from..from + n {
+        let row = if which is .Some(w) { w[i] } else { i }
+        let c = code[row]
+        if kept.len() < k { kept.push(row); if c > most { most = c }; continue }
+        if c >= most { continue }
+        kept.push(row)
+        if kept.len() == 2 * k {
+            let sure = cut_down(code, mut kept, k)
+            kept.truncate(k)
+            most = code[kept[sure]]
+            for j in sure + 1..k { if code[kept[j]] > most { most = code[kept[j]] } }
+        }
+    }
+    sort_stably(code, mut kept, 0, kept.len())
+    kept.truncate(k)
+    kept
+}
+
+/// Puts the `k` least in front. Gives the place from which on the largest of them must be.
+priv fn cut_down(code: Vec<u64>, mut kept: Vec<u64>, k: u64) -> u64 {
+    let (left, right) = (0u64, 2 * k - 1)
+    let sure: u64 = 0
+    let round: u64 = 0
+    let most: u64 = 0
+    while (1u64 << most) < right - left { most += 1 }
+    most = most * 3
+    while left < right {
+        let middle = (left + right + 1) / 2
+        let row = kept[middle] + 0
+        kept[middle] = kept[right] + 0
+        let next = left
+        for i in left..right { if code[kept[i]] < code[row] { let x = kept[next] + 0; kept[next] = kept[i] + 0; kept[i] = x; next += 1 } }
+        kept[right] = kept[next] + 0
+        kept[next] = row
+        if next > k { right = next - 1 } else if next < k { left = if next > left + 1 { next } else { left + 1 }; sure = next } else { break }
+        round += 1
+        if round >= most { sort_stably(code, mut kept, left, right + 1); break }
+    }
+    sure
+}
+
+priv fn sort_stably(code: Vec<u64>, mut kept: Vec<u64>, from: u64, to: u64) {
+    let order: Vec<(u64, u64, u64)> = []
+    for i in from..to { order.push((code[kept[i]], i, kept[i] + 0)) }
+    order.sort_by(|a, b| if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.1 == b.1 { .Equal } else { .Greater })
+    for i in 0..order.len() { kept[from + i] = order[i].2 }
+}
+
+/// The rows in order, and beside each a number that is the same for equal keys and rises.
+fn ranked_by(by: Vec<Col>, keys: Vec<Key>, n: u64) -> (Vec<u64>, Vec<u64>) needs { std.tasks.Tasks } {
+    if packed(by, keys, n, 0) is .Some(p) { let l = in_line(p.code, p.bits); return (l.places.clone(), l.code.clone()) }
+    let places = places_by(by, keys, n, .None)
+    let rank: Vec<u64> = Vec.with_capacity(n)
+    let now: u64 = 0
+    for i in 0..n {
+        if i > 0 { for c in by { if !same(c.at(places[i]), c.at(places[i - 1])) { now += 1; break } } }
+        rank.push(now + 0)
+    }
+    (places, rank)
+}
+
+/// The first `k` rows in this order, with those of equal keys that Spark takes. `sizes`: of the partitions.
+fn first_by(by: Vec<Col>, keys: Vec<Key>, n: u64, k: u64, sizes: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks } {
+    if packed(by, keys, n, 0) is .Some(p) { return top_of(p.code, sizes, k) }
+    let (places, rank) = ranked_by(by, keys, n)
+    let code: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { code[places[i]] = rank[i] }
+    top_of(code, sizes, k)
+}
+
+priv fn sizes_of_way(ways: Vec<Vec<u64>>, count: u64) -> Option<Vec<u64>> {
+    if ways.len() != 1 || ways[0].len() != count { return .None }
+    let out: Vec<u64> = []
+    for i in 0..count {
+        if i > 0 && ways[0][i] < ways[0][i - 1] { return .None }
+        if i == 0 || ways[0][i] != ways[0][i - 1] { out.push(0) }
+        out[out.len() - 1] += 1
+    }
+    .Some(out)
+}
+
+/// The partitions in which rows stand when somebody sorts them. `None`: it is not known which row is where.
+fn laid_out_in(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
+    if t.stands.is_open() || t.parts is .Mixed(_) { return .None }
+    // Of these only the partition of each row is known, so they say it where the rows stand one partition after the other.
+    if t.parts is .Homes { ways, .. } { return sizes_of_way(ways, t.count) }
+    if t.parts is .Joined(j) { return sizes_of_way(j.ways, t.count) }
+    let sizes = scanned(t, m)?
+    let .Some(s) = sizes else { return .None }
+    let all: u64 = 0
+    for n in s { all += n }
+    if all == t.count { .Some(s.clone()) } else { .None }
+}
+
+/// `Wide`: a DECIMAL that needs more than 64 bits, which the small table does not take. `Large`: it has no fixed size, and Spark sorts.
+priv enum Holds { Numbers, Wide, Large, Lists, Else }
+
+/// What Spark keeps and sends of an aggregate, said once of each: its arguments are bound a single time for all who ask. `plain`: how it is kept without its DISTINCT. `numbers`: how many a partition sends for each
+/// group. `flat`: each argument has a fixed width or is there as it is. `each`: the arguments, where what they hold counts. `None` for one that cannot be bound.
+struct Kept_call { name: str, distinct: bool, args: Vec<Expr>, how: Holds, plain: Holds, numbers: f64, flat: bool, each: Vec<Option<Bound>> }
+
+/// Whether the place of an aggregate has a fixed size, so that Spark need not sort for it.
+fn Kept_call.is_of_fixed_room(h: Kept_call) -> bool { h.how is .Numbers || h.how is .Wide }
+
+/// The same for calls over these columns. `reads` and `kinds`: what each reads, bound already (`argument`), where somebody has it.
+fn held_by(calls: Vec<Expr>, reads: Vec<Expr>, kinds: Vec<Type>, cols: Vec<Column>, old: bool) -> Vec<Kept_call> {
+    let out: Vec<Kept_call> = Vec.with_capacity(calls.len())
+    let scope = Scope.of(cols, old)
+    for i in 0..calls.len() {
+        let .Call { name, args, distinct } = calls[i] else { out.push(Kept_call { name: "", distinct: false, args: [], how: .Else, plain: .Else, numbers: NO_BOUND, flat: false, each: [.None] }); continue }
+        let there = i < reads.len() && reads_as_written(name, args, old)
+        let bound: Vec<Option<Bound>> = []
+        if !there { for a in args { bound.push(try { .Some(bind(a, scope)?) } catch { SqlError { .. } => .None }) } }
+        let of: Vec<Option<Type>> = if there { [.Some(kinds[i].clone())] } else { bound.map(|b| match b { .Some(x) => .Some(x.kind.clone()), .None => .None }) }
+        let plain = kept_as(name, of)
+        let how: Holds = if distinct && !is_collecting(name) { .Else } else { plain.clone() }
+        let flat = !distinct && !(how is .Else) && (if there { is_flat(reads[i], kinds[i]) } else { bound.all(|b| if b is .Some(x) { is_flat(x.what, x.kind) } else { false }) })
+        let fixed = how is .Numbers || how is .Wide
+        out.push(Kept_call { name: name.clone(), distinct, args: if distinct { args.clone() } else { [] }, how, plain, numbers: numbers_held(calls[i]), flat, each: if fixed { [] } else if there { [.Some(Bound { what: reads[i].clone(), kind: kinds[i].clone(), nullable: true })] } else { bound } })
+    }
+    out
+}
+
+/// Whether an aggregate reads its one argument and nothing made of it, so that `argument` bound the same.
+priv fn reads_as_written(name: str, args: Vec<Expr>, old: bool) -> bool { args.len() == 1 && !(args[0] is .Star(_)) && !(old && takes_double(name)) && !is_sketch(name) && name != "listagg" && name != "string_agg" }
+
+priv fn is_flat(what: Expr, kind: Type) -> bool { has_fixed_width(kind, false) || what is .At(_) || what is .Literal { .. } }
+
+/// How Spark keeps an aggregate. What has a place of a fixed size is changed where it stands. `of`: the types of its arguments.
+priv fn kept_as(name: str, of: Vec<Option<Type>>) -> Holds {
+    if is_collecting(name) { return .Lists }
+    match name {
+        "count" | "count_if" | "stddev" | "stddev_samp" | "stddev_pop" | "std" | "variance" | "var_samp" | "var_pop" | "corr" | "covar_pop" | "covar_samp" | "skewness" | "kurtosis" | "bool_and" | "bool_or" | "every" | "some" | "any" => .Numbers,
+        "sum" | "avg" | "mean" | "max" | "min" | "first" | "last" | "first_value" | "last_value" | "any_value" => {
+            if of.len() == 0 { return .Else }
+            let .Some(kind) = of[0] else { return .Else }
+            match kind { .Text | .Binary | .List { .. } | .Map { .. } | .Record(_) | .Variant => .Large, .Decimal { precision, .. } => if precision + (if name == "sum" || name == "avg" || name == "mean" { 10 } else { 0 }) > 18 { .Wide } else { .Numbers }, _ => .Numbers }
+        },
+        "max_by" | "min_by" => {
+            for k in of { let .Some(kind) = k else { return .Else }; if !has_fixed_width(kind, false) { return .Large } }
+            .Numbers
+        },
+        _ => .Else,
+    }
+}
+
+/// The groups in the order in which Spark gives them: each partition groups its own rows and sends the groups away by the hash of their keys,
+/// and the other side takes them in as they come. `seen`: the groups of each partition, as they come in it. `of`: the group of each row, where
+/// somebody knows it. `keys`: of each group, and `made`: from what. `gathered`: groups, windows or an order below had to bring the rows together.
+/// `None`: this is not known.
+fn groups_in_line(t: Table, seen: Option<Vec<Vec<u64>>>, of: Vec<u64>, keys: Vec<Col>, kinds: Vec<Column>, made: Vec<Expr>, calls: Vec<Kept_call>, all_read: bool, gathered: bool, mut m: Memory) -> Option<Group_line> needs { std.tasks.Tasks } {
+    if keys.len() == 0 || t.count == 0 { return .None }
+    let k = kept_for(calls)
+    let written = of.len() == t.count
+    if written && (k.collects || k.large && k.known) {
+        let out = groups_in_tasks(t, of, keys, kinds, made, k, calls, all_read, gathered, mut m)
+        if out.groups is .None && !t.stands.is_open() && seen is .None { if homes_of_few(k, keys, kinds, made, mut m) is .Some(h) {
+            // Nobody knows which partitions the rows were in. As long as each had most of the groups this is the order.
+            out.groups = .Some(taken_in(sent_away(seen_in_parts(of, [t.count], h.len()), h, .None), h, .None, .Together))
+            out.guess = true
+        } }
+        return .Some(out)
+    }
+    let .Some(each) = seen else { return .None }
+    // Spark may leave out an aggregate that a later step does not read, and would not sort then.
+    if !k.known || k.collects || k.large && !all_read || !written && !(k.once is .None) { return .None }
+    let (how, near) = told_of_states(t, each, keys, calls, k, mut m)
+    let alone = is_alone(each.len() <= 1, stays_in_one(t, made), t, m)
+    let .Some(homes) = homes_where_sent(t, keys, kinds, made, alone, mut m) ?? homes_of_groups(keys, kinds, made, alone, mut m) else { return .None }
+    // A task that sorts gives its own least keys first, so there the first groups say nothing when there are several.
+    let guess = how is .Open
+    if guess && k.large && !near { return .None }
+    if guess { how = .Together }
+    let soon: Option<Vec<Option<u64>>> = if k.wide { .None } else { in_small_table(keys, kinds) }
+    let groups: Vec<u64> = if k.large { by_home_and_key(keys, homes, how) } else if k.once is .Some(args) {
+        let parts: Vec<u64> = (laid_out_in(t, m) catch { SqlError { .. } => .None }) ?? []
+        let .Some(v) = values_of_groups(t, of, keys, kinds, args, mut m) else { return .None }
+        let .Some(g) = values_in_line(v, parts, if alone { 1 } else { m.ways() ?? 1 }, homes, soon, k.wide, how, mut m) else { return .None }
+        g.clone()
+    } else {
+        // Without aggregates the other side has a small table as well.
+        taken_in(sent_away(each, homes, soon), homes, if calls.len() > 0 { .None } else { soon.clone() }, how)
+    }
+    .Some(Group_line { groups: .Some(groups.clone()), tasks: if guess { .Unknown } else if alone && only_little(t) { .One } else { tasks_told(groups, homes, alone, how) }, guess })
+}
+
+/// Whether the rows are one partition only because little was sent: whoever needs another division sends them again.
+fn only_little(t: Table) -> bool { if t.parts is .Gathered(g) { g.tasks is .One } else { false } }
+
+/// Whether all groups are in one partition by the plan: the rows are, as `known` says or the table, or there is one to go to.
+priv fn is_alone(one: bool, known: bool, t: Table, m: Memory) -> bool { one && (known || is_planned_as_one(t, m)) || m.ways() == .Some(1) }
+
+/// How many tasks give the groups in this line.
+priv fn tasks_told(line: Vec<u64>, homes: Vec<u64>, alone: bool, how: Reading) -> Tasks { if alone { .Alone } else if how is .Apart { tasks_at(line, homes) } else { .One } }
+
+/// The parts of the groups when a join below sent the rows by some of these keys, and is read by where they went as soon as somebody groups them.
+priv fn homes_where_sent(t: Table, keys: Vec<Col>, kinds: Vec<Column>, made: Vec<Expr>, alone: bool, mut m: Memory) -> Option<Option<Vec<u64>>> needs { std.tasks.Tasks } {
+    if alone || !t.bytes.divided.back { return .None }
+    let .Some(on) = t.divided_for(made) else { return .None }
+    let (own, of): (Vec<Col>, Vec<Column>) = ([], [])
+    for i in on { own.push(keys[i].clone()); of.push(kinds[i].clone()) }
+    .Some(homes_in_tasks(own, of, false, mut m))
+}
+
+/// To which part each group goes, if that is known.
+priv fn homes_of_groups(keys: Vec<Col>, kinds: Vec<Column>, made: Vec<Expr>, alone: bool, mut m: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    for i in 0..keys.len() { if is_wide(kinds[i].kind) { return .None } }
+    let .Some(ways) = m.ways() else { return .None }
+    if !alone && ways > 1 && !keys_count(made) { return .None }
+    homes_by_hash(keys, kinds, if alone { 1 } else { ways }, mut m)
+}
+
+/// The partitions of rows that are read where they lie.
+fn scanned_in_line(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
+    if t.parts is .Local || t.parts is .Handed(_) || t.parts is .Spread || t.parts is .Thinned { .. } || t.parts is .Counted { dealt: false, .. } || t.parts is .Known(_) { laid_out_in(t, m)? } else { .None }
+}
+
+/// Spark leaves out a key that is a constant, and one that is there twice.
+priv fn keys_that_count(all_keys: Vec<Col>, all_kinds: Vec<Column>, made: Vec<Expr>) -> (Vec<Col>, Vec<Column>) {
+    let (keys, kinds): (Vec<Col>, Vec<Column>) = ([], [])
+    for i in 0..all_keys.len() { if makes_a_key(made, i) { keys.push(all_keys[i].clone()); kinds.push(all_kinds[i].clone()) } }
+    (keys, kinds)
+}
+
+/// Groups of which the line is known, and so how many tasks give them.
+priv fn given_by(line: Vec<u64>, homes: Vec<u64>, alone: bool, how: Reading) -> Group_line { Group_line { tasks: tasks_told(line, homes, alone, how), groups: .Some(line.clone()) } }
+
+priv fn homes_in_tasks(keys: Vec<Col>, kinds: Vec<Column>, alone: bool, mut m: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    if alone { return .Some(Vec.filled(keys[0].len(), 0)) }
+    if kinds.any(|c| is_wide(c.kind)) { return .None }
+    if m.ways() is .Some(ways) { homes_by_hash(keys, kinds, ways, mut m) } else { .None }
+}
+
+/// The same where a task may have to sort.
+priv fn groups_in_tasks(t: Table, of: Vec<u64>, all_keys: Vec<Col>, all_kinds: Vec<Column>, made: Vec<Expr>, k: Kept_for, calls: Vec<Kept_call>, all_read: bool, gathered: bool, mut m: Memory) -> Group_line needs { std.tasks.Tasks } {
+    let (keys, kinds) = keys_that_count(all_keys, all_kinds, made)
+    if keys.len() == 0 { return Group_line {} }
+    let count = keys[0].len()
+    // A task cannot have met more groups than there are (`few_groups`). A DISTINCT brings the rows together by what it reads first.
+    let few = k.collects && !m.crowded && (if k.once is .None { count } else { t.count }) < m.limit
+    let hole = group_of_null(keys, kinds)
+    let read = scanned_in_line(t, m) catch { SqlError { .. } => .None }
+    let parts: Option<Vec<u64>> = if read is .None && gathered && !t.stands.is_open() && is_in_one(t) { .Some([t.count]) } else { read.clone() }
+    let unknown = parts is .None
+    let lies = parts ?? []
+    let in_line = !(read is .None) && (all_read || few)
+    let alone = is_alone(lies.len() == 1, read is .None || stays_in_one(t, made), t, m)
+    let seen = if unknown { [] } else { seen_in_parts(of, lies, count) }
+    let (how, near): (Reading, bool) = if unknown { (.Open, false) } else { told_of_states(t, seen, keys, calls, k, mut m) }
+    let homes: Option<Vec<u64>> = if unknown { .None } else { homes_where_sent(t, all_keys, all_kinds, made, alone, mut m) ?? homes_in_tasks(keys, kinds, alone, mut m) }
+    // Where the groups go, if that says in which line they come.
+    let to: Option<Vec<u64>> = if in_line && (!(how is .Open) || few) { homes.clone() } else { .None }
+    // Spark sorts by the keys at once then, whatever else it does before.
+    let sorted = if to is .Some(h) { if k.collects { Group_line {} } else { given_by(by_home_and_key(keys, h, how), h, alone, how) } } else { Group_line {} }
+    if m.crowded || !(k.once is .None) || unknown { if if k.collects { !few } else { !(hole is .None) } { sorted.open = more_than_one(of, count) }; return sorted }
+    if !k.collects && hole is .None { return sorted }
+    if few {
+        return few_in_turn(seen, to, alone, how)
+    }
+    let w = Taking { limit: if k.collects { m.limit } else { 0 }, hole, rank: places_after(.Some(by_keys(keys)), count) }
+    let out = w.lined_up(of, lies, homes, count, how)
+    // Spark makes what it sends smaller, and nobody knows by how much.
+    out.guess = how is .Open && near && !(homes is .None)
+    if out.guess { out.groups = w.lined_up(of, lies, homes, count, .Together).groups.clone() }
+    // Spark may leave out an aggregate that a later step does not read, and would not sort then.
+    if !in_line { out.groups = .None }
+    if out.groups is .Some(g) && !out.guess { if homes is .Some(to) { out.tasks = tasks_told(g, to, alone, how) } }
+    out
+}
+
+/// Groups of which no task has so many that it sorts. `to`: where each goes.
+priv fn few_in_turn(seen: Vec<Vec<u64>>, to: Option<Vec<u64>>, alone: bool, how: Reading) -> Group_line {
+    let .Some(h) = to else { return Group_line {} }
+    if !(how is .Open) { return given_by(taken_in(sent_away(seen, h, .None), h, .None, how), h, alone, how) }
+    Group_line { groups: .Some(taken_in(sent_away(seen, h, .None), h, .None, .Together)), guess: true }
+}
+
+/// The group of NULL, where Spark sorts by one number: these rows move others.
+priv fn group_of_null(keys: Vec<Col>, kinds: Vec<Column>) -> Option<u64> {
+    if fits_in_prefix(keys, kinds) { for g in 0..keys[0].len() { if keys[0].at(g) is .Null { return .Some(g) } } }
+    .None
+}
+
+/// Whether the rows of these windows are one partition and grouping them by `made` sends nothing: what the windows were divided by is among it.
+/// The same is so after a join by some of these keys, unless its rows are read by where they came from.
+priv fn stays_in_one(t: Table, made: Vec<Expr>) -> bool {
+    if !t.stands.is_open() && !t.bytes.divided.back && t.parts is .Counted { sizes, .. } { if sizes.len() == 1 && !(t.divided_for(made) is .None) { return true } }
+    let .Gathered(g) = t.parts else { return false }
+    let .Some(w) = g.over.top else { return false }
+    is_in_one(t) && !t.stands.is_open() && w.partition.len() > 0 && w.partition.all(|e| made.contains(e))
+}
+
+/// Whether what came out of an exchange is one partition, as all that is little.
+fn is_in_one(t: Table) -> bool { if t.parts is .Gathered(g) { g.tasks is .One || g.tasks is .Alone } else { false } }
+
+/// The groups of several rows.
+priv fn more_than_one(of: Vec<u64>, count: u64) -> Vec<bool> {
+    let (met, out): (Vec<bool>, Vec<bool>) = (Vec.filled(count, false), Vec.filled(count, false))
+    for g in of { if met[g] { out[g] = true }; met[g] = true }
+    out
+}
+
+/// How many of these follow each other in each task, where each part has its own.
+fn tasks_at(line: Vec<u64>, homes: Vec<u64>) -> Tasks {
+    let out: Vec<u64> = []
+    for i in 0..line.len() { if i > 0 && homes[line[i]] == homes[line[i - 1]] { out[out.len() - 1] += 1 } else { out.push(1) } }
+    .Of(out)
+}
+
+/// Whether the only key is a number and some group has NULL for it. Then a sort moves rows.
+fn has_null_number(keys: Vec<Col>, kinds: Vec<Column>) -> bool { keys.len() == 1 && has_holes(keys, [Key { down: false, nulls_first: true }], kinds[0].kind, keys[0].len()) }
+
+/// The rows as the aggregates see them where Spark sorts for them: each partition sorts its own rows by the key, and the other side sorts the groups that come. Both
+/// times NULLs move others.
+priv fn rows_sorted_twice(of: Vec<u64>, parts: Vec<u64>, homes: Vec<u64>, keys: Vec<Col>, how: Reading) -> Vec<u64> needs { std.tasks.Tasks } {
+    let sorted = by_keys(keys)
+    let rank: Vec<u64> = Vec.filled(homes.len(), 0)
+    for i in 0..sorted.len() { rank[sorted[i]] = i }
+    let hole: Vec<bool> = []
+    for g in 0..homes.len() { hole.push(keys[0].at(g) is .Null) }
+    let (sent, held): (Vec<u64>, Vec<Vec<u64>>) = ([], [])
+    let at: u64 = 0
+    for n in parts {
+        let own: Vec<u64> = []
+        for i in at..at + n { own.push(of[i] + 0) }
+        let (groups, rows): (Vec<u64>, Vec<Vec<u64>>) = ([], [])
+        for i in sorted_moved(own, rank, hole) {
+            if groups.len() == 0 || groups[groups.len() - 1] != own[i] { groups.push(own[i] + 0); rows.push([]) }
+            rows[rows.len() - 1].push(at + i)
+        }
+        let line: Vec<(u64, u64)> = []
+        for i in 0..groups.len() { line.push((homes[groups[i]] + 0, i)) }
+        line.sort_by(|a, b| if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.1 == b.1 { .Equal } else { .Greater })
+        for (_, i) in line { sent.push(groups[i] + 0); held.push(rows[i].clone()) }
+        at += n
+    }
+    let out: Vec<u64> = Vec.with_capacity(of.len())
+    if parts.len() == 1 { for h in held { for r in h { out.push(r + 0) } }; return out }
+    let places: Vec<u64> = []
+    for g in sent { places.push(homes[g] + 0) }
+    for task in in_tasks(sent.len(), places, how) {
+        let own: Vec<u64> = []
+        for i in task { own.push(sent[i] + 0) }
+        for i in sorted_moved(own, rank, hole) { for r in held[task[i]] { out.push(r + 0) } }
+    }
+    out
+}
+
+/// The places of these groups in the order of their keys, where NULLs moved others before.
+priv fn sorted_moved(of: Vec<u64>, rank: Vec<u64>, hole: Vec<bool>) -> Vec<u64> {
+    let nulls: Vec<bool> = []
+    for g in of { nulls.push(hole[g]) }
+    let line: Vec<(u64, u64, u64)> = []
+    for i in holes_first(0, nulls) { line.push((rank[of[i]] + 0, line.len(), i)) }
+    line.sort_by(|a, b| if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.1 == b.1 { .Equal } else { .Greater })
+    let out: Vec<u64> = []
+    for (_, _, i) in line { out.push(i) }
+    out
+}
+
+/// `dropDuplicates` is `first` of each other column, for which Spark may sort. `kept`: the first rows as they stand.
+fn first_is_sure(t: Table, by: Vec<u64>, keys: Vec<Col>, kept: Vec<u64>, mut m: Memory) -> () needs { std.tasks.Tasks } fails { SqlError } {
+    if by.len() != 1 || kept.len() == t.count { return }
+    let fixed = true
+    for i in 0..t.columns.len() { if i != by[0] { match t.columns[i].kind { .Text | .Binary | .List { .. } | .Map { .. } | .Record(_) | .Variant => fixed = false, _ => {} } } }
+    let kinds: Vec<Column> = [t.columns[by[0]].clone()]
+    let own: Vec<Col> = [keys[0].pick(kept)]
+    if fixed || !has_null_number(own, kinds) { return }
+    let of = groups_of(keys, t.count).of
+    let now = kept.clone()
+    let e = unsupported("dropDuplicates by a number with NULL beside a text: Spark sorts for it, which moves the rows. Another key beside it, or a window, makes it sure")
+    let .Some(parts) = laid_out_in(t, m)? else { fail e }
+    let how = m.reading(t.count, bytes_of_rows(t.cols, t.count, m.one_task()), parts.len())
+    if how is .Open { fail e }
+    let .Some(homes) = homes_by_hash(own, kinds, if parts.len() <= 1 { 1 } else { m.ways() ?? 1 }, mut m) else { fail e }
+    let there: Vec<bool> = Vec.filled(kept.len(), false)
+    for r in rows_sorted_twice(of, parts, homes, own, how) { if !there[of[r]] { there[of[r]] = true; now[of[r]] = r + 0 } }
+    for g in 0..kept.len() { if now[g] != kept[g] { for c in t.cols { if !same(c.at(now[g]), c.at(kept[g])) { fail e } } } }
+}
+
+/// The groups of each partition, as they come in it. `of`: the group of each row.
+fn seen_in_parts(of: Vec<u64>, parts: Vec<u64>, count: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let last: Vec<u64> = Vec.filled(count, 0)
+    let (at, side) = (0u64, 0u64)
+    for n in parts {
+        side += 1
+        let own: Vec<u64> = []
+        for i in at..at + n { let g = of[i]; if last[g] != side { last[g] = side + 0; own.push(g + 0) } }
+        at += n
+        out.push(own)
+    }
+    out
+}
+
+/// The groups of each partition, if it is known where the rows are and how what the partitions send is read.
+fn groups_seen(t: Table, of: Vec<u64>, keys: Vec<Col>, made: Vec<Expr>, calls: u64, waiting: Option<Expr>, mut m: Memory) -> Option<Vec<Vec<u64>>> needs { std.tasks.Tasks } fails { SqlError } {
+    if t.count == 0 || keys.len() == 0 { return .None }
+    let known: Option<Vec<u64>> = if stays_in_one(t, made) { .Some([t.count]) } else { scanned_in_line(t, m)? }
+    let .Some(parts) = known else { return .None }
+    let count = keys[0].len()
+    // Each group is sent once at least.
+    if parts.len() > 1 || !is_planned_as_one(t, m) && !stays_in_one(t, made) { if m.reading(count, (count * (8 + 8 * keys.len())).to_f64(), 1) is .Open { return .None } }
+    if of.len() == t.count { return .Some(seen_in_parts(of, parts, count)) }
+    .Some(looked_up_in_parts(t, parts, waiting, made, keys, mut m)?)
+}
+
+/// The same for groups that were made in pieces, where nobody wrote down which row is in which. A partition is read only until all groups were there.
+/// `kept`: the condition that the rows have to meet. `made`: the keys, and `keys`: of each group.
+fn looked_up_in_parts(t: Table, parts: Vec<u64>, kept: Option<Expr>, made: Vec<Expr>, keys: Vec<Col>, mut m: Memory) -> Vec<Vec<u64>> needs { std.tasks.Tasks } fails { SqlError } {
+    let count = keys[0].len()
+    let on: Vec<u64> = []
+    for e in made { columns_in(e, mut on) }
+    if kept is .Some(e) { columns_in(e, mut on) }
+    let out: Vec<Vec<u64>> = []
+    let at: u64 = 0
+    for n in parts {
+        let (own, there): (Vec<u64>, Vec<bool>) = ([], Vec.filled(count, false))
+        let (from, step) = (at + 0, count * 4 + 4096)
+        while from < at + n && own.len() < count {
+            let to = if from + step < at + n { from + step } else { at + n }
+            let rows: Vec<u64> = []
+            for i in from..to { rows.push(i) }
+            let cols: Vec<Col> = []
+            for i in 0..t.cols.len() { cols.push(if on.contains(i) { t.cols[i].pick(rows) } else { Col { cells: .Unread(rows.len()), holes: [] } }) }
+            let many = rows.len()
+            if kept is .Some(e) { let good = kept_by(e, cols, many, mut m)?; cols = picked(cols, good); many = good.len() }
+            let both: Vec<Col> = []
+            for k in 0..made.len() { both.push(keys[k].followed_by(column(made[k], cols, many, mut m)?)) }
+            let of = groups_of(both, count + many).of
+            for i in count..count + many { if !there[of[i]] { there[of[i]] = true; own.push(of[i] + 0) } }
+            from = to
+            step = step * 2
+        }
+        at += n
+        out.push(own)
+    }
+    out
+}
+
+/// How the states of the groups are read that the partitions send, and whether they fit in one task as long as nothing that Spark adds to them is counted.
+priv fn told_of_states(t: Table, seen: Vec<Vec<u64>>, keys: Vec<Col>, calls: Vec<Kept_call>, k: Kept_for, mut m: Memory) -> (Reading, bool) needs { std.tasks.Tasks } {
+    if seen.len() <= 1 && (stays_in_one(t, []) || is_planned_as_one(t, m)) { return (.Together, true) }
+    let (most, many) = (m.one_task(), 0u64)
+    for s in seen { many += s.len() }
+    let bytes = many.to_f64() * (16 + 8 * keys.len()).to_f64()
+    if bytes <= most && keys.any(|k| !(k.cells is .Whole { .. } || k.cells is .Double(_) || k.cells is .Flag(_))) {
+        let all: Vec<u64> = []
+        for s in seen { for g in s { all.push(g + 0) } }
+        for k in keys { bytes += bytes_beside(k.pick(all), many, most) }
+    }
+    for c in calls { bytes += many.to_f64() * 8.0 * c.numbers; if bytes <= most { bytes += bytes_of_held(c, t, many, most, mut m) } }
+    // A DISTINCT sends its values as keys.
+    if !(k.once is .None) && bytes <= most { bytes += bytes_of_rows(t.cols, t.count, most) + (many * 16 * calls.len()).to_f64() }
+    (m.reading(many, bytes, seen.len()), bytes <= most)
+}
+
+/// What the partitions send of groups at most, where that can be said of each aggregate. `count`: of the groups.
+fn sent_by_groups(t: Table, keys: Vec<Col>, calls: Vec<Kept_call>, count: u64, mut m: Memory) -> Option<f64> needs { std.tasks.Tasks } {
+    if t.is_at_rest() || t.bytes.staged && t.bytes.arrives is .None || t.cols.any(|c| c.len() != t.count) || keys.any(|k| k.len() != count) { return .None }
+    let parts = (laid_out_in(t, m) catch { SqlError { .. } => .None }) ?? []
+    let many = if parts.len() > 0 && parts.len() * count < t.count { parts.len() * count } else { t.count }
+    let widest: u64 = 0
+    for g in 0..count { let own: u64 = 0; for k in keys { if !(k.cells is .Whole { .. } || k.cells is .Double(_) || k.cells is .Flag(_)) { own += 8 + bytes_of_value(k.at(g)).to_u64() } }; if own > widest { widest = own } }
+    let sum = many.to_f64() * (16 + 8 * keys.len() + widest).to_f64()
+    for c in calls {
+        if c.distinct || c.how is .Else || !c.flat { return .None }
+        sum += many.to_f64() * 8.0 * c.numbers + bytes_of_held(c, t, many, NO_BOUND, mut m)
+        if sum >= NO_BOUND { return .None }
+    }
+    if t.bytes.arrives is .Some(x) { if x > sum { return .Some(x) } }
+    .Some(sum)
+}
+
+/// Whether a partition sends one number of eight bytes for each of them.
+fn are_plain_calls(calls: Vec<Expr>) -> bool { calls.all(|c| match c { .Call { name, distinct: false, .. } => name == "count" || name == "max" || name == "min", _ => false }) }
+
+/// How many numbers a partition sends of an aggregate for each group, or more.
+fn numbers_held(call: Expr) -> f64 {
+    let .Call { name, args, .. } = call else { return NO_BOUND }
+    match name {
+        "count" | "count_if" | "max" | "min" | "bool_and" | "bool_or" | "every" | "some" | "any" | "collect_list" | "collect_set" | "array_agg" | "listagg" | "string_agg" => 1.0,
+        "first" | "last" | "first_value" | "last_value" | "any_value" | "max_by" | "min_by" => 2.0,
+        "sum" | "avg" | "mean" | "stddev" | "stddev_samp" | "stddev_pop" | "std" | "variance" | "var_samp" | "var_pop" => 3.0,
+        "try_sum" | "try_avg" | "bit_and" | "bit_or" | "bit_xor" | "corr" | "covar_pop" | "covar_samp" | "skewness" | "kurtosis" | "median" | "percentile" | "percentile_cont" | "percentile_disc" | "mode" => 7.0,
+        "regr_count" | "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_slope" | "regr_intercept" | "regr_r2" => 14.0,
+        // Its registers have a fixed size as long as nobody asks for another error.
+        "approx_count_distinct" => if args.len() == 1 { 52.0 } else { NO_BOUND },
+        // What these sum up is never more than the values, which `bytes_of_held` counts.
+        "approx_percentile" | "percentile_approx" | "histogram_numeric" => 4.0,
+        // A sketch is as large as its settings want it.
+        _ => NO_BOUND,
+    }
+}
+
+/// Whether it sends each value with a number or two, such as how often it was there.
+priv fn is_counting_values(name: str) -> bool { name == "median" || name == "mode" || name == "approx_percentile" || name == "histogram_numeric" || name.starts_with("percentile") }
+
+/// Whether it sends one of its values for each group.
+priv fn keeps_one(name: str) -> bool { match name { "max" | "min" | "first" | "last" | "first_value" | "last_value" | "any_value" => true, _ => false } }
+
+/// Of more rows nobody looks for the longest value. They send more than one task reads anyway.
+const WEIGHED: u64 = 100000
+
+/// What the longest value takes. It stops above `most`.
+priv fn widest_of(what: Expr, t: Table, most: f64, mut m: Memory) -> f64 needs { std.tasks.Tasks } {
+    if is_drawn(what) { return NO_BOUND }
+    let used: Vec<u64> = []
+    real_columns_in(what, t.cols.len(), mut used)
+    if used.any(|i| t.cols[i].cells is .Unread(_)) { return NO_BOUND }
+    let (widest, from, step) = (0.0f64, 0u64, 64u64)
+    while from < t.count && widest <= most {
+        let many = if step < t.count - from { step + 0 } else { t.count - from }
+        let c = column_late(what, piece_of(t, used, from, many), many, mut m) catch { SqlError { .. } => return NO_BOUND }
+        for i in 0..many { let own = 16.0 + bytes_of_value(c.at(i)); if own > widest { widest = own } }
+        from += many
+        step *= 2
+    }
+    widest
+}
+
+/// What it sends besides: the values themselves, where they have no fixed width or where it keeps all of them.
+priv fn bytes_of_held(call: Kept_call, t: Table, many: u64, most: f64, mut m: Memory) -> f64 needs { std.tasks.Tasks } {
+    if call.is_of_fixed_room() { return 0.0 }
+    let sum = (many * 16 + if is_counting_values(call.name) { t.count * 24 } else { 0 }).to_f64()
+    for given in call.each {
+        if sum > most { break }
+        let .Some(b) = given else { return NO_BOUND }
+        if b.what is .Literal { .. } { continue }
+        if keeps_one(call.name) && many < t.count && t.count <= WEIGHED { sum += many.to_f64() * widest_of(b.what, t, (most - sum) / many.to_f64(), mut m); continue }
+        let .At(n) = b.what else { sum += (t.count / 8).to_f64() + bytes_of_made(b.what, b.kind, t, most - sum, mut m); continue }
+        // A NULL is a bit, and a list does not keep it.
+        let c = t.cols[n].clone()
+        let there: u64 = 0
+        for i in 0..t.count { if !c.is_hole(i) { there += 1 } }
+        sum += (there * 8 + t.count / 8).to_f64() + bytes_of_made(b.what, b.kind, t, most, mut m) - (t.count * 8).to_f64()
+    }
+    sum
+}
+
+fn is_wide(kind: Type) -> bool { if kind is .Decimal { precision, .. } { precision > 18 } else { false } }
+
+priv fn kept_for(calls: Vec<Kept_call>) -> Kept_for {
+    let k = Kept_for {}
+    for c in calls {
+        if c.distinct {
+            if !is_collecting(c.name) && !(c.name == "count" || c.name == "sum" || c.name == "avg" || c.name == "mean") || c.args.len() == 0 { k.known = false; continue }
+            if k.once is .Some(o) { if o != c.args { k.known = false } }
+            k.once = .Some(c.args.clone())
+        }
+        match c.plain { .Numbers => {}, .Lists => k.collects = true, .Wide => k.wide = true, .Large => k.large = true, .Else => k.known = false }
+    }
+    k
+}
+
+/// The different values of each group. `of`: the one of each row, `owner`: its group. `beyond`: they are more than the keys of the groups.
+priv struct Values_of { of: Vec<u64>, owner: Vec<u64>, cols: Vec<Col>, kinds: Vec<Column>, beyond: bool }
+
+priv fn values_of_groups(t: Table, of: Vec<u64>, keys: Vec<Col>, kinds: Vec<Column>, args: Vec<Expr>, mut m: Memory) -> Option<Values_of> needs { std.tasks.Tasks } {
+    let numbers: Vec<i64> = Vec.with_capacity(t.count)
+    for x in of { numbers.push(x.to_i64()) }
+    let each: Vec<Col> = [Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }]
+    let more: Vec<Column> = []
+    for c in kinds[0..keys.len()] { more.push(c.clone()) }
+    let beyond = false
+    for a in args {
+        let b = bind(a, Scope.of(t.columns, m.zone.old, m.zone.asks)) catch { SqlError { .. } => return .None }
+        if is_wide(b.kind) { return .None }
+        let own = column(b.what, t.cols, t.count, mut m) catch { SqlError { .. } => return .None }
+        if own.wrong.len() > 0 { return .None }
+        beyond = beyond || !keys_have(keys, own, of)
+        each.push(own)
+        more.push(Column { of: "", name: "", kind: b.kind, nullable: true })
+    }
+    let pairs = groups_of(each, t.count)
+    let owner: Vec<u64> = []
+    for r in pairs.first { owner.push(of[r] + 0) }
+    let cols = picked(keys, owner)
+    cols.append_move(picked(each[1..].to_vec(), pairs.first))
+    .Some(Values_of { of: pairs.of.clone(), owner, cols, kinds: more, beyond })
+}
+
+/// With DISTINCT the values of each group are found first, wherever they are, and only then they are counted.
+priv fn values_in_line(v: Values_of, parts: Vec<u64>, ways: u64, homes: Vec<u64>, soon: Option<Vec<Option<u64>>>, wide: bool, how: Reading, mut m: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let .Some(places) = homes_by_hash(v.cols, v.kinds, ways, mut m) else { return .None }
+    let near: Option<Vec<Option<u64>>> = if wide { .None } else { in_small_table(v.cols, v.kinds) }
+    let sent = sent_away(seen_in_parts(v.of, parts, v.owner.len()), places, near)
+    let lines: Vec<Vec<u64>> = []
+    for own in tasks_of(sent, places, how) {
+        let line: Vec<u64> = []
+        let there: Map<u64, bool> = Map.new()
+        for p in first_seen(own, near) { let g = v.owner[p]; if there.get_view(g) is .None { there.insert(g + 0, true); line.push(g + 0) } }
+        lines.push(line)
+    }
+    // Rows that went by the keys alone are together already.
+    if !v.beyond { let out: Vec<u64> = []; for l in lines { out.append_move(first_seen(l, soon)) }; return .Some(out) }
+    .Some(taken_in(sent_away(lines, homes, soon), homes, .None, how))
+}
+
+/// Whether a column is one of the keys. `of`: the group of each row.
+priv fn keys_have(keys: Vec<Col>, c: Col, of: Vec<u64>) -> bool {
+    for k in keys {
+        let all = true
+        for i in 0..of.len() { if c.at(i) != k.at(of[i]) { all = false; break } }
+        if all { return true }
+    }
+    false
+}
+
+/// The groups in the order of their keys.
+priv fn by_keys(keys: Vec<Col>) -> Vec<u64> needs { std.tasks.Tasks } {
+    let by: Vec<Key> = []
+    for _ in keys { by.push(Key { down: false, nulls_first: true }) }
+    places_by(keys, by, keys[0].len(), .None)
+}
+
+/// To which partition each group goes. With one there is nothing to ask.
+fn homes_by_hash(keys: Vec<Col>, kinds: Vec<Column>, shuffles: u64, mut m: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let names: Vec<Expr> = []
+    for i in 0..keys.len() { names.push(.At(i)) }
+    let own: Vec<Column> = []
+    for c in kinds[0..keys.len()] { own.push(c.clone()) }
+    let n = keys[0].len()
+    if shuffles == 1 { return .Some(Vec.filled(n, 0)) }
+    if murmurs_of(keys, kinds, n) is .Some(all) {
+        let out: Vec<u64> = Vec.with_capacity(n)
+        for h in all { out.push(h.to_i32().to_i64().rem_floor(shuffles.to_i64()).to_u64()) }
+        return .Some(out)
+    }
+    let hashes: Option<Col> = try { .Some(column(bind(call_of("hash", names), Scope.of(own, m.zone.old, m.zone.asks))?.what, keys, n, mut m)?) } catch { SqlError { .. } => .None }
+    let .Some(h) = hashes else { return .None }
+    if h.wrong.len() > 0 { return .None }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { let .Whole(x) = h.at(i) else { return .None }; let s = shuffles.to_i64(); out.push((((x % s) + s) % s).to_u64()) }
+    .Some(out)
+}
+
+/// What the partitions send, one after the other: each its groups once, by where they go and then as they came. Those that found no place in
+/// the small table come last.
+priv fn sent_away(seen: Vec<Vec<u64>>, homes: Vec<u64>, soon: Option<Vec<Option<u64>>>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in seen {
+        let places: Map<u64, u64> = Map.new()
+        // The home and the turn in one number: below 2^32 groups these sort as the pair does.
+        let own: Vec<u64> = Vec.with_capacity(s.len())
+        for g in s { own.push(((homes[g] * 2 + if is_late(soon, g, mut places) { 1 } else { 0 }) << 32) | own.len()) }
+        own.sort()
+        for x in own { out.push(s[x & 4294967295] + 0) }
+    }
+    out
+}
+
+/// What was sent, divided by the tasks that read it.
+priv fn tasks_of(sent: Vec<u64>, homes: Vec<u64>, how: Reading) -> Vec<Vec<u64>> {
+    let places: Vec<u64> = []
+    for g in sent { places.push(homes[g] + 0) }
+    let out: Vec<Vec<u64>> = []
+    for own in in_tasks(sent.len(), places, how) { let line: Vec<u64> = []; for i in own { line.push(sent[i] + 0) }; out.push(line) }
+    out
+}
+
+/// To which part each group goes, where a task collects for so few of them that it never sorts.
+priv fn homes_of_few(k: Kept_for, all_keys: Vec<Col>, all_kinds: Vec<Column>, made: Vec<Expr>, mut m: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    if !k.collects || m.crowded || !(k.once is .None) { return .None }
+    let (keys, kinds) = keys_that_count(all_keys, all_kinds, made)
+    if keys.len() == 0 || keys[0].len() >= m.limit { return .None }
+    homes_in_tasks(keys, kinds, false, mut m)
+}
+
+/// The same for groups that were found part by part in files: a column with the part that each goes to. Within one they come as their first rows do. `keys`: in the last
+/// columns of `whole`. `None`: another rule holds, or none.
+fn homes_in_files(t: Table, whole: Table, keys: u64, calls: Vec<Expr>, made: Vec<Expr>, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    let n = whole.cols.len()
+    let .Some(homes) = homes_of_few(kept_for(held_by(calls, [], [], t.columns, m.zone.old)), whole.cols[n - keys..n].to_vec(), whole.columns[n - keys..n].to_vec(), made, mut m) else { return .None }
+    let of: Vec<i64> = []
+    for h in homes { of.push(h.to_i64()) }
+    .Some(Col { cells: .Whole { of, tag: .Whole }, holes: [] })
+}
+
+/// The groups as the other side sees them for the first time.
+priv fn taken_in(sent: Vec<u64>, homes: Vec<u64>, soon: Option<Vec<Option<u64>>>, how: Reading) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for own in tasks_of(sent, homes, how) { out.append_move(first_seen(own, soon)) }
+    out
+}
+
+priv fn first_seen(sent: Vec<u64>, soon: Option<Vec<Option<u64>>>) -> Vec<u64> {
+    let there: Map<u64, bool> = Map.new()
+    let places: Map<u64, u64> = Map.new()
+    let (early, late): (Vec<u64>, Vec<u64>) = ([], [])
+    for g in sent { if there.get_view(g) is .Some(_) { continue }; there.insert(g + 0, true); if is_late(soon, g, mut places) { late.push(g + 0) } else { early.push(g + 0) } }
+    early.append_copy(late)
+    early
+}
+
+/// The groups in the order of their keys, in each task.
+priv fn by_home_and_key(keys: Vec<Col>, homes: Vec<u64>, how: Reading) -> Vec<u64> needs { std.tasks.Tasks } {
+    let line = by_keys(keys)
+    let out: Vec<u64> = []
+    for own in tasks_of(line, homes, how) { for g in own { out.push(g + 0) } }
+    out
+}
+
+/// Whether Spark sorts by these keys as by one number.
+priv fn fits_in_prefix(keys: Vec<Col>, kinds: Vec<Column>) -> bool {
+    keys.len() == 1 && match kinds[0].kind { .Text | .Binary | .List { .. } | .Map { .. } | .Record(_) | .Variant => false, .Decimal { precision, .. } => precision <= 18, _ => true }
+}
+
+/// Which rows equal ones follow in a sort. `As_they_came`: each other. `To`: they were moved on the way, and this is the order.
+/// `Open`: they were moved, and nobody knows how.
+enum Moved { As_they_came, To(Vec<u64>), Open }
+
+/// Whether a sort goes by one number and has NULLs to collect. Then other rows change their places.
+priv fn has_holes(by: Vec<Col>, keys: Vec<Key>, kind: Type, n: u64) -> bool {
+    if by.len() != 1 || keys.len() != 1 || !fits_in_prefix(by, [Column { of: "", name: "", kind: kind.clone(), nullable: true }]) { return false }
+    if by[0].holes.len() == 0 && !(by[0].cells is .Any(_)) && !(by[0].cells is .Same { .. }) { return false }
+    for i in 0..n { if by[0].at(i) is .Null { return true } }
+    false
+}
+
+/// The rows in such an order. `tasks`: the rows of each, as they come to it.
+priv fn moved_by_holes(by: Vec<Col>, keys: Vec<Key>, n: u64, tasks: Vec<Vec<u64>>) -> Moved needs { std.tasks.Tasks } {
+    if n > MOST_MOVED { return .Open }
+    let line: Vec<u64> = Vec.with_capacity(n)
+    for came in tasks {
+        let holes: Vec<bool> = Vec.with_capacity(came.len())
+        for i in came { holes.push(by[0].at(i) is .Null) }
+        for i in holes_first(0, holes) { line.push(came[i] + 0) }
+    }
+    let sorted = places_by([by[0].pick(line)], keys, n, .None)
+    for i in 0..n { sorted[i] = line[sorted[i]] + 0 }
+    .To(sorted)
+}
+
+/// Rows sorted by one key after they were sent by it, `sizes` of them by each partition, and one task reads them all. `None`: it is open how they are moved.
+fn sorted_as_they_come(by: Vec<Col>, keys: Vec<Key>, kind: Type, n: u64, homes: Vec<u64>, sizes: Vec<u64>) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    if !has_holes(by, keys, kind, n) { return .Some(places_by(by, keys, n, .None)) }
+    match moved_by_holes(by, keys, n, by_home(homes, sizes, .Together)) { .To(places) => .Some(places.clone()), .As_they_came => .Some(places_by(by, keys, n, .None)), .Open => .None }
+}
+
+/// With more rows Spark may not keep them all in memory, and then it moves them in several goes.
+const MOST_MOVED: u64 = 1000000
+
+/// To which range each row goes. `None`: Spark finds the ranges from a part of the rows, which it takes by chance.
+priv fn ranges_of_sort(by: Vec<Col>, keys: Vec<Key>, n: u64, sizes: Vec<u64>, ways: u64) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    if ways <= 1 { return .Some(Vec.filled(n, 0)) }
+    // It looks at 100 rows for each range, and takes three times as many of each partition as would be its share.
+    let looked = if ways < 10000 { ways * 100 } else { 1000000 }
+    for s in sizes { if s * sizes.len() > looked * 3 { return .None } }
+    let (places, rank) = ranked_by(by, keys, n)
+    let ranges = if ways < n { ways } else { n }
+    let home: Vec<u64> = Vec.filled(n, 0)
+    // The last key of a range is its bound. A range ends when so many rows are in it and in those before.
+    let step = n.to_f64() / (if ranges == 0 { 1 } else { ranges }).to_f64()
+    let target = step
+    let (bounds, last): (u64, Option<u64>) = (0, .None)
+    let i: u64 = 0
+    while i < n {
+        let end = i + 1
+        while end < n && rank[end] == rank[i] { end += 1 }
+        for k in i..end { home[places[k]] = bounds + 0 }
+        for k in i..end { if bounds + 1 < ranges && (k + 1).to_f64() >= target && last != .Some(rank[i] + 0) { bounds += 1; target += step; last = .Some(rank[i] + 0) } }
+        i = end
+    }
+    .Some(home)
+}
+
+/// The rows as they come to each task: one partition after the other, each by where its rows go.
+priv fn by_home(home: Vec<u64>, sizes: Vec<u64>, how: Reading) -> Vec<Vec<u64>> {
+    let line: Vec<u64> = Vec.with_capacity(home.len())
+    let at: u64 = 0
+    for s in sizes {
+        let own: Vec<(u64, u64)> = []
+        for r in at..at + s { own.push((home[r] + 0, r)) }
+        own.sort_by(|a, b| if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.1 == b.1 { .Equal } else { .Greater })
+        for (_, r) in own { line.push(r + 0) }
+        at += s
+    }
+    tasks_of(line, home, how)
+}
+
+/// How many rows each task has, as the step said that sent them.
+priv fn sizes_as_sent(t: Table) -> Vec<u64> {
+    let .Gathered(g) = t.parts else { return [] }
+    match g.tasks { .Of(own) => own.clone(), .One | .Alone => [t.count], _ => [] }
+}
+
+/// The task of each row of a line, where there are several.
+priv fn tasks_in_turn(sizes: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if sizes.len() > 1 { for k in 0..sizes.len() { for _ in 0..sizes[k] { out.push(k) } } }
+    out
+}
+
+/// What a window sees. `sizes`: the rows of each task afterwards, and nothing when nobody knows them. `turn`: to which task each row went, where there are several.
+struct Windowed { moved: Moved, sizes: Vec<u64>, turn: Vec<u64> = [], alone: bool = false }
+
+/// `by`, `keys`: the partition of a window and its order, of which the first `groups` are the partition. `bytes`: of all rows. `stays`: the rows are in the right tasks
+/// already, and `settled`: in the right order too.
+fn seen_by_window(t: Table, by: Vec<Col>, keys: Vec<Key>, kinds: Vec<Column>, groups: u64, bytes: f64, stays: bool, settled: bool, mut m: Memory) -> Windowed needs { std.tasks.Tasks } {
+    let n = t.count
+    let holes = !settled && keys.len() == 1 && has_holes(by, keys, kinds[0].kind, n)
+    let sizes = if t.stands.is_open() { [] } else { (laid_out_in(t, m) catch { SqlError { .. } => .None }) ?? [] }
+    if sizes.len() == 0 && !t.stands.is_open() && is_in_one(t) { sizes = [n] }
+    // Where nothing is sent the keys alone say in which task a row is, also when its place there is open.
+    if sizes.len() == 0 && stays { sizes = sizes_as_sent(t) }
+    let brought = if t.parts is .Gathered(g) { !(g.tasks is .Alone) } else { false }
+    let alone = groups == 0 || sizes.len() == 1 && !brought && (t.parts is .Gathered(_) || is_planned_as_one(t, m))
+    let one = alone || (m.ways() ?? 0) == 1
+    if one || stays {
+        let after: Vec<u64> = if one { [n] } else { sizes.clone() }
+        // Nothing is sent, so each task sorts what it has, as where a cache has the rows in its partitions.
+        let turn: Vec<u64> = if one { [] } else { tasks_in_turn(sizes) }
+        if !holes { return Windowed { moved: .As_they_came, sizes: after, turn, alone } }
+        return Windowed { moved: if sizes.len() == 0 || stays && sizes.len() > 1 { .Open } else { moved_by_holes(by, keys, n, [in_places(n)]) }, sizes: after, turn, alone }
+    }
+    let how = m.reading(n, bytes, if sizes.len() > 0 { sizes.len() } else { n })
+    let lost: Moved = if holes { .Open } else { .As_they_came }
+    if how is .Open { return Windowed { moved: lost, sizes: [] } }
+    if how is .Together && !holes { return Windowed { moved: .As_they_came, sizes: [n] } }
+    let .Some(homes) = homes_by_hash(by[0..groups].to_vec(), kinds, m.ways() ?? 1, mut m) else { return Windowed { moved: lost, sizes: [] } }
+    let moved: Moved = if !holes { .As_they_came } else if sizes.len() == 0 { .Open } else { moved_by_holes(by, keys, n, by_home(homes, sizes, how)) }
+    if how is .Together { return Windowed { moved, sizes: [n] } }
+    let after: Vec<u64> = []
+    for own in in_tasks(n, homes, how) { after.push(own.len()) }
+    Windowed { moved, sizes: after, turn: homes }
+}
+
+/// Whether rows that are sorted stay where they are. `sizes`: of the partitions in which they lie.
+fn stays_to_sort(t: Table, sizes: Option<Vec<u64>>, m: Memory) -> bool {
+    let .Some(s) = sizes else { return false }
+    s.len() == 1 && (if t.parts is .Gathered(g) { !(g.tasks is .One) } else { is_planned_as_one(t, m) })
+}
+
+/// The rows of a sorted table as they stood before, for somebody who sorts them again: Spark leaves out the first of two sorts.
+fn before_sorting(t: Table) -> Option<(Vec<u64>, Vec<u64>)> {
+    let .Gathered(g) = t.parts else { return .None }
+    let .Tied { from, sizes, .. } = g.takes else { return .None }
+    if from.len() != t.count { return .None }
+    let out: Vec<u64> = Vec.filled(from.len(), 0)
+    for i in 0..from.len() { out[from[i].to_u64()] = i }
+    .Some((out, sizes.clone()))
+}
+
+/// Whether every key counts for the hash. Spark leaves out a constant, and what is there twice.
+priv fn keys_count(made: Vec<Expr>) -> bool {
+    if made.len() == 1 { return true }
+    for k in 0..made.len() { if !makes_a_key(made, k) { return false } }
+    true
+}
+
+fn makes_a_key(made: Vec<Expr>, k: u64) -> bool {
+    let on: Vec<u64> = []
+    columns_in(made[k], mut on)
+    if on.len() == 0 { return false }
+    for l in 0..k { if made[k] == made[l] { return false } }
+    true
+}
+
+fn with_tasks(p: Parts, tasks: Tasks, over: Over) -> Parts {
+    match p {
+        .Gathered(g) => .Gathered(Gathered { hard: g.hard.clone(), windows: g.windows, below: g.below.clone(), sorted: g.sorted, takes: g.takes.clone(), tasks: tasks.clone(), over: over.clone(), unread: g.unread.clone() }),
+        _ => if tasks is .One || tasks is .Alone { p.clone() } else { .Unknown },
+    }
+}
+
+fn with_takes(p: Parts, takes: Takes) -> Parts { if p is .Gathered(g) { .Gathered(Gathered { hard: g.hard.clone(), windows: g.windows, below: g.below.clone(), sorted: g.sorted, takes: takes.clone(), tasks: g.tasks.clone(), over: g.over.clone(), unread: g.unread.clone() }) } else { p.clone() } }
+
+/// Where each group belongs in the small table that Spark's own code asks before the large one. `None` for the table: there is none for such keys.
+/// For a group: it has a NULL among its keys, and never goes there.
+priv fn in_small_table(keys: Vec<Col>, kinds: Vec<Column>) -> Option<Vec<Option<u64>>> {
+    for i in 0..keys.len() { match kinds[i].kind { .Binary | .List { .. } | .Map { .. } | .Record(_) | .Variant => return .None, _ => {} } }
+    let out: Vec<Option<u64>> = []
+    for g in 0..keys[0].len() {
+        let h: Option<u64> = .Some(0)
+        for i in 0..keys.len() { h = if h is .Some(x) { small_hash(keys[i].at(g), kinds[i].kind, x + 0) } else { .None } }
+        out.push(if h is .Some(x) { .Some(x & (SMALL_TABLE - 1)) } else { .None })
+    }
+    .Some(out)
+}
+
+priv const SMALL_TABLE: u64 = 131072
+
+/// It looks at two places. A group that finds both taken goes to the large table.
+priv fn is_late(soon: Option<Vec<Option<u64>>>, g: u64, mut places: Map<u64, u64>) -> bool {
+    let .Some(all) = soon else { return false }
+    let .Some(home) = all[g] else { return true }
+    for step in 0..2 { let at = (home + step) & (SMALL_TABLE - 1); if places.get_view(at) is .None { places.insert(at, g + 0); return false } }
+    true
+}
+
+@overflow(wrap)
+priv fn small_hash(v: Value, kind: Type, h: u64) -> Option<u64> {
+    let own: u64 = match v {
+        .Whole(n) | .Date(n) | .Moment(n) => n.to_u64(),
+        .Bool(b) => if b { 1 } else { 0 },
+        .Decimal { units, .. } => units.to_u64(),
+        .Double(d) => if kind is .Float { signed32((if d == 0.0 { 0.0f32 } else { d.to_f32() }).to_bits().to_u64()).to_u64() } else { (if d == 0.0 { 0.0 } else { d }).to_bits() },
+        .Text(_) => {
+            let r: u32 = 0
+            for b in bytes_in(v) { r = (r ^ 0x9e3779b9) + (if b > 127 { b.to_u32() | 0xffffff00 } else { b.to_u32() }) + (r << 6) + (r >> 2) }
+            signed32(r.to_u64()).to_u64()
+        },
+        _ => return .None,
+    }
+    .Some((h ^ 0xffffffff9e3779b9) + own + (h << 6) + (h >> 2))
+}
+
+/// How rows are sorted. `sizes`: of the partitions that they come from, where that is known. `alone`: they stay where they are. `bytes`: what they take when they are sent.
+struct Sorting { by: Vec<Col>, keys: Vec<Key>, kind: Type, n: u64, sizes: Option<Vec<u64>>, alone: bool, bytes: f64 }
+
+/// The rows in order, and what a later LIMIT has to know of them. `unsure`: nobody knows how some rows with equal keys follow each other.
+struct Sorted { places: Vec<u64>, takes: Takes = .First, unsure: bool = false, tasks: Tasks = .Unknown }
+
+/// Whether rows with equal keys that follow each other are equal in all that is given, so that no order of them can be seen (spec/Fixed.lean, sorted_same).
+fn agree_where_tied(by: Vec<Col>, out: Vec<Col>, places: Vec<u64>) -> bool {
+    if out.any(|c| c.cells is .Unread(_) || c.wrong.len() > 0 || c.has_minus_zero() || !c.is_flat() && c.len() > 0 && places.any(|p| has_minus_zero(c.at(p)))) { return false }
+    for i in 1..places.len() {
+        let (a, b) = (places[i - 1], places[i])
+        if by.all(|c| same(c.at(a), c.at(b))) && out.any(|c| c.at(a) != c.at(b)) { return false }
+    }
+    true
+}
+
+/// The same for rows that were sorted before. `was`: how they stood then.
+fn sorted_after(was: Option<Vec<u64>>, move s: Sorting, limit: Option<u64>, m: Memory) -> Sorted needs { std.tasks.Tasks } {
+    let .Some(line) = was else { return s.rows(limit, m) }
+    s.by = picked(s.by, line)
+    let out = s.rows(limit, m)
+    for i in 0..out.places.len() { let p = line[out.places[i]] + 0; out.places[i] = p }
+    out
+}
+
+priv fn in_short(places: Vec<u64>) -> Vec<u32> { let out: Vec<u32> = Vec.with_capacity(places.len()); for p in places { out.push(p.to_u32()) }; out }
+
+/// With `limit` and without `sizes` one row more comes: it says whether the last ones had equals that are left behind.
+fn Sorting.rows(s: Sorting, limit: Option<u64>, m: Memory) -> Sorted needs { std.tasks.Tasks } {
+    if limit is .Some(k) {
+        if s.sizes is .Some(sizes) { if k < s.n { return Sorted { places: first_by(s.by, s.keys, s.n, k, sizes) } } }
+        let places = places_by(s.by, s.keys, s.n, if k >= s.n { limit } else { .Some(k + 1) })
+        let unsure = s.sizes is .None && in_places(if k < places.len() { k } else { places.len() }).any(|i| i > 0 && s.by.all(|c| same(c.at(places[i]), c.at(places[i - 1]))))
+        return Sorted { places, unsure }
+    }
+    let (own, code) = ranked_by(s.by, s.keys, s.n)
+    let rank: Vec<u32> = Vec.with_capacity(s.n)
+    // NULLs stay in their order, whatever moves.
+    let (ties, moving) = (false, false)
+    let now: u32 = 0
+    for i in 0..s.n {
+        if i > 0 { if code[i] != code[i - 1] { now += 1 } else { ties = true; moving = moving || s.by.len() == 1 && !(s.by[0].at(own[i]) is .Null) } }
+        rank.push(now + 0)
+    }
+    let .Some(sizes) = s.sizes else { return if ties { Sorted { places: own, takes: .Open { rank }, unsure: true } } else { Sorted { places: own } } }
+    let moved = if moving { s.moved(sizes, m) } else { Moved.As_they_came }
+    let tasks = s.tasks(sizes, m)
+    let places = if moved is .To(p) { p.clone() } else { own }
+    let from = in_short(places)
+    Sorted { places, takes: .Tied { rank, from, sizes: sizes.clone() }, unsure: moved is .Open, tasks }
+}
+
+/// How many rows each task gives afterwards.
+priv fn Sorting.tasks(s: Sorting, sizes: Vec<u64>, m: Memory) -> Tasks needs { std.tasks.Tasks } {
+    if s.alone { return .Alone }
+    match m.reading(s.n, s.bytes, sizes.len()) {
+        .Together => .One,
+        .Open => .Unknown,
+        .Apart => {
+            let .Some(home) = ranges_of_sort(s.by, s.keys, s.n, sizes, m.ways() ?? 1) else { return .Unknown }
+            let out: Vec<u64> = []
+            for h in home { while out.len() <= h { out.push(0) }; out[h] += 1 }
+            .Of(out)
+        },
+    }
+}
+
+/// What the NULLs of a sort do to the rows with equal keys.
+fn Sorting.moved(s: Sorting, sizes: Vec<u64>, m: Memory) -> Moved needs { std.tasks.Tasks } {
+    if !has_holes(s.by, s.keys, s.kind, s.n) { return .As_they_came }
+    if s.alone { return moved_by_holes(s.by, s.keys, s.n, [in_places(s.n)]) }
+    let how = m.reading(s.n, s.bytes, sizes.len())
+    if how is .Open { return .Open }
+    let .Some(home) = ranges_of_sort(s.by, s.keys, s.n, sizes, m.ways() ?? 1) else { return .Open }
+    moved_by_holes(s.by, s.keys, s.n, by_home(home, sizes, how))
+}

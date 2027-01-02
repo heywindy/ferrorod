@@ -1,0 +1,337 @@
+/// Who reads which setting of Spark. ferrorod knows what an answer is with the usual value, so it asks at the place where a setting is read, and
+/// refuses there when it has another value. The law is in spec/Settings.lean, and tests/settings.py asks Spark about every row of the table.
+namespace ferrorod
+
+/// What is decided by a setting, as the one sees it who needs it.
+@derive(Eq, Copy)
+pub enum Use {
+    /// Which rows of several files are read together, and so the order of rows.
+    Splits,
+    /// What becomes of a file that is broken or gone.
+    Unreadable,
+    /// The columns of files of Parquet that have different ones.
+    Schemas,
+    /// The type of bytes and of moments in files of Parquet of others.
+    Bytes, Moments,
+    /// Days before the calendar of today, in a file that is read or written.
+    OldDaysRead, OldDaysWritten,
+    /// The type of a column that folders make.
+    FolderTypes,
+    /// A path in the place of a table.
+    SqlOnFiles,
+    /// The format of files and tables when nobody names one.
+    UsualForm,
+    /// The column for lines that cannot be read.
+    Corrupt,
+    /// Days and moments in a text that is a file or a record of one.
+    PatternsInFiles,
+    /// A pattern in a function that the old classes of Java may read in another way.
+    Patterns,
+    /// A column that INSERT does not name.
+    Missing,
+    /// What is made of a JSON text that does not fit its types.
+    Json,
+    /// What stands in a file of Parquet that is written.
+    Codec, MomentsWritten, NestedWritten,
+    /// How many files are written.
+    RowsInFile,
+    NullsInJson, NullsInCsv,
+    /// What an overwrite leaves of a folder in parts.
+    Overwriting,
+    /// The properties of a new table of Delta.
+    NewTable,
+    /// A value of another type than its column, in INSERT.
+    Stored,
+    ReplaceWhere,
+    /// A new table in a folder that is not empty.
+    FullFolder,
+    /// The columns of SHOW and the like.
+    Commands,
+    /// Names that differ only in capital letters.
+    Letters,
+    GroupPlaces, OrderPlaces, GroupNames,
+    /// A name that an item beside it makes.
+    Beside,
+    /// Whether `groupBy().agg()` gives its keys.
+    KeysKept,
+    /// A join that no condition holds together.
+    Cross,
+    /// A column that two sides of a join have from the same DataFrame.
+    SelfJoin,
+    PivotValues,
+    Backslash, DoubleQuotes, PatternNames, Substitute, Exponent, Setops, Commas, InnerWith, Pipe, ArgumentNames, HavingAlone, Script,
+    /// The word TIMESTAMP, and a moment whose type is guessed.
+    PlainTimestamp,
+    /// A DECIMAL that would have more than 38 digits.
+    ManyDigits,
+    DaysAgainstText,
+    Chars,
+    /// The functions in the last column of the table.
+    Called,
+    /// Every question.
+    Anything,
+    Nobody,
+}
+
+/// A setting with another value than the usual one, for somebody who reads it. `of`: the functions. `said`: `name = value`.
+@derive(Eq)
+pub struct Ask { pub use_: Use, pub of: str, pub said: str }
+
+/// Fails when a setting decides here that is not as usual.
+pub fn asked(asks: Vec<Ask>, what: Use, of: str = "") fails { SqlError } {
+    for a in asks { if a.use_ == what && (of == "" || " ${a.of} ".contains(" $of ")) { fail unsupported("${read_here(what, of)} with the setting ${a.said}") } }
+}
+
+/// The same for what is only now and then decided by it.
+fn asked_if(here: bool, asks: Vec<Ask>, what: Use) fails { SqlError } { if here { asked(asks, what)? } }
+
+/// Fails when something is more than the setting for it, which is then not as usual, lets be.
+fn asked_over(n: u64, asks: Vec<Ask>, what: Use) fails { SqlError } { if value_asked(asks, what) is .Some(most) { asked_if(n.to_i64() > (std.num.parse_i64(most.trim()) ?? 0), asks, what)? } }
+
+/// The value of the setting for this, if it is not the usual one.
+fn value_asked(asks: Vec<Ask>, what: Use) -> Option<str> {
+    for a in asks { if a.use_ == what { return .Some(a.said.split(" = ")[1].clone()) } }
+    .None
+}
+
+/// What a refusal says of it.
+priv fn read_here(what: Use, of: str) -> str {
+    match what {
+        .Splits => "the order of rows from several files", .Unreadable => "a file that cannot be read", .Schemas => "files of Parquet with several schemas", .Bytes => "bytes in a file of Parquet", .Moments => "moments in a file of Parquet",
+        .OldDaysRead | .OldDaysWritten => "days before 1582 or moments before 1900 in a file of Parquet", .FolderTypes => "columns that folders make", .SqlOnFiles => "a path in the place of a table", .UsualForm => "files or a table without the name of a format",
+        .Corrupt => "a column for what cannot be read", .PatternsInFiles => "dates in a text", .Patterns => "such a date in a pattern", .Missing => "a column that INSERT leaves out", .Json => "a JSON text that does not fit its types", .Codec => "writing a file of Parquet", .MomentsWritten => "writing moments to Parquet",
+        .NestedWritten => "writing a DECIMAL, a list or a map to Parquet", .RowsInFile => "writing so many rows", .NullsInJson => "a field that is NULL in a JSON text", .NullsInCsv => "a NULL in a CSV text", .Overwriting => "overwriting a table or folder in parts", .NewTable => "a new table of Delta",
+        .Stored => "storing a value of another type", .ReplaceWhere => "replaceWhere", .FullFolder => "a table in a folder that is not empty", .Commands => "the columns of such a command", .Letters => "names that differ only in capital letters", .GroupPlaces => "GROUP BY with the number of an item",
+        .OrderPlaces => "ORDER BY with the number of an item", .GroupNames => "GROUP BY with the name of an item", .Beside => "an item with the name of another one", .KeysKept => "groupBy().agg()", .Cross => "a join whose condition may be gone once Spark has put constants in place", .SelfJoin => "a join of a DataFrame with itself",
+        .PivotValues => "so many values of a pivot", .Backslash => "a text with a backslash or an r before it", .DoubleQuotes => "a text in double quotes", .PatternNames => "such a name in backticks", .Substitute => "a text that names a variable of Hive", .Exponent => "a number with an exponent", .Setops => "INTERSECT beside UNION or EXCEPT",
+        .Commas => "a comma beside a JOIN", .InnerWith => "WITH inside of WITH", .Pipe => "|>", .ArgumentNames => "an argument with its name", .HavingAlone => "HAVING without GROUP BY", .Script => "a script", .PlainTimestamp => "a TIMESTAMP that does not say which kind",
+        .ManyDigits => "a DECIMAL that needs more than 38 digits", .DaysAgainstText => "a date beside a text", .Chars => "CHAR and VARCHAR", .Called => "${of.split("(")[0]}()", .Anything | .Nobody => "queries",
+    }
+}
+
+/// Whether Spark reads it when rows are wanted, and not when it looks at a plan. A view has of its own only what is decided by looking at it.
+fn is_read_late(a: Ask) -> bool {
+    match a.use_ {
+        // The type of what such a function gives is known from the plan.
+        .Called if a.said.starts_with("spark.sql.timestampType ") => false,
+        .Splits | .Unreadable | .Schemas | .Bytes | .Moments | .OldDaysRead | .PatternsInFiles | .Patterns | .Json | .NullsInJson | .NullsInCsv | .Cross | .Called | .ManyDigits => true,
+        _ => false,
+    }
+}
+
+/// Who reads the setting of this name with a value that is not as usual. `None`: it is not in the table.
+fn asks_about(name: str, value: str) -> Option<Vec<Ask>> {
+    let out: Vec<Ask> = []
+    let known = false
+    for (n, usual, who, of) in readers() {
+        if n != name && !(n.ends_with("*") && name.starts_with(n[0..n.len() - 1])) { continue }
+        known = true
+        let same = who is .Nobody
+        if usual != "" { for u in usual.split("|") { if u.lower() == value.trim().lower() { same = true } } }
+        if !same { out.push(Ask { use_: who, of: of.clone(), said: "$name = $value" }) }
+    }
+    if known { .Some(out) } else { .None }
+}
+
+/// The name of a setting, or how it begins; the values that mean what ferrorod does anyway; who reads it. One setting can have several readers.
+priv fn readers() -> Vec<(str, str, Use, str)> {
+    [
+        // Reading files.
+        ("spark.sql.files.maxPartitionBytes", "134217728b", .Splits, ""),
+        ("spark.sql.files.openCostInBytes", "4MB", .Splits, ""),
+        ("spark.sql.files.minPartitionNum", "", .Splits, ""),
+        ("spark.sql.files.maxPartitionNum", "", .Splits, ""),
+        ("spark.sql.leafNodeDefaultParallelism", "", .Splits, ""),
+        ("spark.sql.files.ignoreMissingFiles", "false", .Unreadable, ""),
+        ("spark.sql.files.ignoreCorruptFiles", "false", .Unreadable, ""),
+        ("spark.sql.parquet.mergeSchema", "false", .Schemas, ""),
+        ("spark.sql.parquet.respectSummaryFiles", "false", .Schemas, ""),
+        ("spark.sql.parquet.binaryAsString", "false", .Bytes, ""),
+        ("spark.sql.parquet.inferTimestampNTZ.enabled", "true", .Moments, ""),
+        ("spark.sql.parquet.int96AsTimestamp", "true", .Moments, ""),
+        ("spark.sql.parquet.int96TimestampConversion", "false", .Moments, ""),
+        ("spark.sql.legacy.parquet.nanosAsLong", "false", .Moments, ""),
+        ("spark.sql.parquet.datetimeRebaseModeInRead", "CORRECTED", .OldDaysRead, ""),
+        ("spark.sql.parquet.int96RebaseModeInRead", "CORRECTED", .OldDaysRead, ""),
+        ("spark.sql.sources.partitionColumnTypeInference.enabled", "true", .FolderTypes, ""),
+        ("spark.sql.sources.validatePartitionColumns", "true", .FolderTypes, ""),
+        ("spark.sql.runSQLOnFiles", "true", .SqlOnFiles, ""),
+        ("spark.sql.sources.default", "parquet|delta", .UsualForm, ""),
+        ("spark.sql.legacy.createHiveTableByDefault", "false", .UsualForm, ""),
+        ("spark.sql.columnNameOfCorruptRecord", "_corrupt_record", .Corrupt, ""),
+        ("spark.sql.legacy.timeParserPolicy", "CORRECTED", .Patterns, ""),
+        ("spark.sql.legacy.timeParserPolicy", "CORRECTED", .Called, "schema_of_csv"),
+        ("spark.sql.legacy.timeParserPolicy", "CORRECTED", .PatternsInFiles, ""),
+        ("spark.sql.legacy.csv.enableDateTimeParsingFallback", "", .PatternsInFiles, ""),
+        ("spark.sql.legacy.json.enableDateTimeParsingFallback", "", .PatternsInFiles, ""),
+        ("spark.sql.json.enablePartialResults", "true", .Json, ""),
+        ("spark.sql.json.enableExactStringParsing", "true", .Json, ""),
+        ("spark.sql.legacy.json.allowEmptyString.enabled", "false", .Json, ""),
+        ("spark.sql.files.ignoreInvalidPartitionPaths", "false", .Nobody, ""),
+        ("spark.sql.parquet.filterPushdown", "true", .Nobody, ""),
+        ("spark.sql.parquet.enableVectorizedReader", "true", .Nobody, ""),
+        ("spark.sql.parquet.enableNestedColumnVectorizedReader", "true", .Nobody, ""),
+        ("spark.sql.parquet.recordLevelFilter.enabled", "false", .Nobody, ""),
+        ("spark.sql.parquet.aggregatePushdown", "false", .Nobody, ""),
+        ("spark.sql.parquet.columnarReaderBatchSize", "4096", .Nobody, ""),
+        ("spark.sql.parquet.fieldId.read.enabled", "false", .Nobody, ""),
+        ("spark.sql.orc.filterPushdown", "true", .Nobody, ""),
+        ("spark.sql.orc.mergeSchema", "false", .Nobody, ""),
+        ("spark.sql.avro.datetimeRebaseModeInRead", "CORRECTED", .Nobody, ""),
+        ("spark.sql.csv.filterPushdown.enabled", "true", .Nobody, ""),
+        ("spark.sql.csv.parser.columnPruning.enabled", "true", .Nobody, ""),
+        ("spark.sql.json.filterPushdown.enabled", "true", .Nobody, ""),
+        ("spark.sql.json.useUnsafeRow", "false", .Nobody, ""),
+        ("spark.sql.sources.bucketing.enabled", "true", .Nobody, ""),
+        ("spark.sql.sources.bucketing.autoBucketedScan.enabled", "true", .Nobody, ""),
+        ("spark.sql.sources.binaryFile.maxLength", "2147483647", .Nobody, ""),
+        ("spark.sql.sources.fileCompressionFactor", "1.0", .Nobody, ""),
+        ("spark.sql.sources.parallelPartitionDiscovery.threshold", "32", .Nobody, ""),
+        ("spark.sql.sources.ignoreDataLocality", "false", .Nobody, ""),
+        ("spark.sql.hive.convertMetastoreParquet", "true", .Nobody, ""),
+        ("spark.sql.hive.convertMetastoreOrc", "true", .Nobody, ""),
+        ("spark.sql.hive.manageFilesourcePartitions", "true", .Nobody, ""),
+        ("spark.sql.hive.caseSensitiveInferenceMode", "NEVER_INFER", .Nobody, ""),
+        ("spark.sql.hive.metastorePartitionPruning", "true", .Nobody, ""),
+        ("spark.sql.variant.pushVariantIntoScan", "false", .Nobody, ""),
+        // Writing files.
+        ("spark.sql.parquet.compression.codec", "snappy", .Codec, ""),
+        ("spark.sql.parquet.outputTimestampType", "INT96", .MomentsWritten, ""),
+        ("spark.sql.parquet.writeLegacyFormat", "false", .NestedWritten, ""),
+        ("spark.sql.files.maxRecordsPerFile", "0|-1", .RowsInFile, ""),
+        ("spark.sql.parquet.datetimeRebaseModeInWrite", "CORRECTED", .OldDaysWritten, ""),
+        ("spark.sql.parquet.int96RebaseModeInWrite", "CORRECTED", .OldDaysWritten, ""),
+        ("spark.sql.jsonGenerator.ignoreNullFields", "true", .NullsInJson, ""),
+        ("spark.sql.legacy.nullValueWrittenAsQuotedEmptyStringCsv", "false", .NullsInCsv, ""),
+        ("spark.sql.legacy.nullValueWrittenAsQuotedEmptyStringCsv", "false", .Called, "to_csv"),
+        ("spark.sql.sources.partitionOverwriteMode", "STATIC", .Overwriting, ""),
+        ("spark.sql.parquet.fieldId.write.enabled", "true", .Nobody, ""),
+        ("spark.sql.orc.compression.codec", "zstd", .Nobody, ""),
+        ("spark.sql.avro.compression.codec", "snappy", .Nobody, ""),
+        ("spark.sql.avro.datetimeRebaseModeInWrite", "CORRECTED", .Nobody, ""),
+        ("spark.sql.maxConcurrentOutputFileWriters", "0", .Nobody, ""),
+        ("spark.sql.addPartitionInBatch.size", "100", .Nobody, ""),
+        ("spark.sql.truncateTable.ignorePermissionAcl.enabled", "false", .Nobody, ""),
+        ("spark.sql.legacy.allowEmptySchemaWrite", "false", .Nobody, ""),
+        // Tables.
+        ("spark.databricks.delta.properties.defaults.*", "", .NewTable, ""),
+        ("spark.sql.storeAssignmentPolicy", "ANSI", .Stored, ""),
+        ("spark.databricks.delta.replaceWhere.dataColumns.enabled", "true", .ReplaceWhere, ""),
+        ("spark.databricks.delta.replaceWhere.constraintCheck.enabled", "true", .ReplaceWhere, ""),
+        ("spark.sql.legacy.allowNonEmptyLocationInCTAS", "false", .FullFolder, ""),
+        ("spark.sql.legacy.keepCommandOutputSchema", "false", .Commands, ""),
+        ("spark.databricks.delta.merge.repartitionBeforeWrite.enabled", "true", .Nobody, ""),
+        ("spark.databricks.delta.merge.optimizeInsertOnlyMerge.enabled", "true", .Nobody, ""),
+        ("spark.databricks.delta.stats.skipping", "true", .Nobody, ""),
+        ("spark.databricks.delta.merge.materializeSource", "auto", .Nobody, ""),
+        ("spark.databricks.delta.convertEmptyToNull.enabled", "true", .Nobody, ""),
+        ("spark.sql.defaultColumn.useNullsForMissingDefaultValues", "true", .Missing, ""),
+        ("spark.sql.hive.convertCTAS", "false", .Nobody, ""),
+        // Names, places and joins.
+        ("spark.sql.caseSensitive", "false", .Letters, ""),
+        ("spark.sql.groupByOrdinal", "true", .GroupPlaces, ""),
+        ("spark.sql.orderByOrdinal", "true", .OrderPlaces, ""),
+        ("spark.sql.groupByAliases", "true", .GroupNames, ""),
+        ("spark.sql.lateralColumnAlias.enableImplicitResolution", "true", .Beside, ""),
+        ("spark.sql.retainGroupColumns", "true", .KeysKept, ""),
+        ("spark.sql.crossJoin.enabled", "true", .Cross, ""),
+        ("spark.sql.analyzer.failAmbiguousSelfJoin", "true", .SelfJoin, ""),
+        ("spark.sql.selfJoinAutoResolveAmbiguity", "true", .SelfJoin, ""),
+        ("spark.sql.pivotMaxValues", "10000", .PivotValues, ""),
+        // The text of SQL.
+        ("spark.sql.parser.escapedStringLiterals", "false", .Backslash, ""),
+        ("spark.sql.ansi.doubleQuotedIdentifiers", "false", .DoubleQuotes, ""),
+        ("spark.sql.parser.quotedRegexColumnNames", "false", .PatternNames, ""),
+        ("spark.sql.variable.substitute", "true", .Substitute, ""),
+        ("spark.sql.legacy.exponentLiteralAsDecimal.enabled", "false", .Exponent, ""),
+        ("spark.sql.legacy.setopsPrecedence.enabled", "false", .Setops, ""),
+        ("spark.sql.ansi.relationPrecedence", "false", .Commas, ""),
+        ("spark.sql.legacy.ctePrecedencePolicy", "CORRECTED", .InnerWith, ""),
+        ("spark.sql.operatorPipeSyntaxEnabled", "true", .Pipe, ""),
+        ("spark.sql.allowNamedFunctionArguments", "true", .ArgumentNames, ""),
+        ("spark.sql.legacy.interval.enabled", "false", .Anything, ""),
+        ("spark.sql.legacy.parser.havingWithoutGroupByAsWhere", "false", .HavingAlone, ""),
+        ("spark.sql.scripting.enabled", "false", .Script, ""),
+        ("spark.sql.parser.eagerEvalOfUnresolvedInlineTable", "true", .Nobody, ""),
+        ("spark.sql.legacy.parseQueryWithoutEof", "false", .Nobody, ""),
+        ("spark.sql.legacy.inlineCTEInCommands", "false", .Nobody, ""),
+        // Types and values.
+        ("spark.sql.timestampType", "TIMESTAMP_LTZ", .PlainTimestamp, ""),
+        ("spark.sql.timestampType", "TIMESTAMP_LTZ", .Called, "to_timestamp try_to_timestamp make_timestamp try_make_timestamp schema_of_csv schema_of_json"),
+        ("spark.sql.decimalOperations.allowPrecisionLoss", "true", .ManyDigits, ""),
+        ("spark.sql.legacy.typeCoercion.datetimeToString.enabled", "false", .DaysAgainstText, ""),
+        ("spark.sql.legacy.charVarcharAsString", "false", .Chars, ""),
+        ("spark.sql.preserveCharVarcharTypeInfo", "false", .Chars, ""),
+        ("spark.sql.readSideCharPadding", "true", .Chars, ""),
+        ("spark.sql.charAsVarchar", "false", .Chars, ""),
+        ("spark.sql.legacy.noCharPaddingInPredicate", "false", .Chars, ""),
+        ("spark.sql.function.concatBinaryAsString", "false", .Called, "concat ||"),
+        ("spark.sql.function.eltOutputAsString", "false", .Called, "elt"),
+        ("spark.sql.chunkBase64String.enabled", "true", .Called, "base64"),
+        ("spark.sql.icu.caseMappings.enabled", "true", .Called, "upper lower ucase lcase initcap"),
+        ("spark.sql.variant.allowDuplicateKeys", "false", .Called, "parse_json try_parse_json"),
+        ("spark.sql.legacy.allowHashOnMapType", "false", .Called, "hash xxhash64"),
+        ("spark.sql.legacy.sizeOfNull", "true", .Called, "size cardinality"),
+        ("spark.sql.legacy.allowNullComparisonResultInArraySort", "false", .Called, "array_sort"),
+        ("spark.sql.legacy.allowZeroIndexInFormatString", "false", .Called, "format_string printf"),
+        ("spark.sql.legacy.codingErrorAction", "false", .Called, "encode decode"),
+        ("spark.sql.legacy.javaCharsets", "false", .Called, "encode decode"),
+        ("spark.sql.legacy.createEmptyCollectionUsingStringType", "false", .Called, "array() map()"),
+        ("spark.sql.legacy.followThreeValuedLogicInArrayExists", "true", .Called, "exists any"),
+        ("spark.sql.legacy.histogramNumericPropagateInputType", "true", .Called, "histogram_numeric"),
+        ("spark.sql.legacy.lpadRpadAlwaysReturnString", "false", .Called, "lpad rpad"),
+        ("spark.sql.legacy.negativeIndexInArrayInsert", "false", .Called, "array_insert"),
+        ("spark.sql.legacy.percentileDiscCalculation", "false", .Called, "percentile_disc"),
+        ("spark.sql.legacy.statisticalAggregate", "false", .Called, "stddev stddev_samp std var_samp variance covar_samp corr skewness kurtosis regr_r2 regr_slope regr_intercept"),
+        ("spark.sql.legacy.allowParameterlessCount", "false", .Called, "count()"),
+        ("spark.sql.legacy.allowStarWithSingleTableIdentifierInCount", "false", .Called, "count(*)"),
+        ("spark.sql.legacy.integerGroupingId", "false", .Called, "grouping_id"),
+        ("spark.sql.legacy.groupingIdWithAppendedUserGroupBy", "false", .Called, "grouping_id"),
+        // Streams are refused anyway.
+        ("spark.sql.streaming.*", "", .Nobody, ""),
+        // Nobody can show these in an answer: they say how it is found, or what a log or a page about it says.
+        ("spark.sql.constraintPropagation.enabled", "true", .Nobody, ""),
+        ("spark.sql.subexpressionElimination.enabled", "true", .Nobody, ""),
+        ("spark.sql.subexpressionElimination.skipForShortcutExpr", "false", .Nobody, ""),
+        ("spark.sql.exchange.reuse", "true", .Nobody, ""),
+        ("spark.sql.sort.enableRadixSort", "true", .Nobody, ""),
+        ("spark.sql.optimizeNullAwareAntiJoin", "true", .Nobody, ""),
+        ("spark.sql.inMemoryColumnarStorage.compressed", "true", .Nobody, ""),
+        ("spark.sql.inMemoryColumnarStorage.batchSize", "10000", .Nobody, ""),
+        ("spark.sql.inMemoryColumnarStorage.enableVectorizedReader", "true", .Nobody, ""),
+        ("spark.sql.inMemoryColumnarStorage.partitionPruning", "true", .Nobody, ""),
+        ("spark.sql.defaultCacheStorageLevel", "MEMORY_AND_DISK", .Nobody, ""),
+        ("spark.sql.maxPlanStringLength", "2147483632b", .Nobody, ""),
+        ("spark.sql.redaction.options.regex", "(?i)url", .Nobody, ""),
+        ("spark.sql.statistics.fallBackToHdfs", "false", .Nobody, ""),
+        ("spark.sql.statistics.histogram.enabled", "false", .Nobody, ""),
+        ("spark.sql.statistics.size.autoUpdate.enabled", "false", .Nobody, ""),
+        ("spark.sql.windowExec.buffer.in.memory.threshold", "4096", .Nobody, ""),
+        ("spark.sql.sessionWindow.buffer.in.memory.threshold", "4096", .Nobody, ""),
+        ("spark.sql.sortMergeJoinExec.buffer.in.memory.threshold", "2147483632", .Nobody, ""),
+        ("spark.sql.cartesianProductExec.buffer.in.memory.threshold", "4096", .Nobody, ""),
+        ("spark.sql.planChangeValidation", "false", .Nobody, ""),
+        ("spark.sql.lightweightPlanChangeValidation", "true", .Nobody, ""),
+        ("spark.sql.useCommonExprIdForAlias", "true", .Nobody, ""),
+        ("spark.sql.alwaysInlineCommonExpr", "false", .Nobody, ""),
+        ("spark.sql.legacy.allowUntypedScalaUDF", "false", .Nobody, ""),
+        ("spark.sql.legacy.raiseErrorWithoutErrorClass", "false", .Called, "raise_error assert_true"),
+        ("spark.sql.datetime.java8API.enabled", "false", .Nobody, ""),
+        ("spark.sql.execution.pyspark.udf.simplifiedTraceback.enabled", "true", .Nobody, ""),
+        ("spark.sql.execution.python.udf.maxRecordsPerBatch", "100", .Nobody, ""),
+        ("spark.sql.execution.pythonUDTF.arrow.enabled", "false", .Nobody, ""),
+        ("spark.sql.execution.pythonUDF.arrow.enabled", "false", .Nobody, ""),
+        ("spark.databricks.io.cache.*", "", .Nobody, ""),
+        // Too much hangs on these: no question is answered with them.
+        ("spark.sql.stableDerivedColumnAlias.enabled", "false", .Anything, ""),
+        ("spark.sql.view.maxNestedViewDepth", "100", .Anything, ""),
+        ("spark.sql.sources.useV1SourceList", "avro,csv,json,kafka,orc,parquet,text", .Anything, ""),
+        ("spark.sql.legacy.v1IdentifierNoCatalog", "false", .Anything, ""),
+        ("spark.sql.legacy.castComplexTypesToString.enabled", "false", .Anything, ""),
+        ("spark.sql.legacy.literal.pickMinimumPrecision", "true", .Anything, ""),
+        ("spark.sql.legacy.allowNegativeScaleOfDecimal", "false", .Anything, ""),
+        ("spark.sql.legacy.bangEqualsNot", "false", .Anything, ""),
+        ("spark.sql.ansi.enforceReservedKeywords", "false", .Anything, ""),
+        ("spark.sql.transposeMaxValues", "500", .Anything, ""),
+    ]
+}

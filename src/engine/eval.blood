@@ -7,13 +7,23 @@ priv struct Pattern { text: str, matcher: regex.PcreMatcher }
 priv const PATTERNS: u64 = 32
 
 /// Keeps the patterns of a query, which uses them for all its rows. `at`: the one that is meant now.
-/// `zone`: of the session. `now`: when the question came.
-pub struct Memory { priv patterns: Vec<Pattern> = [], priv at: u64 = 0, pub zone: Zone = Zone {}, pub zones: Vec<Zone> = [], pub no_zones: Vec<str> = [], pub now: Option<i64> = .None, pub delta: bool = false, pub last_wins: bool = false, pub cores: Option<u64> = .None }
+/// `limit`: how many groups a task keeps in a map before it sorts, where one of its aggregates collects; 0 if it has no such map.
+/// `crowded`: these rows are a part of all, which have more groups than that.
+/// `zone`: of the session. `now`: when the question came. `room`: where `Room` stands, 0 for no limit.
+pub struct Memory { priv patterns: Vec<Pattern> = [], priv at: u64 = 0, pub zone: Zone = Zone {}, pub zones: Vec<Zone> = [], pub no_zones: Vec<str> = [], pub met: Zones_met = Zones_met {}, pub now: Option<i64> = .None, pub delta: bool = false, pub vectors: str = "", pub here: Option<str> = .None, pub owner: Option<str> = .None, pub warehouse: str = "file:/spark-warehouse", pub last_wins: bool = false, pub quiet: bool = false, pub grows: bool = false, pub short: bool = false, pub cores: Option<u64> = .None, pub shuffles: Option<u64> = .Some(200), pub limit: u64 = 128, pub crowded: bool = false, pub room: u64 = 0,
+    /// The report of ties is asked: what nobody has a rule for refuses.
+    ties: bool = false,
+    /// The question was refused because of an order, so each view is worked out for what is read of it: then more of its order may be known.
+    exact: bool = false,
+    look: Watch = Watch {},
+    exchange: Exchange = Exchange {},
+    /// These rows are a piece of a column already.
+    divided: bool = false }
 
 pub fn Memory.new() -> Memory { Memory {} }
 
 /// The same for another thread, which has to find its patterns itself.
-fn Memory.twin(m: Memory) -> Memory { let t = Memory.new(); t.zone = m.zone.clone(); t.zones = m.zones.clone(); t.now = m.now; t.last_wins = m.last_wins; t.cores = m.cores; t.no_zones = m.no_zones.clone(); t.delta = m.delta; t }
+fn Memory.twin(m: Memory) -> Memory { let t = Memory.new(); t.zone = m.zone.clone(); t.zones = m.zones.clone(); t.met = m.met.clone(); t.now = m.now; t.last_wins = m.last_wins; t.ties = m.ties; t.look = m.look.clone(); t.cores = m.cores; t.shuffles = m.shuffles; t.exchange = m.exchange; t.limit = m.limit; t.crowded = m.crowded; t.no_zones = m.no_zones.clone(); t.delta = m.delta; t.vectors = m.vectors.clone(); t.here = m.here.clone(); t.owner = m.owner.clone(); t.warehouse = m.warehouse.clone(); t.quiet = m.quiet; t.exact = m.exact; t.grows = m.grows; t.short = m.short; t.room = m.room; t.divided = m.divided; t }
 
 /// The names of what only the session can find out: a time zone, and what time it is.
 pub const NEEDS_ZONE: str = "\0zone"
@@ -21,28 +31,58 @@ pub const NEEDS_ZONE: str = "\0zone"
 pub const NEEDS_ZONE_IF: str = "\0zone?"
 pub const NEEDS_NOW: str = "\0now"
 pub const NEEDS_CORES: str = "\0cores"
+/// The schema that the session is in.
+pub const NEEDS_HERE: str = "\0here"
+/// An order is open that may be known once each view is worked out for what is read of it.
+pub const NEEDS_EXACT: str = "\0exact"
+/// Whose tables these are.
+pub const NEEDS_OWNER: str = "\0owner"
 /// The view that tells it.
 pub const WORLD: str = "\0world"
 
 /// Knows what the session has found out.
 pub fn Memory.of(views: Vec<View>) -> Memory {
     let m = Memory.new()
-    let old = false
+    let (old, bricks) = (false, false)
+    let asks: Vec<Ask> = []
     for v in views {
         if v.name != WORLD { continue }
+        if v.met.there.len() + v.met.none.len() > 0 { m.met = v.met.clone() }
         for i in 0..v.table.count {
             let r = v.table.own_row(i)
             match text_of(r[0]) {
                 "now" => m.now = .Some(whole_of(r[2])),
                 "last" => m.last_wins = true,
                 "old" => old = true,
+                "bricks" => bricks = true,
                 "delta" => m.delta = true,
+                "vectors" => m.vectors = text_of(r[1]),
+                "short" => m.short = true,
+                "quiet" => m.quiet = true,
+                "exact" => m.exact = true,
+                "grows" => m.grows = true,
+                // "asks late": a setting that came after the view that is read, for those who read it when rows are wanted.
+                "asks" | "asks late" => for a in asks_about(text_of(r[1]), text_of(items_of(r[3])[0])) ?? [] { if text_of(r[0]) == "asks" || is_read_late(a) { asks.push(a.clone()) } },
+                "here" => m.here = .Some(text_of(r[1])),
+                "owner" => m.owner = .Some(text_of(r[1])),
+                "warehouse" => m.warehouse = text_of(r[1]),
                 "no zone" => m.no_zones.push(text_of(r[1])),
+                "room" => m.room = std.num.parse_u64(text_of(r[1])) ?? 0,
+                "shuffles" => m.shuffles = .Some(whole_of(r[2]).to_u64()),
+                "ties" => m.ties = true,
+                "tied" => m.look.tied = true,
+                "passed" => m.look.passed.push(text_of(r[1])),
+                "view" => m.look.view = text_of(r[1]),
+                // Each place says that it has no rule, and then takes another order.
+                "seed" => { m.ties = true; m.look.seed = .Some(whole_of(r[2])) },
+                "own ways" => m.exchange.own = true,
+                "exchange" => m.exchange.told(text_of(r[1]), whole_of(r[2])),
+                "crowded" => m.crowded = true,
+                // Without the map its limit is nothing.
+                "limit" => m.limit = if m.limit == 0 { 0 } else { whole_of(r[2]).to_u64() },
                 "cores" => m.cores = .Some(whole_of(r[2]).to_u64()),
                 what => {
-                    let steps: Vec<i64> = []
-                    for x in items_of(r[3]) { steps.push(whole_of(x)) }
-                    let z = Zone { name: text_of(r[1]), steps, again: r[2] == Value.Whole(1) }
+                    let z = zone_in(r)
                     if what == "session" { m.zone = Zone { name: z.name.clone(), steps: z.steps.clone(), again: z.again } }
                     m.zones.push(z)
                 },
@@ -50,7 +90,16 @@ pub fn Memory.of(views: Vec<View>) -> Memory {
         }
     }
     m.zone.old = old
+    m.zone.bricks = bricks
+    m.zone.asks = asks
     m
+}
+
+/// The zone that a row of that view tells of.
+fn zone_in(row: Vec<Value>) -> Zone {
+    let steps: Vec<i64> = []
+    for x in items_of(row[3]) { steps.push(whole_of(x)) }
+    Zone { name: text_of(row[1]), steps, again: row[2] == Value.Whole(1) }
 }
 
 /// A row of that view.
@@ -62,9 +111,15 @@ pub fn world_row(what: str, name: str, n: i64, steps: Vec<i64>) -> Vec<Value> {
 
 fn Memory.is_utc(m: Memory) -> bool { m.zone.steps.len() == 0 }
 
-/// The zone of this name.
-fn Memory.find_zone(m: Memory, name: str) -> u64 fails { SqlError } {
-    for i in 0..m.zones.len() { if m.zones[i].name == name { return i } }
+/// The zone of this name: of this question, or of one before.
+priv fn Memory.known_zone(m: Memory, name: str) -> Option<Zone> {
+    for z in m.zones { if z.name == name { return .Some(z.clone()) } }
+    for z in m.met.there { if z.name == name { return .Some(z.clone()) } }
+    .None
+}
+
+fn Memory.find_zone(m: Memory, name: str) -> Zone fails { SqlError } {
+    if m.known_zone(name) is .Some(z) { return z.clone() }
     fail SqlError { class: NEEDS_ZONE, message: name.clone() }
 }
 
@@ -74,13 +129,12 @@ priv fn Memory.without_zones(m: Memory, v: Value, to: Type) -> Value fails { Sql
         .Moment | .Local => {
             let .Text(t) = v else { return v.clone() }
             let .Some((clock, name)) = named_zone(t) else { return v.clone() }
-            let known: Option<u64> = .None
-            for i in 0..m.zones.len() { if m.zones[i].name == name { known = .Some(i) } }
-            if known is .None && !m.no_zones.contains(name) { fail SqlError { class: NEEDS_ZONE_IF, message: name } }
+            let known = m.known_zone(name)
+            if known is .None && !m.no_zones.contains(name) && !m.met.none.contains(name) { fail SqlError { class: NEEDS_ZONE_IF, message: name } }
             let .Some(z) = known else { return .Text("$t$NO_ZONE") }
             let .Some((shown, _)) = read_moment("$clock Z")? else { return .Text("$t$NO_ZONE") }
             // A TIMESTAMP_NTZ takes no notice of the zone.
-            .Text(if to is .Local { clock } else { "${moment_text(m.zones[z].to_utc(shown))} Z" })
+            .Text(if to is .Local { clock } else { "${moment_text(z.to_utc(shown))} Z" })
         },
         .List { of, .. } => if v is .List(x) { let out: Vec<Value> = []; for i in x { out.push(m.without_zones(i, of.view())?) }; .List(out) } else { v.clone() },
         .Record(fields) => if v is .Record(x) { let out: Vec<Value> = []; for i in 0..x.len() { out.push(if i < fields.len() { m.without_zones(x[i], fields[i].kind)? } else { x[i].clone() }) }; .Record(out) } else { v.clone() },
@@ -88,10 +142,14 @@ priv fn Memory.without_zones(m: Memory, v: Value, to: Type) -> Value fails { Sql
     }
 }
 
+fn Memory.schema(m: Memory) -> str fails { SqlError } { m.here.clone() ?? (fail SqlError { class: NEEDS_HERE, message: "" }) }
 fn Memory.time(m: Memory) -> i64 fails { SqlError } { m.now ?? (fail SqlError { class: NEEDS_NOW, message: "" }) }
 
 /// True for what may not be turned into NULL: a refusal, and a question to the session.
 fn is_no_answer(e: SqlError) -> bool { e.class == "UNSUPPORTED_FEATURE" || e.class.starts_with("\0") }
+
+/// What Spark says instead of `e`. What is only not done here, and what the server asks itself for, stays as it is.
+fn or_ours(e: SqlError, instead: SqlError) -> SqlError { if is_no_answer(e) { e.clone() } else { instead.clone() } }
 
 /// The value with every moment in it as a clock in the zone shows it.
 fn on_the_wall(v: Value, z: Zone) -> Value {
@@ -109,6 +167,15 @@ fn has_time(t: Type) -> bool {
 }
 
 fn cast_at(v: Value, to: Type, z: Zone) -> Value fails { SqlError } { if z.old { return cast_old(v, to, z)? }; if z.steps.len() == 0 { cast(v, to)? } else { cast_there(v, to, z)? } }
+
+/// The same where it is known what the value is: what a clock showed stays so (`clock_of_cast`).
+fn cast_from(v: Value, from: Type, to: Type, z: Zone) -> Value fails { SqlError } {
+    match clock_of_cast(from, to) {
+        .No | .Zone => cast_at(v, to, z)?,
+        .Wall => cast_at(v, to, z.still())?,
+        .Both => if z.steps.len() == 0 { cast_at(v, to, z)? } else { fail unsupported("a cast of a TIMESTAMP together with a TIMESTAMP_NTZ in another time zone than UTC") },
+    }
+}
 
 /// A cast without ANSI: what cannot be read is NULL, and what is too large loses its upper bits.
 fn cast_old(v: Value, to: Type, z: Zone) -> Value fails { SqlError } {
@@ -195,7 +262,7 @@ priv fn call_there(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { 
     match name {
         "hour" | "minute" | "second" | "\0seconds" => a[0] = on_the_wall(a[0], m.zone),
         "date_format" => { let t = micros_in(a[0]); let shown = m.zone.to_local(t); return .Text(formatted(shown, text_of(a[1]), shown - t)?) },
-        "months_between" => { a[0] = on_the_wall(a[0], m.zone); a[1] = on_the_wall(a[1], m.zone) },
+        "months_between" => return .Double(months_between(micros_in(a[0]), micros_in(a[1]), a.len() < 3 || a[2] == Value.Bool(true), m.zone)),
         "timestampdiff" => { a[1] = on_the_wall(a[1], m.zone); a[2] = on_the_wall(a[2], m.zone) },
         "date_trunc" => { a[1] = on_the_wall(a[1], m.zone); back = true },
         "\0between" | "\0times" => return call_span(name, args, m.zone)?,
@@ -205,7 +272,6 @@ priv fn call_there(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { 
             let at = if own is .Some(o) { shown - o } else { m.zone.to_utc(shown) }
             return .Moment(if name == "\0read" { at } else { m.zone.to_local(at) })
         },
-        "to_csv" => return csv_line(a[0], wanted_with("csv", a[1], m.zone))?,
         "\0+shift" | "\0-shift" | "timestampadd" | "\0ago" => {
             let at: u64 = if name.starts_with("\0") && name != "\0ago" { 0 } else { 2 }
             if at == 0 { return shifted(name, a, m.zone)? }
@@ -256,13 +322,15 @@ priv fn call_zoned(name: str, a: Vec<Value>, m: Memory) -> Option<Value> fails {
             .Record(out)
         } else { .Null }),
         "window_time" => .Some(if a[0] is .Record(x) { if x[1] is .Moment(n) { .Moment(n - 1) } else { .Null } } else { .Null }),
+        "\0here" => .Some(.Text(schema_alone(m.schema()?))),
+        "\0catalog" => .Some(.Text(catalog_name(m.schema()?))),
         "\0nowat" => .Some(.Moment(m.time()?)),
         "\0today" => .Some(.Date(m.zone.to_local(m.time()?).div_floor(DAY))),
         "\0wall" => .Some(.Moment(m.zone.to_local(m.time()?))),
         "current_timezone" => .Some(.Text(m.zone.name.clone())),
-        "from_utc_timestamp" => { let i = m.find_zone(text_of(a[1]))?; .Some(.Moment(m.zones[i].to_local(micros_in(a[0])))) },
-        "to_utc_timestamp" => { let i = m.find_zone(text_of(a[1]))?; .Some(.Moment(m.zones[i].to_utc(micros_in(a[0])))) },
-        "convert_timezone" => { let i = m.find_zone(text_of(a[0]))?; let j = m.find_zone(text_of(a[1]))?; .Some(.Moment(m.zones[j].to_local(m.zones[i].to_utc(micros_in(a[2]))))) },
+        "from_utc_timestamp" => { let z = m.find_zone(text_of(a[1]))?; .Some(.Moment(z.to_local(micros_in(a[0])))) },
+        "to_utc_timestamp" => { let z = m.find_zone(text_of(a[1]))?; .Some(.Moment(z.to_utc(micros_in(a[0])))) },
+        "convert_timezone" => { let from = m.find_zone(text_of(a[0]))?; let to = m.find_zone(text_of(a[1]))?; .Some(.Moment(to.to_local(from.to_utc(micros_in(a[2]))))) },
         // Year, month, day, hour, minute, microseconds, and the zone: none at all for a TIMESTAMP_NTZ.
         "\0made" => {
             let bad = SqlError { class: "DATETIME_FIELD_OUT_OF_BOUNDS", message: "Invalid value for a field of the date and time. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error." }
@@ -274,8 +342,7 @@ priv fn call_zoned(name: str, a: Vec<Value>, m: Memory) -> Option<Value> fails {
             let at = t + part
             if a.len() == 6 { return .Some(.Moment(m.zone.to_utc(at))) }
             if text_of(a[6]) == "" { return .Some(.Moment(at)) }
-            let i = m.find_zone(text_of(a[6]))?
-            .Some(.Moment(m.zones[i].to_utc(at)))
+            .Some(.Moment(m.find_zone(text_of(a[6]))?.to_utc(at)))
         },
         _ => .None,
     }
@@ -291,6 +358,221 @@ priv fn overflow_of(op: str, kind: Type) -> SqlError {
 
 priv fn overflow_in(e: Expr) -> SqlError { if e is .Binary { op, .. } { overflow_of(op, .Int) } else { overflow(.Int) } }
 
+/// NOT, a minus, or the check that a number still has its type.
+priv fn sign_turned(op: str, of: Expr, v: Value, old: bool) -> Value fails { SqlError } {
+    match v {
+        .Bool(b) => .Bool(!b),
+        .Whole(n) => turned_whole(op, of, n, old)?,
+        .Double(d) => .Double(if op == "FLOAT" { d.to_f32().to_f64() } else { -d }),
+        .Decimal { units, scale } => .Decimal { units: -units, scale },
+        .Big { units, scale } => decimal_of(units.neg(), scale),
+        _ => .Null,
+    }
+}
+
+/// The same for a whole number. `op` can be the name of a type.
+priv fn turned_whole(op: str, of: Expr, n: i64, old: bool) -> Value fails { SqlError } {
+    if old {
+        if op == "INT" { return .Whole(low_bits(n, .Int)) }
+        if op == "SMALLINT" { return .Whole(low_bits(n, .Small)) }
+        if op == "TINYINT" { return .Whole(low_bits(n, .Tiny)) }
+        return .Whole(0i64.wrapping_sub(n))
+    }
+    if op == "INT" {
+        if n > 2147483647 || n < -2147483648 { fail overflow_in(of) }
+        return .Whole(n)
+    }
+    if op == "TINYINT" || op == "SMALLINT" {
+        let most: i64 = if op == "TINYINT" { 128 } else { 32768 }
+        if n >= most || n < -most { fail SqlError { class: "BINARY_ARITHMETIC_OVERFLOW", message: "[BINARY_ARITHMETIC_OVERFLOW] a value beyond $op caused overflow." } }
+        return .Whole(n)
+    }
+    .Whole(n.checked_neg() catch { std.Overflow => fail overflow(.Long) })
+}
+
+/// `x IN (…)`: NULL when only a NULL in the list could be it.
+priv fn is_among(of: Expr, list: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    // Without ANSI a NULL is not in an empty list either way, as in Hive.
+    if list.len() == 0 { return if m.zone.old && eval(of, row, mut m)? is .Null { .Null } else { .Bool(false) } }
+    let v = eval(of, row, mut m)?
+    if v is .Null { return .Null }
+    let unknown = false
+    for e in list {
+        let x = eval(e, row, mut m)?
+        if x is .Null { unknown = true } else if compare(v, x) == 0 { return .Bool(true) }
+    }
+    if unknown { .Null } else { .Bool(false) }
+}
+
+/// `greatest` and `least`, which do not see NULL.
+priv fn best_of_these(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let best: Value = .Null
+    for a in args {
+        let v = eval(a, row, mut m)?
+        if v is .Null { continue }
+        if best is .Null { best = v; continue }
+        let c = compare(v, best)
+        if (name == "greatest" && c > 0) || (name == "least" && c < 0) { best = v }
+    }
+    best
+}
+
+/// An operation on DECIMAL: its name is one sign, and its type stands behind the two sides.
+priv fn eval_decimal(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let .Some((a, b)) = two_operands(asks_of(name), args[0], args[1], m.zone.old, row, mut m)? else { return .Null }
+    let .Literal { kind: .Decimal { precision, scale }, .. } = args[2] else { return .Null }
+    if name == "\0pmod" {
+        let r = decimal_operate("%", a, b, 38, scale)?
+        let below = match r { .Decimal { units, .. } => units < 0, .Big { units, .. } => units.abs() != units, _ => false }
+        return if below { decimal_operate("%", decimal_operate("+", r, b, 38, scale)?, b, precision, scale)? } else { cast(r, .Decimal { precision, scale })? }
+    }
+    if m.zone.old { return decimal_operate(name[1..2], a, b, precision, scale) catch { e => if is_null_when_old(e) { .Null } else { fail e } } }
+    decimal_operate(name[1..2], a, b, precision, scale)?
+}
+
+/// The two sides of an operation, or `None` when a NULL in them is the answer already. `soft`: a division by 0 gives NULL.
+priv fn two_operands(asks: Asks, left: Expr, right: Expr, soft: bool, row: Vec<Value>, mut m: Memory) -> Option<(Value, Value)> fails { SqlError } {
+    if asks is .Divides {
+        let b = eval(right, row, mut m)?
+        if b is .Null || (soft && is_zero(b)) { return .None }
+        let a = eval(left, row, mut m)?
+        return if a is .Null { .None } else { .Some((a, b)) }
+    }
+    let a = eval(left, row, mut m)?
+    if a is .Null && asks is .Stops { return .None }
+    let b = eval(right, row, mut m)?
+    if b is .Null && asks is .Stops { .None } else { .Some((a, b)) }
+}
+
+/// What the operands of a call come to: the answer itself, or the values to work with.
+priv enum Operands { Done(Value), Values(Vec<Value>) }
+
+priv fn operands_for(asks: Asks, args: [Expr], soft: bool, row: Vec<Value>, mut m: Memory) -> Operands fails { SqlError } {
+    let values: Vec<Value> = []
+    if asks is .Divides {
+        let .Some((a, b)) = two_operands(asks, args[0], args[1], soft, row, mut m)? else { return .Done(.Null) }
+        return .Values([a, b])
+    }
+    if asks is .Named {
+        let v = eval(args[0], row, mut m)?
+        let at = whole_of(v)
+        if v is .Null { return .Done(.Null) }
+        if at > 0 && at < args.len().to_i64() { return .Done(eval(args[at.to_u64()], row, mut m)?) }
+        for _ in args { values.push(.Null) }
+        values[0] = v
+        return .Values(values)
+    }
+    let hole = false
+    for a in args {
+        let v = eval(a, row, mut m)?
+        let null = v is .Null
+        match asks {
+            .Stops => if null { return .Done(.Null) },
+            .First => if !null { return .Done(v) },
+            .Nan => if values.len() == 0 { if v is .Double(d) { if d == d { return .Done(v) } } else { return .Done(v) } },
+            _ => hole = hole || null,
+        }
+        values.push(v)
+    }
+    if asks is .First || asks is .Every && hole { .Done(.Null) } else { .Values(values) }
+}
+
+/// The answer, or NULL where there is none. `kept`: an error that stays one.
+priv fn null_if_wrong(v: std.Result<Value, SqlError>, kept: str) -> Value fails { SqlError } {
+    match v { .Ok(x) => x.clone(), .Err(e) => if is_no_answer(e) || e.class == kept { fail e.clone() } else { .Null } }
+}
+
+/// What cannot be worked out is NULL here, whatever it is that failed.
+priv fn eval_try(args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    if !m.zone.old { return null_if_wrong(try { .Ok(eval(args[0], row, mut m)?) } catch { e => .Err(e) }, "")? }
+    // Only the operation itself has the rules of ANSI. What it is done to is worked out as everywhere else.
+    let own: std.Result<Expr, SqlError> = try { .Ok(with_values(args[0], row, mut m)?) } catch { e => .Err(e) }
+    let what = match move own { .Ok(x) => x, .Err(e) => return null_if_wrong(.Err(e), "")? }
+    m.zone.old = false
+    let v: std.Result<Value, SqlError> = try { .Ok(eval(what, row, mut m)?) } catch { e => .Err(e) }
+    m.zone.old = true
+    null_if_wrong(v, "")?
+}
+
+/// Only `eval_own` gives a row for this. Anywhere else it is a mistake of ours, and no reason to end the server.
+priv fn operand_of(args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let at = whole_of(eval(args[0], row, mut m)?).to_u64()
+    if at < row.len() { row[at].clone() } else { fail unsupported("an operand away from its operation") }
+}
+
+priv fn eval_tried(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    if name == "\0try" { eval_try(args, row, mut m)? } else { eval_own(name, args, row, mut m)? }
+}
+
+/// An operation that gives NULL where it cannot be worked out, while an error in what it is done to stays an error. Its name stands behind
+/// `\0own`. The first argument is the operation, in which `\0slot` stands for an operand, and the others are the operands.
+priv fn eval_own(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let values: Vec<Value> = match operands_for(asks_of(name[4..name.len()]), args[1..args.len()], true, row, mut m)? { .Done(v) => return v.clone(), .Values(x) => x.clone() }
+    let old = m.zone.old
+    m.zone.old = false
+    let v: std.Result<Value, SqlError> = try { .Ok(eval(args[0], values, mut m)?) } catch { e => .Err(e) }
+    m.zone.old = old
+    null_if_wrong(v, "INVALID_INDEX_OF_ZERO")?
+}
+
+priv fn is_zero(v: Value) -> bool {
+    match v { .Whole(n) => n == 0, .Double(x) => x == 0.0, .Decimal { units, .. } => units == 0, _ => false }
+}
+
+/// A TIMESTAMP_NTZ shows the same everywhere.
+priv fn eval_plain(args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    if args.len() == 2 && !m.is_utc() { fail unsupported("a cast of a TIMESTAMP together with a TIMESTAMP_NTZ in another time zone than UTC") }
+    if m.is_utc() { return eval(args[0], row, mut m)? }
+    // Only the operation itself has no zone. What it is done to has been worked out in the zone of the session.
+    let own = with_values(args[0], row, mut m)?
+    let zone = std.mem.replace(mut m.zone, m.zone.still())
+    let v: std.Result<Value, SqlError> = try { .Ok(eval(own, row, mut m)?) } catch { e => .Err(e) }
+    m.zone = zone
+    match v { .Ok(x) => x, .Err(e) => fail e }
+}
+
+/// The functions of VARIANT, which know the type that they give.
+priv fn eval_variant(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let values: Vec<Value> = []
+    for x in args { values.push(eval(x, row, mut m)?) }
+    let kind: Type = if args[args.len() - 1] is .Literal { kind, .. } { kind.clone() } else { .Variant }
+    call_variant(name, values, kind, m.zone)?
+}
+
+/// A call: first those that see their arguments before they are worked out, then the others.
+priv fn eval_call(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    match name {
+        "\0found" | "\0maybe" => { let v = eval(args[0], row, mut m)?; return if v is .Null { .Bool(name == MAYBE) } else { v } },
+        "greatest" | "least" => return best_of_these(name, args, row, mut m)?,
+        "to_json" => { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, value } { return .Text(json_as_asked(v, kind, value, m.zone)?) } },
+        "to_csv" if args.len() == 3 => { let v = eval(args[0], row, mut m)?; if args[2] is .Literal { kind, .. } { return csv_line(v, kind, wanted_with("csv", eval(args[1], row, mut m)?, m.zone))? } },
+        "from_json" | "from_csv" if args.len() == 3 => { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, .. } { return read_text(name, text_of(v), kind, eval(args[2], row, mut m)?, m.zone)? } },
+        _ => (),
+    }
+    if name.len() > 0 && name.byte(0) == 0 {
+        if name == "\0pmod" || name.len() == 2 { return eval_decimal(name, args, row, mut m)? }
+        if name == "\0try" || name.starts_with("\0own") { return eval_tried(name, args, row, mut m)? }
+        if name == "\0slot" { return operand_of(args, row, mut m)? }
+        if name == "\0plain" { return eval_plain(args, row, mut m)? }
+        if name.starts_with("\0variant") || name == "\0tovariant" || name == "\0parsed" || name == "\0tryparsed" { return eval_variant(name, args, row, mut m)? }
+    }
+    if is_folding(name) && args.len() > 1 { return call_folding(name, args, row, mut m)? }
+    if args.len() > 1 { if args[1] is .Lambda { body, names } { return over_items(name, eval(args[0], row, mut m)?, names.len(), body.view(), row, mut m)? } }
+    eval_usual(name, args, row, mut m)?
+}
+
+/// A call whose arguments are worked out first.
+priv fn eval_usual(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let values: Vec<Value> = match operands_for(asks_of(name), args, m.zone.old, row, mut m)? { .Done(v) => return v.clone(), .Values(x) => x.clone() }
+    if m.zone.old {
+        return call(name, values, mut m) catch { e => {
+            if e.class.starts_with("ARITHMETIC_OVERFLOW") { fail unsupported("$name beyond its range without ANSI") }
+            if is_null_when_old(e) { .Null } else { fail e }
+        } }
+    }
+    call(name, values, mut m)?
+}
+
 pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
     match e {
         .Ready { what, .. } => eval(what.view(), row, mut m)?,
@@ -300,44 +582,27 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
             row[i].clone()
         },
         .IsNull { of, negated } => { let v = eval(of.view(), row, mut m)?; .Bool((v is .Null) != negated) },
-        .Unary { op, of } => match eval(of.view(), row, mut m)? {
-            .Bool(b) => .Bool(!b),
-            .Whole(n) => {
-                if m.zone.old {
-                    if op == "INT" { return .Whole(low_bits(n, .Int)) }
-                    if op == "SMALLINT" { return .Whole(low_bits(n, .Small)) }
-                    if op == "TINYINT" { return .Whole(low_bits(n, .Tiny)) }
-                    return .Whole(0i64.wrapping_sub(n))
-                }
-                if op == "INT" {
-                    if n > 2147483647 || n < -2147483648 { fail overflow_in(of.view()) }
-                    return .Whole(n)
-                }
-                if op == "TINYINT" || op == "SMALLINT" {
-                    let most: i64 = if op == "TINYINT" { 128 } else { 32768 }
-                    if n >= most || n < -most { fail SqlError { class: "BINARY_ARITHMETIC_OVERFLOW", message: "[BINARY_ARITHMETIC_OVERFLOW] a value beyond $op caused overflow." } }
-                    return .Whole(n)
-                }
-                .Whole(n.checked_neg() catch { std.Overflow => fail overflow(.Long) })
-            },
-            .Double(d) => .Double(if op == "FLOAT" { d.to_f32().to_f64() } else { -d }),
-            .Decimal { units, scale } => .Decimal { units: -units, scale },
-            .Big { units, scale } => decimal_of(units.neg(), scale),
-            _ => .Null,
-        },
+        .Unary { op, of } => sign_turned(op, of.view(), eval(of.view(), row, mut m)?, m.zone.old)?,
         .Binary { op, left, right } => {
-            let a = eval(left.view(), row, mut m)?
-            // FALSE AND NULL is false, and TRUE OR NULL is true.
             if op == "AND" || op == "OR" {
+                // FALSE AND NULL is false, and TRUE OR NULL is true.
                 let ends = op == "OR"
+                let a = eval(left.view(), row, mut m) catch { e => {
+                    // A value in an open order is there, and nobody asks which it is when the other side ends it (`ended_by_either`).
+                    if is_open_order(e.message) { if eval(right.view(), row, mut m)? is .Bool(y) { if y == ends { return .Bool(ends) } } }
+                    fail e
+                } }
                 if a is .Bool(x) { if x == ends { return .Bool(ends) } }
                 let b = eval(right.view(), row, mut m)?
                 if b is .Bool(y) { if y == ends { return .Bool(ends) } }
                 return if a is .Null || b is .Null { .Null } else { .Bool(!ends) }
             }
-            let b = eval(right.view(), row, mut m)?
+            let both = two_operands(asks_of(op), left.view(), right.view(), m.zone.old, row, mut m) catch { e => {
+                if is_open_order(e.message) { if known_by_bounds(op, left.view(), right.view(), row, mut m)? is .Some(yes) { return .Bool(yes) } }
+                fail e
+            } }
+            let .Some((a, b)) = both else { return .Null }
             if op == "<=>" { return .Bool(if a is .Null || b is .Null { a is .Null && b is .Null } else { compare(a, b) == 0 }) }
-            if a is .Null || b is .Null { return .Null }
             if m.zone.old { return operate_old(op, a, b)? }
             operate(op, a, b)?
         },
@@ -352,91 +617,8 @@ pub fn eval(e: Expr, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError }
             if !m.is_utc() { return cast_there(v, to, m.zone) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } } }
             cast(v, to) catch { e => if lenient && !is_no_answer(e) { .Null } else { fail e } }
         },
-        .In { of, list } => {
-            if list.len() == 0 { return .Bool(false) }
-            let v = eval(of.view(), row, mut m)?
-            if v is .Null { return .Null }
-            let unknown = false
-            for e in list {
-                let x = eval(e, row, mut m)?
-                if x is .Null { unknown = true } else if compare(v, x) == 0 { return .Bool(true) }
-            }
-            if unknown { .Null } else { .Bool(false) }
-        },
-        .Call { name, args, distinct: _ } => {
-            if name == FOUND || name == MAYBE { let v = eval(args[0], row, mut m)?; return if v is .Null { .Bool(name == MAYBE) } else { v } }
-            if (name == "from_json" || name == "from_csv") && args.len() == 3 { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, .. } { return read_text(name, text_of(v), kind, eval(args[2], row, mut m)?, m.zone)? } }
-            if name == "greatest" || name == "least" {
-                let best: Value = .Null
-                for a in args {
-                    let v = eval(a, row, mut m)?
-                    if v is .Null { continue }
-                    if best is .Null { best = v; continue }
-                    let c = compare(v, best)
-                    if (name == "greatest" && c > 0) || (name == "least" && c < 0) { best = v }
-                }
-                return best
-            }
-            if name == "to_json" { let v = eval(args[0], row, mut m)?; if v is .Null { return .Null }; if args[1] is .Literal { kind, value } { return .Text(json_of(v, kind, !(value is .Null), m.zone)?) } }
-            if name == "\0pmod" || (name.len() == 2 && name.byte(0) == 0) {
-                let a = eval(args[0], row, mut m)?
-                let b = eval(args[1], row, mut m)?
-                if a is .Null || b is .Null { return .Null }
-                let .Literal { kind: .Decimal { precision, scale }, .. } = args[2] else { return .Null }
-                if name == "\0pmod" && m.zone.old { let zero = match b { .Decimal { units, .. } => units == 0, _ => false }; if zero { return .Null } }
-                if name == "\0pmod" {
-                    let r = decimal_operate("%", a, b, 38, scale)?
-                    let below = match r { .Decimal { units, .. } => units < 0, .Big { units, .. } => units.abs() != units, _ => false }
-                    return if below { decimal_operate("%", decimal_operate("+", r, b, 38, scale)?, b, precision, scale)? } else { cast(r, .Decimal { precision, scale })? }
-                }
-                if m.zone.old { return decimal_operate(name[1..2], a, b, precision, scale) catch { e => if is_null_when_old(e) { .Null } else { fail e } } }
-                return decimal_operate(name[1..2], a, b, precision, scale)?
-            }
-            if is_folding(name) && args.len() > 1 { return call_folding(name, args, row, mut m)? }
-            if args.len() > 1 { if args[1] is .Lambda { body, names } { return over_items(name, eval(args[0], row, mut m)?, names.len(), body.view(), row, mut m)? } }
-            // What cannot be worked out is NULL here.
-            if name == "\0try" && m.zone.old {
-                // Only the operation itself has the rules of ANSI. What it is done to is worked out as everywhere else.
-                let own = with_values(args[0], row, mut m)?
-                m.zone.old = false
-                let v: std.Result<Value, SqlError> = try { .Ok(eval(own, row, mut m)?) } catch { e => .Err(e) }
-                m.zone.old = true
-                match v { .Ok(x) => return x, .Err(e) => if is_no_answer(e) { fail e } else { return .Null } }
-            }
-            if name == "\0try" { return eval(args[0], row, mut m) catch { e => if is_no_answer(e) { fail e } else { .Null } } }
-            // A TIMESTAMP_NTZ shows the same everywhere.
-            if name == "\0plain" {
-                if args.len() == 2 && !m.is_utc() { fail unsupported("a cast of a TIMESTAMP together with a TIMESTAMP_NTZ in another time zone than UTC") }
-                if m.is_utc() { return eval(args[0], row, mut m)? }
-                // Only the operation itself has no zone. What it is done to has been worked out in the zone of the session.
-                let own = with_values(args[0], row, mut m)?
-                let zone = std.mem.replace(mut m.zone, Zone { old: m.zone.old })
-                let v: std.Result<Value, SqlError> = try { .Ok(eval(own, row, mut m)?) } catch { e => .Err(e) }
-                m.zone = zone
-                match v { .Ok(x) => return x, .Err(e) => fail e }
-            }
-            if name.starts_with("\0variant") || name == "\0tovariant" || name == "\0parsed" || name == "\0tryparsed" {
-                let values: Vec<Value> = []
-                for x in args { values.push(eval(x, row, mut m)?) }
-                let kind: Type = if args[args.len() - 1] is .Literal { kind, .. } { kind.clone() } else { .Variant }
-                return call_variant(name, values, kind, m.zone)?
-            }
-            let keep = keeps_null(name)
-            let values: Vec<Value> = []
-            for a in args {
-                let v = eval(a, row, mut m)?
-                if name == "nanvl" && values.len() == 0 { if v is .Double(d) { if d == d { return v } } }
-                if name == "coalesce" { if !(v is .Null) { return v } } else if v is .Null && !keep { return .Null }
-                values.push(v)
-            }
-            if m.zone.old {
-                return call(name, values, mut m) catch { e => {
-                    if e.class.starts_with("ARITHMETIC_OVERFLOW") { fail unsupported("$name beyond its range without ANSI") }
-                    if is_null_when_old(e) { .Null } else { fail e }
-                } }
-            }
-            call(name, values, mut m)?
-        },
+        .In { of, list } => is_among(of.view(), list, row, mut m)?,
+        .Call { name, args, distinct: _ } => eval_call(name, args, row, mut m)?,
         .Name { .. } | .Attr { .. } | .Window { .. } | .Star(_) | .Lambda { .. } | .Query { .. } | .Known { .. } => fail SqlError { class: "INTERNAL_ERROR", message: "an expression was not bound" },
     }
 }
@@ -534,24 +716,6 @@ priv fn cast(v: Value, to: Type) -> Value fails { SqlError } {
     }
 }
 
-/// `%` is any text, `_` one letter, and a backslash takes the next as it is.
-priv fn like(text: str, t: u64, pattern: str, p: u64) -> bool {
-    if p == pattern.len() { return t == text.len() }
-    let c = pattern.byte(p)
-    if c == '%' {
-        for i in t..text.len() + 1 { if like(text, i, pattern, p + 1) { return true } }
-        return false
-    }
-    if t == text.len() { return false }
-    if c == '_' {
-        let next = t + 1
-        while next < text.len() && (text.byte(next) & 192) == 128 { next += 1 }
-        return like(text, next, pattern, p + 1)
-    }
-    let at = if c == '\\' && p + 1 < pattern.len() { p + 1 } else { p }
-    text.byte(t) == pattern.byte(at) && like(text, t + 1, pattern, at + 1)
-}
-
 /// Counts letters from 1, or from the end when `from` is negative.
 priv fn part(text: str, start: i64, count: i64) -> str {
     let from = start + 0
@@ -572,7 +736,28 @@ priv fn whole_of(v: Value) -> i64 { match v { .Whole(n) => n, _ => 0 } }
 
 fn text_of(v: Value) -> str { match v { .Text(t) => t.clone(), _ => "" } }
 
+/// The functions that write or read a moment in a pattern.
+priv fn is_patterned(name: str) -> bool { name == "date_format" || name == "from_unixtime" || name == "\0read" || name == "\0readday" || name == "\0readplain" }
+
+/// The same with a setting that is not as usual. The old way to read and write in a pattern gives what the new one does for plain patterns and
+/// for days that both calendars have alike. What the new one cannot read, the old one may.
+priv fn call_patterned(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let form = if args.len() > 1 { text_of(args[1]) } else { "yyyy-MM-dd HH:mm:ss" }
+    if !is_plain_pattern(form)? { asked(m.zone.asks, .Patterns)? }
+    let out = call_asked(name, args, mut m) catch { e => { asked(m.zone.asks, .Patterns)?; fail e } }
+    let at = if out is .Moment(t) { t + 0 } else if name == "from_unixtime" { whole_of(args[0]) * 1000000 } else { micros_in(args[0]) }
+    if at < OLD_DAYS_END || at >= YEAR_10000 { asked(m.zone.asks, .Patterns)? }
+    out
+}
+priv const OLD_DAYS_END: i64 = -2208988800000000
+priv const YEAR_10000: i64 = 253402214400000000
+
 priv fn call(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    if m.zone.asks.len() > 0 && is_patterned(name) { return call_patterned(name, args, mut m)? }
+    call_asked(name, args, mut m)?
+}
+
+priv fn call_asked(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
     if call_zoned(name, args, m)? is .Some(v) { return v }
     if !m.is_utc() { return call_there(name, args, mut m)? }
     call_plain(name, args, mut m)?
@@ -612,8 +797,8 @@ priv fn call_plain(name: str, args: Vec<Value>, mut m: Memory) -> Value fails { 
             .Text(t[from..to].clone())
         },
         "substring" | "substr" => .Text(part(text_of(args[0]), whole_of(args[1]), if args.len() == 3 { whole_of(args[2]) } else { 2147483647 })),
-        "like" if args.len() == 3 => .Bool(like(text_of(args[0]), 0, escaped_by(text_of(args[1]), text_of(args[2]))?, 0)),
-        "like" => { let p = text_of(args[1]); .Bool(like(text_of(args[0]), 0, if p.contains("\\") { escaped_by(p, "\\")? } else { p }, 0)) },
+        "like" if args.len() == 3 => .Bool(like(std.bytes.of_str(text_of(args[0])), std.bytes.of_str(escaped_by(text_of(args[1]), text_of(args[2]))?))),
+        "like" => { let p = text_of(args[1]); if p.contains("\\") { p = escaped_by(p, "\\")? }; .Bool(like(std.bytes.of_str(text_of(args[0])), std.bytes.of_str(p))) },
         "btrim" if args.len() == 2 => call("trim", [args[1].clone(), args[0].clone()], mut m)?,
         "contains" => .Bool(text_of(args[0]).contains(text_of(args[1]))),
         "startswith" => .Bool(text_of(args[0]).starts_with(text_of(args[1]))),
@@ -687,9 +872,59 @@ priv fn unquoted(pattern: str) -> str {
     out.to_str() ?? pattern.clone()
 }
 
+/// `[a-z&&[^x]]` is a letter of the second class that is one of the first as well: `(?:(?=[a-z])[^x])`. Others with `&&` stay as they are.
+priv fn classes_met(pattern: str) -> str {
+    if !pattern.contains("&&[") { return pattern.clone() }
+    let out = ""
+    let from: u64 = 0
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == '\\' { i += 2; continue }
+        if start is .Some(s) {
+            if c == '&' && pattern[i..pattern.len()].starts_with("&&[") && pattern.byte(s + 1) != '^' {
+                if end_of_class(pattern, i + 2) is .Some(end) {
+                    out = "$out${pattern[from..s]}(?:(?=${pattern[s..i]}])${pattern[i + 2..end]})"
+                    from = end + 1
+                    i = end
+                    start = .None
+                }
+            } else if c == ']' { start = .None }
+        } else if c == '[' { start = .Some(i) }
+        i += 1
+    }
+    "$out${pattern[from..pattern.len()]}"
+}
+
+/// Where the class that begins at `from` ends, if it has no other one inside and the class around it ends there too.
+priv fn end_of_class(pattern: str, from: u64) -> Option<u64> {
+    let i = from + 1
+    while i + 1 < pattern.len() {
+        let c = pattern.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '[' || c == '&' { return .None }
+        if c == ']' { return if pattern.byte(i + 1) == ']' { .Some(i + 1) } else { .None } }
+        i += 1
+    }
+    .None
+}
+
+/// The property that begins at `i` as PCRE writes it, and where it ends.
+priv fn property_for_pcre(pattern: str, i: u64, in_class: bool) -> (str, u64) fails { SqlError } {
+    let without = pattern.byte(i + 1) == 'P'
+    let (name, end) = property_at(pattern, i + 2) ?? (fail no_pattern("\\p"))
+    let .Some(members) = property_of(name) else { fail if is_no_property(name) { SqlError { class: WRONG_PATTERN, message: "" } } else { no_pattern("\\p{$name}") } }
+    // `\p{L}` is one of PCRE too. The others are several, which need a class around them.
+    if members.starts_with("\\p") && members.count("\\") == 1 { return (if without { "\\P${members[2..members.len()]}" } else { members.clone() }, end) }
+    if !in_class { return (if without { "[^$members]" } else { "[$members]" }, end) }
+    if without || (end + 1 < pattern.len() && pattern.byte(end) == '-' && pattern.byte(end + 1) != ']') { fail no_pattern("\\p{$name} like this in a class") }
+    (members.clone(), end)
+}
+
 /// The pattern of Java as PCRE reads it, or a refusal where they differ: that is better than another result.
 fn from_java(given: str) -> str fails { SqlError } {
-    let pattern = if given.contains("\\Q") { unquoted(given) } else { given.clone() }
+    let pattern = classes_met(if given.contains("\\Q") { unquoted(given) } else { given.clone() })
     let out = std.bytes.Bytes.with_capacity(pattern.len() + 16)
     let folds = pattern.contains("(?i")
     let in_class = false
@@ -715,13 +950,8 @@ fn from_java(given: str) -> str fails { SqlError } {
         if c == '\\' && i + 1 < pattern.len() {
             let next = pattern.byte(i + 1)
             if next == 'p' || next == 'P' {
-                let (name, end) = property_at(pattern, i + 2) ?? (fail no_pattern("\\p"))
-                let .Some(members) = property_of(name) else { fail no_pattern("\\p{$name}") }
-                // `\p{L}` is one of PCRE too. The others are ranges, which need a class around them.
-                if members.starts_with("\\p") { out.push_str(if next == 'P' { "\\P${members[2..members.len()]}" } else { members.clone() }) }
-                else if !in_class { out.push_str(if next == 'P' { "[^$members]" } else { "[$members]" }) }
-                else if next == 'p' && !(end + 1 < pattern.len() && pattern.byte(end) == '-' && pattern.byte(end + 1) != ']') { out.push_str(members) }
-                else { fail no_pattern("\\p{$name} like this in a class") }
+                let (part, end) = property_for_pcre(pattern, i, in_class)?
+                out.push_str(part)
                 i = end
                 continue
             }
@@ -801,39 +1031,14 @@ priv fn property_at(pattern: str, i: u64) -> Option<(str, u64)> {
     .None
 }
 
-/// What a property of Java stands for: the same one of PCRE, or the ranges of a class.
-priv fn property_of(name: str) -> Option<str> {
-    match name {
-        "L" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo" | "M" | "Mn" | "Mc" | "Me" | "N" | "Nd" | "Nl" | "No" | "P" | "Pc" | "Pd" | "Ps" | "Pe" | "Pi" | "Pf" | "Po" | "S" | "Sm" | "Sc" | "Sk" | "So" | "Z" | "Zs" | "Zl" | "Zp" => .Some("\\p{$name}"),
-        "IsL" | "IsLu" | "IsLl" | "IsLo" | "IsLm" | "IsN" | "IsNd" | "IsP" | "IsS" | "IsZ" => .Some("\\p{${name[2..name.len()]}}"),
-        "IsHan" | "script=Han" | "sc=Han" | "IsHani" => .Some("\\p{Han}"),
-        "IsHiragana" | "script=Hiragana" | "sc=Hiragana" | "IsHira" => .Some("\\p{Hiragana}"),
-        "IsKatakana" | "script=Katakana" | "sc=Katakana" | "IsKana" => .Some("\\p{Katakana}"),
-        "IsLatin" | "script=Latin" | "sc=Latin" => .Some("\\p{Latin}"),
-        "InHiragana" => .Some("\\x{3040}-\\x{309F}"),
-        "InKatakana" => .Some("\\x{30A0}-\\x{30FF}"),
-        "InCJKUnifiedIdeographs" | "InCJK_UNIFIED_IDEOGRAPHS" => .Some("\\x{4E00}-\\x{9FFF}"),
-        "InHalfwidthAndFullwidthForms" => .Some("\\x{FF00}-\\x{FFEF}"),
-        "InCJKSymbolsAndPunctuation" => .Some("\\x{3000}-\\x{303F}"),
-        "Lower" => .Some("a-z"),
-        "Upper" => .Some("A-Z"),
-        "Alpha" => .Some("a-zA-Z"),
-        "Digit" => .Some("0-9"),
-        "Alnum" => .Some("a-zA-Z0-9"),
-        "XDigit" => .Some("0-9a-fA-F"),
-        "Punct" => .Some("!-\\/:-@\\[-`{-~"),
-        "ASCII" => .Some("\\x00-\\x7F"),
-        "Space" => .Some("\\x09-\\x0D "),
-        "Blank" => .Some("\\x09 "),
-        _ => .None,
-    }
-}
+priv const WRONG_PATTERN: str = "INVALID_PARAMETER_VALUE.PATTERN"
+priv fn wrong_pattern(pattern: str, name: str) -> SqlError { SqlError { class: WRONG_PATTERN, message: "The value of parameter(s) `regexp` in `$name` is invalid: '$pattern'" } }
 
 fn Memory.prepare(mut m: Memory, pattern: str, name: str) fails { SqlError } {
     if m.at < m.patterns.len() && m.patterns[m.at].text == pattern { return }
     for i in 0..m.patterns.len() { if m.patterns[i].text == pattern { m.at = i; return } }
-    let same = from_java(pattern)?
-    let matcher = regex.compile_pcre(same) catch { regex.Refused { .. } => fail SqlError { class: "INVALID_PARAMETER_VALUE.PATTERN", message: "The value of parameter(s) `regexp` in `$name` is invalid: '$pattern'" } }
+    let same = from_java(pattern) catch { e => fail if e.class == WRONG_PATTERN { wrong_pattern(pattern, name) } else { e } }
+    let matcher = regex.compile_pcre(same) catch { regex.Refused { .. } => fail wrong_pattern(pattern, name) }
     if m.patterns.len() < PATTERNS { m.at = m.patterns.len(); m.patterns.push(Pattern { text: pattern.clone(), matcher }); return }
     m.at = (m.at + 1) % PATTERNS
     m.patterns[m.at] = Pattern { text: pattern.clone(), matcher }

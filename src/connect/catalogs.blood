@@ -1,0 +1,112 @@
+/// Catalogs of Databricks: `catalog.schema.table`. Spark has only its own one here.
+///
+/// A schema of another catalog has the name `catalog\u{1}schema` inside, and a catalog is there when a schema with no name of its own is: `catalog\u{1}`.
+namespace ferrorod
+
+/// Between a catalog and its schema.
+const IN_CATALOG: str = "\u{1}"
+
+/// The catalog of a schema with that sign behind it, or nothing for that of Spark.
+fn catalog_before(home: str) -> str { let at = home.find(IN_CATALOG) catch { std.NotFound => return "" }; home[0..at + 1].clone() }
+
+/// The schema without its catalog.
+fn schema_alone(home: str) -> str { home[catalog_before(home).len()..home.len()].clone() }
+
+/// The name of the catalog of a schema.
+fn catalog_name(home: str) -> str { let c = catalog_before(home); if c == "" { "spark_catalog" } else { c[0..c.len() - 1].clone() } }
+
+/// The schema that these parts of a name mean, for who is in the catalog `now`.
+fn home_from(parts: Vec<str>, now: str) -> str {
+    let own = parts[parts.len() - 1].lower()
+    if parts.len() == 1 { return if own == "global_temp" || own == TEMPORARY || own.starts_with("\0") { own } else { "$now$own" } }
+    let of = parts[0].lower()
+    if of == "spark_catalog" { own } else { "$of$IN_CATALOG$own" }
+}
+
+/// The catalog that the session is in, as `catalog_before` gives it.
+fn catalog_now(views: Vec<View>) -> str { for v in views { if v.name == WORLD { return catalog_before(v.base) } }; "" }
+
+fn no_catalog(name: str) -> SqlError { SqlError { class: "NO_SUCH_CATALOG_EXCEPTION", message: "Catalog '$name' was not found. Please verify the catalog name and then retry the query or command again. (In ferrorod: CREATE CATALOG $name, or FERROROD_CATALOGS=$name)" } }
+
+/// The schema that somebody names, whether it is there or not. `many`: what they are named for.
+fn Service.home_named(s: Service, parts: Vec<str>, many: str) -> str fails { SqlError } {
+    if parts.len() > 2 { fail unsupported("$many of another catalog") }
+    let home = home_from(parts, catalog_before(s.here))
+    let of = catalog_before(home)
+    if of == "" { return home }
+    if !Memory.of(s.views).zone.bricks { fail unsupported("$many of another catalog") }
+    if !s.has_folder(of) { fail no_catalog(catalog_name(home)) }
+    home
+}
+
+/// The same for the name of a schema in a command.
+fn Service.folder_named(s: Service, name: str) -> str fails { SqlError } { s.home_named(name.split("\0"), "schemas")? }
+
+/// CREATE CATALOG. Each has a schema `default` from the start.
+fn Service.create_catalog(mut s: Service, name: str, if_new: bool) fails { SqlError } {
+    let of = "${name.lower()}$IN_CATALOG"
+    if s.has_folder(of) || of == "spark_catalog$IN_CATALOG" {
+        if if_new { return }
+        fail SqlError { class: "CATALOG_ALREADY_EXISTS", message: "Catalog '$name' already exists" }
+    }
+    for f in folders_of_catalog(name) { s.folders.push(f.clone()); s.changes.push(.Folder(f.clone())) }
+}
+
+fn folders_of_catalog(name: str) -> Vec<Folder> { let of = "${name.lower()}$IN_CATALOG"; [Folder { name: of.clone() }, Folder { name: "${of}default" }] }
+
+/// DROP CATALOG. `all`: with what is in it.
+fn Service.drop_catalog(mut s: Service, name: str, if_there: bool, all: bool) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let of = "${name.lower()}$IN_CATALOG"
+    if !s.has_folder(of) { if if_there { return }; fail no_catalog(name) }
+    if catalog_before(s.here) == of { fail unsupported("dropping the catalog that the session is in") }
+    let homes: Vec<str> = []
+    for f in s.folders { if f.name.starts_with(of) { homes.push(f.name.clone()) } }
+    if !all { for h in homes { if schema_alone(h) != "" && schema_alone(h) != "default" { fail SqlError { class: "CATALOG_NOT_EMPTY", message: "Cannot drop a catalog `$name` because it contains schemas." } } } }
+    for h in homes { s.drop_home(h, all)? }
+}
+
+/// USE CATALOG.
+fn Service.use_catalog(mut s: Service, name: str) needs { std.tasks.Tasks } fails { SqlError } {
+    s.enter(s.home_named([name.clone(), "default"], "tables")?)?
+}
+
+/// SHOW CATALOGS.
+fn Service.catalog_names(s: Service) -> Vec<str> {
+    let out: Vec<str> = ["spark_catalog"]
+    for f in s.folders { if f.name.ends_with(IN_CATALOG) { out.push(catalog_name(f.name)) } }
+    out.sort_by(|a, b| { if a < b { .Less } else if a == b { .Equal } else { .Greater } })
+    out
+}
+
+/// A text that names schemas as Databricks writes them: `` `spark_catalog`.`dev\u{1}sales` `` is `` `dev`.`sales` ``.
+fn with_catalogs(text: str) -> str {
+    let out = text.replace("spark_catalog`.`$TEMPORARY`.`", "").replace("$TEMPORARY`.`", "").replace("spark_catalog.$TEMPORARY.", "").replace("$TEMPORARY.", "")
+    loop {
+        let at = out.find(IN_CATALOG) catch { std.NotFound => return out }
+        let from = at
+        while from > 0 && out.byte(from - 1) > ' ' && out.byte(from - 1) != '`' && out.byte(from - 1) != '.' && out.byte(from - 1) != '\'' && out.byte(from - 1) != '"' { from -= 1 }
+        let before = out[0..from].clone()
+        let quoted = before.ends_with("`")
+        for start in ["spark_catalog`.`", "spark_catalog."] { if before.ends_with(start) { before = before[0..before.len() - start.len()].clone() } }
+        out = "$before${out[from..at]}${if quoted { "`.`" } else { "." }}${out[at + 1..out.len()]}"
+    }
+}
+
+/// The same for what a command answers.
+fn Table.with_catalogs(move t: Table) -> Table {
+    for c in mut t.cols { for i in 0..t.count { if c.at(i) is .Text(x) { if x.contains(IN_CATALOG) || x.contains(TEMPORARY) {
+        let cells: Vec<Value> = []
+        for k in 0..t.count { cells.push(match c.at(k) { .Text(y) => .Text(with_catalogs(y)), v => v.clone() }) }
+        c = Col.of(cells)
+        break
+    } } } }
+    t
+}
+
+test "names of catalogs" {
+    assert home_from(["s"], "") == "s"
+    assert home_from(["s"], "dev\u{1}") == "dev\u{1}s"
+    assert home_from(["Spark_catalog", "S"], "dev\u{1}") == "s"
+    assert home_from(["Dev", "S"], "") == "dev\u{1}s"
+    assert with_catalogs("The table `spark_catalog`.`dev\u{1}s`.`t`, spark_catalog.dev\u{1}s.t and `dev\u{1}s`.`t`") == "The table `dev`.`s`.`t`, dev.s.t and `dev`.`s`.`t`"
+}

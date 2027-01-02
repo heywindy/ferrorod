@@ -2,14 +2,24 @@
 namespace ferrorod
 
 pub struct Service {
+    /// What this request can reach of them, and what is there only for it. All others are in `rest`; `fresh` are on their way.
     views: Vec<View>,
+    rest: Archive = Archive {},
+    fresh: Vec<View> = [],
+    /// The table that is put next has the rows that it had, and more behind them.
+    adds: bool = false,
+    /// What this request can reach has been taken out.
+    laid: bool = false,
+    /// The request itself, while it is laid.
+    request: Vec<u8> = [],
     last: Option<Known>,
     /// Plans of which the columns are known, for as long as nothing changes.
-    steps: Vec<Step> = [],
+    steps: Steps = Steps {},
     trees: Vec<Text_read> = [],
+    pub met: Zones_met = Zones_met {},
     /// The current database.
     here: str,
-    folders: Vec<str>,
+    folders: Vec<Folder>,
     version: u64,
     /// What this session did to the tables since the others were told.
     pub changes: Vec<Deed>,
@@ -20,32 +30,53 @@ pub struct Service {
     /// How many DataFrames checkpoints have kept.
     kept: u64 = 0,
     /// The DataFrames that persist() was called for, and where they should be.
-    levels: Vec<(Vec<u8>, spark.connect.StorageLevel)> = [],
+    held: Keeping = Keeping {},
+    /// Whether a program has accumulators, what this request means for them, and what came together. See `Service.tallied`.
+    pub counting: bool = false,
+    /// Somebody looks below the views (src/connect/luck.blood).
+    pub deep: bool = false,
+    tally: Option<Counts> = .None,
+    /// The numbers of the DataFrames with accumulators that were asked for their rows, and what was kept of each then. `asking`: the one now.
+    asked_for: Map<i64, Vec<u64>> = Map.new(),
+    asking: Option<(i64, Vec<u64>)> = .None,
+    sums: Vec<str> = [],
     /// What the last command wants to have on the disk.
     pub writing: Option<Writing>,
+    /// What is not known of the files that this session wrote, by the mark in their names.
+    pub doubts: Doubts = Doubts {},
+    /// What it wants to have done with files that are there, and the answer once that is done.
+    pub chore: Option<Chore> = .None,
+    pub finished: Option<Table> = .None,
     /// The table that it is for, which is there once that is done.
     pub then: Option<View> = .None,
     /// A DataFrame keeps the views it was made from, as with a JVM, and is asked about when it is made.
     pub classic: bool = false,
-    /// The numbers of the DataFrames that name tables, and their text.
-    asked: Vec<(i64, str)> = [],
+    /// With `classic`: the program wants Spark Connect, where a name in a DataFrame means what has that name when somebody asks for the rows.
+    pub by_name: bool = false,
     /// The number of the last view.
     born: u64 = 0,
     /// The time zone of the session.
     pub zone: str = "UTC",
     variables: Vec<Variable> = [],
+    /// How many rounds Spark's analyzer may take, and what is to be said of a plan that may need more.
+    pub most: i64 = USUAL_ROUNDS,
+    pub doubt: Option<str> = .None,
+    /// This question is asked for the report: what has no rule refuses. `looked`: the last answer as each look of the report had it, for as long as the last one holds.
+    pub ties: bool = false,
+    looked: Vec<Looked> = [],
 }
 
 /// The answer to the last question. A client asks for one table several times: when it has the text, for its columns, and for its rows.
-/// `rows`: the table has its rows, and not only columns.
-priv struct Known { of: Vec<u8>, rows: bool, table: Table, noted: Vec<Noted> = [], wrong: Option<(str, str)> = .None }
+/// `rows`: the table has its rows, and not only columns. `rounds`: what `Service.rounds_checked` said of it.
+/// `text`: the same without the number `command`, as long as the DataFrame that a text makes has not asked itself.
+priv struct Known { of: Vec<u8>, rows: bool, table: Table, rounds: i64 = UNCOUNTED, text: Vec<u8> = [], command: Option<i64> = .None, noted: Vec<Noted> = [], wrong: Option<(str, str)> = .None }
 
 /// The views that hold what a checkpoint keeps.
 pub const KEPT: str = "\0kept\0"
 const KEPT_HOME: str = "\0kept"
 
 pub fn Service.new(classic: bool) -> Service {
-    Service { classic, views: if classic { [View { name: HANDED, table: Table.of([], [], false), home: HANDED }] } else { [] }, last: .None, here: "default", folders: ["default"], version: 0, changes: [], strange: false, lost: false, persisted: false, writing: .None }
+    Service { classic, views: if classic { [View { name: HANDED, table: Table.of([], [], .Sure), home: HANDED }] } else { [] }, last: .None, here: "default", folders: [Folder { name: "default" }], version: 0, changes: [], strange: false, lost: false, persisted: false, writing: .None }
 }
 
 /// After a command of which nobody knows what it did.
@@ -53,71 +84,140 @@ pub fn Service.blank(classic: bool) -> Service { let s = Service.new(classic); s
 
 /// Makes the table of a relation the last one, unless it is that already. Views must not have changed since: see `forget`.
 /// Without `rows` only the columns are found out, as Spark does it until somebody asks for more.
-priv fn Service.settle(mut s: Service, r: spark.connect.Relation, rows: bool) needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.settle(mut s: Service, r: spark.connect.Relation, rows: bool) needs { std.tasks.Tasks, Python } fails { SqlError } {
     // The number a client gives to a plan is another one each time.
-    if s.classic { s.remember(r) }
+    // What a DataFrame means is noted when its columns are found out, which also tells what it opens. Otherwise it is all that has a name in it.
+    if s.classic && rows { s.remember(r, .None) }
     let whole = r.encode()
     let of = if s.classic { whole.clone() } else { bare_bytes(r) }
-    if s.last is .Some(k) { if k.of == of && (k.rows || !rows) { return } }
+    if s.is_last(r, of) {
+        let .Some(k) = s.last else { return }
+        if k.rows || !rows { if s.classic { s.remember(r, .None) }; return }
+    }
+    // It was counted when its columns were found out, if nothing has changed since.
+    let counted: Option<i64> = if s.last is .Some(k) { if k.of == of { .Some(k.rounds + 0) } else { .None } } else { .None }
     s.unsettle(false)
+    let high = if counted is .Some(n) { n } else { s.rounds_checked(r, whole.len()) catch { e => { if s.classic { s.remember(r, .None) }; fail e } } }
     if !rows {
-        let (table, wrong, only) = s.planned(r, whole)?
-        s.last = .Some(Known { of, rows: !only, table, wrong })
+        let (table, wrong, only) = s.planned(r, whole) catch { e => { if s.classic { s.remember(r, .None) }; fail e } }
+        if s.classic { let opened = s.steps.opened.clone(); s.remember(r, opened) }
+        s.note_rounds(r, high)
+        s.last = .Some(Known { of, rows: !only, table, rounds: high, wrong })
         return
     }
     check_views(r, s.views, mut s.trees)?
     let (table, noted, wrong) = tried_out(r, s.views, mut s.trees)?
+    s.last = .Some(Known { of, rows: true, table, rounds: high, noted, wrong })
+}
+
+/// Whether this plan is the one that was settled last. A text is settled by its command, and the client makes its DataFrame after that, with a new number: whoever asks for that one, with nothing changed
+/// in between, asks for the same plan.
+priv fn Service.is_last(mut s: Service, r: spark.connect.Relation, of: Vec<u8>) -> bool {
+    let text: Vec<u8> = if s.last is .Some(k) { if k.of == of { return true }; k.text.clone() } else { return false }
+    let .Some(id) = plan_number(r) else { return false }
+    if text.len() == 0 || s.rest.asked_of.contains(id) || text != bare_bytes(r) { return false }
+    match move std.mem.replace(mut s.last, .None) {
+        .Some(k) => {
+            let opened: Option<Vec<str>> = if k.command is .Some(old) { s.steps.number_anew(old, id) } else { .None }
+            k.of = of.clone()
+            k.text = []
+            s.last = .Some(k)
+            s.remember(r, opened)
+        },
+        .None => (),
+    }
+    true
+}
+
+/// The command that made this DataFrame of a text is done.
+priv fn Service.note_text(mut s: Service, r: spark.connect.Relation) {
+    if !s.classic { return }
+    match move std.mem.replace(mut s.last, .None) { .Some(k) => { k.text = bare_bytes(r); k.command = plan_number(r); s.last = .Some(k) }, .None => () }
+}
+
+/// The same for an action, which may ask a DataFrame again. `left`: the plan with what it counts.
+priv fn Service.settle_rows(mut s: Service, r: spark.connect.Relation, left: spark.connect.Relation) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if s.as_first_asked(r)? is .Some(then) { s.settle_with(left, then)?; return }
+    s.settle(left, true)?
+    s.pin(r)
+}
+
+/// The same with the views as they were. Nobody else may take that for what is there now, so nothing of it is kept but the answer to this question.
+priv fn Service.settle_with(mut s: Service, r: spark.connect.Relation, views: Vec<View>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let of = r.encode()
+    let _ = s.rounds_checked(r, of.len())?
+    check_views(r, views, mut s.trees)?
+    let (table, noted, wrong) = tried_out(r, views, mut s.trees)?
     s.last = .Some(Known { of, rows: true, table, noted, wrong })
 }
 
 /// What was worked out last does not hold any more. `all`: something changed, and nothing that was worked out does.
-fn Service.unsettle(mut s: Service, all: bool = true) { s.last = .None; if all { s.steps = [] } }
+fn Service.unsettle(mut s: Service, all: bool = true) { s.last = .None; s.looked = []; if all { s.steps = Steps {} } }
 
-/// How many plans are remembered.
-const STEPS: u64 = 1024
+/// The same when only a temporary view of this name is another one now. Plans that read neither it nor a view above it stay known.
+fn Service.unsettle_by(mut s: Service, name: str) {
+    let names = if name.contains("`") { [] } else { s.readers_of(name) }
+    s.last = .None
+    s.looked = []
+    if names.len() == 0 { s.steps = Steps {} } else { s.steps.forget(names, s.rest.names) }
+}
 
-/// Notes which DataFrame is made while the views are what they are now.
-priv fn Service.remember(mut s: Service, r: spark.connect.Relation) {
-    if !names_tables(r) { return }
-    let .Some(c) = r.common else { return }
-    let .Some(id) = c.plan_id else { return }
-    for a in s.asked { if a.0 == id { return } }
-    s.asked.push((id + 0, lower_text(r.encode().view_of())))
+/// This name and those of the views that read it, also through others, in lower case. None when that cannot be told.
+priv fn Service.readers_of(mut s: Service, name: str) -> Vec<str> {
+    if name == "" || name.contains("\0") { return [] }
+    s.lay_readers(name)
+    let names = above([name.lower()], s.views, false)
+    for i in 1..names.len() { if names[i].contains("\0") { return [] } }
+    names
 }
 
 /// How a client says which DataFrames its program no longer has: `ferrorod-gone:` and their numbers, at the end of its name.
 priv const GONE: str = " ferrorod-gone:"
 
+fn numbers_gone(client: str) -> Vec<i64> {
+    let at = client.find(GONE) catch { std.NotFound => return [] }
+    let out: Vec<i64> = []
+    let numbers = client[at + GONE.len()..client.len()].clone()
+    for n in numbers.split(",") { out.push(std.num.parse_i64(n) catch { std.Malformed => continue, std.Overflow => continue }) }
+    out
+}
+
 /// Lets go of what was kept for them.
 pub fn Service.let_go(mut s: Service, client: str) {
-    let at = client.find(GONE) catch { std.NotFound => return }
-    let gone: Map<i64, bool> = Map.new()
-    let numbers = client[at + GONE.len()..client.len()].clone()
-    for n in numbers.split(",") { gone.insert(std.num.parse_i64(n) catch { std.Malformed => continue, std.Overflow => continue }, true) }
-    s.asked.retain { a => !gone.contains(a.0) }
-    let any = false
-    for v in mut s.views { if v.home == PAST { let n = v.asked.len(); v.asked.retain { a => !gone.contains(a) }; if v.asked.len() < n { any = true } } }
-    if any { s.sweep() }
+    let gone = numbers_gone(client)
+    for n in gone { let _ = s.asked_for.remove(n) }
+    s.nobody_asks(gone)
+    s.held.forget_runs(gone)
+    for id in gone { s.rest.pins.forget(id) }
 }
 
 /// Takes a view away. Those who were made from it go on with it.
 fn Service.retire(mut s: Service, name: str) {
-    s.unsettle()
+    s.lay_named(name)
+    s.keep_no_more_by(name)
+    s.unsettle_by(name)
     if s.classic {
-        let past: Vec<View> = []
-        for v in s.views { if v.home == "" && same_name(v.name, name) {
-            let old = v.again()
+        // A DataFrame means what its names meant when it was made, also those in the text of a view that it reads.
+        let names = s.readers_of(name)
+        if names.len() == 0 { names.push(name.lower()) }
+        for i in 0..s.views.len() {
+            if s.views[i].home != "" || !names.contains(s.views[i].name.lower()) { continue }
+            let meant = s.meant_by_others(s.views[i].key, s.rest.next + 1)
+            if meant.len() == 0 { continue }
+            let old = s.views[i].again()
+            old.asked = meant
             old.home = PAST
-            for a in s.asked { if mentions(a.1, name.lower()) { old.asked.push(a.0) } }
-            if old.asked.len() > 0 { past.push(old) }
-        } }
-        for v in past { s.views.push(v.again()) }
+            // It goes on with the views that it saw, so there is nothing to read again.
+            old.stale = false
+            s.add(old)
+        }
+        if !s.views.any(|v| v.home == "" && same_name(v.name, name)) { s.keep_hidden_table(name) }
     }
     s.hide("", name)
 }
 
 /// A plan without the number that a client gives it.
-priv fn bare_bytes(r: spark.connect.Relation) -> Vec<u8> { let bare = r.clone(); bare.common = .None; bare.encode() }
+fn bare_bytes(r: spark.connect.Relation) -> Vec<u8> { let bare = r.clone(); bare.common = .None; bare.encode() }
 
 /// A value as the client gets it from observe().
 priv fn as_literal(v: Value, kind: Type) -> spark.connect.Expression_Literal fails { SqlError } {
@@ -145,23 +245,92 @@ fn answer_with(t: Table, zone: str = "UTC") -> Vec<u8> fails { SqlError } {
     a.encode()
 }
 
+/// A Python function gets a name.
+priv fn Service.register(mut s: Service, f: spark.connect.CommonInlineUserDefinedFunction) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    no_mark(f.function_name)?
+    let (command, kind, how) = python_of(f)?
+    // Which of the two a query means is not known here.
+    if is_function(f.function_name.lower()) { fail unsupported("a Python function with the name of one of Spark's") }
+    s.forget_function(f.function_name)
+    s.born += 1
+    let v = function_view(body_number(s.born), kind, f.function_name, how)
+    v.id = s.born + 0
+    let adders = adders_in(command.view_of())
+    if adders.len() > 0 { v.about.push((ADDERS, std.text.join(adders.map(|i| "$i"), ","))) }
+    if !f.deterministic { v.about.push((CHANCY, "")) }
+    Python.keep_body(v.id, command)
+    s.add(v)
+    s.follow("$FUNCTION${f.function_name.lower()}")
+}
+
+/// Writes, and notes what of that was kept or counted.
+priv fn Service.save_and_count(mut s: Service, o: spark.connect.WriteOperation) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(r) = o.input else { s.save(o)?; return }
+    s.check_rounds(r, r.encode().len())?
+    let left = o.clone()
+    left.input = .Some(s.counting_on(r, false)?)
+    s.save(left)?
+    s.note_read(r)
+    s.note_made(r)
+}
+
+/// Keeps the rows of a DataFrame, and gives the number that they have from now on.
+priv fn Service.checkpointed(mut s: Service, c: spark.connect.CheckpointCommand) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(r) = c.relation else { fail unsupported("a checkpoint of nothing") }
+    check_views(r, s.views, mut s.trees)?
+    s.check_rounds(r, r.encode().len())?
+    let left = r.clone()
+    if s.counting { if c.local && c.eager { left = s.counting_on(r, true)? } else { s.tally = .Some(s.tallied_open(r.encode().view_of(), "this kind of checkpoint runs it more than once, or later")) } }
+    let then = s.as_first_asked(r)?
+    let table = Python.at_rest(table_apart(left, if then is .Some(x) { x } else { s.views })?.put_away()?.known_as_far(s.views)?.kept_apart(Memory.of(s.views))?, false)
+    table.parts = table.parts.settled()
+    table.bytes.outer = []
+    table.inside = std.mem.replace(mut table.inside, Inside {}).ended()
+    if then is .None { s.pin(r) }
+    s.note_read(r)
+    s.note_made(r)
+    s.kept += 1
+    s.born += 1
+    let id = "kept-${s.kept}"
+    s.add(View { name: "${KEPT}$id", table, home: KEPT_HOME, id: s.born, about: if c.local { [] } else { [(FAR, "")] } })
+    id
+}
+
+/// The rows of a table as an answer.
+priv fn rows_told(t: Table, zone: str) -> Vec<u8> fails { SqlError } {
+    let a = spark.connect.ExecutePlanResponse { schema: .Some(schema_of(t)) }
+    a.response_type = .Some(.ArrowBatch(spark.connect.ExecutePlanResponse_ArrowBatch { row_count: t.count.to_i64(), data: to_arrow(t, zone)?, start_offset: .Some(0) }))
+    a.encode()
+}
+
+priv fn Service.ask_letters(s: Service, question: Vec<u8>) fails { SqlError } { ask_for_letters(question.view_of(), s.views, s.memory().zone.asks)? }
+
 /// Everything but the names of sessions, which the caller adds.
-fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { SqlError } {
-    if s.has_stale() { s.freshen(lower_text(req.encode().view_of()), true) }
+fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec<Vec<u8>> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    s.lay_command(req)
+    let bytes = s.request.clone()
+    if s.has_stale() { s.freshen(lower_text(bytes.view_of()), true) }
+    s.ask_letters(bytes)?
     let .Some(plan) = req.plan else { fail unsupported("a request without a plan") }
     let .Some(kind) = plan.op_type else { fail unsupported("an empty plan") }
     let a = spark.connect.ExecutePlanResponse {}
+    s.tally = .None
     match kind {
         .Root(relation) => {
             if relation.rel_type is .Some(.Catalog(c)) {
                 let t = s.catalog(c)?
-                a.schema = .Some(schema_of(t))
-                a.response_type = .Some(.ArrowBatch(spark.connect.ExecutePlanResponse_ArrowBatch { row_count: t.count.to_i64(), data: to_arrow(t, s.zone)?, start_offset: .Some(0) }))
-                return [a.encode()]
+                return [rows_told(t, s.zone)?]
             }
-            s.settle(relation, true)?
+            if relation.rel_type is .Some(.Extension(x)) { if s.change_by_delta(x)? is .Some(t) {
+                return [rows_told(t, s.zone)?]
+            } }
+            let left = s.counting_on(relation, true)?
+            s.settle_rows(relation, left)?
+            s.note_read(relation)
+            s.note_if_made(relation)
             let .Some(k) = s.last else { fail unsupported("an empty plan") }
             if k.wrong is .Some((class, message)) { fail SqlError { class: class.clone(), message: message.clone() } }
+            s.memory().look.give_out(s.ties, mut k.table)?
             for n in k.noted {
                 let values: Vec<spark.connect.Expression_Literal> = []
                 let keys: Vec<str> = []
@@ -179,24 +348,28 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 for e in q.named_arguments { named_arguments.push(spark.connect.SQL_NamedArgumentsEntry { key: e.key.clone(), value: e.value.clone() }) }
                 let relation = match q.input { .Some(r) => r.clone(), .None => spark.connect.Relation { rel_type: .Some(.Sql(spark.connect.SQL { query: q.sql.clone(), pos_args: q.pos_args.clone(), args, named_arguments, pos_arguments: q.pos_arguments.clone() })) } }
                 let text = if relation.rel_type is .Some(.Sql(x)) { x.query.clone() } else { "" }
-                if s.here != "default" { let low = text.lower(); if low.contains("current_database") || low.contains("current_schema") { fail unsupported("current_database() after USE") } }
                 let given: Vec<(str, Expr)> = if relation.rel_type is .Some(.Sql(x)) { given_to(x, Memory.of(s.views).zone)? } else { [] }
-                if text != "" { if statement_of(text, s.zone != "UTC", given, Memory.of(s.views).delta, outer_of([], s.views))? is .Some(what) {
+                if text != "" { if statement_of(text, s.zone != "UTC", given, Memory.of(s.views).delta, outer_of([], s.views), Memory.of(s.views).zone.tongue())? is .Some(what) {
                     // A view keeps its text, and the values would be lost.
                     if given.len() > 0 && (what is .MakeView { .. } || what is .KeepView { .. } || what is .ChangeView { .. }) { fail unsupported("a view with parameters") }
-                    let t = s.obey(what)?
+                    if s.counting { s.tally = .Some(s.tallied_open(std.bytes.of_str(text).view_of(), "a command of SQL runs it")) }
+                    s.check_command(what, text.len())?
+                    let t = s.obey(what)?.with_catalogs()
                     return [answer_with(t, s.zone)?]
                 } }
                 // Spark finds mistakes when it gets the text, not when it is asked for rows. Files had to be read for that, so the rows are had with them.
+                s.drop_given(relation)
                 let files = false
                 for v in s.views { if v.home == NEEDS_FILE && v.name.starts_with("$NEEDS_FILE\0") { files = true } }
                 s.settle(relation, files)?
+                s.note_text(relation)
                 // A client that gave DataFrames with the text still has them. It cannot read plans that are nested 100 deep, but writes them.
                 if relation.rel_type is .Some(.WithRelations(_)) { return [] }
                 a.response_type = .Some(.SqlCommandResult(spark.connect.ExecutePlanResponse_SqlCommandResult { relation: .Some(relation) }))
             },
             .Some(.CreateDataframeView(v)) => {
                 let .Some(input) = v.input else { fail unsupported("a view of nothing") }
+                no_mark(v.name)?
                 if v.is_global {
                     s.name_global(v.name, input, v.replace)?
                     return []
@@ -204,34 +377,19 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
                 s.name_view(v.name, input, v.replace, false)?
                 return []
             },
-            .Some(.RegisterFunction(f)) => {
-                let (command, kind, how) = python_of(f)?
-                // Which of the two a query means is not known here.
-                if is_function(f.function_name.lower()) { fail unsupported("a Python function with the name of one of Spark's") }
-                s.forget_function(f.function_name)
-                s.born += 1
-                let v = function_view(command, kind, f.function_name, how)
-                v.id = s.born + 0
-                s.views.push(v)
-                s.follow("$FUNCTION${f.function_name.lower()}")
-                return []
-            },
-            .Some(.WriteOperation(o)) => { s.save(o)?; return [] },
+            .Some(.RegisterFunction(f)) => { s.register(f)?; return [] },
+            .Some(.WriteOperation(o)) => { s.save_and_count(o)?; return [] },
             .Some(.CheckpointCommand(c)) => {
-                let .Some(r) = c.relation else { fail unsupported("a checkpoint of nothing") }
-                check_views(r, s.views, mut s.trees)?
-                let table = table_of(r, s.views)?
-                s.kept += 1
-                s.born += 1
-                let id = "kept-${s.kept}"
-                s.views.push(View { name: "${KEPT}$id", table, home: KEPT_HOME, id: s.born })
+                let id = s.checkpointed(c)?
                 a.response_type = .Some(.CheckpointCommandResult(spark.connect.CheckpointCommandResult { relation: .Some(spark.connect.CachedRemoteRelation { relation_id: id }) }))
             },
             .Some(.RemoveCachedRemoteRelationCommand(c)) => {
                 if c.relation is .Some(r) { s.hide(KEPT_HOME, "${KEPT}${r.relation_id}") }
                 return []
             },
-            _ => fail unsupported("this command"),
+            .Some(.Extension(x)) => { s.command_of_delta(x)?; return [] },
+            .Some(other) => fail no_command(other),
+            .None => fail unsupported("a command that says nothing"),
         },
     }
     [a.encode()]
@@ -239,15 +397,31 @@ fn Service.execute(mut s: Service, req: spark.connect.ExecutePlanRequest) -> Vec
 
 fn Service.forget(mut s: Service, name: str) { s.retire(name) }
 
-priv fn Service.is_local(mut s: Service, x: spark.connect.AnalyzePlanRequest_IsLocal) -> bool needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Service.is_local(mut s: Service, x: spark.connect.AnalyzePlanRequest_IsLocal) -> bool needs { std.tasks.Tasks, Python } fails { SqlError } {
     let .Some(plan) = x.plan else { return false }
     let .Some(.Root(relation)) = plan.op_type else { return false }
     s.settle(relation, false)?
     relation.rel_type is .Some(.LocalRelation(_))
 }
 
-fn Service.analyze(mut s: Service, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks } fails { SqlError } {
-    if s.has_stale() { s.freshen(lower_text(req.encode().view_of()), true) }
+/// The files that a reader finds.
+fn Service.files_read_by(s: Service, f: spark.connect.Read_DataSource) -> Vec<str> fails { SqlError } {
+    let id = std.text.to_hex(f.encode())
+    for v in s.views { if v.name == "$NEEDS_FILE\0$id" { return v.table.files.clone() } }
+    fail SqlError { class: NEEDS_FILE, message: id }
+}
+
+fn relation_in(plan: Option<spark.connect.Plan>) -> spark.connect.Relation fails { SqlError } {
+    let .Some(p) = plan else { fail unsupported("asking about nothing") }
+    let .Some(.Root(r)) = p.op_type else { fail unsupported("asking about a command") }
+    r.clone()
+}
+
+fn Service.analyze(mut s: Service, req: spark.connect.AnalyzePlanRequest) -> Vec<u8> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    s.lay_question(req)
+    let bytes = s.request.clone()
+    if s.has_stale() { s.freshen(lower_text(bytes.view_of()), true) }
+    s.ask_letters(bytes)?
     let result: spark.connect.AnalyzePlanResponse_Result = match req.analyze {
         .Some(.SparkVersion(_)) => .SparkVersion(spark.connect.AnalyzePlanResponse_SparkVersion { version: "4.0.1" }),
         .Some(.Schema(x)) => {
@@ -259,22 +433,21 @@ fn Service.analyze(mut s: Service, req: spark.connect.AnalyzePlanRequest) -> Vec
         },
         .Some(.DdlParse(d)) => {
             // A type alone, or else the columns of a table.
-            let kind: Option<Type> = try { .Some(parse_kind(d.ddl_string)?) } catch { SqlError { .. } => .None }
-            let parsed = match kind { .Some(k) => connect_type(k), .None => schema_of(Table.of(columns_of(d.ddl_string)?, [], false)) }
+            let kind: Option<Type> = try { .Some(parse_kind(d.ddl_string, s.memory().zone.asks)?) } catch { SqlError { .. } => .None }
+            let parsed = match kind { .Some(k) => connect_type(k), .None => schema_of(Table.of(columns_of(d.ddl_string, s.memory().zone.asks)?, [], .Sure)) }
             .DdlParse(spark.connect.AnalyzePlanResponse_DDLParse { parsed: .Some(parsed) })
         },
         // Nothing is kept in memory that would not be there anyway.
         .Some(.Persist(x)) => {
             s.persisted = true
-            if x.relation is .Some(r) {
-                let of = bare_bytes(r)
-                s.levels.retain { l => l.0 != of }
-                s.levels.push((of, match x.storage_level { .Some(l) => l.clone(), .None => spark.connect.StorageLevel { use_disk: true, use_memory: true, deserialized: true, replication: 1 } }))
-            }
+            if x.relation is .Some(r) { s.check_rounds(r, r.encode().len())?; s.hold(r, x.storage_level) }
             .Persist(spark.connect.AnalyzePlanResponse_Persist {}) },
+        .Some(.InputFiles(x)) => {
+            .InputFiles(spark.connect.AnalyzePlanResponse_InputFiles { files: s.input_files(relation_in(x.plan)?)? })
+        },
         .Some(.GetStorageLevel(x)) => {
             let level = spark.connect.StorageLevel { replication: 1 }
-            if x.relation is .Some(r) { let of = bare_bytes(r); for l in s.levels { if l.0 == of { level = l.1.clone() } } }
+            if x.relation is .Some(r) { let of = known_by(r); if s.held.find(of) is .Some(i) { level = s.held.list[i].level.clone() } }
             .GetStorageLevel(spark.connect.AnalyzePlanResponse_GetStorageLevel { storage_level: .Some(level) })
         },
         .Some(.IsLocal(x)) => {
@@ -287,8 +460,14 @@ fn Service.analyze(mut s: Service, req: spark.connect.AnalyzePlanRequest) -> Vec
             if x.plan is .Some(plan) { if plan.op_type is .Some(.Root(relation)) { s.settle(relation, false)? } }
             .IsStreaming(spark.connect.AnalyzePlanResponse_IsStreaming { is_streaming: false })
         },
-        .Some(.Unpersist(x)) => { if x.relation is .Some(r) { let of = bare_bytes(r); s.levels.retain { l => l.0 != of } }; .Unpersist(spark.connect.AnalyzePlanResponse_Unpersist {}) },
-        _ => fail unsupported("this analysis of a plan"),
+        .Some(.Unpersist(x)) => { if x.relation is .Some(r) { s.keep_no_more(known_by(r)); s.keep_no_more(s.plan_through(r)) }; .Unpersist(spark.connect.AnalyzePlanResponse_Unpersist {}) },
+        .Some(.Explain(x)) => {
+            // The same mistakes are found as by asking for the columns.
+            if !(x.explain_mode is .Unknown(_)) { s.settle(relation_in(x.plan)?, false)? }
+            .Explain(spark.connect.AnalyzePlanResponse_Explain { explain_string: s.said_of_plan(x)? })
+        },
+        .Some(other) => fail no_analysis(other),
+        .None => fail unsupported("a question about a plan that says nothing"),
     }
     spark.connect.AnalyzePlanResponse { result: .Some(result) }.encode()
 }
@@ -311,27 +490,153 @@ fn setting(name: str) -> Option<str> {
 
 
 /// Files are read again for every question, because they may be other ones by then.
-pub fn Service.lay(mut s: Service, name: str, move table: Table) { s.views.push(View { name: "$NEEDS_FILE\0$name", table, home: NEEDS_FILE }) }
-pub fn Service.has_function(s: Service, name: str) -> bool { for v in s.views { if v.home == FUNCTION && v.name == "$FUNCTION${name.lower()}" { return true } }; false }
+pub fn Service.lay(mut s: Service, name: str, move table: Table) {
+    let t = table
+    // Nothing stands between the files and who reads them.
+    if t.bytes.holds is .None { t.bytes.holds = .Some([]) }
+    s.views.push(View { name: "$NEEDS_FILE\0$name", table: t, home: NEEDS_FILE })
+}
+/// Files that have changed since a view was made of them.
+pub fn Service.lay_again(mut s: Service, name: str, t: Table) fails { SqlError } {
+    for v in mut s.views {
+        let old = if v.table.far is .Some(f) { f.request == name } else { false }
+        if !old { continue }
+        if v.table.columns != t.columns { fail unsupported("a view of files that have other columns since") }
+        v.table = copy_of(t)
+    }
+}
+/// Whether cells of a view lie in this file. `Yet`: only of one that is not at rest, so that it has to be asked again.
+enum Needed { Yes, Yet, No }
+
+fn Service.needs_file(s: Service, path: str) -> Needed {
+    if s.rest.has_mark("p$path") { return .Yes }
+    for v in s.views { if v.rests_in().contains(path) { return .Yet } }
+    let marked = false
+    s.rest.told.for_each { _, all => for k in all { if k.view.table.far is .Some(far) { for f in far.files { if f.path == path { marked = true } } } } }
+    if marked { .Yet } else { .No }
+}
+
+/// The files that the last view has left since this was asked.
+fn Service.files_let_go(mut s: Service) -> Vec<str> { std.mem.replace(mut s.rest.freed, []) }
+
+/// The files in which its cells lie.
+fn View.rests_in(v: View) -> Vec<str> { if !v.table.is_at_rest() { return [] }; match v.table.far { .Some(far) => far.files.map({ f => f.path.clone() }), .None => [] } }
+
+pub fn Service.has_function(s: Service, name: str) -> bool {
+    let own = "$FUNCTION${name.lower()}"
+    for v in s.views { if v.home == FUNCTION && v.name == own { return true } }
+    for k in s.rest.with_mark("n${as_in_text(name)}") { if s.rest.at.get_view(k) is .Some(v) { if v.home == FUNCTION && v.name == own { return true } } }
+    false
+}
 fn Service.forget_function(mut s: Service, name: str) { s.unsettle(); s.hide(FUNCTION, "$FUNCTION${name.lower()}") }
 
 /// What the session has found out about the world outside.
 pub fn Service.learn_world(mut s: Service, rows: Vec<Vec<Value>>) {
     s.views.retain { v => v.name != WORLD }
-    s.views.push(world_of(rows))
+    let w = world_of(rows, s.met)
+    w.base = s.here.clone()
+    s.views.push(w)
 }
 
-fn world_of(rows: Vec<Vec<Value>>) -> View {
+fn world_of(rows: Vec<Vec<Value>>, met: Zones_met = Zones_met {}) -> View {
     let of_list: Type = .List { of: Box.new(.Long), nulls: false }
     let columns: Vec<Column> = [Column { of: "", name: "what", kind: .Text, nullable: false }, Column { of: "", name: "name", kind: .Text, nullable: false }, Column { of: "", name: "n", kind: .Long, nullable: false }, Column { of: "", name: "steps", kind: of_list, nullable: false }]
-    View { name: WORLD, table: Table.of(columns, rows, false), home: NEEDS_FILE }
+    View { name: WORLD, table: Table.of(columns, rows, .Sure), home: NEEDS_FILE, met: met.clone() }
 }
+
+/// Keeps what was found out about a zone for the questions that come. `false`: this row is about something else.
+pub fn Service.meet_zone(mut s: Service, row: Vec<Value>) -> bool {
+    match text_of(row[0]) { "zone" => s.met.there.push(zone_in(row)), "no zone" => s.met.none.push(text_of(row[1])), _ => return false }
+    true
+}
+
 /// What was laid for one question goes. The last answer stays if it can still be right: what time it was cannot, nor what was in a file.
+/// But the columns of a step are the same at any time, so the steps stay known.
 pub fn Service.lift(mut s: Service) {
     for v in s.views {
         if v.home != NEEDS_FILE { continue }
         if v.name != WORLD { s.unsettle(); continue }
-        for i in 0..v.table.count { if text_of(v.table.cols[0].at(i)) == "now" { s.unsettle() } }
+        for i in 0..v.table.count { if text_of(v.table.cols[0].at(i)) == "now" { s.unsettle(false) } }
     }
-    s.views.retain { v => v.home != NEEDS_FILE }
+    s.views.retain { v => v.home != NEEDS_FILE && v.home != FOLDER && v.name != UNREAD_HELD }
+    s.put_back()
+    s.laid = false
+    s.request = []
+}
+
+/// How many of each kind the session holds, those that are there alone. Views go by their home.
+pub fn Service.held_counts(s: Service) -> Vec<str> {
+    let homes: Map<str, u64> = Map.new()
+    let (numbers, versions, bytes) = (0u64, 0u64, 0u64)
+    for v in s.rest.at.values_view() {
+        let home = if v.home == "" { "view" } else if v.home.starts_with("\0") { v.home.replace("\0", "") } else { "table" }
+        let n = (homes.get(home) ?? 0) + 1
+        homes.insert(home, n)
+        versions += v.older + v.versions.len()
+        bytes += v.table.held() + v.made.len()
+    }
+    for all in s.rest.older.values_view() { for x in all { bytes += x.table.held() } }
+    s.rest.askers.for_each { _, ids => numbers += ids.len() }
+    let out: Vec<str> = []
+    s.rest.told.for_each { _, all => for k in all { bytes += k.view.table.held() } }
+    for (k, n) in homes.entries() { out.push("$k=$n") }
+    let rest = s.rest
+    for (what, n) in [("taken", rest.taken), ("taken_bytes", rest.weight), ("asked", rest.asked_of.len()), ("pinned", rest.pins.of.len()), ("numbers", numbers), ("marks", rest.by.len()), ("letters", rest.names.next.len()), ("versions", versions), ("bytes", bytes), ("steps", s.steps.list.len()), ("trees", s.trees.len()), ("held", s.held.len()), ("asked_for", s.asked_for.len()), ("sums", s.sums.len()), ("changes", s.changes.len()), ("doubts", s.doubts.len()), ("told", rest.told.len())] { if n > 0 { out.push("$what=$n") } }
+    out
+}
+
+/// Takes out what this request can reach.
+fn Service.lay_request(mut s: Service, move request: Vec<u8>, deep: bool) {
+    s.laid = true
+    s.lay_past(request.view_of())
+    let text = lower_text(request.view_of())
+    s.lay_text(text, deep || text.contains("explain"), true)
+    s.request = request
+}
+
+/// The same for a request that runs something, which may need rows that are to be kept and that nobody has made yet.
+fn Service.lay_command(mut s: Service, req: spark.connect.ExecutePlanRequest) {
+    if s.laid { return }
+    s.lay_request(req.encode(), s.counting || s.deep)
+    let root: Option<spark.connect.Relation> = if !s.classic { .None } else if req.plan is .Some(p) { if p.op_type is .Some(.Root(r)) { .Some(r.clone()) } else { .None } } else { .None }
+    s.lay_kept(root, if s.held.len() > 0 { plans_of(req) } else { [] })
+}
+
+/// The same for a question about a plan. Who asks how it is made, or which files it reads, looks below the views too.
+fn Service.lay_question(mut s: Service, req: spark.connect.AnalyzePlanRequest) {
+    if s.laid { return }
+    let deep = !(req.analyze is .Some(.Schema(_)) || req.analyze is .Some(.IsLocal(_)) || req.analyze is .Some(.IsStreaming(_)))
+    s.lay_request(req.encode(), deep)
+    if s.held.len() > 0 { s.lay_held(plans_asked(req)) }
+}
+
+/// The plans that a request wants to have run.
+priv fn plans_of(req: spark.connect.ExecutePlanRequest) -> Vec<spark.connect.Relation> {
+    let .Some(plan) = req.plan else { return [] }
+    let one: Option<spark.connect.Relation> = match plan.op_type {
+        .Some(.Root(r)) => .Some(r.clone()),
+        .Some(.Command(c)) => match c.command_type {
+            .Some(.SqlCommand(q)) => q.input.clone(),
+            .Some(.CreateDataframeView(v)) => v.input.clone(),
+            .Some(.WriteOperation(o)) => o.input.clone(),
+            .Some(.CheckpointCommand(x)) => x.relation.clone(),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    match one { .Some(r) => [r], .None => [] }
+}
+
+/// The plans that a question is about, as far as rows are worked out for it.
+priv fn plans_asked(req: spark.connect.AnalyzePlanRequest) -> Vec<spark.connect.Relation> {
+    let plan: Option<spark.connect.Plan> = match req.analyze {
+        .Some(.Schema(x)) => x.plan.clone(),
+        .Some(.Explain(x)) => x.plan.clone(),
+        .Some(.IsLocal(x)) => x.plan.clone(),
+        .Some(.IsStreaming(x)) => x.plan.clone(),
+        .Some(.InputFiles(x)) => x.plan.clone(),
+        _ => .None,
+    }
+    if plan is .Some(p) { if p.op_type is .Some(.Root(r)) { return [r.clone()] } }
+    []
 }

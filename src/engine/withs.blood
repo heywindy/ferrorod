@@ -1,0 +1,342 @@
+/// The queries of WITH. Spark puts each of them in the place of its name, every time that it is read, and leaves out there what this reader does not read: a window, the order that it
+/// made, a step that only made equal rows one. So one body may have to be worked out several times, each time for other columns.
+///
+/// Who has a WITH works its bodies out again, and nobody else: a reader fails with the number of the body and the columns that it reads, and `Bodies.work` makes these rows, keeps them beside
+/// the others and asks again. A body reads only those before it, so this ends, and each is made once for the same columns, however often and through however many others it is read.
+namespace ferrorod
+
+/// Where the rows of a view come from, for who needs them without the columns that he does not read. The session works out again a view of its own, which has a number there and a plan
+/// (`NEEDS_VIEW`). What stands for a name in one request has neither.
+@derive(Eq)
+pub enum Origin {
+    /// Nothing below it is left out, or it is a view of the session.
+    Stands,
+    /// A query of WITH. `number`: no two that one reader sees have the same.
+    With { of: Box<Select>, number: u64, how: Body_kind },
+    /// A DataFrame that a text names, as `spark.sql("… {d}", d=d)` does: the bytes of its plan, with all its parts.
+    Plan(Vec<u8>),
+}
+
+/// `InPlace`: its rows are there, and also right for who reads all. `Fails`: some cells are wrong, which a condition of the reader may send away. `Still`: it draws something and is read
+/// more than once. Spark works such a query out once for all its readers.
+@derive(Eq, Copy)
+pub enum Body_kind { InPlace, Fails, Still }
+
+/// A reader of a query of WITH needs it without some of its columns: the number of the query, and what `read_as_bits` says.
+const NEEDS_WITH: str = "\0with"
+
+/// Which columns somebody reads, and whether he counts no row twice, as `1` and `0`. `2`: he sends NULL away there.
+priv fn read_as_bits(read: Vec<bool>, once: bool, gone: Vec<bool>) -> str { let bits = ""; for i in 0..read.len() { bits.push(if i < gone.len() && gone[i] { "2" } else if read[i] { "1" } else { "0" }) }; if once { bits.push(ONCE) }; bits }
+
+/// The same read back: for these columns.
+fn asked_by_bits(bits: str, columns: Vec<Column>) -> (Vec<bool>, Reads, Vec<bool>) {
+    // Rows are made again because their order shows, and that goes for all that is below them too.
+    let (read, gone, asked): (Vec<bool>, Vec<bool>, Reads) = ([], [], Reads { turns: true, once: bits.ends_with(ONCE) })
+    for i in 0..bits.len() { let b = bits.byte(i); if b >= 48 && b <= 50 { read.push(b != 48); gone.push(b == 50) } }
+    for i in 0..read.len() { if read[i] && i < columns.len() { put_name(mut asked.names, columns[i].name) } }
+    for i in 0..gone.len() { if gone[i] && i < columns.len() { asked.sift.push(.IsNull { of: Box.new(Expr.Name { of: "", name: columns[i].name.clone() }), negated: true }) } }
+    (read, asked, if gone.contains(true) { gone } else { [] })
+}
+
+fn View.number_of_with(v: View) -> Option<u64> { if v.from is .With { number, .. } { .Some(number + 0) } else { .None } }
+
+/// Whether it stands for its name in this request alone.
+priv fn View.is_placed(v: View) -> bool { !(v.from is .Stands) }
+
+/// Whether it can be worked out again for one reader.
+fn View.may_be_made_again(v: View) -> bool {
+    match v.from { .With { how, .. } => !(how is .Still), .Plan(_) => true, .Stands => v.id > 0 && v.made.len() > 0 }
+}
+
+/// The rows of a view for who reads only these columns.
+fn View.for_these(v: View, read: Vec<bool>, once: bool, views: Vec<View>, gone: Vec<bool> = []) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    for l in v.less { if l.read == read && l.once == once && l.gone == gone { return copy_of(l.table) } }
+    let bits = read_as_bits(read, once, gone)
+    match v.from {
+        .With { number, how, .. } => {
+            if how is .Still { fail unsupported("`${v.name}` of WITH, which draws something and is read more than once, without its columns that nobody reads") }
+            fail SqlError { class: NEEDS_WITH, message: "$number:$bits" }
+        },
+        .Plan(data) => {
+            let (_, asked, _) = asked_by_bits(bits, v.table.columns)
+            let plan = spark.connect.Relation.decode(data.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("the DataFrame `${v.name}` in a text, whose plan cannot be read again") }
+            // What the text calls its own is nothing to that DataFrame.
+            let others: Vec<View> = []
+            for x in views { if !x.is_placed() { others.push(x.again()) } }
+            as_first(table_of(plan, others, true, .Some(asked))?.known_as_far(views)?, v.table.columns)?
+        },
+        // No number is not a number: another view could have it too.
+        .Stands => {
+            if v.id == 0 || v.made.len() == 0 { fail unsupported("`${v.name}` without its columns that nobody reads: nothing says what it was made from") }
+            fail SqlError { class: NEEDS_VIEW, message: "${v.id}:$bits" }
+        },
+    }
+}
+
+/// What the names mean in a query with WITH. `gone`: what a name meant before the query with this number took it. `from`: the number of the first query, and `next`: of the next one.
+struct Bodies { seen: Vec<View>, gone: Vec<(u64, View)> = [], from: u64, next: u64 }
+
+fn Bodies.over(move seen: Vec<View>) -> Bodies {
+    let from: u64 = 1
+    for v in seen { if v.number_of_with() is .Some(n) { if n >= from { from = n + 1 } } }
+    Bodies { seen, from, next: from }
+}
+
+/// Works it out with the names as the query with this number sees them. They are lent to it and come back to their places: a copy of all of them for each query makes the work of a chain grow with
+/// the square of its length, and with its cube where the rows say what is below them.
+priv fn Bodies.run_seeing(mut w: Bodies, number: u64, of: Select, asked: Option<Reads>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (lent, home): (Vec<View>, Vec<u64>) = ([], [])
+    for i in 0..w.seen.len() { if (w.seen[i].number_of_with() ?? 0) < number { lent.push(std.mem.replace(mut w.seen[i], nobody())); home.push(i) } }
+    let own = lent.len()
+    for i in 0..w.gone.len() { if w.gone[i].0 >= number && (w.gone[i].1.number_of_with() ?? 0) < number { lent.push(std.mem.replace(mut w.gone[i].1, nobody())); home.push(i) } }
+    let done: std.Result<Table, SqlError> = try { .Ok(run(of, lent, true, asked)?) } catch { e => .Err(e) }
+    let k: u64 = 0
+    for v in move lent { if k < own { w.seen[home[k]] = v } else { w.gone[home[k]].1 = v }; k += 1 }
+    match move done { .Ok(t) => t, .Err(e) => fail e }
+}
+
+priv fn nobody() -> View { View { name: "", table: Table.of([], [], .Sure) } }
+
+/// A name means this from now on. A table of this name can still be had with its database.
+priv fn Bodies.take(mut w: Bodies, move one: View) {
+    let name = one.name.lower()
+    let (stay, number): (Vec<View>, u64) = ([], w.next)
+    for v in move std.mem.take(mut w.seen) { if v.home != "" || v.name.lower() != name { stay.push(v) } else { w.gone.push((number, v)) } }
+    stay.push(one)
+    w.seen = stay
+    w.next += 1
+}
+
+/// A query with what WITH says before it.
+fn run_with(q: Select, move seen: Vec<View>, late: bool, asked: Option<Reads>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let w = Bodies.over(move seen)
+    let said: Vec<Named_in> = q.with.map(|x| named_in(x.of))
+    let last = Named_in {}
+    last.body(q)
+    said.push(last)
+    let (draws, wanted): (Vec<bool>, Vec<bool>) = ([], wanted_of_with(q, said))
+    for k in 0..q.with.len() {
+        let read: u64 = 0
+        for i in k + 1..said.len() { if wanted[i] { read += said[i].times(q.with[k].name) } }
+        let own = said[k].draws
+        for i in 0..k { if draws[i] && said[k].times(q.with[i].name) > 0 { own = true } }
+        if !own && (read > 1 || q.with.len() > k + 1) { own = draws_below(q.with[k].of, said[k], w.seen) }
+        // One that is read once is put in its place, and what it draws is drawn there. Otherwise its rows are made once, and nobody above draws them again.
+        draws.push(own && read <= 1)
+        w.add(q.with[k].name, q.with[k].of, read > 1 && own)?
+    }
+    w.work(q, .None, true, asked, late)?
+}
+
+/// Which queries of WITH the last one reads, through others too, and itself. What an unread one reads does not count for Spark.
+priv fn wanted_of_with(q: Select, said: Vec<Named_in>) -> Vec<bool> {
+    let wanted: Vec<bool> = Vec.filled(said.len(), false)
+    wanted[said.len() - 1] = true
+    let k = q.with.len()
+    while k > 0 { k -= 1; for i in k + 1..said.len() { if wanted[i] && said[i].times(q.with[k].name) > 0 { wanted[k] = true } } }
+    wanted
+}
+
+/// Works out the next query of WITH. `still`: it draws something and is read more than once.
+priv fn Bodies.add(mut w: Bodies, name: str, of: Select, still: bool) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let from = Origin.With { of: Box.new(of.clone()), number: w.next, how: if still { .Still } else { .InPlace } }
+    let failing = if still { from.clone() } else { Origin.With { of: Box.new(of.clone()), number: w.next, how: .Fails } }
+    let done: std.Result<Table, SqlError> = try { .Ok(w.work(of, .None, false, .None)?) } catch { e => .Err(e) }
+    match move done {
+        .Ok(t) => {
+            let own = if has_wrong(t) { failing } else { from }
+            if still { t.bytes.outer = []; t.inside = std.mem.replace(mut t.inside, Inside {}).ended(); t = dealt_for_all(t, w.seen) }
+            w.take(View { name: name.clone(), table: t, from: own })
+        },
+        .Err(e) => {
+            // Spark puts it where it is used, and what is asked there may send away the row that is wrong.
+            if is_of_a_row(e) { w.take(View { name: name.clone(), table: Table.of([], [], .Sure), broken: .Some((e.class.clone(), e.message.clone())), from: failing }); return }
+            // Or may not read the column that needs an order.
+            if still || !is_open_order(e.message) { fail e }
+            let dry: Option<Table> = try { .Some(run(of, without_rows(w.seen, false), true)?) } catch { SqlError { .. } => .None }
+            let .Some(t) = dry else { fail e }
+            w.take(View { name: name.clone(), table: Table.of(t.columns.clone(), [], .Sure), wrong: .Some((e.class.clone(), e.message.clone())), from })
+        },
+    }
+}
+
+/// Works a query out, and before that all that it needs of those with a name. `number`: it is the one with this number. `last`: it is what WITH stands before.
+fn Bodies.work(mut w: Bodies, of: Select, number: Option<u64>, last: bool, asked: Option<Reads>, late: bool = true) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    loop {
+        let done: std.Result<Table, SqlError> = try { .Ok(match number {
+            .Some(n) => w.run_seeing(n, of, asked)?,
+            .None => if last { run_all(of, w.seen, late, asked)?.known_as_far(w.seen)? } else { run(of, w.seen, true)? },
+        }) } catch { e => .Err(e) }
+        let e = match move done { .Ok(t) => return t, .Err(e) => e }
+        if e.class != NEEDS_WITH { fail exact_first(e, w.seen) }
+        w.fill(e)?
+    }
+}
+
+/// Makes the rows that somebody did not find.
+priv fn Bodies.fill(mut w: Bodies, e: SqlError) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let parts = e.message.split(":")
+    let number = std.num.parse_u64(parts[0]) ?? 0
+    // One of a query around this one.
+    if number < w.from { fail e.clone() }
+    let .Some(at) = w.seen.find_index(|v| v.number_of_with() == .Some(number)) else { w.fill_gone(number, parts[1])?; return }
+    let .With { of, .. } = w.seen[at].from else { return }
+    let less = w.fewer(number, of.view().to_owned(), parts[1], w.seen[at].table.columns.clone())?
+    w.seen[at].less.push(less.unlike(w.seen[at].less)?)
+}
+
+/// The same for one whose name another one has taken since. Those between them read it.
+priv fn Bodies.fill_gone(mut w: Bodies, number: u64, bits: str) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(at) = w.gone.find_index(|g| g.1.number_of_with() == .Some(number)) else { fail unsupported("a query of WITH that is gone") }
+    let .With { of, .. } = w.gone[at].1.from else { return }
+    let less = w.fewer(number, of.view().to_owned(), bits, w.gone[at].1.table.columns.clone())?
+    w.gone[at].1.less.push(less.unlike(w.gone[at].1.less)?)
+}
+
+/// The same, if it is not there yet. There are only so many sets of columns, so who asks again each time he was given something else comes to an end; who is given what he had asks for ever.
+priv fn Less.unlike(move l: Less, all: Vec<Less>) -> Less fails { SqlError } {
+    if all.any(|o| o.read == l.read && o.gone == l.gone && o.once == l.once) { fail unsupported("a query of WITH that asks again for what it has") }
+    l
+}
+
+priv fn Bodies.fewer(mut w: Bodies, number: u64, of: Select, bits: str, columns: Vec<Column>) -> Less needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (read, asked, gone) = asked_by_bits(bits, columns)
+    let t = w.work(of, .Some(number), false, .Some(asked))?
+    Less { read, gone, once: bits.ends_with(ONCE), table: as_first(t, columns)? }
+}
+
+/// The names of tables in a query, each as often as it stands there, and whether anything in it is drawn.
+/// `deep`: the expressions are wanted too.
+struct Named_in { names: Vec<str> = [], draws: bool = false, deep: bool = false, exprs: Vec<Expr> = [] }
+
+fn named_in(q: Select) -> Named_in { let s = Named_in {}; s.query(q); s }
+
+fn Named_in.times(s: Named_in, name: str) -> u64 { let n: u64 = 0; for x in s.names { if same_name(x, name) { n += 1 } }; n }
+
+priv fn Named_in.query(mut s: Named_in, q: Select) {
+    for w in q.with { s.query(w.of) }
+    s.body(q)
+}
+
+priv fn Named_in.body(mut s: Named_in, q: Select) {
+    for i in q.items { s.expr(i.what) }
+    for e in q.group { s.expr(e) }
+    if q.filter is .Some(e) { s.expr(e) }
+    if q.having is .Some(e) { s.expr(e) }
+    if q.qualify is .Some(e) { s.expr(e) }
+    for o in q.order { s.expr(o.by) }
+    for u in q.more { s.query(u.of) }
+    s.source(q.source)
+}
+
+priv fn Named_in.expr(mut s: Named_in, e: Expr) {
+    s.draws = s.draws || has_chance(e)
+    if s.deep { s.exprs.push(e.clone()) }
+    let inner: Vec<Expr> = []
+    queries_in(e, mut inner)
+    for x in inner { s.query_around(x) }
+}
+
+/// A query in an expression, or the test around it.
+priv fn Named_in.query_around(mut s: Named_in, e: Expr) {
+    match e {
+        .Query { of, .. } => s.query(of.view()),
+        .Call { args, .. } => for a in args { s.query_around(a) },
+        .In { of, list } => { s.expr(of.view()); for a in list { s.query_around(a) } },
+        _ => (),
+    }
+}
+
+priv fn Named_in.source(mut s: Named_in, of: Source) {
+    match of {
+        .Named { name, .. } => s.names.push(name.clone()),
+        .Nothing | .Given(_) => (),
+        .Values { rows, .. } => for r in rows { for e in r { s.expr(e) } },
+        .Range { args, .. } | .Function { args, .. } => for e in args { s.expr(e) },
+        .Query { of: q, .. } => s.query(q.view()),
+        .Renamed { of: x, .. } | .Each(x) | .Pivot { of: x, .. } | .Unpivot { of: x, .. } => s.source(x.view()),
+        .Lateral { of: x, call, .. } => { s.source(x.view()); s.expr(call) },
+        .Join { left, right, on, .. } => { s.source(left.view()); s.source(right.view()); if on is .Some(e) { s.expr(e) } },
+    }
+}
+
+/// Such rows are made once for all that read them, and sent to all the parts of a shuffle, one after the other. With one part nothing moves.
+priv fn dealt_for_all(move t: Table, views: Vec<View>) -> Table {
+    let m = Memory.of(views)
+    if t.count < 2 || m.ways() == .Some(1) { return t }
+    let out = dealt(t, m.ways() ?? 200, views) catch { SqlError { .. } => t }
+    out.stands = .Open(.Drawn)
+    out
+}
+
+/// Beside a function of the program that answers as it likes (`asNondeterministic`).
+const CHANCY: str = "\0chancy"
+
+/// Whether it draws something by a function of the program, or reads a view that does.
+priv fn draws_below(q: Select, said: Named_in, views: Vec<View>) -> bool {
+    if views.any(|v| v.home == FUNCTION && !(v.said(CHANCY) is .None)) {
+        let all = Named_in { deep: true }
+        all.query(q)
+        if functions_called(all.exprs, views).any(|v| !(v.said(CHANCY) is .None)) { return true }
+    }
+    said.names.any(|n| { let last = last_called(n); views.any(|v| same_name(v.name, last) && (v.draws || v.query != "" && draws_in(v.query.lower(), [], [], views))) })
+}
+
+/// Whether a plan draws something, in itself or in a view below it. `text`: its bytes in small letters. `sees`: the views that it may read.
+fn draws_in(text: str, made: [u8], sees: [u64], views: Vec<View>) -> bool {
+    let chancy: Vec<str> = []
+    for v in views {
+        if v.home == FUNCTION { if !(v.said(CHANCY) is .None) { chancy.push(last_called(v.name)) } } else if v.draws && sees.any(|i| i == v.id) && is_a_word_in(text, v.name.lower()) { return true }
+    }
+    for i in 0..text.len() {
+        if text.byte(i) != '(' { continue }
+        let name = name_before(text, i)
+        if is_chance(name) || chancy.contains(name) { return true }
+    }
+    in_places(made.len()).any(|i| made[i] == 10 && calls_chance(made, i) || made[i] == 122 && is_loose_python(made, i))
+}
+
+/// The name that stands before this place in a text, and may stand in backquotes.
+priv fn name_before(text: str, at: u64) -> str {
+    let end = at
+    while end > 0 && (text.byte(end - 1) <= ' ' || text.byte(end - 1) == '`') { end -= 1 }
+    let start = end
+    while start > 0 && in_a_name(text.byte(start - 1)) { start -= 1 }
+    text[start..end].clone()
+}
+
+/// Whether a name stands there by itself, in a text or behind its length in a plan.
+priv fn is_a_word_in(text: str, name: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = from + (text[from..text.len()].find(name) catch { std.NotFound => return false })
+        let end = at + name.len()
+        if (at == 0 || !in_a_name(text.byte(at - 1)) || text.byte(at - 1).to_u64() == name.len()) && (end == text.len() || !in_a_name(text.byte(end))) { return true }
+        from = at + 1
+    }
+}
+
+/// Whether a plan calls such a function here: field 3 of an expression, and there its name, field 1. A column of the same name is field 2.
+priv fn calls_chance(made: [u8], i: u64) -> bool {
+    if i < 2 || i + 2 >= made.len() || !(made[i - 2] == 26 || i > 2 && made[i - 2] >= 128 && made[i - 3] == 26) { return false }
+    let n = made[i + 1].to_u64()
+    i + 2 + n <= made.len() && is_chance(lower_text(made[i + 2..i + 2 + n]))
+}
+
+/// Whether a plan has a function of the program here that answers as it likes: field 15 of an expression, where field 2 is missing behind the name.
+priv fn is_loose_python(made: [u8], i: u64) -> bool {
+    let at = i + 1
+    while at < made.len() && made[at] >= 128 { at += 1 }
+    // A pickled function is longer than what one byte can say.
+    if at < i + 2 || at > i + 4 || at + 2 >= made.len() || made[at + 1] != 10 { return false }
+    let end = at + 3 + made[at + 2].to_u64()
+    end < made.len() && (made[end] == 26 || made[end] == 34)
+}
+
+test "a plan that draws is known by its bytes" {
+    let call: Vec<u8> = [26, 6, 10, 4, 114, 97, 110, 100]
+    let column: Vec<u8> = [18, 6, 10, 4, 114, 97, 110, 100]
+    assert draws_in("", call.view_of(), [], []) && !draws_in("", column.view_of(), [], [])
+    assert draws_in("select `rand` (1)", [], [], []) && !draws_in("select brand(1), rand from t", [], [], [])
+    assert is_a_word_in("select a from seen", "seen") && !is_a_word_in("select unseen from t", "seen")
+}

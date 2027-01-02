@@ -1,0 +1,593 @@
+/// Which files a DataFrame reads, when those at its path have changed since. Asked of Spark 4.0.1 in tests/snapshots.py.
+///
+/// With a JVM: the names are listed when the DataFrame is made, and those who are made from it keep that list. Files that came later are not read, and one that is gone is an
+/// error. Nobody looks whether a file is still the same: another one with its name is read, a text as far as the old one went.
+/// A Spark Connect client: the files are listed for every question, until somebody asks for the types of this DataFrame or keeps it with cache(). The server keeps its last 16 plans.
+/// Both: a temporary view of a DataFrame keeps the list. A table has one for the session, from its first reader to the next statement about it. Delta reads what its log says.
+namespace ferrorod
+
+/// The files of one source as they were at one time. `kept`: so many keep this list.
+struct Listing { source: str, files: Vec<Found>, kept: u64 = 0 }
+
+/// What Spark calls a file index: whoever was made from one DataFrame shares it, and when Spark lists again, all of them see that. So a DataFrame keeps a reader, and the reader its list.
+struct Index { list: u64, kept: u64 = 0 }
+
+/// Something that cache() or CACHE TABLE was called for: its plan, the readers in it, and the list that was there for each of them then.
+struct Cached { plan: Vec<u8>, of: Vec<(u64, u64)> }
+
+/// `of`: the readers that a DataFrame has, by its number, and a view, by its own below zero. `tables`: the list of each table. `held`: what is kept by cache(), by a number of its plan, and by CACHE TABLE, by that of the view below zero.
+/// A list is there for as long as one of these has it, or the last question (`before_it`, `filled` under 0). So each of them is changed only by `keep`, `hold`, `fill` and `of_table` and what takes that back,
+/// which count (`counted`), and what nobody has is gone with the next request (`sweep`, spec/Holds.lean).
+pub struct Listings {
+    all: Map<u64, Listing> = Map.new(), born: u64 = 0, readers: Map<u64, Index> = Map.new(), of: Map<i64, Vec<u64>> = Map.new(), tables: Map<str, u64> = Map.new(), held: Map<i64, Cached> = Map.new(),
+    /// Those of a source that somebody still has, and each list by what is in it.
+    known: Map<str, Set<i64>> = Map.new(), by: Map<u64, Vec<u64>> = Map.new(),
+    /// What this question read, and what the last command of SQL read: its DataFrame is asked for its types next.
+    asked: Vec<u64> = [], before: str = "", before_it: Vec<u64> = [],
+    /// Of a Connect client: those who keep a list, the last one at the end.
+    plans: Vec<i64> = [],
+    /// Lists that nobody may have.
+    loose: Vec<u64> = [],
+    /// The lists that were there when this question read them, and those that the rows of a view, which are kept, were made of. Under 0: of the last question.
+    there: Vec<(str, u64)> = [], filled: Map<u64, Vec<(str, u64)>> = Map.new(),
+    /// Who has lists of a source: of `held` and of `filled`. And the sources of each table, by its name as `as_in_text` writes it, with the names to find them in a text.
+    held_of: Map<str, Set<i64>> = Map.new(), filled_of: Map<str, Set<i64>> = Map.new(), tables_of: Map<str, Vec<str>> = Map.new(), names: Names = Names {},
+    /// It is the run for the report, which leaves no trace in `filled`.
+    lent: bool = false,
+    /// Views that were made from a DataFrame without files.
+    bare: Set<u64> = Set.new(),
+}
+
+/// spark.connect.session.planCache.maxSize
+priv const PLANS_KEPT: u64 = 16
+
+priv fn same_files(a: Vec<Found>, b: Vec<Found>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].path != b[i].path || a[i].size != b[i].size || a[i].time != b[i].time { return false } }
+    true
+}
+
+priv fn sum_of_files(source: str, files: Vec<Found>) -> u64 {
+    let h = std.Hash.hash(source)
+    for f in files { for x in [std.Hash.hash(f.path), f.size, std.Hash.hash(f.time)] { h = h.wrapping_mul(1099511628211).wrapping_add(x) } }
+    h
+}
+
+/// The number of this list. One that is as it was has the number that it had.
+priv fn Listings.number(mut l: Listings, source: str, files: Vec<Found>) -> u64 {
+    let sum = sum_of_files(source, files)
+    if l.by.get_view(sum) is .Some(have) { for n in have { if l.all.get_view(n) is .Some(x) { if x.source == source && same_files(x.files, files) { return n + 0 } } } }
+    l.born += 1
+    let n = l.born + 0
+    l.all.insert(n, Listing { source: source.clone(), files: files.clone() })
+    l.by.push_entry(sum, n)
+    with_one(mut l.known, source, n.to_i64())
+    l.loose.push(n + 0)
+    l.born
+}
+
+priv fn set_of_number(x: i64) -> Set<i64> { let one: Set<i64> = Set.new(); let _ = one.insert(x + 0); one }
+
+priv fn with_one(mut of: Map<str, Set<i64>>, source: str, x: i64) {
+    let _ = of.update_or_insert(source.clone(), || set_of_number(x), |mut all| { let _ = all.insert(x + 0) })
+}
+
+priv fn without_one(mut of: Map<str, Set<i64>>, source: str, x: i64) {
+    let left: u64 = 1
+    let _ = of.modify(source, |mut all| { let _ = all.remove(x); left = all.len() })
+    if left == 0 { let _ = of.remove(source) }
+}
+
+priv fn members(of: Map<str, Set<i64>>, source: str) -> Vec<i64> { match of.get_view(source) { .Some(all) => all.items(), .None => [] } }
+
+/// Somebody has these lists from now on, and no longer those.
+priv fn Listings.counted(mut l: Listings, more: Vec<u64>, less: Vec<u64>) {
+    for n in more { let _ = l.all.modify(n, |mut x| { x.kept += 1 }) }
+    for n in less { let left: u64 = 1; let _ = l.all.modify(n, |mut x| { x.kept -= 1; left = x.kept }); if left == 0 { l.loose.push(n + 0) } }
+}
+
+priv fn Listings.source_of(l: Listings, n: u64) -> Option<str> { match l.all.get_view(n) { .Some(x) => .Some(x.source.clone()), .None => .None } }
+
+/// Lets go of the lists that nobody has any more.
+priv fn Listings.sweep(mut l: Listings) {
+    for n in std.mem.replace(mut l.loose, []) {
+        let free = if l.all.get_view(n) is .Some(x) { x.kept == 0 } else { false }
+        if !free { continue }
+        let .Some(x) = move l.all.remove(n) else { continue }
+        let sum = sum_of_files(x.source, x.files)
+        let left: u64 = 1
+        let _ = l.by.modify(sum, |mut all| { all.retain { k => k != n }; left = all.len() })
+        if left == 0 { let _ = l.by.remove(sum) }
+        without_one(mut l.known, x.source, n.to_i64())
+    }
+}
+
+/// The program has none of these DataFrames any more, and the session none of these views.
+fn Listings.let_go(mut l: Listings, gone: Vec<i64>, views: Vec<u64>) {
+    for n in gone { l.forget(n) }
+    for v in views { l.forget(0 - v.to_i64()); l.release(0 - v.to_i64()); l.unfill(v); let _ = l.bare.remove(v) }
+}
+
+/// Somebody has these readers from now on, and no longer those. Spark has no reader that nobody has, so it goes at once.
+priv fn Listings.shared(mut l: Listings, more: Vec<u64>, less: Vec<u64>) {
+    for r in more { let _ = l.readers.modify(r, |mut x| { x.kept += 1 }) }
+    for r in less {
+        let (left, list): (u64, u64) = (1, 0)
+        let _ = l.readers.modify(r, |mut x| { x.kept -= 1; left = x.kept; list = x.list })
+        if left == 0 { let _ = l.readers.remove(r); l.counted([], [list]) }
+    }
+}
+
+priv fn Listings.list_read(l: Listings, r: u64) -> u64 { match l.readers.get_view(r) { .Some(x) => x.list + 0, .None => 0 } }
+
+/// Spark has listed again what this one reads.
+priv fn Listings.read_now(mut l: Listings, r: u64, now: u64) { let old = l.list_read(r); l.counted([now], [old]); let _ = l.readers.modify(r, |mut x| { x.list = now }) }
+
+/// This DataFrame or view has these readers from now on. Under 0 stands a list that nobody reads yet.
+priv fn Listings.keep(mut l: Listings, id: i64, of: Vec<(u64, u64)>, classic: bool) {
+    if of.len() == 0 { return }
+    let mine: Vec<u64> = []
+    for (r, n) in of {
+        if r > 0 { mine.push(r + 0); continue }
+        l.born += 1
+        l.readers.insert(l.born + 0, Index { list: n + 0 })
+        l.counted([n], [])
+        mine.push(l.born + 0)
+    }
+    l.shared(mine, l.of.get(id) ?? [])
+    l.of.insert(id, mine)
+    if classic || id < 0 { return }
+    l.plans.retain { p => p != id }
+    l.plans.push(id)
+    if l.plans.len() > PLANS_KEPT { let first = l.plans[0] + 0; l.forget(first) }
+}
+
+priv fn Listings.forget(mut l: Listings, id: i64) { let old: Vec<u64> = match move l.of.remove(id) { .Some(x) => x, .None => return }; l.shared([], old); l.plans.retain { p => p != id } }
+
+/// The rows of this plan are kept. They were made of these lists.
+priv fn Listings.hold(mut l: Listings, key: i64, move one: Cached) {
+    l.shared(one.of.map({ x => x.0 + 0 }), [])
+    l.counted(one.of.map({ x => x.1 + 0 }), [])
+    l.release(key)
+    for x in one.of { if l.source_of(x.1) is .Some(s) { with_one(mut l.held_of, s, key) } }
+    l.held.insert(key, one)
+}
+
+priv fn Listings.release(mut l: Listings, key: i64) {
+    let old: Cached = match move l.held.remove(key) { .Some(x) => x, .None => return }
+    for x in old.of { if l.source_of(x.1) is .Some(s) { without_one(mut l.held_of, s, key) } }
+    l.counted([], old.of.map({ x => x.1 + 0 }))
+    l.shared([], old.of.map({ x => x.0 + 0 }))
+}
+
+priv fn numbers_in(of: Vec<(str, u64)>) -> Vec<u64> { let out: Vec<u64> = []; for x in of { if x.1 > 0 { out.push(x.1 + 0) } }; out }
+
+/// The rows of this view were made of these lists.
+priv fn Listings.fill(mut l: Listings, view: u64, of: Vec<(str, u64)>) {
+    if l.lent { return }
+    l.unfill(view)
+    if of.len() == 0 { return }
+    l.counted(numbers_in(of), [])
+    for x in of { with_one(mut l.filled_of, x.0, view.to_i64()) }
+    l.filled.insert(view, of.clone())
+}
+
+priv fn Listings.unfill(mut l: Listings, view: u64) {
+    if l.lent { return }
+    let old: Vec<(str, u64)> = match move l.filled.remove(view) { .Some(x) => x, .None => return }
+    for x in old { without_one(mut l.filled_of, x.0, view.to_i64()) }
+    l.counted([], numbers_in(old))
+}
+
+/// The list of a table: that of its first reader.
+priv fn Listings.of_table(mut l: Listings, source: str, now: u64) -> u64 {
+    if l.tables.get_view(source) is .Some(n) { return n + 0 }
+    if now == 0 { return now }
+    l.tables.insert(source.clone(), now)
+    l.counted([now], [])
+    let name = as_in_text(table_of_source(source))
+    if !l.tables_of.contains(name) { l.names.add(name) }
+    l.tables_of.push_entry(name, source.clone())
+    now
+}
+
+priv fn Listings.list_tables_again(mut l: Listings, name: str) -> Vec<str> {
+    let all: Vec<str> = match move l.tables_of.remove(name) { .Some(x) => x, .None => return [] }
+    l.names.take(name)
+    for source in all { if l.tables.remove(source) is .Some(n) { l.counted([], [n]) } }
+    all
+}
+
+priv fn table_of_source(source: str) -> str { let w = wanted_of(source) catch { SqlError { .. } => return "" }; (w.option(OF_TABLE) ?? "").lower() }
+
+/// How many of each kind there are, for `ferrorod.session.holds`.
+fn Listings.counts(l: Listings) -> Vec<(str, u64)> {
+    let files: u64 = 0
+    for x in l.all.values_view() { files += x.files.len() }
+    [("lists", l.all.len()), ("listed_files", files), ("listed_of", l.of.len()), ("listed_held", l.held.len()), ("readers", l.readers.len()), ("listed_tables", l.tables.len()), ("listed_views", l.filled.len())]
+}
+
+fn number_of_plan(r: spark.connect.Relation) -> Option<i64> { if r.common is .Some(c) { c.plan_id } else { .None } }
+
+/// The name of a source of files that a plan begins with. None: it is no such source, or its list is no matter of the DataFrame.
+fn source_read(r: spark.connect.Relation) -> Option<str> {
+    if r.rel_type is .Some(.Read(x)) { if x.read_type is .Some(.DataSource(f)) { if (f.format ?? "parquet").lower() != "delta" { return .Some(std.text.to_hex(f.encode())) } } }
+    .None
+}
+
+/// What was found in a plan for one source: the lists of those who keep one, and whether somebody reads it who has none.
+/// `of`: the readers, each with its list. `plans`: that of each view on the way.
+priv struct Readers { lists: Vec<u64> = [], fresh: bool = false, seen: Vec<u64> = [], of: Vec<(u64, u64)> = [], plans: Vec<Vec<u8>> = [] }
+
+/// `source`: of which the lists are looked for. Empty: all. `of`: the view that this plan made, which knows what its names meant.
+priv fn Session.readers(s: Session, r: spark.connect.Relation, source: str, mut out: Readers, of: Option<View> = .None) {
+    if number_of_plan(r) is .Some(id) { if s.listed.add(id, source, mut out) { return } }
+    if source_read(r) is .Some(x) { if x == source { out.fresh = true }; return }
+    let any = false
+    on_inputs(r) { x => any = true; s.readers(x, source, mut out, of) }
+    if any { return }
+    s.readers_below(r, source, mut out, of)
+}
+
+/// The same for a text or a name: what the views below it keep.
+priv fn Session.readers_below(s: Session, r: spark.connect.Relation, source: str, mut out: Readers, of: Option<View>) {
+    let before = out.lists.len()
+    let text = lower_text(r.encode().view_of())
+    let held = source != "" && s.listed.held.len() > 0
+    for id in s.engine.meant_in(text, of) {
+        if out.seen.contains(id) { continue }
+        out.seen.push(id + 0)
+        for v in s.engine.views {
+            if v.id != id || v.made.len() == 0 { continue }
+            if held { out.plans.push(bare_again(v.made)) }
+            if s.listed.add(0 - id.to_i64(), source, mut out) { continue }
+            let below = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => continue }
+            s.readers(below, source, mut out, .Some(v.as_columns()))
+        }
+    }
+    if source == "" { return }
+    // The path may also stand in the text itself.
+    let paths: Vec<str> = try { wanted_of(source)?.paths } catch { SqlError { .. } => [] }
+    if out.lists.len() == before || paths.any(|p| text.contains(lower_text(std.bytes.of_str(p).view_of()))) { if r.rel_type is .Some(.Sql(_)) { out.fresh = true } }
+}
+
+/// Adds what this one keeps for the source. True when it keeps anything.
+priv fn Listings.add(l: Listings, id: i64, source: str, mut out: Readers) -> bool {
+    let .Some(mine) = l.of.get_view(id) else { return false }
+    let any = false
+    for r in mine {
+        let n = l.list_read(r)
+        if !(source == "" || l.source_of(n) == .Some(source.clone())) { continue }
+        any = true
+        if !out.lists.contains(n) { out.lists.push(n + 0) }
+        if !out.of.any(|x| x.0 == r) { out.of.push((r + 0, n)) }
+    }
+    any
+}
+
+fn gone(path: str) -> SqlError {
+    SqlError { class: "FAILED_READ_FILE.FILE_NOT_EXIST", message: "Encountered error while reading file file://$path. File does not exist. It is possible the underlying files have been updated.\nYou can explicitly invalidate the cache in Spark by running 'REFRESH TABLE tableName' command in SQL or by recreating the Dataset/DataFrame involved." }
+}
+
+priv const CACHED_ONCE: str = "files that have changed since cache() was called for a DataFrame that reads them"
+
+/// The files that this question reads at the places of `w`. None: what is there now, and `table_on_disk` says so itself.
+fn Session.files_listed(mut s: Session, source: str, w: Wanted, root: Option<spark.connect.Relation>) -> Option<Vec<Found>> needs { std.sys.Fs } fails { SqlError } {
+    if w.format == "delta" { return .None }
+    let of_table = w.option(OF_TABLE)
+    let there: Option<Vec<Found>> = try { .Some(files_at(w.paths, !(of_table is .None))?) } catch { SqlError { .. } => .None }
+    // Which folders a table has is written in the catalog.
+    if of_table is .Some(_) { if there is .Some(f) { if f.any(|x| x.folders.len() > 0) { return .None } } }
+    let now: u64 = match there { .Some(f) => s.listed.number(source, f), .None => 0 }
+    let own: u64 = if of_table is .Some(_) { s.listed.of_table(source, now) } else { s.list_of_path(source, root, now)? }
+    // Rows of another list are of no use for the next who asks.
+    s.listed.there.push((source.clone(), if own == now { now } else { 0 }))
+    if own > 0 && !s.listed.asked.contains(own) { s.listed.asked.push(own) }
+    if own == now { return there }
+    let .Some(old) = s.listed.all.get_view(own) else { return there }
+    let left: Vec<Found> = match there { .Some(f) => f.clone(), .None => [] }
+    .Some(still_there(old.files, left, w.format == "parquet", s.engine.memory().zone.asks)?)
+}
+
+/// The files of an old list, if `now` has each of them. Parquet is opened with the size that it has now, since its end says what is in it.
+priv fn still_there(old: Vec<Found>, now: Vec<Found>, parquet: bool, asks: Vec<Ask>) -> Vec<Found> fails { SqlError } {
+    let out: Vec<Found> = []
+    for f in old {
+        let found: Option<Found> = .None
+        for x in now { if x.path == f.path { found = .Some(x.clone()) } }
+        let .Some(x) = found else { fail unread(gone(f.path), asks) }
+        // Spark reads as many bytes as there were, and of Parquet the groups of rows that begin before the middle of these.
+        if x.size > if parquet { 2 * f.size } else { f.size } { fail unsupported("a file that has grown since the DataFrame was made") }
+        if parquet { x.listed = f.listed; out.push(x) } else { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn Session.list_of_path(mut s: Session, source: str, root: Option<spark.connect.Relation>, now: u64) -> u64 fails { SqlError } {
+    let changed = if s.listed.known.get_view(source) is .Some(v) { v.len() > 1 || v.len() == 1 && !v.contains(now.to_i64()) } else { false }
+    if !changed { return now }
+    let .Some(r) = root else { return now }
+    s.engine.lay_seen(lower_text(r.encode().view_of()))
+    s.list_of_readers(source, r, now)?
+}
+
+/// The one list that all who read this source in the plan have.
+priv fn Session.list_of_readers(s: Session, source: str, r: spark.connect.Relation, now: u64) -> u64 fails { SqlError } {
+    let found = Readers {}
+    s.readers(r, source, mut found)
+    let lists = found.lists.clone()
+    if (found.fresh || lists.len() == 0) && !lists.contains(now) { lists.push(now) }
+    let own = known_by(r)
+    for key in members(s.listed.held_of, source) {
+        let .Some(c) = s.listed.held.get_view(key) else { continue }
+        let covers = has_bytes(own.view_of(), c.plan.view_of()) || found.plans.any(|p| has_bytes(p.view_of(), c.plan.view_of()))
+        for (reader, then) in c.of {
+            if s.listed.source_of(then) != .Some(source.clone()) { continue }
+            let mine = found.of.any(|x| x.0 == reader)
+            if then != now && (mine || covers || found.fresh || lists.contains(s.listed.list_read(reader))) { fail unsupported(CACHED_ONCE) }
+            if !covers || mine || lists == [now] { continue }
+            // Another DataFrame with this plan has the rows that are kept, and not those of its own list.
+            if is_bare_source(c.plan) { return now }
+            fail unsupported("a DataFrame with the plan of another one for which cache() was called, where the files have changed in between")
+        }
+    }
+    // Names and sizes are all that a list says.
+    let one = lists[0]
+    lists.retain { n => !s.listed.says_the_same(n, one) }
+    if lists.len() > 0 { fail unsupported("two DataFrames of one path in a question, between which its files have changed") }
+    one
+}
+
+priv fn Listings.says_the_same(l: Listings, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let (.Some(x), .Some(y)) = (l.all.get_view(a), l.all.get_view(b)) else { return false }
+    if x.files.len() != y.files.len() { return false }
+    for i in 0..x.files.len() { if x.files[i].path != y.files[i].path || x.files[i].size != y.files[i].size { return false } }
+    true
+}
+
+/// What a DataFrame keeps once a question for its types was answered.
+fn Session.list_kept(mut s: Session, r: spark.connect.Relation) needs { std.tasks.Tasks, std.sys.Fs } {
+    let whole = true
+    on_inputs(r) { _ => whole = false }
+    // What is made from others keeps what these have.
+    if s.place.classic && !whole { return }
+    let lists = s.listed.asked.clone()
+    if lists.len() == 0 { if r.rel_type is .Some(.Sql(q)) { if q.query == s.listed.before { lists = s.listed.before_it.clone() } } }
+    let of: Vec<(u64, u64)> = []
+    if lists.len() == 0 { of = s.lists_of(r) } else {
+        let found = Readers {}
+        s.engine.lay_seen(lower_text(r.encode().view_of()))
+        s.readers(r, "", mut found)
+        for n in lists { let old = found.of.filter({ x => x.1 == n }); if old.len() > 0 { of.append_copy(old) } else { of.push((0, n + 0)) } }
+    }
+    of.retain { x => if s.listed.source_of(x.1) is .Some(source) { !is_of_table(source) } else { false } }
+    if number_of_plan(r) is .Some(id) { s.listed.keep(id, of, s.place.classic) }
+}
+
+fn is_of_table(source: str) -> bool { let w = wanted_of(source) catch { SqlError { .. } => return false }; !(w.option(OF_TABLE) is .None) }
+
+/// Whether this plan is a reader and nothing above it.
+priv fn is_bare_source(plan: Vec<u8>) -> bool { let r = spark.connect.Relation.decode(plan.view_of(), DEEP) catch { proto.Error { .. } => return false }; !(source_read(r) is .None) }
+
+/// The DataFrames of a plan that keep a list.
+priv fn Session.keepers(s: Session, r: spark.connect.Relation, mut out: Vec<i64>) {
+    if number_of_plan(r) is .Some(id) { if s.listed.of.contains(id) { out.push(id) } }
+    on_inputs(r) { x => s.keepers(x, mut out) }
+}
+
+/// The plan of a DataFrame. Of a view that is only named, that of the DataFrame it was made from: Spark knows what it keeps by that one.
+priv fn Session.behind_a_name(s: Session, r: spark.connect.Relation) -> Vec<u8> {
+    let plan = known_by(r)
+    if source_read(r) is .Some(_) { return plan }
+    let .Some(.Read(x)) = r.rel_type else { return plan }
+    let .Some(.NamedTable(n)) = x.read_type else { return plan }
+    let parts = name_parts(n.unparsed_identifier) catch { SqlError { .. } => return plan }
+    if parts.len() != 1 { return plan }
+    let .Some(i) = place_of_view(s.engine.views, parts[0]) else { return plan }
+    if s.engine.views[i].text || s.engine.views[i].made.len() == 0 { plan } else { bare_again(s.engine.views[i].made) }
+}
+
+/// `cache()`: whoever writes to these files makes Spark list them again, for this DataFrame and for all that it is made from.
+fn Session.list_held(mut s: Session, r: spark.connect.Relation, held: bool) needs { std.sys.Fs } {
+    let plan = s.behind_a_name(r)
+    let key = (std.Hash.hash(plan) / 2).to_i64()
+    if !held { s.listed.release(key); return }
+    // Who has the rows already does not look at the files again.
+    if s.listed.held.contains(key) { return }
+    let ids: Vec<i64> = []
+    s.keepers(r, mut ids)
+    let readers: Vec<u64> = []
+    for id in ids { for x in s.listed.of.get(id) ?? [] { if !readers.contains(x) { readers.push(x) } } }
+    s.list_cached(key, plan, readers)
+}
+
+/// The same for a view that is kept by its name: CACHE TABLE, and what takes that back.
+priv fn Session.list_held_by_name(mut s: Session) needs { std.sys.Fs } {
+    let (more, less): (Vec<View>, Vec<i64>) = ([], [])
+    for v in s.engine.views { if v.id > 0 && v.home == "" { let id = 0 - v.id.to_i64(); if v.cached != s.listed.held.contains(id) { if v.cached { more.push(v.as_columns()) } else { less.push(id) } } } }
+    for id in less { s.listed.release(id) }
+    for v in more { let id = 0 - v.id.to_i64(); s.list_cached(id, bare_again(v.made), s.listed.of.get(id) ?? []) }
+}
+
+priv fn Session.list_cached(mut s: Session, key: i64, plan: Vec<u8>, readers: Vec<u64>) needs { std.sys.Fs } {
+    if readers.len() == 0 { return }
+    let of: Vec<(u64, u64)> = []
+    for r in readers {
+        let n = s.listed.list_read(r)
+        let .Some(source) = s.listed.source_of(n) else { continue }
+        let files: Option<Vec<Found>> = try { .Some(files_at(wanted_of(source)?.paths, false)?) } catch { SqlError { .. } => .None }
+        of.push((r + 0, match files { .Some(f) => s.listed.number(source, f), .None => n }))
+    }
+    s.listed.hold(key, Cached { plan: plan.clone(), of })
+}
+
+/// A view of a DataFrame keeps the lists that this one has, and those of now where it has none.
+fn Session.list_viewed(mut s: Session, name: str, r: spark.connect.Relation) needs { std.tasks.Tasks, std.sys.Fs } {
+    let .Some(i) = place_of_view(s.engine.views, name) else { return }
+    let v = s.engine.views[i].as_columns()
+    if s.reads_no_files(r, .Some(v.as_columns())) { let _ = s.listed.bare.insert(v.id + 0); return }
+    let of = s.lists_of(r, .Some(v.as_columns()))
+    s.listed.keep(0 - v.id.to_i64(), of, s.place.classic)
+}
+
+/// The readers that a plan has with their lists, and under 0 the lists of now where it has none. A table that it reads has one from now on.
+priv fn Session.lists_of(mut s: Session, r: spark.connect.Relation, of: Option<View> = .None) -> Vec<(u64, u64)> needs { std.tasks.Tasks, std.sys.Fs } {
+    if of is .None && s.reads_no_files(r) { return [] }
+    s.engine.lay_seen(lower_text(r.encode().view_of()))
+    let found = Readers {}
+    s.readers(r, "", mut found, of)
+    let lists = found.of.clone()
+    for x in s.sources_of(r) {
+        let have = false
+        for n in lists { have = have || s.listed.source_of(n.1) == .Some(x.clone()) }
+        let w = wanted_of(x) catch { SqlError { .. } => continue }
+        let table = !(w.option(OF_TABLE) is .None)
+        if have || table && s.listed.tables.contains(x) { continue }
+        let files = files_at(w.paths, table) catch { SqlError { .. } => continue }
+        if table && files.any(|f| f.folders.len() > 0) { continue }
+        let n = s.listed.number(x, files)
+        if table { let _ = s.listed.of_table(x, n) } else { lists.push((0, n)) }
+    }
+    lists
+}
+
+/// Whether a step of this plan reads files. A text may do so too.
+priv fn has_source(r: spark.connect.Relation) -> bool {
+    let any = !(source_read(r) is .None)
+    on_inputs(r) { x => any = any || has_source(x) }
+    any
+}
+
+/// For sure, and without a look below the views: of each that was made from a DataFrame it is known since then (`bare`).
+priv fn Session.reads_no_files(s: Session, r: spark.connect.Relation, of: Option<View> = .None) -> bool {
+    if has_source(r) { return false }
+    let plans: Vec<Vec<u8>> = [r.encode()]
+    let seen: Set<u64> = Set.new()
+    let at: u64 = 0
+    while at < plans.len() {
+        let text = lower_text(plans[at].view_of())
+        if ["parquet.", "csv.", "json.", "text.", "orc."].to_vec().any(|w| text.contains(w)) { return false }
+        at += 1
+        for v in s.engine.views { if v.home != "" && !v.home.starts_with("\0") && (v.query != "" || !(v.said(PLACE) is .None)) && mentions(text, v.name.lower()) { return false } }
+        let ids = s.engine.meant_in(text, if at == 1 { match of { .Some(v) => .Some(v.as_columns()), .None => .None } } else { .None })
+        for v in s.engine.views {
+            if v.id == 0 || !ids.contains(v.id) || s.listed.bare.contains(v.id) || !seen.insert(v.id + 0) { continue }
+            if v.home == FUNCTION && sql_body(v) != "" || v.home == "" && !v.text && v.made.len() > 0 { return false }
+            if v.text { plans.push(v.made.clone()) }
+        }
+    }
+    true
+}
+
+/// The sources of files in a plan and in the views that it reads, as `source_read` names them.
+priv fn Session.sources_of(s: Session, r: spark.connect.Relation) -> Vec<str> needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    // What cannot be walked through is not told. Its files are then those that are there when it is read.
+    let _ = provide { NoPython } { try { s.engine.files_below(r, Search { places: true, sources: true }, mut out)?; true } catch { SqlError { .. } => false } }
+    out
+}
+
+/// What was made of files that are others now is made again. Only what this question can reach is looked at, so it has to be laid before.
+fn Session.look_at_files(mut s: Session) needs { std.sys.Fs } {
+    s.listed.asked = []
+    if !s.listed.lent { let last = std.mem.replace(mut s.listed.there, []); s.listed.fill(0, last); s.listed.sweep() }
+    if s.listed.filled.len() == 0 { return }
+    let seen: Set<u64> = Set.new()
+    let next: Vec<u64> = [0]
+    // What is worked out again reads views that had their rows, and they may be old as well.
+    while next.len() > 0 {
+        for id in next { if s.is_old(id) { s.engine.fill_again(id); s.listed.unfill(id) } }
+        next = []
+        for v in s.engine.views { if v.id > 0 && s.listed.filled.contains(v.id) && seen.insert(v.id + 0) { next.push(v.id + 0) } }
+    }
+}
+
+/// Whether the files are others than those that the rows of this view were made of.
+priv fn Session.is_old(mut s: Session, id: u64) -> bool needs { std.sys.Fs } {
+    for (source, n) in s.listed.filled.get(id) ?? [] {
+        let w = wanted_of(source) catch { SqlError { .. } => continue }
+        let files: Option<Vec<Found>> = try { .Some(files_at(w.paths, !(w.option(OF_TABLE) is .None))?) } catch { SqlError { .. } => .None }
+        let now: u64 = match files { .Some(f) => s.listed.number(source, f), .None => 0 }
+        // A DataFrame that is made from this view may have another list than the view has now.
+        let lists: u64 = if s.listed.known.get_view(source) is .Some(v) { v.len() } else { 0 }
+        if now != n || id > 0 && lists > 1 { return true }
+    }
+    false
+}
+
+/// The rows of this view are there from now on. They were made of what was read for it, and of the rows of the views below.
+fn Session.list_filled(mut s: Session, id: u64, from: u64) {
+    let of: Vec<(str, u64)> = s.listed.there[from..s.listed.there.len()].to_vec()
+    for k in s.engine.below(id) { for x in s.listed.filled.get(k) ?? [] { if !of.any(|y| y.0 == x.0 && y.1 == x.1) { of.push(x.clone()) } } }
+    s.listed.fill(id, of)
+}
+
+/// Somebody of this session wrote to this place: Spark lists again what cache() keeps of it.
+fn Session.list_again(mut s: Session, place: str) needs { std.sys.Fs } {
+    for source in s.listed.held_of.keys() {
+        let w = wanted_of(source) catch { SqlError { .. } => continue }
+        if !w.paths.any(|p| { let own = (bare_path(p) ?? p).lower(); own.starts_with(place) || place.starts_with(own) }) { continue }
+        let files = files_at(w.paths, false) catch { SqlError { .. } => continue }
+        let now = s.listed.number(source, files)
+        for key in members(s.listed.held_of, source) {
+            let .Some(c) = s.listed.held.get_view(key) else { continue }
+            let next = Cached { plan: c.plan.clone(), of: [] }
+            for (r, then) in c.of { next.of.push((r + 0, if s.listed.source_of(then) == .Some(source.clone()) { now } else { then + 0 })) }
+            s.listed.hold(key, Cached { plan: next.plan.clone(), of: next.of.clone() })
+            for (r, n) in next.of { if n == now { s.listed.read_now(r, now) } }
+        }
+    }
+}
+
+/// Which tables are listed again after this command: of the name, or `.Some("")` for those that its text names.
+priv fn renewed(req: spark.connect.ExecutePlanRequest, effect: Effect) -> Option<str> {
+    match effect {
+        .None => .None,
+        .Makes { name, .. } | .Changes(name) | .Drops { name, .. } => .Some(name.clone()),
+        .World => {
+            let .Some(plan) = req.plan else { return .None }
+            match plan.op_type {
+                .Some(.Root(r)) => { if r.rel_type is .Some(.Catalog(c)) { if c.cat_type is .Some(.RefreshTable(_)) || c.cat_type is .Some(.RecoverPartitions(_)) { return .Some("") } }; .None },
+                .Some(.Command(_)) => { if sql_in(req) is .Some(text) { let t = text.trim().upper(); return if t.starts_with("CACHE") || t.starts_with("UNCACHE") || t.starts_with("CLEAR") { .None } else { .Some("") } }; .None },
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// What a command that went well leaves for the lists.
+fn Session.list_after(mut s: Session, req: spark.connect.ExecutePlanRequest, text: str) needs { std.tasks.Tasks, std.sys.Fs } {
+    if sql_in(req) is .Some(q) { s.listed.before = q; let now = s.listed.asked.clone(); s.listed.counted(now, s.listed.before_it); s.listed.before_it = now }
+    s.list_held_by_name()
+    let .Some(plan) = req.plan else { return }
+    if plan.op_type is .Some(.Command(c)) { if c.command_type is .Some(.CreateDataframeView(v)) { if v.input is .Some(r) { if !v.is_global { s.list_viewed(v.name, r) } } } }
+    if plan.op_type is .Some(.Root(r)) { if r.rel_type is .Some(.Catalog(c)) { if c.cat_type is .Some(.ClearCache(_)) { for key in s.listed.held.keys() { s.listed.release(key) } }; if c.cat_type is .Some(.RefreshByPath(x)) { s.list_again((bare_path(x.path) ?? x.path).lower()) } } }
+    if s.listed.tables.len() == 0 { return }
+    let .Some(name) = renewed(req, effect_of(req)) else { return }
+    let names: Vec<str> = if name != "" { [as_in_text(name)] } else { s.listed.names.stand_in(lower_text(std.bytes.of_str(text).view_of())) }
+    for own in names { for source in s.listed.list_tables_again(own) { for id in members(s.listed.filled_of, source) { s.engine.fill_again(id.to_u64()) } } }
+}
+
+/// The plan that a request is about.
+fn root_of(req: spark.connect.ExecutePlanRequest) -> Option<spark.connect.Relation> {
+    let .Some(plan) = req.plan else { return .None }
+    match plan.op_type {
+        .Some(.Root(r)) => .Some(r.clone()),
+        .Some(.Command(c)) => match c.command_type {
+            .Some(.SqlCommand(q)) => q.input.clone(),
+            .Some(.CreateDataframeView(v)) => v.input.clone(),
+            .Some(.WriteOperation(o)) => o.input.clone(),
+            .Some(.WriteOperationV2(o)) => o.input.clone(),
+            .Some(.CheckpointCommand(x)) => x.relation.clone(),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn root_analyzed(req: spark.connect.AnalyzePlanRequest) -> Option<spark.connect.Relation> {
+    let plan: Option<spark.connect.Plan> = match req.analyze { .Some(.Schema(x)) => x.plan.clone(), .Some(.InputFiles(x)) => x.plan.clone(), .Some(.Explain(x)) => x.plan.clone(), .Some(.TreeString(x)) => x.plan.clone(), _ => .None }
+    if plan is .Some(p) { if p.op_type is .Some(.Root(r)) { return .Some(r.clone()) } }
+    .None
+}

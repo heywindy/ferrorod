@@ -1,0 +1,171 @@
+/// A step that makes equal rows one, as DISTINCT does, takes none away where its columns hold a key of the rows below (`key_takes_none` in spec/Reads.lean). Spark leaves it out then, and a window
+/// below that only this step read goes too. What is a key is known from the steps, as Spark knows it, and not from the rows: groups have one, and so has what a DISTINCT gives.
+/// Recorded in tests/suite/reads.json.
+namespace ferrorod
+
+/// `By`: the columns of each of these together are a key. `Unknown`: Spark may know one, and nobody can say it.
+@derive(Eq)
+pub enum Keyed { No, Unknown, By(Vec<Vec<bool>>) }
+
+/// Whether such a step is left out.
+@derive(Eq, Copy)
+enum Without { Stays, Unsure, Goes }
+
+/// The same for the columns that are made of the old ones. A key is still there as long as each part of it is.
+fn Keyed.shown(k: Keyed, made: Vec<Vec<u64>>, plain: Vec<bool>) -> Keyed {
+    let .By(all) = k else { return k.clone() }
+    let out: Vec<Vec<bool>> = []
+    for of in all { if key_shown(of, made, plain) is .Some(own) { out.push(own.clone()) } }
+    Keyed.of(out)
+}
+
+priv fn key_shown(of: Vec<bool>, made: Vec<Vec<u64>>, plain: Vec<bool>) -> Option<Vec<bool>> {
+    let out: Vec<bool> = Vec.filled(made.len(), false)
+    for i in 0..of.len() {
+        if !of[i] { continue }
+        let there = false
+        for m in 0..made.len() { if !there && plain[m] && made[m].contains(i) { out[m] = true; there = true } }
+        if !there { return .None }
+    }
+    .Some(out)
+}
+
+priv fn Keyed.of(all: Vec<Vec<bool>>) -> Keyed { if all.len() == 0 { .No } else { .By(all.clone()) } }
+
+/// The keys of a join, of which the left side has `width` columns. Where each row of one side meets one of the other at most, as it is asked for a key of that one, the keys of the first are still keys
+/// (`join_keeps_a_key` in spec/Reads.lean). `on`: the columns that have to be equal, those of the right side behind the left ones.
+fn Keyed.met_by(k: Keyed, other: Keyed, width: u64, kind: Joining, on: [(u64, u64)]) -> Keyed {
+    if kind is .Semi || kind is .Anti { return k.clone() }
+    if k is .Unknown || other is .Unknown { return if k is .No || other is .No { .No } else { .Unknown } }
+    let (left, right) = (k.all(), other.all())
+    let one_right = right.any(|of| in_places(of.len()).all(|i| !of[i] || on.any(|p| p.1 == width + i)))
+    let one_left = left.any(|of| in_places(of.len()).all(|i| !of[i] || on.any(|p| p.0 == i)))
+    let out: Vec<Vec<bool>> = []
+    if one_right && (kind is .Inner || kind is .Left) { for of in left { out.push(of.clone()) } }
+    if one_left && (kind is .Inner || kind is .Right) { for of in right { let wide: Vec<bool> = Vec.filled(width, false); for x in of { wide.push(x) }; out.push(wide) } }
+    Keyed.of(out)
+}
+
+priv fn Keyed.all(k: Keyed) -> Vec<Vec<bool>> { if k is .By(all) { all.clone() } else { [] } }
+
+/// Whether a step that makes the rows one that are equal in the columns `by` is left out.
+fn Keyed.leaves(k: Keyed, by: Vec<u64>) -> Without {
+    match k { .No => .Stays, .Unknown => .Unsure, .By(all) => if all.any(|of| in_places(of.len()).all(|i| !of[i] || by.contains(i))) { .Goes } else { .Stays } }
+}
+
+/// The items of which somebody reads something. Groups without an aggregate among these are as a DISTINCT.
+priv fn items_read(q: Select, asked: Reads) -> Select {
+    let out = own_select(q)
+    let .Some(read) = asked.read_later() else { return out }
+    if q.group.len() > 0 && !read.contains(EACH) { let all = all_named(q, read); out.items.retain { i => !aggregates_in(i.what) && !windows_in(i.what) || (if i.name is .Some(n) { read.contains(n.lower()) } else { !all }) } }
+    out
+}
+
+/// Whether each name that is read is that of an item which says its name. Then nobody reads the others, whatever these are called.
+priv fn all_named(q: Select, read: Vec<str>) -> bool {
+    let own: Vec<str> = []
+    for i in q.items { if i.name is .Some(n) { own.push(n.lower()) } else if i.what is .Name { name, .. } { own.push(name.lower()) } else if i.what is .Attr { name, .. } { own.push(name.lower()) } else if i.what is .Star(_) { return false } }
+    read.all(|n| n.contains("\0") || own.contains(n))
+}
+
+/// The query without the step, for what it reads.
+fn without_key_step(q: Select, asked: Option<Reads>) -> Select {
+    let out = without_rows_made_one(q)
+    let Option.Some(r) = asked else { return out }
+    let .Some(read) = r.read_later() else { return out }
+    if !read.contains(EACH) && all_named(q, read) { out.items.retain { i => i.name is .Some(_) || i.what is .Name { .. } || i.what is .Attr { .. } || !may_wait(i.what) && !aggregates_in(i.what) && !windows_in(i.what) } }
+    out
+}
+
+/// Whether the query is such a step for who reads only `asked` of it, if what is below has a key. This needs no look at what is below.
+fn takes_a_key(q: Select, sorting: Vec<Order>, limit: Option<u64>, asked: Reads) -> bool {
+    let own = items_read(q, asked)
+    makes_one_of_equal(own, sorting, limit) && !own.items.any(|i| aggregates_in(i.what) || has_chance(i.what))
+}
+
+/// Whether the query is such a step over `below` and is left out, for who reads only `asked` of it.
+fn left_by_key(q: Select, sorting: Vec<Order>, limit: Option<u64>, asked: Reads, below: Table) -> Without {
+    if below.inside.keyed is .No { return .Stays }
+    if !takes_a_key(q, sorting, limit, asked) { return .Stays }
+    let own = items_read(q, asked)
+    let by: Vec<u64> = []
+    let scope = Scope.of(below.columns, false)
+    for e in if q.distinct { own.items.map(|i| i.what.clone()) } else { q.group.clone() } {
+        if e is .Star(of) { for i in starred(of, below.columns) catch { SqlError { .. } => return .Stays } { by.push(i) }; continue }
+        let own: Expr = if e is .Attr { name, .. } { .Name { of: "", name: name.clone() } } else { e.clone() }
+        if (try { bound_only(own, scope)? } catch { SqlError { .. } => return .Stays }) is .At(i) { by.push(i + 0) }
+    }
+    below.inside.keyed.leaves(by)
+}
+
+/// The same for a query whose source is not worked out yet. Its columns and their key are known without rows.
+fn left_by_key_of(q: Select, sorting: Vec<Order>, limit: Option<u64>, late: bool, asked: Option<Reads>, views: Vec<View>, always: bool = false) -> Without needs { std.tasks.Tasks, Python } {
+    let r = (asked ?? Reads.everything()).again()
+    if !late || !r.is_part() && !always || r.vague || !(q.distinct || q.group.len() > 0) || is_dry(views) || !makes_one_of_equal(items_read(q, r), sorting, limit) { return .Stays }
+    match q.source {
+        .Nothing => .Stays,
+        .Given(t) => left_by_key(q, sorting, limit, r, t),
+        _ => left_by_key(q, sorting, limit, r, try { load(q.source, without_rows(views, false), Reads.everything())? } catch { SqlError { .. } => return .Stays }),
+    }
+}
+
+/// The same query where Spark has a simpler plan for it: a plan beside itself is that plan alone once equal rows are one (`beside_itself`), and EXCEPT of some of the same rows is a condition
+/// (`except_is_a_condition`). Only then does it know a key of the rows.
+priv fn alone_of_same(q: Select, views: Vec<View>) -> Option<Select> {
+    if q.skip > 0 || q.sets.len() > 0 { return .None }
+    if q.more.len() == 1 && !q.more[0].all && !(q.more[0].how is .Both) {
+        let (first, other) = (without_more(q), without_more(q.more[0].of))
+        if q.more[0].how is .Without { if other.filter is .Some(c) { if first.filter is .None && may_wait(c) && !has_chance(c) {
+            other.filter = .None
+            if other != first { return .None }
+            let known: Expr = .Call { name: "coalesce", args: [c.clone(), .Literal { value: .Bool(false), kind: .Bool }], distinct: false }
+            first.filter = .Some(.Unary { op: "NOT", of: Box.new(known) })
+            first.distinct = true
+            return .Some(first)
+        } }; return .None }
+        if !are_one_plan(first, other, views) { return .None }
+        first.distinct = true
+        return .Some(first)
+    }
+    if q.more.len() > 0 || !q.distinct || !(q.items.len() == 1 && q.items[0].what is .Star(_)) || q.filter is .Some(_) { return .None }
+    let .Query { of, alias } = q.source else { return .None }
+    let inner = of.view()
+    if inner.more.len() == 0 || inner.with.len() > 0 || inner.order.len() > 0 || !(inner.limit is .None) || inner.skip > 0 { return .None }
+    let first = without_more(inner)
+    for u in inner.more { if !u.all || !(u.how is .Add) || !are_one_plan(first, without_more(u.of), views) { return .None } }
+    let out = without_more(q)
+    out.source = .Query { of: Box.new(first), alias: alias.clone() }
+    .Some(out)
+}
+
+/// That query, if it is such a step and may be left out.
+fn simpler_of_same(q: Select, limit: Option<u64>, asked: Option<Reads>, views: Vec<View>) -> Option<Select> needs { std.tasks.Tasks, Python } {
+    if is_dry(views) { return .None }
+    let own = alone_of_same(q, views) ?? (return .None)
+    if left_by_key_of(own, [], limit, true, asked, views, true) is .Stays { .None } else { .Some(own) }
+}
+
+priv fn without_more(q: Select) -> Select { let out = own_select(q); out.source = q.source.clone(); out }
+
+/// Whether two queries are one plan for Spark: the same words, or all columns of one view, however they are written.
+priv fn are_one_plan(a: Select, b: Select, views: Vec<View>) -> bool {
+    if a == b { return true }
+    let .Some(one) = whole_view(a, views) else { return false }
+    whole_view(b, views) == .Some(one)
+}
+
+/// The view that a query gives as it is: all of its columns in their places.
+fn whole_view(q: Select, views: Vec<View>) -> Option<str> {
+    if q.with.len() > 0 || q.more.len() > 0 || q.distinct || q.group.len() > 0 || q.sets.len() > 0 || q.order.len() > 0 || q.skip > 0 || !(q.limit is .None) || !(q.filter is .None) || !(q.having is .None) || !(q.qualify is .None) { return .None }
+    let .Named { name, alias } = q.source else { return .None }
+    if q.items.len() == 1 && q.items[0].what == Expr.Star("") { return .Some(name.lower()) }
+    let at = place_of_view(views, name) ?? (return .None)
+    let columns = views[at].table.columns.clone()
+    if columns.len() != q.items.len() { return .None }
+    for i in 0..columns.len() {
+        let .Name { of, name: own } = q.items[i].what else { return .None }
+        if of != "" && !same_name(of, if alias == SAME { name } else { alias }) || !same_name(own, columns[i].name) { return .None }
+        if q.items[i].name is .Some(n) { if !same_name(n, columns[i].name) { return .None } }
+    }
+    .Some(name.lower())
+}

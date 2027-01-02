@@ -1,0 +1,241 @@
+/// Where the DataFrames of a plan stand in it. Each is worked out once and has its columns numbered from 1; wherever it stands, its columns
+/// have these numbers and a distance more. So a plan is a graph of its different steps, and what `df["x"]` means is asked of the graph:
+/// a DataFrame can be in a plan thousands of times, and is one step here.
+namespace ferrorod
+
+/// `of`: the bytes of the plan, when only those can tell that it is the same one. `parts`: the steps that it is made from, and by how much the
+/// numbers of their columns are higher here. `next`: the first number that it leaves free.
+/// `twice`: some DataFrame is in it more than once. From `low` to `high` go the numbers of all DataFrames in it.
+/// `whole`: it is what a question was about, and so can be found again: then `words` are what may name a table in it, in lower case, `uses`
+/// the steps known before that it is made from, `opens` the names by which it opens tables and views (None: nobody knows), and `selects` how often it has a word that a query needs (`queries_said`). `rounds`: Spark's analyzer needs no more for it.
+struct Step { id: i64, columns: Vec<Column>, next: u64, parts: Vec<(u64, u64)> = [], twice: bool = false, low: i64 = UNNUMBERED, high: i64 = UNNUMBERED, whole: bool = false, of: Vec<u8> = [], words: Vec<str> = [], uses: Vec<u64> = [], opens: Option<Vec<str>> = .None, selects: u64 = 0, rounds: i64 = UNCOUNTED }
+
+/// The number of a step without one, or of one that does not hold any more.
+const UNNUMBERED: i64 = -1
+
+/// Nobody counted the rounds of a step.
+const UNCOUNTED: i64 = -1
+
+/// `at`: where the last step with this number is, among those that are `whole`. `columns`: how many columns all of them have.
+/// `fresh`: the steps of which nobody has noted yet who stands in them. Of the others: `by` a name that a view or table had then, the steps with it
+/// in their texts; `built`, those where a name may be put together; `users`, which steps are made from a step. `lost`: those that went by their number.
+struct Steps {
+    list: Vec<Step> = [],
+    at: Map<i64, u64> = Map.new(),
+    columns: u64 = 0,
+    fresh: Vec<u64> = [],
+    by: Map<str, Vec<u64>> = Map.new(),
+    built: Vec<u64> = [],
+    users: Map<u64, Vec<u64>> = Map.new(),
+    lost: Vec<u64> = [],
+    /// What the plan opens that was worked out last, see `Step.opens`.
+    opened: Option<Vec<str>> = .None,
+}
+
+fn Steps.find(s: Steps, id: i64) -> Option<u64> { match s.at.get_view(id) { .Some(k) => .Some(k + 0), .None => .None } }
+
+fn Steps.add(mut s: Steps, move step: Step) -> u64 { s.columns += step.columns.len(); s.list.push(step); s.list.len() - 1 }
+
+/// Starts anew when there are too many. What is asked then is worked out again, once.
+fn Steps.keep_small(mut s: Steps) needs { std.tasks.Tasks } { if s.list.len() >= beyond(STEPS) || s.columns >= beyond(STEP_COLUMNS) { s = Steps {} } }
+
+/// A step can be found from now on.
+fn Steps.name(mut s: Steps, k: u64) { s.list[k].whole = true; s.fresh.push(k + 0); s.at.insert(s.list[k].id, k) }
+
+/// The step of a DataFrame that nobody has stands for another one from now on, which is the same plan. Gives the names by which it opens tables and views (`Step.opens`).
+fn Steps.number_anew(mut s: Steps, old: i64, id: i64) -> Option<Vec<str>> {
+    let .Some(k) = s.find(old) else { return .None }
+    let _ = s.at.remove(old)
+    s.list[k].id = id + 0
+    if id < s.list[k].low { s.list[k].low = id + 0 }
+    if id > s.list[k].high { s.list[k].high = id + 0 }
+    s.at.insert(id + 0, k)
+    s.list[k].opens.clone()
+}
+
+/// Forgets the steps that may read something by one of these names, and what is made from them. `known`: the names of all that there is.
+/// A name that nobody had when a step was made cannot be what the step reads, so it is enough to know who had one then. Whoever takes a name
+/// away comes here first, and so those of the fresh steps are all still known.
+fn Steps.forget(mut s: Steps, names: Vec<str>, known: Names) {
+    if s.at.len() == 0 { s = Steps {}; return }
+    let gone = std.mem.replace(mut s.lost, [])
+    for k in std.mem.replace(mut s.fresh, []) {
+        if !s.list[k].whole { gone.push(k + 0); continue }
+        for u in s.list[k].uses { s.users.push_entry(u + 0, k + 0) }
+        for w in s.list[k].words {
+            if is_built(w) { s.built.push(k + 0) }
+            for n in known.stand_in(w) { s.by.push_entry(n.clone(), k + 0) }
+            for n in names { if mentions(w, n) { gone.push(k + 0) } }
+        }
+    }
+    gone.append_move(std.mem.replace(mut s.built, []))
+    for n in names { match move s.by.remove(as_in_text(n)) { .Some(all) => gone.append_move(all), .None => () } }
+    while gone.len() > 0 {
+        let k = gone[gone.len() - 1] + 0
+        gone.truncate(gone.len() - 1)
+        if s.list[k].whole { s.lose(k) }
+        match move s.users.remove(k) { .Some(all) => gone.append_move(all), .None => () }
+    }
+    s.lost = []
+    if s.at.len() == 0 { s = Steps {} }
+}
+
+/// The step with this number does not hold any more. Others may be made from it, and keep its columns.
+fn Steps.lose(mut s: Steps, k: u64) {
+    if s.find(s.list[k].id) == .Some(k) { let _ = s.at.remove(s.list[k].id) }
+    s.list[k].whole = false
+    s.list[k].of = []
+    s.list[k].words = []
+    s.lost.push(k + 0)
+}
+
+priv fn Steps.meets(s: Steps, a: u64, b: u64) -> bool { s.list[a].low != UNNUMBERED && s.list[b].low != UNNUMBERED && s.list[a].low <= s.list[b].high && s.list[b].low <= s.list[a].high }
+
+priv fn Steps.may_have(s: Steps, k: u64, id: i64) -> bool { s.list[k].low != UNNUMBERED && s.list[k].low <= id && id <= s.list[k].high }
+
+/// All different steps in these parts, each once.
+priv fn Steps.below(s: Steps, parts: Vec<(u64, u64)>) -> Vec<u64> {
+    let there: Map<u64, bool> = Map.new()
+    let out: Vec<u64> = []
+    for (k, _) in parts { if !there.contains(k) { there.insert(k, true); out.push(k + 0) } }
+    let at: u64 = 0
+    while at < out.len() {
+        for i in 0..s.list[out[at]].parts.len() { let k = s.list[out[at]].parts[i].0; if !there.contains(k) { there.insert(k, true); out.push(k + 0) } }
+        at += 1
+    }
+    out
+}
+
+/// Whether a DataFrame is in the step `k` that is in one of these parts too.
+fn Steps.is_again(s: Steps, k: u64, parts: Vec<(u64, u64)>) -> bool {
+    let others: Vec<(u64, u64)> = []
+    for (j, by) in parts { if j == k { return true }; if s.meets(j, k) { others.push((j + 0, by + 0)) } }
+    if others.len() == 0 { return false }
+    let own: Map<i64, bool> = Map.new()
+    for j in s.below([(k, 0)]) { if s.list[j].id != UNNUMBERED { own.insert(s.list[j].id, true) } }
+    for j in s.below(others) { if own.contains(s.list[j].id) { return true } }
+    false
+}
+
+/// The last place where this DataFrame stands: its step, and the distance of its numbers.
+fn Steps.last(s: Steps, parts: Vec<(u64, u64)>, id: i64) -> Option<(u64, u64)> {
+    let empty: Map<u64, bool> = Map.new()
+    s.last_but(parts, id, mut empty)
+}
+
+/// `empty`: steps in which it is not.
+priv fn Steps.last_but(s: Steps, parts: Vec<(u64, u64)>, id: i64, mut empty: Map<u64, bool>) -> Option<(u64, u64)> {
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let (k, by) = parts[i]
+        if s.list[k].id == id { return .Some((k + 0, by + 0)) }
+        if !s.may_have(k, id) || empty.contains(k) { continue }
+        if s.last_but(s.list[k].parts, id, mut empty) is .Some((own, more)) { return .Some((own, by + more)) }
+        empty.insert(k, true)
+    }
+    .None
+}
+
+/// The number that the column `n` of this DataFrame has where it first stands with at least the number `least`.
+fn Steps.first(s: Steps, parts: Vec<(u64, u64)>, id: i64, n: u64, least: u64) -> Option<u64> {
+    let empty: Map<u64, bool> = Map.new()
+    s.first_but(parts, id, n, least, mut empty)
+}
+
+priv fn Steps.first_but(s: Steps, parts: Vec<(u64, u64)>, id: i64, n: u64, least: u64, mut empty: Map<u64, bool>) -> Option<u64> {
+    for (k, by) in parts {
+        if by + s.list[k].next <= least { continue }
+        if s.list[k].id == id { if by + n >= least { return .Some(by + n) }; continue }
+        if !s.may_have(k, id) || empty.contains(k) { continue }
+        if s.first_but(s.list[k].parts, id, n, if least > by { least - by } else { 0 }, mut empty) is .Some(found) { return .Some(by + found) }
+        // Where some of it has smaller numbers, another place of the same step may be right.
+        if by >= least { empty.insert(k, true) }
+    }
+    .None
+}
+
+/// Where this DataFrame stands around the column with this number.
+fn Steps.around(s: Steps, parts: Vec<(u64, u64)>, number: u64, id: i64) -> Option<(u64, u64)> {
+    for (k, by) in parts {
+        if number <= by || number >= by + s.list[k].next { continue }
+        if s.list[k].id == id { return .Some((k + 0, by + 0)) }
+        return if s.around(s.list[k].parts, number - by, id) is .Some((own, more)) { .Some((own, by + more)) } else { .None }
+    }
+    .None
+}
+
+/// The DataFrame that first had this column, and its number there.
+fn Steps.born(s: Steps, parts: Vec<(u64, u64)>, number: u64) -> Option<(i64, u64)> {
+    for (k, by) in parts {
+        if number <= by || number >= by + s.list[k].next { continue }
+        let inside = s.born(s.list[k].parts, number - by)
+        return if inside is .Some((id, n)) { .Some((id, n)) } else if s.list[k].id == UNNUMBERED { .None } else { .Some((s.list[k].id + 0, number - by)) }
+    }
+    .None
+}
+
+/// Whether this DataFrame stands there more than once.
+fn Steps.several(s: Steps, parts: Vec<(u64, u64)>, id: i64) -> bool {
+    let known: Map<u64, u64> = Map.new()
+    s.times(parts, id, mut known) > 1
+}
+
+priv fn Steps.times(s: Steps, parts: Vec<(u64, u64)>, id: i64, mut known: Map<u64, u64>) -> u64 {
+    let n: u64 = 0
+    for (k, _) in parts {
+        if s.list[k].id == id { n += 1 } else if s.may_have(k, id) {
+            let own = match known.get_view(k) { .Some(x) => x + 0, .None => { let x = s.times(s.list[k].parts, id, mut known); known.insert(k, x); x } }
+            n += own
+        }
+        // More than one is all that matters.
+        if n > 1 { return 2 }
+    }
+    n
+}
+
+/// Which of these numbers are the column `name` of this DataFrame, wherever it stands. Each once.
+fn Steps.those(s: Steps, parts: Vec<(u64, u64)>, id: i64, name: str, of: str, numbers: Vec<u64>) -> Vec<u64> fails { SqlError } {
+    let out: Vec<u64> = []
+    for x in numbers {
+        if out.contains(x) { continue }
+        let .Some((k, by)) = s.around(parts, x, id) else { continue }
+        if one_named(s.list[k].columns, name, of)? is .Some(c) { if by + c == x { out.push(x + 0) } }
+    }
+    out
+}
+
+/// The column `name` of this DataFrame as Spark finds it when the client only says which DataFrame it means: where that stands and the column
+/// can still be seen. Two such places are an error wherever they meet, also when only one of them can be seen later. Only of the inputs
+/// themselves, which `parts` are, one that is this DataFrame is preferred to one that is made from it.
+fn Steps.nearest(s: Steps, parts: Vec<(u64, u64)>, id: i64, name: str, of: str) -> Option<u64> fails { SqlError } {
+    let known: Map<u64, Option<u64>> = Map.new()
+    let itself: Vec<u64> = []
+    let all: Vec<u64> = []
+    for (k, by) in parts { if s.nearest_to(k, id, name, of, mut known)? is .Some(n) { all.push(n + by); if s.list[k].id == id { itself.push(n + by) } } }
+    if itself.len() == 1 { return .Some(itself[0]) }
+    if all.len() > 1 { fail several_of(quoted_name(name)) }
+    if all.len() == 1 { .Some(all[0]) } else { .None }
+}
+
+/// The same for one step, with its own number.
+priv fn Steps.nearest_to(s: Steps, k: u64, id: i64, name: str, of: str, mut known: Map<u64, Option<u64>>) -> Option<u64> fails { SqlError } {
+    if !s.may_have(k, id) { return .None }
+    if s.list[k].id == id {
+        let numbers: Vec<u64> = []
+        let names: Vec<str> = []
+        for c in s.list[k].columns { if !c.of.starts_with(BEHIND) && same_name(c.name, name) && (of == "" || same_name(c.of, of)) { numbers.push(c.id + 0); names.push(whole_name(c.of, c.name)) } }
+        if numbers.len() > 1 { fail SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference ${whole_name(of, name)} is ambiguous, could be: [${std.text.join(names, ", ")}]." } }
+        return if numbers.len() == 1 { .Some(numbers[0]) } else { .None }
+    }
+    if known.get_view(k) is .Some(x) { return x.to_owned() }
+    let found: Option<u64> = .None
+    for (j, by) in s.list[k].parts {
+        let .Some(n) = s.nearest_to(j, id, name, of, mut known)? else { continue }
+        if found is .Some(_) { fail several_of(quoted_name(name)) }
+        found = .Some(n + by)
+    }
+    if found is .Some(n) { if !(s.list[k].columns.any { c => c.id == n && !c.of.starts_with(BEHIND) }) { found = .None } }
+    known.insert(k, found.clone())
+    found
+}

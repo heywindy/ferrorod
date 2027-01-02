@@ -1,0 +1,80 @@
+/// EXPLAIN. How Spark works a statement out is not for us to say, and nothing here pretends to know it. What a program can find out is
+/// whether the statement is well formed, and whether what it reads is there.
+namespace ferrorod
+
+/// What EXPLAIN is asked about. `reads`: its query, if it has one. `on`: the table that it changes.
+struct Explained { reads: Option<Select>, on: str }
+
+/// Stands where Spark shows its plan.
+const NO_PLAN: str = "== Physical Plan ==\nferrorod shows no plan. The statement is well formed, and the query in it was found to work.\n\n"
+
+/// The same for a statement of which not everything was looked at.
+priv const NO_PLAN_YET: str = "== Physical Plan ==\nferrorod shows no plan. The statement is well formed; whether its tables and columns fit together is found out when it runs.\n\n"
+
+/// What follows EXPLAIN.
+fn Parser.after_explain(mut p: Parser, sql: str) -> Explained needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let _ = p.word("EXTENDED") || p.word("FORMATTED") || p.word("CODEGEN") || p.word("COST")
+    let inner = p.statement(sql)?
+    match inner {
+        .None => Explained { reads: .Some(p.select()?), on: "" },
+        .Some(.Insert { name, of, .. }) => Explained { reads: .Some(own_select(of)), on: name.clone() },
+        .Some(.Delete { name, .. }) | .Some(.Update { name, .. }) | .Some(.Merge { name, .. }) => Explained { reads: .None, on: name.clone() },
+        .Some(_) => Explained { reads: .None, on: "" },
+    }
+}
+
+/// A mistake in what the statement reads is no error here: Spark answers with it.
+fn Service.explain(s: Service, e: Explained) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let said: Option<SqlError> = try {
+        if e.on != "" && place_of_view(s.views, e.on) is .None { fail not_found(e.on) }
+        if e.reads is .Some(q) { let _ = s.describe_query(q)? }
+        .None
+    } catch { x => .Some(x) }
+    let rows: Vec<Vec<Value>> = []
+    match said {
+        .None => rows.push([.Text(if e.on == "" && !(e.reads is .None) { NO_PLAN } else { NO_PLAN_YET })]),
+        .Some(x) => {
+            // What we cannot do says nothing about the statement.
+            if x.class.starts_with("\0") || x.class.starts_with("UNSUPPORTED_FEATURE") { fail x.clone() }
+            rows.push([.Text("Error occurred during query planning: ")])
+            let t = told_in_full(x.class, x.message)
+            for line in "[${x.class}] ${with_state(t.text, t.state, t.full)}".split("\n") { rows.push([.Text(line.clone())]) }
+        },
+    }
+    answer_of([("plan", .Text, true)], rows)
+}
+
+/// Numbers that Spark has no mode of EXPLAIN for. The program beside asks with them for what a JVM would tell.
+priv const PARSED: i32 = 100
+priv const ANALYZED: i32 = 101
+priv const OPTIMIZED: i32 = 102
+priv const HELD: i32 = 103
+priv const SUMS: i32 = 104
+priv const ROUNDS: i32 = 105
+
+/// What `AnalyzePlan.Explain` answers.
+fn Service.said_of_plan(mut s: Service, x: spark.connect.AnalyzePlanRequest_Explain) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Unknown(mode) = x.explain_mode else { return NO_PLAN }
+    let r = relation_in(x.plan)?
+    if mode == SUMS { return s.sums_told() }
+    if mode == HELD { return s.held_now() }
+    if mode == ROUNDS { let (low, high) = s.rounds_needed(r)?; return "$low $high" }
+    if mode == PARSED { s.only_read(r)?; return "" }
+    if mode == ANALYZED || mode == OPTIMIZED { s.settle(r, false)? }
+    if mode == ANALYZED { return s.plan_text(r, .Whole)? }
+    if mode == OPTIMIZED { return s.plan_text(r, .Less)? }
+    fail unsupported("this mode of EXPLAIN")
+}
+
+/// `parsePlan`: whether a text is SQL. What its names mean is no question here, and neither is whether it could be done.
+priv fn Service.only_read(s: Service, r: spark.connect.Relation) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(.Sql(q)) = r.rel_type else { fail unsupported("reading what is no SQL") }
+    let m = Memory.of(s.views)
+    let words = lex(q.query)?
+    if words.len() == 0 || words[0] is .End { fail SqlError { class: "PARSE_EMPTY_STATEMENT", message: "Syntax error, unexpected empty statement." } }
+    // Spark takes every text after these.
+    if words[0] is .Word(w) && (is_word(w, "SET") || is_word(w, "RESET")) { return }
+    try { if statement_of(q.query, s.zone != "UTC", [], m.delta, .None, m.zone.tongue())? is .None { let _ = parse(q.query, s.zone != "UTC", [], .None, m.zone.tongue())? } } catch { e => {
+        if e.class.starts_with("UNSUPPORTED_FEATURE") || thrown_for(e).ends_with("ParseException") { fail e }
+    } }
+}

@@ -15,8 +15,21 @@ pub enum Cells {
     Flag(Vec<bool>),
     /// All texts in one piece, and where each of them ends.
     Text { bytes: Vec<u8>, ends: Vec<u64> },
+    /// The same for BINARY.
+    Blob { bytes: Vec<u8>, ends: Vec<u64> },
+    /// The same for VARIANT, whose values are texts too. One value for each would be a block of memory for each.
+    Form { bytes: Vec<u8>, ends: Vec<u64> },
     /// Everything else.
     Any(Vec<Value>),
+    /// The items of all lists behind each other, and where each list ends.
+    Lists { ends: Vec<u64>, items: Box<Col> },
+    /// Structs, field by field.
+    Records { fields: Vec<Col>, count: u64 },
+    /// Lists or structs that rows share: which of `each` a row has.
+    Same { of: Vec<u32>, each: Box<Col> },
+    /// `Whole` and `Text` in half the room, only for what is inside of `Same`. Taking rows out gives the usual form.
+    Short { of: Vec<i32>, tag: Tag },
+    Brief { bytes: Vec<u8>, ends: Vec<u32> },
     /// So many cells of a column that the query never names.
     Unread(u64),
 }
@@ -26,21 +39,98 @@ pub enum Cells {
 @derive(Eq)
 pub struct Col { pub cells: Cells, pub holes: Vec<bool>, pub wrong: Vec<Wrong> = [] }
 
-/// What went wrong in a row, as in `SqlError`.
+/// What went wrong in a row, as in `SqlError`. `firm`: an aggregation without groups made it. Spark works out every column of it that
+/// is read before anything above it takes the row away. So when the row goes, its error stays with the column, at `STAYS`. `cut`: one with
+/// groups made it. A filter or a join may take those rows away first, but a LIMIT comes after them all, and makes the error firm.
+/// `least` and `most`: the whole number that should stand there is one of these, whatever is open. Both are 0 where nobody can say.
 @derive(Eq)
-pub struct Wrong { pub row: u64, pub class: str, pub message: str }
+pub struct Wrong { pub row: u64, pub class: str, pub message: str, pub firm: bool = false, pub cut: bool = false, pub least: i64 = 0, pub most: i64 = 0 }
+
+/// The place of an error whose row is gone: whoever reads the column fails, whatever rows it has. It is the last in `Col.wrong`.
+const STAYS: u64 = 18446744073709551615
+
+fn Wrong.at(w: Wrong, row: u64) -> Wrong { Wrong { row: if w.row == STAYS { STAYS } else { row }, class: w.class.clone(), message: w.message.clone(), firm: w.firm, cut: w.cut, least: w.least, most: w.most } }
+
+/// Before a LIMIT of `n` rows. With no rows at all nothing is worked out, and if they come in `line` in one task nothing behind the last of them: a sum of
+/// decimals says only as its group goes out that it had no room. Whether a group that is gone already went out before, nobody knows here.
+fn meet_limit(mut cols: Vec<Col>, limit: Option<u64>, line: bool) {
+    let .Some(n) = limit else { return }
+    for c in mut cols {
+        if n == 0 { c.wrong = []; continue }
+        let behind: Option<str> = .None
+        for w in mut c.wrong {
+            if w.row == STAYS { if behind is .Some(said) { if said == w.message && said.contains("sum of decimals") { let e = unsupported("LIMIT before a group whose sum has no room"); w.class = e.class; w.message = e.message } }; continue }
+            if line && w.row >= n { if behind is .None { behind = .Some(w.message.clone()) } } else { w.firm = w.firm || w.cut; behind = .Some("") }
+        }
+    }
+}
+
+/// In the order of the rows, with one that stays at the end.
+fn in_turn(list: Vec<Wrong>) -> Vec<Wrong> {
+    let out: Vec<Wrong> = []
+    for w in list { if w.row != STAYS { out.push(w.at(w.row)) } }
+    for w in list { if w.row == STAYS { out.push(w.at(STAYS)); break } }
+    out
+}
 
 /// Fails if there is such a row.
 fn Col.sound(c: Col) fails { SqlError } { if c.wrong.len() > 0 { fail SqlError { class: c.wrong[0].class.clone(), message: c.wrong[0].message.clone() } } }
 
+/// The same for a column that the user knows by this name. Where an order is open he is told which one it is.
+fn Col.sound_as(c: Col, name: str) fails { SqlError } {
+    c.sound() catch { e => {
+        if name == "" || !is_open_order(e.message) { fail e }
+        fail unsupported("column `$name`: ${e.message[unsupported("").message.len()..]}")
+    } }
+}
+
+/// Makes an error stay with the column, whatever rows it has.
+fn Col.stay_wrong(mut c: Col, w: Wrong) { let own = w.at(STAYS); own.row = STAYS; own.firm = true; c.wrong.push(own); c.wrong = in_turn(c.wrong) }
+
+/// Whether two values are the same down to the last bit, also inside of arrays, maps and structs: 0.0 and -0.0 are equal and are not the same, and NaN is NaN.
+fn same_bits(a: Value, b: Value) -> bool {
+    match a {
+        .Double(x) => if b is .Double(y) { exact_bits(x) == exact_bits(y) } else { false },
+        .List(x) => if b is .List(y) { all_same_bits(x, y) } else { false },
+        .Record(x) => if b is .Record(y) { all_same_bits(x, y) } else { false },
+        .Map(x) => if b is .Map(y) { all_same_bits(x, y) } else { false },
+        _ => a == b,
+    }
+}
+priv fn all_same_bits(x: Vec<Value>, y: Vec<Value>) -> bool { if x.len() != y.len() { return false }; for i in 0..x.len() { if !same_bits(x[i], y[i]) { return false } }; true }
+priv fn exact_bits(d: f64) -> u64 { if d != d { 0x7ff8000000000000 } else { d.to_bits() } }
+
+/// The same for two rows of a column.
+fn Col.is_same_in(c: Col, i: u64, k: u64) -> bool {
+    if c.is_hole(i) || c.is_hole(k) { return c.is_hole(i) && c.is_hole(k) }
+    match c.cells {
+        .Whole { of, .. } => of[i] == of[k],
+        .Double(v) => exact_bits(v[i]) == exact_bits(v[k]),
+        .Flag(v) => v[i] == v[k],
+        _ => same_bits(c.at(i), c.at(k)),
+    }
+}
+
+/// Whoever takes rows in an order that nobody knows takes the same when they all agree in what is read (spec/Open.lean, `agreeing_is_settled`). This is the one place
+/// that says so, for each group: whether its rows have one value only. `of`: the group of each row, or nothing when all are one. `skip`: a NULL is passed over.
+/// A row that could not be worked out agrees with none.
+fn Col.agreeing(c: Col, of: [u64], count: u64, skip: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(count, !(c.cells is .Unread(_)))
+    let first: Vec<u64> = Vec.filled(count, c.len())
+    for i in 0..c.len() {
+        let g = if of.len() == 0 { 0 } else { of[i] }
+        if !out[g] || skip && c.is_hole(i) { continue }
+        if first[g] == c.len() { first[g] = i } else if !c.is_same_in(i, first[g]) { out[g] = false }
+    }
+    for w in c.wrong { if w.row < c.len() { out[if of.len() == 0 { 0 } else { of[w.row] }] = false } }
+    out
+}
+
 /// The columns when somebody takes some of these rows and nobody knows which. A column with one value everywhere stays as it is, and the others fail once they are read.
-fn left_open(cols: Vec<Col>, count: u64, what: str) -> Vec<Col> {
+fn left_open(cols: Vec<Col>, count: u64, e: SqlError) -> Vec<Col> {
     let out: Vec<Col> = []
     for c in cols {
-        let alike = c.wrong.len() == 0
-        if alike && !(c.cells is .Unread(_)) { for i in 1..count { if c.is_hole(i) != c.is_hole(0) || !c.is_hole(i) && !same(c.at(i), c.at(0)) { alike = false; break } } }
-        if alike { out.push(c.clone()); continue }
-        let e = unsupported(what)
+        if c.wrong.len() == 0 && (c.cells is .Unread(_) || c.agreeing([], 1, false)[0]) { out.push(c.clone()); continue }
         let wrong: Vec<Wrong> = Vec.with_capacity(count)
         for i in 0..count { wrong.push(Wrong { row: i, class: e.class.clone(), message: e.message.clone() }) }
         out.push(Col { cells: .Any(Vec.filled(count, .Null)), holes: [], wrong })
@@ -48,40 +138,72 @@ fn left_open(cols: Vec<Col>, count: u64, what: str) -> Vec<Col> {
     out
 }
 
+/// A column with one value for each group and nothing wrong, where `agree` says for which of them nobody has to know which row it came from. The others fail once they are read.
+fn Col.open_where(c: Col, agree: Vec<bool>, e: SqlError) -> Col needs { std.tasks.Tasks } {
+    if !agree.any(|a| !a) { return c.clone() }
+    let out = c.pick_or_null(in_places(agree.len()), agree)
+    for i in 0..agree.len() { if !agree[i] { out.wrong.push(Wrong { row: i, class: e.class.clone(), message: e.message.clone() }) } }
+    out
+}
+
 /// The table, for those who read all of it.
-fn Table.sound(move t: Table) -> Table fails { SqlError } { for c in t.cols { c.sound()? }; t }
+/// In files there is nothing that is wrong.
+fn Table.sound(move t: Table) -> Table fails { SqlError } { if t.is_at_rest() { return t }; for i in 0..t.cols.len() { t.cols[i].sound_as(if i < t.columns.len() { t.columns[i].name } else { "" })? }; t }
+
+/// The table, for those who only put it away. What is not known here is still not known later, and is refused once somebody reads it; what Spark would fail on fails now.
+fn Table.put_away(move t: Table) -> Table fails { SqlError } {
+    let open = unsupported("").class
+    for c in t.cols { for w in c.wrong { if w.class != open { fail SqlError { class: w.class.clone(), message: w.message.clone() } } } }
+    t
+}
 
 /// Those of the wrong rows that are at `places` now. `there`: as in `pick_or_null`.
 priv fn Col.wrong_at(c: Col, places: [u64], there: [bool]) -> Vec<Wrong> {
     let out: Vec<Wrong> = []
     if c.wrong.len() == 0 { return out }
     let which: Vec<u64> = Vec.filled(c.len(), 0)
-    for i in 0..c.wrong.len() { which[c.wrong[i].row] = i + 1 }
+    let gone: Vec<bool> = Vec.filled(c.wrong.len(), true)
+    for i in 0..c.wrong.len() { if c.wrong[i].row != STAYS { which[c.wrong[i].row] = i + 1 } }
     for i in 0..places.len() {
         if there.len() > 0 && !there[i] { continue }
         let k = which[places[i]]
-        if k > 0 { out.push(Wrong { row: i, class: c.wrong[k - 1].class.clone(), message: c.wrong[k - 1].message.clone() }) }
+        if k > 0 { out.push(c.wrong[k - 1].at(i)); gone[k - 1] = false }
     }
+    for i in 0..gone.len() { if gone[i] && c.wrong[i].firm { let w = c.wrong[i].at(STAYS); w.row = STAYS; out.push(w); break } }
     out
 }
 
+/// Other bytes in the same form: BINARY, VARIANT or STRING.
+fn Cells.with_bytes(c: Cells, move bytes: Vec<u8>, move ends: Vec<u64>) -> Cells { match c { .Blob { .. } => .Blob { bytes, ends }, .Form { .. } => .Form { bytes, ends }, _ => .Text { bytes, ends } } }
+
 fn text_at(bytes: [u8], ends: [u64], i: u64) -> [u8] from { bytes } { bytes[(if i == 0 { 0 } else { ends[i - 1] })..ends[i]] }
 
-pub fn Col.len(c: Col) -> u64 { match c.cells { .Whole { of, .. } => of.len(), .Double(v) => v.len(), .Flag(v) => v.len(), .Text { ends, .. } => ends.len(), .Any(v) => v.len(), .Unread(n) => n + 0 } }
+pub fn Col.len(c: Col) -> u64 { match c.cells { .Whole { of, .. } => of.len(), .Double(v) => v.len(), .Flag(v) => v.len(), .Text { ends, .. } | .Blob { ends, .. } | .Form { ends, .. } => ends.len(), .Any(v) => v.len(), .Lists { ends, .. } => ends.len(), .Records { count, .. } => count + 0, .Same { of, .. } => of.len(), .Short { of, .. } => of.len(), .Brief { ends, .. } => ends.len(), .Unread(n) => n + 0 } }
 
 pub fn Col.is_hole(c: Col, i: u64) -> bool { if c.holes.len() > 0 { c.holes[i] } else if c.cells is .Any(v) { v[i] is .Null } else { false } }
 
 fn Col.can_be_hole(c: Col) -> bool { c.holes.len() > 0 || c.cells is .Any(_) }
 
+priv fn tagged(n: i64, tag: Tag) -> Value { match tag { .Whole => .Whole(n), .Date => .Date(n), .Moment => .Moment(n), .Units(scale) => .Decimal { units: n, scale } } }
+
+// Bytes that are no text never get here: files and casts refuse them. If they did, it would show.
+priv fn sure_text(bytes: [u8]) -> str { std.bytes.to_str(bytes) catch { std.Malformed => "�" } }
+
 pub fn Col.at(c: Col, i: u64) -> Value {
     if c.holes.len() > 0 && c.holes[i] { return .Null }
     match c.cells {
-        .Whole { of, tag } => match tag { .Whole => .Whole(of[i]), .Date => .Date(of[i]), .Moment => .Moment(of[i]), .Units(scale) => .Decimal { units: of[i], scale } },
+        .Whole { of, tag } => tagged(of[i], tag),
+        .Short { of, tag } => tagged(of[i].to_i64(), tag),
+        .Brief { bytes, ends } => .Text(sure_text(brief_at(bytes, ends, i))),
         .Double(v) => .Double(v[i]),
         .Flag(v) => .Bool(v[i]),
-        // Bytes that are no text never get here: files and casts refuse them.
-        .Text { bytes, ends } => .Text(std.bytes.to_str(text_at(bytes, ends, i)) catch { std.Malformed => "" }),
+        .Text { bytes, ends } => .Text(sure_text(text_at(bytes, ends, i))),
+        .Blob { bytes, ends } => .Bytes(text_at(bytes, ends, i).to_vec()),
+        .Form { bytes, ends } => .Variant(sure_text(text_at(bytes, ends, i))),
         .Any(v) => v[i].clone(),
+        .Lists { ends, items } => list_at(ends, items.view(), i),
+        .Records { fields, .. } => record_at(fields, i),
+        .Same { of, each } => each.view().at(of[i].to_u64()),
         .Unread(_) => .Null,
     }
 }
@@ -91,6 +213,21 @@ pub fn Col.values(c: Col) -> Vec<Value> fails { SqlError } { c.sound()?; let out
 
 priv fn tag_of(v: Value) -> Option<Tag> { match v { .Whole(_) => .Some(.Whole), .Date(_) => .Some(.Date), .Moment(_) => .Some(.Moment), .Decimal { scale, .. } => .Some(.Units(scale)), _ => .None } }
 priv fn number_in(v: Value) -> i64 { match v { .Whole(n) | .Date(n) | .Moment(n) => n, .Decimal { units, .. } => units, _ => 0 } }
+
+priv fn texts_of(values: Vec<Value>) -> Option<Cells> {
+    let bytes = std.bytes.Bytes.new()
+    let ends: Vec<u64> = Vec.with_capacity(values.len())
+    for v in values { match v { .Null => (), .Text(t) => bytes.push_str(t), _ => return .None }; ends.push(bytes.len()) }
+    .Some(.Text { bytes: bytes.into_vec(), ends })
+}
+
+/// The same for VARIANT.
+priv fn forms_of(values: Vec<Value>) -> Option<Cells> {
+    let bytes = std.bytes.Bytes.new()
+    let ends: Vec<u64> = Vec.with_capacity(values.len())
+    for v in values { match v { .Null => (), .Variant(t) => bytes.push_str(t), _ => return .None }; ends.push(bytes.len()) }
+    .Some(.Form { bytes: bytes.into_vec(), ends })
+}
 
 /// The values as a column, in the tightest form that holds all of them.
 pub fn Col.of(move values: Vec<Value>) -> Col {
@@ -116,33 +253,44 @@ pub fn Col.of(move values: Vec<Value>) -> Col {
         for v in values { match v { .Null => of.push(false), .Bool(d) => of.push(d), _ => break } }
         if of.len() == n { return Col { cells: .Flag(of), holes } }
     } else if values[first] is .Text(_) {
-        let bytes = std.bytes.Bytes.new()
-        let ends: Vec<u64> = Vec.with_capacity(n)
-        for v in values { match v { .Null => (), .Text(t) => bytes.push_str(t), _ => break }; ends.push(bytes.len()) }
-        if ends.len() == n { return Col { cells: .Text { bytes: bytes.into_vec(), ends }, holes } }
-    }
+        match move texts_of(values) { .Some(cells) => return Col { cells, holes }, .None => () }
+    } else if values[first] is .Variant(_) {
+        match move forms_of(values) { .Some(cells) => return Col { cells, holes }, .None => () }
+    } else if nested(values, values[first]) is .Some(cells) { return Col { cells: cells.clone(), holes } }
     Col { cells: .Any(values), holes: [] }
 }
 
 /// The rows at `places`, in that order.
 pub fn Col.pick(c: Col, places: [u64]) -> Col needs { std.tasks.Tasks } {
     let holes: Vec<bool> = []
-    if c.holes.len() > 0 { holes.reserve(places.len()); for p in places { holes.push(c.holes[p]) } }
+    if c.holes.len() > 0 { let any = false; holes.reserve(places.len()); for p in places { let h = c.holes[p]; any = any || h; holes.push(h) }; if !any { holes = [] } }
     let cells: Cells = match c.cells {
         .Whole { of, tag } => {
             let out: Vec<i64> = Vec.filled(places.len(), 0)
-            if places.len() < MANY { for i in 0..places.len() { out[i] = of[places[i]] } } else { std.tasks.par_for_chunks_mut(mut out, PIECE, |p, mut part| { let from = places[p * PIECE..p * PIECE + part.len()]; for i in 0..part.len() { part[i] = of[from[i]] } }) }
+            if places.len() < beyond(MANY) { for i in 0..places.len() { out[i] = of[places[i]] } } else { let piece = lot(PIECE, places.len()); std.tasks.par_for_chunks_mut(mut out, piece, |p, mut part| { let from = places[p * piece..p * piece + part.len()]; for i in 0..part.len() { part[i] = of[from[i]] } }) }
             .Whole { of: out, tag }
         },
         .Double(v) => { let out: Vec<f64> = Vec.filled(places.len(), 0.0); for i in 0..places.len() { out[i] = v[places[i]] }; .Double(out) },
         .Flag(v) => { let out: Vec<bool> = Vec.with_capacity(places.len()); for p in places { out.push(v[p]) }; .Flag(out) },
-        .Text { bytes, ends } => {
-            let out = std.bytes.Bytes.new()
+        .Text { bytes, ends } | .Blob { bytes, ends } | .Form { bytes, ends } => {
             let to: Vec<u64> = Vec.with_capacity(places.len())
-            for p in places { out.push_bytes(text_at(bytes, ends, p)); to.push(out.len()) }
-            .Text { bytes: out.into_vec(), ends: to }
+            let size: u64 = 0
+            for p in places { size += text_at(bytes, ends, p).len; to.push(size) }
+            let out = std.bytes.Bytes.with_capacity(size)
+            for p in places { out.push_bytes(text_at(bytes, ends, p)) }
+            c.cells.with_bytes(out.into_vec(), to)
         },
         .Any(v) => { let out: Vec<Value> = Vec.with_capacity(places.len()); for p in places { out.push(v[p].clone()) }; .Any(out) },
+        .Lists { ends, items } => lists_at(ends, items.view(), places),
+        .Records { fields, .. } => .Records { fields: picked(fields, places), count: places.len() },
+        .Same { of, each } => { let to: Vec<u32> = Vec.with_capacity(places.len()); for p in places { to.push(of[p]) }; if places.len() * 2 < each.view().len() { each.view().pick(wide_places(to)).cells } else { .Same { of: to, each: Box.new(each.view().to_owned()) } } },
+        .Short { of, tag } => { let out: Vec<i64> = Vec.with_capacity(places.len()); for p in places { out.push(of[p].to_i64()) }; .Whole { of: out, tag } },
+        .Brief { bytes, ends } => {
+            let out = std.bytes.Bytes.new()
+            let to: Vec<u64> = Vec.with_capacity(places.len())
+            for p in places { out.push_bytes(brief_at(bytes, ends, p)); to.push(out.len()) }
+            .Text { bytes: out.into_vec(), ends: to }
+        },
         .Unread(_) => .Unread(places.len()),
     }
     Col { cells, holes, wrong: c.wrong_at(places, []) }
@@ -151,7 +299,7 @@ pub fn Col.pick(c: Col, places: [u64]) -> Col needs { std.tasks.Tasks } {
 /// The same, with NULL where `there` is false.
 fn Col.pick_or_null(c: Col, places: [u64], there: [bool]) -> Col needs { std.tasks.Tasks } {
     if c.cells is .Unread(_) { return Col { cells: .Unread(places.len()), holes: [] } }
-    if c.len() == 0 { return Col { cells: .Any(Vec.filled(places.len(), .Null)), holes: [] } }
+    if c.len() == 0 { return Col { cells: .Any(Vec.filled(places.len(), .Null)), holes: [], wrong: c.wrong_at([], []) } }
     let out = c.pick(places)
     if c.wrong.len() > 0 { out.wrong = c.wrong_at(places, there) }
     if out.cells is .Any(v) { let own = v.clone(); for i in 0..own.len() { if !there[i] { own[i] = .Null } }; return Col { cells: .Any(own), holes: [], wrong: out.wrong.clone() } }
@@ -161,21 +309,21 @@ fn Col.pick_or_null(c: Col, places: [u64], there: [bool]) -> Col needs { std.tas
     out
 }
 
-pub fn Table.of(columns: Vec<Column>, rows: Vec<Vec<Value>>, loose: bool) -> Table {
+pub fn Table.of(columns: Vec<Column>, rows: Vec<Vec<Value>>, stands: Stands) -> Table {
     let cols: Vec<Col> = []
     for i in 0..columns.len() {
         let values: Vec<Value> = Vec.with_capacity(rows.len())
         for r in rows { values.push(r[i].clone()) }
         cols.push(Col.of(values))
     }
-    Table { columns: columns.clone(), cols, count: rows.len(), loose }
+    Table { columns: columns.clone(), cols, count: rows.len(), stands: stands.clone() }
 }
 
 /// Fails when a cell of the row went wrong: who reads the row reads that too.
 pub fn Table.row(t: Table, i: u64) -> Vec<Value> fails { SqlError } {
     let r: Vec<Value> = Vec.with_capacity(t.cols.len())
     for c in t.cols {
-        for w in c.wrong { if w.row == i { fail SqlError { class: w.class.clone(), message: w.message.clone() } } }
+        for w in c.wrong { if w.row == i || w.row == STAYS { fail SqlError { class: w.class.clone(), message: w.message.clone() } } }
         r.push(c.at(i))
     }
     r
@@ -183,39 +331,165 @@ pub fn Table.row(t: Table, i: u64) -> Vec<Value> fails { SqlError } {
 /// The same for tables of our own, such as what a session knows.
 fn Table.own_row(t: Table, i: u64) -> Vec<Value> { let r: Vec<Value> = Vec.with_capacity(t.cols.len()); for c in t.cols { r.push(c.at(i)) }; r }
 pub fn Table.rows(t: Table) -> Vec<Vec<Value>> fails { SqlError } { let out: Vec<Vec<Value>> = Vec.with_capacity(t.count); for i in 0..t.count { out.push(t.row(i)?) }; out }
-pub fn Table.pick(t: Table, places: [u64], loose: bool) -> Table needs { std.tasks.Tasks } { Table { columns: t.columns.clone(), cols: picked(t.cols, places), count: places.len(), loose, bytes: t.bytes.clone() } }
-fn picked(cols: Vec<Col>, places: [u64]) -> Vec<Col> needs { std.tasks.Tasks } { let out: Vec<Col> = []; pick_into(cols, places, mut out); out }
+pub fn Table.pick(t: Table, places: [u64], stands: Stands) -> Table needs { std.tasks.Tasks } { Table { columns: t.columns.clone(), cols: picked(t.cols, places), count: places.len(), stands: stands.clone(), bytes: t.bytes.clone() } }
+fn picked(cols: Vec<Col>, places: [u64]) -> Vec<Col> needs { std.tasks.Tasks } { if places.len() >= beyond(MANY) { return std.tasks.par_map(cols, |c| c.pick(places)) }; let out: Vec<Col> = []; pick_into(cols, places, mut out); out }
 fn pick_into(cols: Vec<Col>, places: [u64], mut out: Vec<Col>) needs { std.tasks.Tasks } { for c in cols { out.push(c.pick(places)) } }
 
 /// What a query names, before anybody knows what the names mean. What is not named need not be copied.
 /// `sift`: conditions that the rows have to meet later anyway. A join that reads a cell gone wrong asks them first, as Spark does.
 /// `later`: the names that count after a step that has to give everything.
 /// `own`: a column of a certain DataFrame is among them, which can be a key that USING hides.
-struct Reads { all: bool = false, queries: bool = false, names: Vec<str> = [], own: bool = false, sift: Vec<Expr> = [], later: Option<Vec<str>> = .None }
+/// `first`: the WHERE of the query that reads straight from a view. `again` leaves it out, since nobody further down may take it for its own.
+/// `counted`: what `sift` reads is in `later` already.
+struct Reads { counted: bool = false, all: bool = false, queries: bool = false, names: Vec<str> = [], own: bool = false, vague: bool = false, sift: Vec<Expr> = [], later: Option<Vec<str>> = .None, first: Option<Expr> = .None,
+    /// A query inside of another is joined. Spark makes the join of it after it has looked which rows can have no match, so these are still there.
+    asked: bool = false,
+    /// Who reads it makes one row of many and never counts one twice, as `first` and `max`. Spark leaves out an outer join then that only repeats rows.
+    once: bool = false,
+    /// And what it makes of them shows in which order they came, as `first` does and `max` does not.
+    turns: bool = false,
+    /// Who reads it can take a table whose cells are still in files. `again` leaves this out too.
+    rests: bool = false,
+    /// The join right above, of whatever kind, and whether it is an inner one. Only for the join that reads this, so `again` leaves both out.
+    under: Option<Joining> = .None,
+    /// What has a query in it of `sift`, which no side can be asked.
+    seeks: Vec<Expr> = [],
+    /// What the tables are called that are joined later, as their columns are none of this. `again` leaves it out like `under`.
+    beside: Vec<str> = [],
+    /// What this join says in ON is asked before what comes later: see `says_first`.
+    on_first: bool = false,
+    /// Which rows without a match are known to be read by nobody, so that none is looked at to see whether it fails.
+    quiet: Quiet = Quiet.None_,
+    /// One more stage runs after this whatever the rows are, as an aggregate without GROUP BY has to send its one row. So an error that comes late still ends the question.
+    followed: bool = false }
 
-fn Reads.has(r: Reads, name: str) -> bool { if r.all || r.queries { return true }; let n = name.lower(); for x in r.names { if x == n { return true } }; false }
-fn Reads.again(r: Reads) -> Reads { Reads { all: r.all, queries: r.queries, names: r.names.clone(), own: r.own, sift: r.sift.clone(), later: r.later.clone() } }
+/// `Files`: those that did not come with the question, which Spark asks while it plans. `Open`: of the same rows nobody knows it, as a LIMIT above may have enough before. `Past`: a row that fails is passed over and said in `Passed.lost`.
+enum Quiet { None_, Open, Files, Past, All }
+
+fn Reads.has(r: Reads, name: str) -> bool { if r.all || r.vague { return true }; let n = name.lower(); for x in r.names { if x == n { return true } }; false }
+fn Reads.again(r: Reads) -> Reads { Reads { counted: r.counted, all: r.all, queries: r.queries, names: r.names.clone(), own: r.own, vague: r.vague, sift: r.sift.clone(), later: r.later.clone(), once: r.once, turns: r.turns, quiet: r.quiet.clone(), followed: r.followed, seeks: r.seeks.clone() } }
 /// The same for a step that counts rows, or gives its columns other names: no row may go before it.
-fn Reads.unsifted(r: Reads) -> Reads { let x = r.again(); x.sift = []; x }
+/// The same for what is inside of `alias`, where the columns have their names alone.
+fn Reads.inside(r: Reads, alias: str) -> Reads {
+    let x = r.again().past_alias(alias)
+    x.sift = []
+    let parts: Vec<Expr> = []
+    for e in r.sift { parts_in(e, mut parts) }
+    for e in parts { if below_items(e, [Item { what: .Star(""), name: .None }], [], alias) is .Some(own) { x.sift.push(own.clone()) } }
+    x
+}
+
+/// `c.*` is every column of what is called `c`. Inside of it nobody knows that name, so there it has to say that all are read: a join or a window of which only this star reads something is else
+/// taken for one that nobody reads.
+fn Reads.past_alias(move r: Reads, alias: str) -> Reads {
+    let x = r
+    if alias == SAME { return x }
+    let (star, perhaps) = ("${alias.lower()}\0$EACH", "${alias.lower()}\0$MAY_BE")
+    if x.names.contains(perhaps) { x.vague = true }
+    if x.names.contains(star) { x.all = true }
+    let (each, unknown) = if x.later is .Some(l) { (l.contains(star), l.contains(perhaps)) } else { (false, false) }
+    // What is not known has no list either, as an empty one would say that nobody reads anything.
+    if each || unknown { x.all = true; x.later = .None }
+    if unknown { x.vague = true }
+    x
+}
+
+/// The same where it is known that Spark does not read all rows: see `quiet`.
+fn Reads.quietly(r: Reads, move which: Quiet) -> Reads { let x = r.again(); x.quiet = which; x.under = r.under; x.beside = r.beside.clone(); x }
+fn Reads.unsifted(r: Reads) -> Reads { let x = r.again(); x.sift = []; x.seeks = []; x }
+/// The same where a row that fails ends the question.
+fn Reads.loudly(r: Reads) -> Reads { let x = r.as_asked(); x.quiet = .None_; x }
+/// The same with what `again` leaves out.
+fn Reads.as_asked(r: Reads) -> Reads { let x = r.again(); x.under = r.under; x.beside = r.beside.clone(); x.on_first = r.on_first; x }
+/// Whether something with a query in it is asked later.
+fn Reads.asks_queries(r: Reads) -> bool { r.seeks.len() > 0 || r.sift.any(|e| asks_inside(e)) }
 fn Reads.everything() -> Reads { Reads { all: true } }
+/// For what stands below a step that makes more rows of each one: it has to give everything, but rows that are asked away later need not come.
+/// The same for who has to hand on all columns, and knows which of them count.
+fn Reads.of_all_columns(r: Reads) -> Reads {
+    let later = r.read_later()
+    Reads { counted: r.counted, all: true, later, vague: r.vague || r.queries && !r.all, sift: r.sift.clone(), once: r.once, turns: r.turns, rests: r.rests, quiet: r.quiet.clone(), followed: r.followed }
+}
+fn Reads.whole_rows(r: Reads) -> Reads { Reads { all: true, sift: r.sift.clone() } }
 
 fn Reads.add(mut r: Reads, e: Expr) {
     match e {
         .Ready { .. } => (),
         // `a.b` may be a column of a table, and also a field of a column.
-        .Name { of, name } => { r.names.push(name.lower()); if of != "" { r.names.push(of.lower()) } },
+        // What stands in front is kept too: a join of two tables with a column of that name asks which of them is meant.
+        .Name { of, name } => { r.names.push(name.lower()); r.names.push("${of.lower()}\0${name.lower()}"); if of != "" { r.names.push(of.lower()) } },
         // A column of a certain DataFrame keeps its name as long as it is that column.
-        .Attr { name, .. } => { r.names.push(name.lower()); r.own = true },
+        .Attr { id, name } => { r.names.push(name.lower()); r.names.push("${frame_called(id)}\0${name.lower()}"); r.own = true },
         .Star(_) | .At(_) => { r.all = true },
         .Literal { .. } | .Known { .. } => (),
         .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => r.add(of.view()),
         .Binary { left, right, .. } => { r.add(left.view()); r.add(right.view()) },
-        .Call { name, args, distinct } => { if name == PUT { r.all = true }; if name == "count" && !distinct && args.len() == 1 && args[0] == Expr.Star("") { return }; for a in args { r.add(a) } },
+        .Call { name, args, distinct } => { if name == PUT { r.all = true }; if name == FILE_NAME { r.names.push(FILES_COLUMN.clone()) }; if name == "count" && !distinct && args.len() == 1 && args[0] == Expr.Star("") { return }; for a in args { r.add(a) } },
         .Case { whens, other, .. } => { for w in whens { r.add(w.on); r.add(w.then) }; r.add(other.view()) },
         .In { of, list } => { r.add(of.view()); for a in list { r.add(a) } },
         .Lambda { body, .. } => r.add(body.view()),
-        .Window { args, partition, order, .. } => { for a in args { r.add(a) }; for a in partition { r.add(a) }; for o in order { r.add(o.by) } },
-        .Query { .. } => { r.queries = true },
+        .Window { name, args, partition, order, .. } => { if !(name == "count" && args.len() == 1 && args[0] == Expr.Star("")) { for a in args { r.add(a) } }; for a in partition { r.add(a) }; for o in order { r.add(o.by) } },
+        // It may read the row around it.
+        .Query { of, .. } => { r.queries = true; r.add_query(of.view()) },
+    }
+}
+
+/// Puts down a name that stands behind no table, as `add` does for `.Name`. Without the second one it would pass for that of another side of a join (`Reads.without_those_of`).
+fn put_name(mut names: Vec<str>, name: str) { let own = name.lower(); names.push("\0$own"); names.push(own) }
+
+/// The same names without this one, where it stands behind no table.
+fn without_name(mut names: Vec<str>, name: str) { let own = name.lower(); names.retain { x => x != own && x != "\0$own" } }
+
+/// The number that stands for a DataFrame, and not for one of its columns, in the plan of who has not looked for its columns yet.
+const FRAME: u64 = 9223372036854775808
+fn of_frame(plan: i64) -> u64 { FRAME + plan.to_u64() }
+
+/// How a DataFrame is called among the tables.
+fn frame_called(id: u64) -> str { "#$id" }
+
+/// The same for a step that reads `e` for itself and hands on its rows: that counts too, where it is known what counts.
+fn Reads.add_own(mut r: Reads, e: Expr) {
+    let own = Reads {}
+    own.add(e)
+    r.add(e)
+    if own.all || own.vague { r.later = .None }
+    if r.later is .Some(x) { let later = x.clone(); for n in own.names { if !later.contains(n) { later.push(n.clone()) } }; r.later = .Some(later) }
+}
+
+/// The names in a query inside of an expression. Which of them mean the row around it nobody asks here.
+priv fn Reads.add_query(mut r: Reads, q: Select) {
+    let own = Reads {}
+    for w in q.with { own.add_query(w.of) }
+    for i in q.items { if !(i.what is .Star(_)) { own.add(i.what) } }
+    if q.filter is .Some(e) { own.add(e) }
+    for e in q.group { if !(e is .Star(_)) { own.add(e) } }
+    if q.having is .Some(e) { own.add(e) }
+    if q.qualify is .Some(e) { own.add(e) }
+    for o in q.order { own.add(o.by) }
+    for u in q.more { own.add_query(u.of) }
+    own.add_source(q.source)
+    r.vague = r.vague || own.vague || own.all
+    r.own = r.own || own.own
+    for n in own.names { if !r.names.contains(n) { r.names.push(n.clone()) } }
+}
+
+priv fn Reads.add_source(mut r: Reads, s: Source) {
+    match s {
+        // A plan of a DataFrame stands behind such a name, and nobody sees here what it reads of the row around it.
+        .Named { name, .. } => { if name.starts_with("\0") || name.starts_with(LAZY) { r.vague = true } },
+        .Nothing | .Given(_) | .Range { .. } => (),
+        .Values { rows, .. } => for x in rows { for e in x { r.add(e) } },
+        .Query { of, .. } => r.add_query(of.view()),
+        .Renamed { of, .. } | .Each(of) => r.add_source(of.view()),
+        .Join { left, right, on, using, .. } => {
+            r.add_source(left.view())
+            r.add_source(right.view())
+            if on is .Some(e) { r.add(e) }
+            for n in using { if n == NATURAL { r.vague = true }; r.names.push(n.lower()) }
+        },
+        .Function { args, .. } => for e in args { r.add(e) },
+        .Lateral { of, call, .. } => { r.add_source(of.view()); r.add(call) },
+        _ => { r.vague = true },
     }
 }
 
@@ -279,7 +553,7 @@ priv fn is_costly(e: Expr) -> bool {
 /// An expression that depends on one thing with few values is worked out once for each of them: the groups of equal values, and the result for each group.
 /// The first row of every group comes first, so that an error is the one that the first bad row gives.
 fn few(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<(Groups, Col)> needs { std.tasks.Tasks } {
-    if n < 2048 || !is_costly(e) { return .None }
+    if n < beyond(SAMPLED) || !is_costly(e) { return .None }
     let found: Vec<Expr> = []
     bases(e, mut found)
     if found.len() != 1 { return .None }
@@ -287,19 +561,21 @@ fn few(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<(Groups, Col)> 
     // A lambda reads its own values behind the columns.
     if at >= cols.len() { return .None }
     let sample: Vec<u64> = []
-    for i in 0u64..1024 { sample.push(i * (n / 1024)) }
+    for i in 0u64..1024 { sample.push(i * n / 1024) }
+    // As if they were few, however many they are.
+    let forced = as_large()
     let base: Col = if found[0] is .At(_) {
-        if groups_of([cols[at].pick(sample)], 1024).first.len() > 256 { return .None }
+        if !forced && groups_of([cols[at].pick(sample)], 1024).first.len() > 256 { return .None }
         cols[at].clone()
     } else {
         let .Some(c) = fast(found[0], cols, n, mut m) else { return .None }
-        if groups_of([c.pick(sample)], 1024).first.len() > 256 { return .None }
+        if !forced && groups_of([c.pick(sample)], 1024).first.len() > 256 { return .None }
         c
     }
     // -0.0 and 0.0 are one group, but not one value.
     if !(base.cells is .Whole { .. } || base.cells is .Text { .. }) { return .None }
     let g = groups_of([base], n)
-    if g.first.len() * 4 > n { return .None }
+    if g.first.len() == n || (!forced && g.first.len() * 4 > n) { return .None }
     let some: Vec<Col> = []
     for i in 0..cols.len() { some.push(if i == at { cols[i].pick(g.first) } else { Col { cells: .Unread(g.first.len()), holes: [] } }) }
     let .Some(c) = operand(e, some, g.first.len(), mut m) else { return .None }
@@ -327,12 +603,24 @@ fn groups_by(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> (Groups, Col) ne
     }
 }
 
+/// Fails with an error in a column that `e` names, also where `e` would pass it by: `max(if(k < 0, c, 0))` needs `c` of every row. So Spark
+/// reads the arguments of aggregates and what it sorts by. Conditions read so only what an aggregation without groups made: `firm`.
+fn read_ahead(e: Expr, cols: Vec<Col>, firm: bool) fails { SqlError } {
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    for u in used { if u < cols.len() { for w in cols[u].wrong {
+        let x = SqlError { class: w.class.clone(), message: w.message.clone() }
+        if (w.firm || !firm) && is_of_a_row(x) { fail x }
+    } } }
+}
+
 /// The values of an expression for all `n` rows.
 fn column(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
     if reads_wrong(e, cols) { let c = cell_by_cell(e, cols, n, mut m)?; c.sound()?; return c }
     match few(e, cols, n, mut m) { .Some((g, c)) => return c.pick(g.of), .None => () }
+    match move in_pieces(e, cols, n, mut m)? { .Some(c) => return c, .None => () }
     match fast(e, cols, n, mut m) { .Some(c) => return c, .None => () }
-    if n >= SOME {
+    if n >= beyond(SOME) {
         let once = once_for_all(e, mut m)
         match fast(once, cols, n, mut m) { .Some(c) => return c, .None => () }
         match lifted(once, cols, n, mut m) {
@@ -351,10 +639,10 @@ fn column_late(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { st
     if e is .At(i) { if i < cols.len() { return cols[i].clone() } }
     if reads_wrong(e, cols) { return cell_by_cell(e, cols, n, mut m)? }
     let whole: std.Result<Col, SqlError> = try { .Ok(column(e, cols, n, mut m)?) } catch { x => .Err(x) }
-    match whole {
-        .Ok(c) => c.clone(),
+    match move whole {
+        .Ok(c) => c,
         // What the session has to find out first is asked for at once.
-        .Err(x) => if x.class.starts_with("\0") { fail x.clone() } else { cell_by_cell(e, cols, n, mut m)? },
+        .Err(x) => if x.class.starts_with("\0") { fail x } else { cell_by_cell(e, cols, n, mut m)? },
     }
 }
 
@@ -368,21 +656,25 @@ priv fn reads_wrong(e: Expr, cols: Vec<Col>) -> bool {
     false
 }
 
-/// The columns of which `e` does not tell the order of the items: there a set whose order is open is as good as any other. And what has to work for them.
-priv fn calm_reads(e: Expr, cols: Vec<Col>, used: Vec<u64>) -> (Vec<bool>, Vec<Expr>) {
-    let calm: Vec<bool> = Vec.filled(cols.len(), false)
+/// The columns of which `e` does not tell the order of the items: there a set whose order is open is as good as any other. And those whose order
+/// goes on into the items of what `e` gives, and what has to work for them.
+priv fn calm_reads(e: Expr, cols: Vec<Col>, used: Vec<u64>) -> (Vec<bool>, Vec<bool>, Vec<Expr>) {
+    let (calm, kept): (Vec<bool>, Vec<bool>) = (Vec.filled(cols.len(), false), Vec.filled(cols.len(), false))
     let asked: Vec<Expr> = []
-    for u in used { if u < cols.len() && has_open_order(cols[u]) && !shows_order(e, u) { calm[u] = true; asked_of_all(e, u, mut asked) } }
-    (calm, asked)
+    for u in used { if u < cols.len() && has_open_order(cols[u]) && !shows_order(e, u, 1) { calm[u] = true; if shows_order(e, u, 0) { kept[u] = true }; asked_of_all(e, u, cols.len(), mut asked) } }
+    (calm, kept, asked)
 }
 
-/// With a set of open order in the row, which error comes first is open too.
-priv fn eval_mixed(e: Expr, asked: Vec<Expr>, mixed: bool, row: Vec<Value>, mut m: Memory) -> std.Result<Value, SqlError> {
+/// `mixed`: what is said of a set of open order in the row. Which error comes first is open too then.
+priv fn eval_mixed(e: Expr, asked: Vec<Expr>, mixed: Option<SqlError>, row: Vec<Value>, mut m: Memory) -> std.Result<Value, SqlError> {
     try {
         for a in asked { let _ = eval(a, row, mut m)? }
         .Ok(eval(e, row, mut m)?)
-    } catch { x => .Err(if mixed && !x.class.starts_with("\0") { unsupported(OPEN_ORDER) } else { x }) }
+    } catch { x => .Err(if x.class.starts_with("\0") { x } else if mixed is .Some(w) { w.clone() } else { x }) }
 }
+
+/// Whether the order of a list can show: not when all its items are the same.
+priv fn has_several(v: Value) -> bool { if v is .List(x) { for i in x { if !same_bits(i, x[0]) { return true } }; false } else { v is .Map(_) } }
 
 priv fn has_open_order(c: Col) -> bool { for w in c.wrong { if w.is_order() { return true } }; false }
 
@@ -393,7 +685,85 @@ fn said_in(cell: str) -> SqlError {
     let parts: Vec<str> = []
     for p in cell.split("\0") { parts.push(p.clone()) }
     let class = parts[2].clone()
-    SqlError { message: cell[WRONG_CELL.len() + class.len() + 1..cell.len()].clone(), class }
+    SqlError { message: cell[WRONG_CELL.len() + class.len() + parts[3].len() + parts[4].len() + 3..cell.len()].clone(), class }
+}
+
+/// The least and the most that can stand in a wrong cell.
+priv fn bounds_in(cell: str) -> Option<(i64, i64)> {
+    let parts: Vec<str> = []
+    for p in cell.split("\0") { parts.push(p.clone()) }
+    let (least, most) = (std.num.parse_i64(parts[3]) catch { std.Malformed { .. } | std.Overflow => 0 }, std.num.parse_i64(parts[4]) catch { std.Malformed { .. } | std.Overflow => 0 })
+    if least > 0 && most >= least { .Some((least, most)) } else { .None }
+}
+
+/// What a comparison says of a number that is open between two bounds, where all numbers between them say the same (`range_is_known` in spec/Open.lean).
+fn known_by_bounds(op: str, left: Expr, right: Expr, row: Vec<Value>, mut m: Memory) -> Option<bool> fails { SqlError } {
+    if open_bounds(left, row) is .Some((least, most)) { if eval(right, row, mut m)? is .Whole(x) { return said_between(op, least, most, x) } }
+    if open_bounds(right, row) is .Some((least, most)) {
+        let turned = match op { "<" => ">", ">" => "<", "<=" => ">=", ">=" => "<=", _ => op }
+        if eval(left, row, mut m)? is .Whole(x) { return said_between(turned, least, most, x) }
+    }
+    .None
+}
+
+priv fn open_bounds(e: Expr, row: Vec<Value>) -> Option<(i64, i64)> {
+    match e {
+        .Ready { what, .. } => open_bounds(what.view(), row),
+        .At(i) => { if row[i] is .Variant(x) { if x.starts_with(WRONG_CELL) { return bounds_in(x) } }; .None },
+        _ => .None,
+    }
+}
+
+priv fn said_between(op: str, least: i64, most: i64, x: i64) -> Option<bool> {
+    let (out, one) = (x < least || x > most, least == x && most == x)
+    match op {
+        "=" | "==" | "<=>" => if out { .Some(false) } else if one { .Some(true) } else { .None },
+        "!=" | "<>" => if out { .Some(true) } else if one { .Some(false) } else { .None },
+        "<" => if most < x { .Some(true) } else if least >= x { .Some(false) } else { .None },
+        "<=" => if most <= x { .Some(true) } else if least > x { .Some(false) } else { .None },
+        ">" => if least > x { .Some(true) } else if most <= x { .Some(false) } else { .None },
+        ">=" => if least >= x { .Some(true) } else if most < x { .Some(false) } else { .None },
+        _ => .None,
+    }
+}
+
+test "a number between two bounds is compared where all between them say the same" {
+    assert said_between("=", 2, 3, 1) == .Some(false) && said_between("=", 2, 3, 2) is .None && said_between("=", 2, 2, 2) == .Some(true)
+    assert said_between("<=", 2, 3, 3) == .Some(true) && said_between("<=", 2, 3, 2) is .None && said_between("<=", 2, 3, 1) == .Some(false)
+    assert said_between("<", 2, 3, 3) is .None && said_between(">", 2, 3, 1) == .Some(true) && said_between(">", 2, 3, 3) == .Some(false)
+    assert said_between(">=", 2, 3, 3) is .None && said_between("!=", 2, 3, 4) == .Some(true)
+}
+
+/// Puts what fails when it is read in the place of a cell that is wrong, unless `e` can do with it as it is. A set of open order goes to
+/// `sets`. True when `e` works with such a set.
+priv fn hide_wrong(e: Expr, u: u64, w: Wrong, calm: bool, mut row: Vec<Value>, mut sets: Vec<Value>) -> bool {
+    if w.is_order() {
+        if row[u] is .Text(_) && only_by_path(e, u) { return false }
+        if row[u] is .List(_) {
+            if calm { return true }
+            if sets.len() == 0 { sets = Vec.filled(row.len(), .Null) }
+            sets[u] = row[u].clone()
+        }
+    }
+    row[u] = .Variant("$WRONG_CELL${w.class}\0${w.least}\0${w.most}\0${w.message}")
+    false
+}
+
+/// A JSON text of which only the sets are not known, for those who take another field out of it. Else NULL: the cell stays wrong either way.
+priv fn half_known(e: Expr, sets: Vec<Value>, row: Vec<Value>, mut m: Memory) -> Value {
+    if sets.len() == 0 { return .Null }
+    let .Some(open) = with_open_items(e, sets) else { return .Null }
+    try { eval(open, row, mut m)? } catch { SqlError { .. } => .Null }
+}
+
+/// The error stays unless nothing but a path into JSON came to one of the `sets`.
+priv fn eval_beside(e: Expr, asked: Vec<Expr>, mixed: Option<SqlError>, sets: Vec<Value>, row: Vec<Value>, mut m: Memory) -> std.Result<Value, SqlError> {
+    let v = eval_mixed(e, asked, mixed, row, mut m)
+    if v is .Ok(_) || sets.len() == 0 { return v }
+    let open = with_open_paths(e, sets)
+    if open == e { return v }
+    let w = eval_mixed(open, asked, mixed, row, mut m)
+    if w is .Ok(_) { w } else { v }
 }
 
 priv fn cell_by_cell(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col fails { SqlError } {
@@ -403,43 +773,56 @@ priv fn cell_by_cell(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col fail
     let row: Vec<Value> = Vec.filled(cols.len(), .Null)
     let out: Vec<Value> = Vec.with_capacity(n)
     let wrong: Vec<Wrong> = []
-    let (calm, asked) = calm_reads(e, cols, used)
+    let (calm, kept, asked) = calm_reads(e, cols, used)
     for i in 0..n {
-        let mixed = false
+        let (mixed, goes_on): (Option<SqlError>, bool) = (.None, false)
+        let sets: Vec<Value> = []
         for u in used {
             if u >= cols.len() { continue }
             row[u] = cols[u].at(i)
             let k = next[u]
             if k >= cols[u].wrong.len() || cols[u].wrong[k].row != i { continue }
             next[u] = k + 1
-            if calm[u] && row[u] is .List(_) && cols[u].wrong[k].is_order() { mixed = true } else { row[u] = .Variant("$WRONG_CELL${cols[u].wrong[k].class}\0${cols[u].wrong[k].message}") }
+            if hide_wrong(e, u, cols[u].wrong[k], calm[u], mut row, mut sets) { if mixed is .None { mixed = .Some(SqlError { class: cols[u].wrong[k].class.clone(), message: cols[u].wrong[k].message.clone() }) }; goes_on = goes_on || kept[u] }
         }
-        let v = eval_mixed(e, if mixed { asked } else { [] }, mixed, row, mut m)
-        match v {
-            .Ok(x) => out.push(x.clone()),
+        match eval_beside(e, if mixed is .None { [] } else { asked }, mixed.clone(), sets, row, mut m) {
+            .Ok(x) => {
+                out.push(x.clone())
+                if goes_on && has_several(x) { if mixed is .Some(w) { wrong.push(Wrong { row: i, class: w.class.clone(), message: w.message.clone() }) } }
+            },
             .Err(x) => {
                 if x.class.starts_with("\0") { fail x.clone() }
-                out.push(.Null)
+                // One who takes a field out of a JSON text need not care for the others.
+                out.push(half_known(e, sets, row, mut m))
                 wrong.push(Wrong { row: i, class: x.class.clone(), message: x.message.clone() })
             },
         }
     }
     let c = Col.of(out)
-    c.wrong = wrong
+    c.wrong = as_made_from(wrong, cols, used)
     c
 }
 
-/// From so many rows on it pays to look at an expression before it is worked out.
-priv const SOME: u64 = 16
-
-/// From so many rows on they are shared out over the cores.
-priv const SHARED: u64 = 8192
+/// What went wrong in a column that is made of others: an error is as firm as those of the same row there, and what stays with them stays here.
+priv fn as_made_from(wrong: Vec<Wrong>, cols: Vec<Col>, used: Vec<u64>) -> Vec<Wrong> {
+    let out = wrong.clone()
+    for u in used {
+        if u >= cols.len() { continue }
+        let k: u64 = 0
+        for w in cols[u].wrong {
+            if w.row == STAYS { out.push(w.at(STAYS)); continue }
+            while k < wrong.len() && wrong[k].row < w.row { k += 1 }
+            if k < wrong.len() && wrong[k].row == w.row { out[k].firm = out[k].firm || w.firm; out[k].cut = out[k].cut || w.cut }
+        }
+    }
+    in_turn(out)
+}
 
 priv fn row_by_row(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
     let used: Vec<u64> = []
     columns_in(e, mut used)
     used.retain { u => u < cols.len() }
-    if n < SHARED { return Col.of(rows_between(e, cols, used, 0, n, mut m)?) }
+    if n < beyond(SHARED) { return Col.of(rows_between(e, cols, used, 0, n, mut m)?) }
     let size = (n - 1) / std.tasks.Tasks.width() + 1
     let jobs: Vec<(u64, Memory)> = []
     for k in 0..(n - 1) / size + 1 { jobs.push((k * size, m.twin())) }
@@ -466,8 +849,11 @@ priv fn rows_between(e: Expr, cols: Vec<Col>, used: Vec<u64>, from: u64, to: u64
 /// The rows of `c`, and then those of `d`.
 fn Col.followed_by(c: Col, d: Col) -> Col {
     let out = c.typed_under(d)
-    for w in c.wrong { out.wrong.push(Wrong { row: w.row, class: w.class.clone(), message: w.message.clone() }) }
-    for w in d.wrong { out.wrong.push(Wrong { row: w.row + c.len(), class: w.class.clone(), message: w.message.clone() }) }
+    if c.wrong.len() + d.wrong.len() == 0 { return out }
+    let all: Vec<Wrong> = []
+    for w in c.wrong { all.push(w.at(w.row)) }
+    for w in d.wrong { all.push(w.at(if w.row == STAYS { STAYS } else { w.row + c.len() })) }
+    out.wrong = in_turn(all)
     out
 }
 
@@ -531,7 +917,8 @@ priv fn among(a: Col, list: Vec<Expr>, n: u64) -> Option<Col> needs { std.tasks.
 
 /// `x IN (…)` for a whole column.
 priv fn in_list(a: Col, list: Vec<Expr>, n: u64) -> Option<Col> needs { std.tasks.Tasks } {
-    if list.len() > 16 { return among(a, list, n) }
+    if list.len() == 0 { return .None }
+    if list.len() >= beyond(LISTED) { return among(a, list, n) }
     if a.cells is .Text { .. } { return among_few(a, list, n) }
     let .Whole { of: v, tag: .Whole } = a.cells else { return .None }
     let want: Vec<i64> = []
@@ -579,7 +966,42 @@ fn Table.gather(t: Table, places: [u64], there: [bool], r: Reads, mut out: Vec<C
 fn Table.only(t: Table, columns: Vec<Column>, r: Reads) -> Table {
     let cols: Vec<Col> = []
     for i in 0..columns.len() { cols.push(if r.has(columns[i].name) { t.cols[i].clone() } else { Col { cells: .Unread(t.count), holes: [] } }) }
-    Table { columns: columns.clone(), cols, count: t.count, loose: t.loose, parts: t.parts.clone(), bytes: t.bytes.clone(), behind: t.behind.clone(), behind_cols: t.behind_cols.clone() }
+    Table { columns: columns.clone(), cols, count: t.count, stands: t.stands.clone(), parts: t.parts.clone(), bytes: t.bytes.clone(), behind: t.behind.clone(), behind_cols: t.behind_cols.clone(), inside: t.inside.clone() }
+}
+
+/// The rows whose flag is set.
+fn rows_flagged(c: Col) -> Vec<u64> {
+    let .Flag(v) = c.cells else { return [] }
+    let n = v.len()
+    // Behind NULL the flag may say anything.
+    let flags = if c.holes.len() == 0 { v.clone() } else { let f: Vec<bool> = Vec.filled(n, false); for i in 0..n { f[i] = v[i] && !c.holes[i] }; f }
+    let many: u64 = 0
+    for f in flags { many += if f { 1 } else { 0 } }
+    // The place is always written, and counts only when the flag is set: no branch to guess.
+    let places: Vec<u64> = Vec.filled(many + 1, 0)
+    let at: u64 = 0
+    for i in 0..n { places[at] = i; at += if flags[i] { 1 } else { 0 } }
+    places.truncate(many)
+    places
+}
+
+/// The same without the rows that `r.first` sends away: a view can be many times larger than what is asked of it. That condition is asked
+/// again later, so whatever is unusual here just leaves all rows. So does what needs every row to be told: the sign of a zero (`zeros_told`), and why a row fails.
+fn Table.first_of(t: Table, columns: Vec<Column>, r: Reads, mut m: Memory) -> Table needs { std.tasks.Tasks } {
+    let .Some(f) = r.first else { return t.only(columns, r) }
+    if t.behind.len() > 0 || t.count < beyond(PIECE) || t.bytes.gates.len() > 0 || !(r.quiet is .None_) { return t.only(columns, r) }
+    let found: Option<(Vec<u64>, Vec<u64>)> = try {
+        let b = bind(f, Scope.of(columns, m.zone.old, m.zone.asks))?
+        let on: Vec<u64> = []
+        real_columns_in(b.what, columns.len(), mut on)
+        for i in on { if t.cols[i].wrong.len() > 0 || t.cols[i].has_minus_zero() { return t.only(columns, r) } }
+        .Some((kept_by(b.what, t.cols, t.count, mut m)?, on))
+    } catch { SqlError { .. } => .None }
+    let .Some((kept, on)) = found else { return t.only(columns, r) }
+    if kept.len() == t.count { return t.only(columns, r) }
+    let cols: Vec<Col> = []
+    for i in 0..columns.len() { cols.push(if r.has(columns[i].name) { t.cols[i].pick(kept) } else { Col { cells: .Unread(kept.len()), holes: [] } }) }
+    Table { columns: columns.clone(), cols, count: kept.len(), stands: t.stands.clone(), parts: parts_left(t, kept, m, .Some(on.clone())), bytes: t.bytes.clone(), inside: t.inside.left(kept, on) }
 }
 
 /// The rows for which a condition is true.
@@ -587,18 +1009,7 @@ fn kept_by(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Vec<u64> needs { s
     let c = column(e, cols, n, mut m)?
     let out: Vec<u64> = Vec.with_capacity(n)
     match c.cells {
-        .Flag(v) => {
-            // Behind NULL the flag may say anything.
-            let flags = if c.holes.len() == 0 { v.clone() } else { let f: Vec<bool> = Vec.filled(n, false); for i in 0..n { f[i] = v[i] && !c.holes[i] }; f }
-            let many: u64 = 0
-            for f in flags { many += if f { 1 } else { 0 } }
-            // The place is always written, and counts only when the flag is set: no branch to guess.
-            let places: Vec<u64> = Vec.filled(many + 1, 0)
-            let at: u64 = 0
-            for i in 0..n { places[at] = i; at += if flags[i] { 1 } else { 0 } }
-            places.truncate(many)
-            return places
-        },
+        .Flag(_) => return rows_flagged(c),
         .Any(v) => for i in 0..n { if v[i] == Value.Bool(true) { out.push(i) } },
         _ => (),
     }
@@ -639,6 +1050,7 @@ priv fn left_known(op: str, a: Col, right: Expr, cols: Vec<Col>, n: u64, mut m: 
     // `% 7` and its like need no column for the 7.
     if right is .Literal { value: .Whole(k), .. } { if a.cells is .Whole { of, tag: .Whole } { match with_number(op, of, k) { .Some(cells) => return .Some(Col { cells, holes: a.holes.clone() }), .None => () } } }
     if right is .At(i) { return both_known(op, a, cols[i]) }
+    if written_value(right) is .Some(v) { match units_beside(op, a, v) { .Some(cells) => return .Some(Col { cells, holes: a.holes.clone() }), .None => () } }
     match written_value(right) {
         .Some(.Bool(yes)) => if (op == "AND") == yes && (op == "AND" || op == "OR") && a.cells is .Flag(_) { return .Some(a.clone()) },
         .Some(.Text(t)) => if (op == "=" || op == "<>") && a.cells is .Text { bytes, ends } {
@@ -661,11 +1073,27 @@ priv fn both_known(op: str, a: Col, b: Col) -> Option<Col> {
     .Some(Col { cells, holes })
 }
 
+/// What each map has under one key. The maps are only looked at: row by row each would be copied with all that it holds.
+priv fn values_under(args: Vec<Expr>, cols: Vec<Col>, n: u64) -> Option<Col> {
+    let .At(u) = args[0] else { return .None }
+    let .Literal { value: want, .. } = args[1] else { return .None }
+    let .Any(maps) = cols[u].cells else { return .None }
+    if want is .Null { return .None }
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n {
+        let found: Option<Value> = .None
+        if !cols[u].is_hole(i) { if maps[i] is .Map(pairs) { for p in pairs { if p is .Record(x) { if compare(x[0], want) == 0 { found = .Some(x[1].clone()); break } } } } else if !(maps[i] is .Null) { return .None } }
+        out.push(found ?? .Null)
+    }
+    .Some(Col.of(out))
+}
+
 priv fn fast(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
     match e {
         .At(i) => .Some(cols[i].clone()),
         .Literal { value, .. } => constant(value, n),
         .Ready { what, .. } => fast(what.view(), cols, n, mut m),
+        .Call { name: "\0key", args, .. } => values_under(args, cols, n),
         .Binary { op, left, right } => {
             // A column that is there already is only looked at.
             if left.view() is .At(i) { return left_known(op, cols[i], right.view(), cols, n, mut m) }
@@ -694,66 +1122,113 @@ priv fn fast(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> need
         },
         .Cast { of, to, .. } => {
             let .Some(a) = operand(of.view(), cols, n, mut m) else { return .None }
+            if to is .Decimal { precision, scale } { return units_as(a, precision, scale) }
+            if to is .Double { if a.cells is .Double(_) { return .Some(a) }; let .Some(v) = doubles(a) else { return .None }; return .Some(Col { cells: .Double(v), holes: a.holes.clone() }) }
+            if a.cells is .Blob { bytes, ends } { if to is .Text && all_texts(bytes, ends, 0, 0) { return .Some(Col { cells: .Text { bytes: bytes.clone(), ends: ends.clone() }, holes: a.holes.clone() }) } }
             let .Whole { of: v, tag: .Whole } = a.cells else { return .None }
             match to {
                 .Long => .Some(a),
-                .Double => { let out: Vec<f64> = Vec.with_capacity(n); for x in v { out.push(x.to_f64()) }; .Some(Col { cells: .Double(out), holes: a.holes.clone() }) },
                 .Text => { let holes = a.holes.clone(); let .Some(cells) = texts([.Of(a)], n) else { return .None }; .Some(Col { cells, holes }) },
                 _ => .None,
             }
         },
+        .Case { whens, other, .. } => cases(whens, other.view(), cols, n, mut m),
         .In { of, list } => {
             let .Some(a) = operand(of.view(), cols, n, mut m) else { return .None }
             in_list(a, list, n)
         },
-        .Call { name, args, .. } => {
-            if name == "\0getfield" {
-                let .Literal { value: .Whole(k), .. } = args[1] else { return .None }
-                let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
-                let .Any(v) = c.cells else { return .None }
-                let out: Vec<Value> = Vec.with_capacity(n)
-                for i in 0..n { out.push(if c.is_hole(i) { .Null } else if v[i] is .Record(r) { r[k.to_u64()].clone() } else { .Null }) }
-                return .Some(Col.of(out))
-            }
-            if name == FOUND || name == MAYBE {
-                let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
-                let .Flag(v) = c.cells else { return .None }
-                let out = v.clone()
-                if c.can_be_hole() { for i in 0..n { if c.is_hole(i) { out[i] = name == MAYBE } } }
-                return .Some(Col { cells: .Flag(out), holes: [] })
-            }
-            if name == "concat" {
-                let parts: Vec<Piece> = []
-                let holes: Vec<bool> = []
-                for a in args {
-                    if a is .Literal { value: .Text(t), .. } { parts.push(.Fixed(t.clone())); continue }
-                    let .Some(c) = operand(a, cols, n, mut m) else { return .None }
-                    if !(c.cells is .Text { .. }) { return .None }
-                    holes = either_hole(Col { cells: .Any([]), holes }, c)
-                    parts.push(.Of(c))
-                }
-                let .Some(cells) = texts(parts, n) else { return .None }
-                return .Some(Col { cells, holes })
-            }
-            if (name == "upper" || name == "lower") && args.len() == 1 {
-                let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
-                let .Text { bytes, ends } = c.cells else { return .None }
-                let out = bytes.clone()
-                let low: u8 = if name == "upper" { 'a' } else { 'A' }
-                let beyond = false
-                for i in 0..out.len() {
-                    let b = out[i]
-                    if b >= 128 { beyond = true; break }
-                    // 32 is all that small and capital letters differ by.
-                    if b >= low && b < low + 26 { out[i] = b ^ 32 }
-                }
-                if beyond { return .None }
-                return .Some(Col { cells: .Text { bytes: out, ends: ends.clone() }, holes: c.holes.clone() })
-            }
-            .None
-        },
+        .Call { name, args, .. } => fast_call(name, args, cols, n, mut m),
         _ => .None,
     }
+}
+
+/// The functions that have a way for whole columns.
+priv fn fast_call(name: str, args: Vec<Expr>, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    if name == "\0getfield" || name == FIELD { return fast_field(args, cols, n, mut m) }
+    if name == "concat" { return fast_concat(args, cols, n, mut m) }
+    if name == "\0+" || name == "\0-" || name == "\0*" || name == "\0/" { return fast_units(name[1..2], args, cols, n, mut m) }
+    if name == "struct" && args.len() > 0 {
+        let fields: Vec<Col> = []
+        for a in args { let .Some(c) = operand(a, cols, n, mut m) else { return .None }; fields.push(c) }
+        return .Some(Col { cells: .Records { fields, count: n }, holes: [] })
+    }
+    if name == "like" { return fast_like(args, cols, n, mut m) }
+    if (name == "substring" || name == "substr") && args.len() > 1 { return fast_part(args, cols, n, mut m) }
+    let of_one: Vec<str> = ["size", "upper", "lower", "year", "month", "day", "dayofmonth", "length", "char_length", "character_length"]
+    if !(args.len() == 1 && of_one.contains(name)) && name != FOUND && name != MAYBE { return .None }
+    let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
+    match name {
+        "size" => return lengths_of(c),
+        "upper" | "lower" => return in_case(c, name == "upper"),
+        "year" | "month" | "day" | "dayofmonth" => return parts_of_dates(name, c),
+        "length" | "char_length" | "character_length" => return letters_of_texts(c),
+        _ => (),
+    }
+    let .Flag(v) = c.cells else { return .None }
+    let out = v.clone()
+    if c.can_be_hole() { for i in 0..n { if c.is_hole(i) { out[i] = name == MAYBE } } }
+    .Some(Col { cells: .Flag(out), holes: [] })
+}
+
+/// DECIMAL, in the type that stands behind the two sides.
+priv fn fast_units(op: str, args: Vec<Expr>, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    let .Literal { kind: .Decimal { precision, scale }, .. } = args[2] else { return .None }
+    let .Some(a) = operand(args[0], cols, n, mut m) else { return .None }
+    let .Some(b) = operand(args[1], cols, n, mut m) else { return .None }
+    units_operated(op, a, b, precision, scale)
+}
+
+priv fn fast_like(args: Vec<Expr>, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    let .Some(.Text(asked)) = written_value(args[1]) else { return .None }
+    let by: str = if args.len() == 3 { if written_value(args[2]) is .Some(.Text(x)) { x.clone() } else { return .None } } else { "\\" }
+    // A wrong pattern is refused where a value is asked with it.
+    let pattern: str = if args.len() == 3 || asked.contains("\\") { try { escaped_by(asked, by)? } catch { SqlError { .. } => return .None } } else { asked.clone() }
+    let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
+    like_column(c, pattern, n)
+}
+
+priv fn fast_part(args: Vec<Expr>, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    let .Some(.Whole(start)) = written_value(args[1]) else { return .None }
+    let count: i64 = if args.len() == 3 { if written_value(args[2]) is .Some(.Whole(k)) { k + 0 } else { return .None } } else { 2147483647 }
+    let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
+    parts_of_texts(c, start, count)
+}
+
+priv fn fast_field(args: Vec<Expr>, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    let .Literal { value: .Whole(k), .. } = args[1] else { return .None }
+    let .Some(c) = operand(args[0], cols, n, mut m) else { return .None }
+    let .Any(v) = c.cells else { return field_column(c, k.to_u64()) }
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n { out.push(if c.is_hole(i) { .Null } else if v[i] is .Record(r) { r[k.to_u64()].clone() } else { .Null }) }
+    .Some(Col.of(out))
+}
+
+priv fn fast_concat(args: Vec<Expr>, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    let parts: Vec<Piece> = []
+    let holes: Vec<bool> = []
+    for a in args {
+        if a is .Literal { value: .Text(t), .. } { parts.push(.Fixed(t.clone())); continue }
+        let .Some(c) = operand(a, cols, n, mut m) else { return .None }
+        if !(c.cells is .Text { .. }) { return .None }
+        holes = either_hole(Col { cells: .Any([]), holes }, c)
+        parts.push(.Of(c))
+    }
+    let .Some(cells) = texts(parts, n) else { return .None }
+    .Some(Col { cells, holes })
+}
+
+/// Small or capital letters, as long as all are ASCII.
+priv fn in_case(c: Col, up: bool) -> Option<Col> {
+    let .Text { bytes, ends } = c.cells else { return .None }
+    let out = bytes.clone()
+    let low: u8 = if up { 'a' } else { 'A' }
+    for i in 0..out.len() {
+        let b = out[i]
+        if b >= 128 { return .None }
+        // 32 is all that small and capital letters differ by.
+        if b >= low && b < low + 26 { out[i] = b ^ 32 }
+    }
+    .Some(Col { cells: .Text { bytes: out, ends: ends.clone() }, holes: c.holes.clone() })
 }
 
 priv enum Piece { Fixed(str), Of(Col) }
@@ -773,18 +1248,21 @@ priv fn logic(ends_with: bool, a: Col, b: Col) -> Option<Col> {
     let .Flag(x) = a.cells else { return .None }
     let .Flag(y) = b.cells else { return .None }
     let n = x.len()
-    let out: Vec<bool> = Vec.with_capacity(n)
+    let out: Vec<bool> = Vec.filled(n, false)
     if a.holes.len() == 0 && b.holes.len() == 0 {
-        if ends_with { for i in 0..n { out.push(x[i] || y[i]) } } else { for i in 0..n { out.push(x[i] && y[i]) } }
+        // Both are looked at each time, so that no branch is guessed and many are done at once.
+        let u = x[0..n]
+        let v = y[0..n]
+        if ends_with { for i in 0..n { let k = v[i]; out[i] = if u[i] { true } else { k } } } else { for i in 0..n { let k = v[i]; out[i] = if u[i] { k } else { false } } }
         return .Some(Col { cells: .Flag(out), holes: [] })
     }
-    let holes: Vec<bool> = Vec.with_capacity(n)
+    let holes: Vec<bool> = Vec.filled(n, false)
+    let p: Vec<bool> = if a.holes.len() > 0 { a.holes.clone() } else { Vec.filled(n, false) }
+    let q: Vec<bool> = if b.holes.len() > 0 { b.holes.clone() } else { Vec.filled(n, false) }
     for i in 0..n {
-        let p = a.holes.len() > 0 && a.holes[i]
-        let q = b.holes.len() > 0 && b.holes[i]
-        let settled = (!p && x[i] == ends_with) || (!q && y[i] == ends_with)
-        out.push(if settled { ends_with } else { !ends_with })
-        holes.push(!settled && (p || q))
+        let settled = (!p[i] && x[i] == ends_with) || (!q[i] && y[i] == ends_with)
+        out[i] = settled == ends_with
+        holes[i] = !settled && (p[i] || q[i])
     }
     .Some(Col { cells: .Flag(out), holes })
 }
@@ -799,7 +1277,7 @@ priv fn with_number(op: str, a: [i64], k: i64) -> Option<Cells> needs { std.task
     if op == "%" {
         if k <= 0 { return .None }
         let out: Vec<i64> = Vec.filled(n, 0)
-        if n < MANY { for i in 0..n { out[i] = a[i] % k } } else { std.tasks.par_for_chunks_mut(mut out, PIECE, |p, mut part| { let from = a[p * PIECE..p * PIECE + part.len()]; for i in 0..part.len() { part[i] = from[i] % k } }) }
+        if n < beyond(MANY) { for i in 0..n { out[i] = a[i] % k } } else { let piece = lot(PIECE, n); std.tasks.par_for_chunks_mut(mut out, piece, |p, mut part| { let from = a[p * piece..p * piece + part.len()]; for i in 0..part.len() { part[i] = from[i] % k } }) }
         return .Some(.Whole { of: out, tag: .Whole })
     }
     // One plain loop for each operator: these the compiler turns into vector code.
@@ -833,7 +1311,12 @@ priv fn both_numbers(op: str, a: [i64], b: [i64]) -> Option<Cells> {
 }
 
 priv fn doubles(c: Col) -> Option<Vec<f64>> {
-    match c.cells { .Double(v) => .Some(v.clone()), .Whole { of, tag: .Whole } => { let out: Vec<f64> = Vec.with_capacity(of.len()); for x in of { out.push(x.to_f64()) }; .Some(out) }, _ => .None }
+    match c.cells {
+        .Double(v) => .Some(v.clone()),
+        .Whole { of, tag: .Whole } => { let out: Vec<f64> = Vec.filled(of.len(), 0.0); for i in 0..of.len() { out[i] = of[i].to_f64() }; .Some(out) },
+        .Whole { of, tag: .Units(scale) } => units_as_doubles(of, scale),
+        _ => .None,
+    }
 }
 
 priv fn order_of_bytes(a: [u8], b: [u8]) -> i64 {
@@ -842,10 +1325,19 @@ priv fn order_of_bytes(a: [u8], b: [u8]) -> i64 {
     if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
 }
 
+priv fn texts_compared(op: str, a: Col, b: Col) -> Option<Cells> {
+    let .Text { bytes: p, ends: s } = a.cells else { return .None }
+    let .Text { bytes: q, ends: t } = b.cells else { return .None }
+    let .Some((less, same, more)) = wanted(op) else { return .None }
+    let out: Vec<bool> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { let c = order_of_bytes(text_at(p, s, i), text_at(q, t, i)); out.push(if c < 0 { less } else if c == 0 { same } else { more }) }
+    .Some(.Flag(out))
+}
+
 priv fn operated(op: str, a: Col, b: Col, holes: Vec<bool>) -> Option<Cells> {
     let n = a.len()
     if a.cells is .Whole { of: x, tag } { if b.cells is .Whole { of: y, tag: other } {
-        if tag != other { return .None }
+        if tag != other { return if wanted(op) is .None { .None } else { units_compared(op, a, b) } }
         if wanted(op) is .Some(_) { return both_numbers(op, x, y) }
         if !(tag is .Whole) { return .None }
         let bad = false
@@ -863,12 +1355,7 @@ priv fn operated(op: str, a: Col, b: Col, holes: Vec<bool>) -> Option<Cells> {
         if bad { return .None }
         if op != "/" { return .Some(.Whole { of: out, tag: .Whole }) }
     } }
-    if a.cells is .Text { bytes: p, ends: s } { if b.cells is .Text { bytes: q, ends: t } {
-        let .Some((less, same, more)) = wanted(op) else { return .None }
-        let out: Vec<bool> = Vec.with_capacity(n)
-        for i in 0..n { let c = order_of_bytes(text_at(p, s, i), text_at(q, t, i)); out.push(if c < 0 { less } else if c == 0 { same } else { more }) }
-        return .Some(.Flag(out))
-    } }
+    if a.cells is .Text { .. } && b.cells is .Text { .. } { return texts_compared(op, a, b) }
     let .Some(x) = doubles(a) else { return .None }
     let .Some(y) = doubles(b) else { return .None }
     if wanted(op) is .Some((less, same, more)) {
@@ -876,22 +1363,23 @@ priv fn operated(op: str, a: Col, b: Col, holes: Vec<bool>) -> Option<Cells> {
         for i in 0..n { let c = compare_doubles(x[i], y[i]); out.push(if c < 0 { less } else if c == 0 { same } else { more }) }
         return .Some(.Flag(out))
     }
-    let out: Vec<f64> = Vec.with_capacity(n)
+    // The first side becomes the answer.
+    let z = y[0..n]
     match op {
-        "+" => for i in 0..n { out.push(x[i] + y[i]) },
-        "-" => for i in 0..n { out.push(x[i] - y[i]) },
-        "*" => for i in 0..n { out.push(x[i] * y[i]) },
-        "/" => for i in 0..n { if y[i] == 0.0 && !(holes.len() > 0 && holes[i]) { return .None }; out.push(x[i] / y[i]) },
+        "+" => for i in 0..n { x[i] = x[i] + z[i] },
+        "-" => for i in 0..n { x[i] = x[i] - z[i] },
+        "*" => for i in 0..n { x[i] = x[i] * z[i] },
+        "/" => { for i in 0..n { if z[i] == 0.0 && !(holes.len() > 0 && holes[i]) { return .None } }; for i in 0..n { x[i] = x[i] / z[i] } },
         _ => return .None,
     }
-    .Some(.Double(out))
+    .Some(.Double(x))
 }
 
 // ---- groups: rows with equal keys. NULL is NULL here, NaN is NaN, and -0.0 is 0.0. ----
 
 priv const EMPTY: u64 = 18446744073709551615
 
-priv fn mixed(h: u64, x: u64) -> u64 { let y = (h ^ x).wrapping_mul(0x9E3779B97F4A7C15); y ^ (y >> 32) }
+fn mixed(h: u64, x: u64) -> u64 { let y = (h ^ x).wrapping_mul(0x9E3779B97F4A7C15); y ^ (y >> 32) }
 
 priv fn hash_bytes(b: [u8]) -> u64 {
     let h = b.len().wrapping_mul(0x9E3779B97F4A7C15)
@@ -910,7 +1398,17 @@ priv fn same_cell(c: Col, i: u64, j: u64) -> bool {
         .Whole { of, .. } => of[i] == of[j],
         .Double(v) => double_bits(v[i]) == double_bits(v[j]),
         .Flag(v) => v[i] == v[j],
-        .Text { bytes, ends } => order_of_bytes(text_at(bytes, ends, i), text_at(bytes, ends, j)) == 0,
+        .Text { bytes, ends } | .Blob { bytes, ends } | .Form { bytes, ends } => order_of_bytes(text_at(bytes, ends, i), text_at(bytes, ends, j)) == 0,
+        .Records { fields, .. } => { for f in fields { if !same_cell(f, i, j) { return false } }; true },
+        .Lists { ends, items } => {
+            let (a, b) = (begin_of(ends, i), begin_of(ends, j))
+            if ends[i] - a != ends[j] - b { return false }
+            for k in 0..ends[i] - a { if !same_cell(items.view(), a + k, b + k) { return false } }
+            true
+        },
+        .Short { of, .. } => of[i] == of[j],
+        .Brief { bytes, ends } => order_of_bytes(brief_at(bytes, ends, i), brief_at(bytes, ends, j)) == 0,
+        .Same { of, each } => of[i] == of[j] || same_cell(each.view(), of[i].to_u64(), of[j].to_u64()),
         _ => false,
     }
 }
@@ -921,13 +1419,14 @@ pub struct Groups { pub of: Vec<u64>, pub first: Vec<u64> }
 /// The smallest and largest number, when no more than `most` numbers lie between them.
 fn narrow(v: [i64], most: u64) -> Option<(i64, u64)> needs { std.tasks.Tasks } {
     if v.len() == 0 { return .None }
-    let (low, high) = ends_of(v[0..if v.len() < MANY { v.len() } else { PIECE }])
+    let piece = lot(PIECE, v.len())
+    let (low, high) = ends_of(v[0..if v.len() < beyond(MANY) { v.len() } else { piece }])
     // One piece can be enough to see that they are too far apart.
     if high.wrapping_sub(low).to_u64() > most { return .None }
-    if v.len() >= MANY {
+    if v.len() >= beyond(MANY) {
         let jobs: Vec<u64> = []
-        for k in 1..(v.len() - 1) / PIECE + 1 { jobs.push(k * PIECE) }
-        let all: Vec<(i64, i64)> = std.tasks.par_map(jobs, |from| ends_of(v[from..if from + PIECE < v.len() { from + PIECE } else { v.len() }]))
+        for k in 1..(v.len() - 1) / piece + 1 { jobs.push(k * piece) }
+        let all: Vec<(i64, i64)> = std.tasks.par_map(jobs, |from| ends_of(v[from..if from + piece < v.len() { from + piece } else { v.len() }]))
         for (a, b) in all { if a < low { low = a }; if b > high { high = b } }
     }
     let size = high.wrapping_sub(low).to_u64()
@@ -946,7 +1445,7 @@ fn groups_of(keys: Vec<Col>, n: u64) -> Groups needs { std.tasks.Tasks } {
     let of: Vec<u64> = Vec.with_capacity(n)
     let first: Vec<u64> = []
     if keys.len() == 0 { return Groups { of: Vec.filled(n, 0), first: if n > 0 { [0] } else { [] } } }
-    if keys.len() == 1 && keys[0].holes.len() == 0 { if keys[0].cells is .Whole { of: v, .. } { if narrow(v, 4 * n + 1024) is .Some((low, size)) {
+    if keys.len() == 1 && keys[0].holes.len() == 0 { if keys[0].cells is .Whole { of: v, .. } { if narrow(v, near(4 * n + 1024)) is .Some((low, size)) {
         let place: Vec<u64> = Vec.filled(size + 1, EMPTY)
         let all: Vec<u64> = Vec.filled(n, 0)
         for i in 0..n {
@@ -957,19 +1456,14 @@ fn groups_of(keys: Vec<Col>, n: u64) -> Groups needs { std.tasks.Tasks } {
         }
         return Groups { of: all, first }
     } } }
-    for k in keys { if k.cells is .Any(_) || k.cells is .Unread(_) { return marked_groups(keys, n) } }
+    for k in keys { if !k.is_flat() {
+        // Where all of a key is NULL it tells no rows apart, as in the subtotals of ROLLUP.
+        let own: Vec<Col> = []
+        for c in keys { if !c.is_all_null() { own.push(c.clone()) } }
+        return if own.len() < keys.len() { groups_of(own, n) } else { marked_groups(keys, n) }
+    } }
     let hashes: Vec<u64> = Vec.filled(n, 0)
-    for k in keys {
-        match k.cells {
-            .Whole { of: v, .. } => for i in 0..n { hashes[i] = mixed(hashes[i], v[i].to_u64()) },
-            .Double(v) => for i in 0..n { hashes[i] = mixed(hashes[i], double_bits(v[i])) },
-            .Flag(v) => for i in 0..n { hashes[i] = mixed(hashes[i], if v[i] { 1 } else { 0 }) },
-            .Text { bytes, ends } => for i in 0..n { hashes[i] = mixed(hashes[i], hash_bytes(text_at(bytes, ends, i))) },
-            _ => (),
-        }
-        // What stands behind NULL must not count.
-        if k.holes.len() > 0 { for i in 0..n { if k.holes[i] { hashes[i] = 0xdeadbeefcafef00d } } }
-    }
+    for k in keys { k.hash_into(mut hashes) }
     let size: u64 = 64
     while size < n * 2 { size = size * 2 }
     let table: Vec<u64> = Vec.filled(size, EMPTY)
@@ -1010,6 +1504,9 @@ fn Col.plain(c: Col) -> Col {
     match c.cells {
         .Double(v) => { let out: Vec<f64> = Vec.with_capacity(v.len()); for x in v { out.push(if x == 0.0 { 0.0 } else { x }) }; Col { cells: .Double(out), holes: c.holes.clone() } },
         .Any(v) => { let out: Vec<Value> = []; for x in v { out.push(plain_zero(x)) }; Col { cells: .Any(out), holes: [] } },
+        .Lists { ends, items } => Col { cells: .Lists { ends: ends.clone(), items: Box.new(items.view().plain()) }, holes: c.holes.clone() },
+        .Records { fields, count } => { let out: Vec<Col> = []; for f in fields { out.push(f.plain()) }; Col { cells: .Records { fields: out, count }, holes: c.holes.clone() } },
+        .Same { of, each } => Col { cells: .Same { of: of.clone(), each: Box.new(each.view().plain()) }, holes: c.holes.clone() },
         _ => c.clone(),
     }
 }
@@ -1026,11 +1523,12 @@ priv fn codes(c: Col, key: Key) -> Option<(Vec<u64>, u64)> needs { std.tasks.Tas
         .Whole { of, .. } => {
             let .Some((low, size)) = narrow(of, 9223372036854775807) else { return if n == 0 { .Some(([], 0)) } else { .None } }
             top = size
-            if n >= MANY {
+            if n >= beyond(MANY) {
                 raw = Vec.filled(n, 0)
                 let down = key.down
-                std.tasks.par_for_chunks_mut(mut raw, PIECE, |p, mut part| {
-                    let from = of[p * PIECE..p * PIECE + part.len()]
+                let piece = lot(PIECE, n)
+                std.tasks.par_for_chunks_mut(mut raw, piece, |p, mut part| {
+                    let from = of[p * piece..p * piece + part.len()]
                     if down { for i in 0..part.len() { part[i] = size - from[i].wrapping_sub(low).to_u64() } } else { for i in 0..part.len() { part[i] = from[i].wrapping_sub(low).to_u64() } }
                 })
                 turned = down
@@ -1067,14 +1565,16 @@ fn packed(by: Vec<Col>, keys: Vec<Key>, n: u64, ahead: u64) -> Option<Packed> ne
     let out: Vec<u64> = []
     let used: u64 = 0
     let rest: u64 = 0
+    let most = if as_small() { 0 } else { KEY_BITS }
     for k in 0..by.len() {
         let .Some((raw, top)) = codes(by[k], keys[k]) else { return .None }
         let bits = bits_of(top)
         used += bits
         if k >= ahead { rest += bits }
-        if used > 63 { return .None }
-        if k == 0 { out = raw } else if n < MANY { for i in 0..n { out[i] = (out[i] << bits) | raw[i] } } else {
-            std.tasks.par_for_chunks_mut(mut out, PIECE, |p, mut part| { let from = raw[p * PIECE..p * PIECE + part.len()]; for i in 0..part.len() { part[i] = (part[i] << bits) | from[i] } })
+        if used > most { return .None }
+        if k == 0 { out = raw } else if n < beyond(MANY) { for i in 0..n { out[i] = (out[i] << bits) | raw[i] } } else {
+            let piece = lot(PIECE, n)
+            std.tasks.par_for_chunks_mut(mut out, piece, |p, mut part| { let from = raw[p * piece..p * piece + part.len()]; for i in 0..part.len() { part[i] = (part[i] << bits) | from[i] } })
         }
     }
     if by.len() == 0 { out = Vec.filled(n, 0) }
@@ -1084,7 +1584,7 @@ fn packed(by: Vec<Col>, keys: Vec<Key>, n: u64, ahead: u64) -> Option<Packed> ne
 /// The places of the rows in order. Rows with equal keys keep theirs. With `most`, only the first of them.
 fn places_by(by: Vec<Col>, keys: Vec<Key>, n: u64, most: Option<u64>) -> Vec<u64> needs { std.tasks.Tasks } {
     if packed(by, keys, n, 0) is .Some(p) {
-        if most is .Some(k) { if k < 1024 && k * 16 < n { return if n < MANY { first_places(p.code, k) } else { first_of_all(p.code, k) } } }
+        if most is .Some(k) { if k < FIRST_ROWS && (k * FIRST_SHARE < n || as_large()) { return if n < beyond(MANY) { first_places(p.code, k) } else { first_of_all(p.code, k) } } }
         return in_line(p.code, p.bits).places
     }
     let values: Vec<Vec<Value>> = Vec.with_capacity(n)
@@ -1097,13 +1597,18 @@ struct Line { places: Vec<u64>, code: Vec<u64> }
 
 fn in_line(code: Vec<u64>, bits: u64) -> Line needs { std.tasks.Tasks } {
     let n = code.len()
+    // After a window over the same keys they are in order already.
+    let rising = true
+    for i in 1..n { if code[i] < code[i - 1] { rising = false; break } }
+    if rising { return Line { places: in_places(n), code: code.clone() } }
     let low = bits_of(n)
     if bits + low <= 64 {
         let now: Vec<u64> = Vec.filled(n, 0)
-        if n < MANY { for i in 0..n { now[i] = (code[i] << low) | i } } else {
-            std.tasks.par_for_chunks_mut(mut now, PIECE, |p, mut part| { let from = code[p * PIECE..p * PIECE + part.len()]; for i in 0..part.len() { part[i] = (from[i] << low) | (p * PIECE + i) } })
+        if n < beyond(MANY) { for i in 0..n { now[i] = (code[i] << low) | i } } else {
+            let piece = lot(PIECE, n)
+            std.tasks.par_for_chunks_mut(mut now, piece, |p, mut part| { let from = code[p * piece..p * piece + part.len()]; for i in 0..part.len() { part[i] = (from[i] << low) | (p * piece + i) } })
         }
-        if n >= MANY && bits > 0 { return in_line_at_once(now, low, bits) }
+        if n >= beyond(MANY) && bits > 0 { return in_line_at_once(now, low, bits) }
         let then: Vec<u64> = Vec.filled(n, 0)
         let shift = low
         while shift < low + bits {
@@ -1145,9 +1650,10 @@ priv fn after(code: [u64], a: u64, b: u64) -> bool { code[a] > code[b] || (code[
 /// The `k` smallest of many: those of every piece first.
 priv fn first_of_all(code: Vec<u64>, k: u64) -> Vec<u64> needs { std.tasks.Tasks } {
     let jobs: Vec<u64> = []
-    for p in 0..(code.len() - 1) / PIECE + 1 { jobs.push(p * PIECE) }
+    let piece = lot(PIECE, code.len())
+    for p in 0..(code.len() - 1) / piece + 1 { jobs.push(p * piece) }
     let found: Vec<Vec<u64>> = std.tasks.par_map(jobs, |from| {
-        let own = first_places(code[from..if from + PIECE < code.len() { from + PIECE } else { code.len() }].to_vec(), k)
+        let own = first_places(code[from..if from + piece < code.len() { from + piece } else { code.len() }].to_vec(), k)
         for i in 0..own.len() { own[i] += from }
         own
     })
@@ -1235,7 +1741,7 @@ priv fn first_places(code: Vec<u64>, k: u64) -> Vec<u64> {
     heap
 }
 
-test "columns keep their values" { provide { std.tasks.PoolTasks } {
+test "columns keep their values" { provide { std.tasks.PoolTasks, NoPython } {
     let v: Vec<Value> = [.Text("b"), .Null, .Text(""), .Text("a")]
     let c = Col.of(v.clone())
     assert c.values()? == v
@@ -1245,7 +1751,7 @@ test "columns keep their values" { provide { std.tasks.PoolTasks } {
     assert groups_of([Col.of([.Double(0.0), .Double(-0.0), .Null, .Null])], 4).of == [0u64, 0, 1, 1].to_vec()
 } }
 
-test "the first rows are those of the whole order" { provide { std.tasks.PoolTasks } {
+test "the first rows are those of the whole order" { provide { std.tasks.PoolTasks, NoPython } {
     let v: Vec<Value> = []
     for i in 0u64..5000 { v.push(.Whole((i * 7919 % 977).to_i64())) }
     let c = Col.of(v)

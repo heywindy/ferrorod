@@ -1,6 +1,9 @@
 /// gRPC over one connection. Unlike the server of `pkg/grpc`, an answer may take its time here: it can come from a file or another server.
 namespace ferrorod
 
+/// How many bytes of answers may wait for the clients of one connection.
+priv const MOST_WAITING: u64 = 1099511627776
+
 priv struct Call { stream: u32, path: str, body: std.bytes.Bytes }
 
 priv fn send(mut socket: http.H2Socket, stream: u32, a: Answer) fails { http.H2Error } {
@@ -24,8 +27,26 @@ priv fn message_of(body: [u8]) -> Option<[u8]> {
     .Some(body[5..5 + n])
 }
 
-pub fn serve(move fd: std.os.Fd, sessions: Registry) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
-    let socket = http.H2Socket.accept(move fd, http.H2Config.streaming()) catch { e => return }
+/// Takes a piece of a request. Gives whether it was the last one.
+priv fn take_data(mut socket: http.H2Socket, mut calls: Vec<Call>, stream: u32, bytes: [u8], last: bool) -> bool fails { http.H2Error } {
+    let size: u64 = 0
+    for c in mut calls { if c.stream == stream { c.body.push_bytes(bytes); size = c.body.len() } }
+    if size > LARGEST_PLAN + 5 {
+        calls.retain { c => c.stream != stream }
+        send(mut socket, stream, Answer.bad(grpc.Status { code: .ResourceExhausted, message: "gRPC message exceeds maximum size $LARGEST_PLAN", details_bin: .None }))?
+        return false
+    }
+    // Without this the client waits when it has sent 4 MB, for ever.
+    if !last { socket.release_stream_capacity(stream, bytes.len)? }
+    last
+}
+
+pub fn serve(move fd: std.os.Fd, sessions: Registry) needs { Machine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+    let how = http.H2Config.streaming()
+    // An answer waits here until the client takes it, whatever its size. By itself this takes 4 MB of one, and fails for more.
+    how.max_send_body = MOST_WAITING
+    how.max_send_buffered = MOST_WAITING
+    let socket = http.H2Socket.accept(move fd, how) catch { e => return }
     let calls: Vec<Call> = []
     while true {
         let polled = try { socket.poll_stream(std.sys.Clock.now() + 60000000000)? } catch { http.H2Error { stream, code: _ } => { if stream == 0 { break }; continue }, _ => break }
@@ -41,8 +62,7 @@ pub fn serve(move fd: std.os.Fd, sessions: Registry) needs { std.tasks.Tasks, st
                     if end_stream { done = .Some(stream) }
                 },
                 .Data { stream, bytes, end_stream } => {
-                    for c in mut calls { if c.stream == stream { c.body.push_bytes(bytes.view_of()) } }
-                    if end_stream { done = .Some(stream) }
+                    if take_data(mut socket, mut calls, stream, bytes.view_of(), end_stream) catch { http.H2Error { .. } => continue } { done = .Some(stream) }
                 },
                 .Trailers { stream, .. } => { done = .Some(stream) },
                 .Reset { stream, .. } => calls.retain { c => c.stream != stream },
@@ -55,7 +75,8 @@ pub fn serve(move fd: std.os.Fd, sessions: Registry) needs { std.tasks.Tasks, st
             if c.stream != stream { continue }
             let name = if c.path.starts_with("/spark.connect.SparkConnectService/") { c.path[35..c.path.len()].clone() } else { c.path.clone() }
             let a = match message_of(c.body.view_of()) { .Some(m) => sessions.answer(name, m), .None => Answer.bad(grpc.Status.internal("ferrorod cannot read a compressed or empty request")) }
-            send(mut socket, stream, a) catch { http.H2Error { .. } => () }
+            // A client that hears nothing would wait for ever.
+            send(mut socket, stream, a) catch { http.H2Error { .. } => socket.reset(stream, .Internal) }
         }
         calls.retain { c => c.stream != stream }
     }

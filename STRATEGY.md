@@ -9,31 +9,34 @@ The job: run a PySpark test suite on a laptop or in CI without a JVM. Not a clus
 3. **Proof by use.** With a real Spark at hand, the engine and Spark both answer and are compared. Every difference is a bug with its own reproduction.
 4. **Small enough to forget.** One binary of a few MB, a few MB of memory, ready in milliseconds.
 
-Published only when all of these hold, measured on one computer with the same client:
+These are the aims, measured on one computer with the same client. Releases came out before all of them were met; the last column says what is true today.
 
-| | must be |
-|---|---|
-| answers that differ from Spark | 0 |
-| examples in PySpark's own documentation that work completely (`tests/doctests.py`) | more than Sail |
-| questions from the issues of others (`tests/against_spark.py`) | more than Sail |
-| size, memory and first answer against Spark | 100 times better |
-| a real test suite against Sail | clearly faster |
-| large data against Sail | not slower on what the engine claims |
+| | must be | today |
+|---|---|---|
+| answers that differ from Spark without a reason | 0 | met: 0 of 26,337 recorded ones. Those with a reason are in [docs/differences.md](docs/differences.md) |
+| examples in PySpark's own documentation that work completely (`tests/doctests.py`) | more than Sail | met |
+| questions from the issues of others (`tests/against_spark.py`) | more than Sail | met |
+| memory and first answer against Spark | 100 times better | met |
+| size against Spark | 100 times smaller | **not met:** 10 MB against 458 MB for PySpark with its jars, without Java. That is 46 times |
+| a real test suite against Sail | clearly faster | **not measured** in a way that anyone can repeat |
+| large data against Sail | not slower on what the engine claims | **met in part:** for seven questions about whole numbers. DOUBLE, DECIMAL and files are not measured here, and functions in Python over many rows are slower |
 
-## Where it stands (2026-12-31, one Mac with 10 cores)
+## Where it stands
+
+The numbers without another date are of ferrorod 0.0.16 (commit 42e6270a01), Apple M2 Pro with 10 cores and 32 GB, 2026-12-31.
 
 | | ferrorod | Sail 0.8 | Spark 4.0 |
 |---|---|---|---|
 | documented things of PySpark that work completely, of 709 | **658** | 583 | 704 |
 | examples in them that print something else than Spark | 6 | 102 | |
-| programs of `tests/frames.py` with the same answer, of 1,790 | **1,751** | 966 (1,135 when `nullable` does not count) | |
-| questions in SQL, of 170, with the same rows, names, types and notes of columns | **166** | 87 (138 when only the rows count) | |
+| programs of `tests/frames.py` with the same answer, of the 1,790 of 2026-12-30 | **1,751** | 966 (1,135 when `nullable` does not count) | |
+| questions in SQL, of 170, with the same rows, names, types and notes of columns | **167** | 87 (138 when only the rows count) | |
 | of these, from the issues of others, of 112 | **109** | 46 (89 when only the rows count) | |
 | first answer | **14 ms** | 91 ms | 3,766 ms |
-| one small question | **0.96 ms** | 2.05 ms | 21.97 ms |
+| one small question | **0.96 ms** | 2.05 ms | 22 ms |
 | memory | **3.5 MB** | 69 MB | 991 MB |
 
-The row of `tests/frames.py` and the two paragraphs below are from 2026-12-30.
+The row of `tests/frames.py` and the two paragraphs below are from 2026-12-30. Since then the programs became 4,995, of which 4,867 have the same answer and 124 are refused; in 4 more Spark is wrong or fails, and none is different. Sail was not asked again. [docs/differences.md](docs/differences.md) names what is refused and what differs.
 
 To measure it yourself: [tests/servers.example.json](tests/servers.example.json) says how each server is started. Only Spark needs Java; [CONTRIBUTING.md](CONTRIBUTING.md#with-a-real-spark) says where to get it.
 

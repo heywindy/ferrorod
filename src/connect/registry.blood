@@ -1,16 +1,17 @@
 /// All sessions of the server. Clients share one connection between sessions, so a session belongs to its name and not to a connection.
 namespace ferrorod
 
-priv struct Seats { idle: Vec<Session>, busy: Vec<str>, shelf: Shelf }
+priv struct Seats { idle: Vec<Session>, busy: Vec<str>, shelf: Shelf, gone: Vec<(str, u64)> = [] }
 
 pub struct Registry { priv place: Place, priv seats: std.sync.Mutex<Seats> }
 
 pub fn Registry.new(move place: Place) -> Registry {
-    Registry { place: move place, seats: std.sync.Mutex.new(Seats { idle: Vec.new_linear<Session>(), busy: [], shelf: Shelf.new() }) }
+    let shelf = Shelf.new(place.catalogs)
+    Registry { place: move place, seats: std.sync.Mutex.new(Seats { idle: Vec.new_linear<Session>(), busy: [], shelf }) }
 }
 
 /// The session while nobody else uses it, or `None` while somebody does.
-priv fn Registry.take(r: Registry, id: str) -> Option<Session> needs { std.tasks.Tasks } {
+priv fn Registry.take(r: Registry, id: str) -> Option<Session> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Process } {
     std.sync.Mutex.with(r.seats) { mut seats =>
         if seats.busy.contains(id) { Option.None } else {
             seats.busy.push(id.clone())
@@ -18,14 +19,14 @@ priv fn Registry.take(r: Registry, id: str) -> Option<Session> needs { std.tasks
             for i in 0..seats.idle.len() { if seats.idle[i].id == id { at = i } }
             // There is none at the end of the list, and then the session is new.
             let s = seats.idle.swap_remove(at) catch { std.NotFound { .. } => Session.new(r.place, id) }
-            s.engine.sync(seats.shelf)
+            s.catch_up(seats.shelf)
             Option.Some(move s)
         }
     }
 }
 
 /// Calls of one session wait for each other; those of different sessions do not.
-pub fn Registry.answer(r: Registry, path: str, request: [u8]) -> Answer needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+pub fn Registry.answer(r: Registry, path: str, request: [u8]) -> Answer needs { Machine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
     let id = std.bytes.to_str(inside(request, 1) catch { Broken { .. } => request[0..0] }) ?? ""
     let taken = r.take(id)
     while taken is .None {
@@ -39,8 +40,9 @@ pub fn Registry.answer(r: Registry, path: str, request: [u8]) -> Answer needs { 
         .Some(session) => {
             let a = session.answer(path, request)
             if path == "ReleaseSession" {
+                let told = session.marked.clone()
                 session.close()
-                std.sync.Mutex.with(r.seats) { mut seats => seats.busy.retain { b => b != id } }
+                std.sync.Mutex.with(r.seats) { mut seats => seats.gone = counted_with(seats.gone, told); seats.busy.retain { b => b != id } }
             } else {
                 std.sync.Mutex.with(r.seats) { mut seats =>
                     seats.busy.retain { b => b != id }
@@ -53,7 +55,13 @@ pub fn Registry.answer(r: Registry, path: str, request: [u8]) -> Answer needs { 
     }
 }
 
-pub fn Registry.close(move r: Registry) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
+/// Ends the report of open orders.
+pub fn Registry.tell_end(r: Registry) needs { std.sys.Fs, std.sys.Stdio } {
+    if r.place.ties == "" && r.place.known.len() == 0 { return }
+    tell_end(r.place.ties, std.sync.Mutex.with(r.seats) { mut seats => let all = seats.gone.clone(); for s in seats.idle { all = counted_with(all, s.marked) }; all }, r.place.known)
+}
+
+pub fn Registry.close(move r: Registry) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let Registry { seats, .. } = move r
     let Seats { idle, .. } = std.sync.Mutex.into_inner(move seats)
     Vec.drain_with(move idle) { move s => s.close() }

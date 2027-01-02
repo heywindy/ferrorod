@@ -1,0 +1,279 @@
+/// Tables at rest: what a checkpoint keeps lies in files of the server, column by column, and takes no memory until somebody asks for a column.
+///
+/// The cells are written as they lie in memory, so that what comes back is the same to the last bit; no other program reads these files.
+/// They stand in a folder that only the owner may open, and the guard process removes it when the server is gone, however it went.
+namespace ferrorod
+
+/// The codec of such a chunk, beside those that Parquet numbers.
+pub const OWN: i64 = -1
+/// The time of a file that nobody but this server writes, so nobody has to look whether it is still the same.
+const OURS: i64 = -1
+/// So many rows lie together at least, however wide they are.
+priv const LEAST_LOT: u64 = 4096
+/// A chunk should not take much more than this.
+priv const CHUNK: u64 = 8388608
+/// Between two steps it has to be so many times as much, since the next step may be the last.
+priv const BETWEEN: u64 = 8
+
+/// How many rows of these columns lie together.
+priv fn lot_of(t: Table) -> u64 needs { std.tasks.Tasks } {
+    if as_large() { return lot(LOT, t.count) }
+    let widest: u64 = 1
+    for c in t.cols { let n = c.held() / t.count + 1; if n > widest { widest = n } }
+    let n = CHUNK / widest
+    if n > LOT { LOT } else if n < LEAST_LOT { LEAST_LOT } else { n }
+}
+
+/// Something lies in the file that this version does not know, or it is not whole.
+priv fn no_rest() -> SqlError { broken("a checkpoint is damaged") }
+
+priv struct Pen { out: Vec<u8> }
+
+priv fn Pen.byte(mut p: Pen, x: u8) { p.out.push(x) }
+priv fn Pen.number(mut p: Pen, x: u64) { let at = p.out.len(); for _ in 0..8 { p.out.push(0) }; p.out.put_u64_le(at, x) }
+priv fn Pen.bytes(mut p: Pen, x: [u8]) { p.number(x.len); let at = p.room(x.len); if x.len > 0 { let _ = std.slice.copy_bytes(mut p.out[at..at + x.len], x) } }
+priv fn Pen.room(mut p: Pen, n: u64) -> u64 { let at = p.out.len(); p.out.append_copy(Vec.filled(n, 0u8)); at }
+priv fn Pen.flags(mut p: Pen, v: [bool]) { let at = p.room(v.len); for i in 0..v.len { p.out[at + i] = if v[i] { 1 } else { 0 } } }
+
+/// Where each text ends, in four bytes if that is enough.
+priv fn Pen.ends(mut p: Pen, ends: [u64]) {
+    let wide = ends.len > 0 && ends[ends.len - 1] > 4294967295
+    p.byte(if wide { 1 } else { 0 })
+    let at = p.room(ends.len * if wide { 8 } else { 4 })
+    if wide { for i in 0..ends.len { p.out.put_u64_le(at + 8 * i, ends[i]) } } else { for i in 0..ends.len { p.out.put_u32_le(at + 4 * i, ends[i].to_u32()) } }
+}
+
+priv fn Pen.tag(mut p: Pen, t: Tag) { match t { .Whole => p.number(0), .Date => p.number(1), .Moment => p.number(2), .Units(n) => { p.number(3); p.number(n.cast_unsigned()) } } }
+
+priv fn Pen.values(mut p: Pen, v: Vec<Value>) { p.number(v.len()); for x in v { p.value(x) } }
+
+priv fn Pen.value(mut p: Pen, v: Value) {
+    match v {
+        .Null => p.byte(0),
+        .Bool(b) => { p.byte(1); p.byte(if b { 1 } else { 0 }) },
+        .Whole(n) => { p.byte(2); p.number(n.cast_unsigned()) },
+        .Double(d) => { p.byte(3); p.number(d.to_bits()) },
+        .Text(t) => { p.byte(4); p.bytes(std.bytes.of_str(t).view_of()) },
+        .Bytes(b) => { p.byte(5); p.bytes(b.view_of()) },
+        .Date(n) => { p.byte(6); p.number(n.cast_unsigned()) },
+        .Moment(n) => { p.byte(7); p.number(n.cast_unsigned()) },
+        .Decimal { units, scale } => { p.byte(8); p.number(units.cast_unsigned()); p.number(scale.cast_unsigned()) },
+        .Big { units, scale } => { p.byte(9); p.bytes(std.bytes.of_str("$units").view_of()); p.number(scale.cast_unsigned()) },
+        .List(x) => { p.byte(10); p.values(x) },
+        .Record(x) => { p.byte(11); p.values(x) },
+        .Map(x) => { p.byte(12); p.values(x) },
+        .Span { n, from, to } => { p.byte(13); p.number(n.cast_unsigned()); p.number(from.cast_unsigned()); p.number(to.cast_unsigned()) },
+        .Calendar { months, days, micros } => { p.byte(14); p.number(months.cast_unsigned()); p.number(days.cast_unsigned()); p.number(micros.cast_unsigned()) },
+        .Variant(t) => { p.byte(15); p.bytes(std.bytes.of_str(t).view_of()) },
+    }
+}
+
+/// All cells of a column.
+priv fn Pen.col(mut p: Pen, c: Col) needs { std.tasks.Tasks } {
+    match c.cells {
+        // Every row gets its own again: whoever reads it takes rows out of it, not the shared ones.
+        .Same { of, each } => { let own = each.view().pick(wide_places(of)); own.holes = if c.holes.len() == 0 { own.holes.clone() } else { both_holes(c, own) }; p.col(own); return },
+        .Short { .. } | .Brief { .. } => { p.col(c.pick(in_places(c.len()))); return },
+        _ => (),
+    }
+    p.number(c.len())
+    p.byte(if c.holes.len() > 0 { 1 } else { 0 })
+    p.flags(c.holes)
+    match c.cells {
+        .Whole { of, tag } => { p.byte(1); p.tag(tag); let at = p.room(of.len() * 8); for i in 0..of.len() { p.out.put_u64_le(at + 8 * i, of[i].cast_unsigned()) } },
+        .Double(v) => { p.byte(2); let at = p.room(v.len() * 8); for i in 0..v.len() { p.out.put_u64_le(at + 8 * i, v[i].to_bits()) } },
+        .Flag(v) => { p.byte(3); p.flags(v) },
+        .Text { bytes, ends } => { p.byte(4); p.ends(ends); p.bytes(bytes) },
+        .Blob { bytes, ends } => { p.byte(5); p.ends(ends); p.bytes(bytes) },
+        .Form { bytes, ends } => { p.byte(6); p.ends(ends); p.bytes(bytes) },
+        .Lists { ends, items } => { p.byte(7); p.ends(ends); p.col(items.view()) },
+        .Records { fields, .. } => { p.byte(8); p.number(fields.len()); for f in fields { p.col(f) } },
+        .Any(v) => { p.byte(9); for x in v { p.value(x) } },
+        _ => p.byte(0),
+    }
+}
+
+/// NULL where the row is, or where the cell is that it shares.
+priv fn both_holes(c: Col, own: Col) -> Vec<bool> { let out: Vec<bool> = Vec.with_capacity(c.len()); for i in 0..c.len() { out.push(c.holes[i] || own.is_hole(i)) }; out }
+
+priv struct Eye { data: [u8], at: u64 }
+
+priv fn Eye.byte(mut e: Eye) -> u8 fails { SqlError } { if e.at >= e.data.len { fail no_rest() }; e.at += 1; e.data[e.at - 1] }
+priv fn Eye.number(mut e: Eye) -> u64 fails { SqlError } { let at = e.skip(8)?; std.bytes.load_u64_le(e.data, at) }
+priv fn Eye.signed(mut e: Eye) -> i64 fails { SqlError } { let at = e.skip(8)?; std.bytes.load_i64_le(e.data, at) }
+/// Where the next `n` bytes begin.
+priv fn Eye.skip(mut e: Eye, n: u64) -> u64 fails { SqlError } { if n > e.data.len - e.at { fail no_rest() }; let at = e.at + 0; e.at += n; at }
+priv fn Eye.bytes(mut e: Eye) -> Vec<u8> fails { SqlError } { let n = e.number()?; let at = e.skip(n)?; e.data[at..at + n].to_vec() }
+priv fn Eye.flags(mut e: Eye, n: u64) -> Vec<bool> fails { SqlError } { let at = e.skip(n)?; let out: Vec<bool> = Vec.filled(n, false); for i in 0..n { out[i] = e.data[at + i] != 0 }; out }
+priv fn Eye.text(mut e: Eye) -> str fails { SqlError } { std.bytes.to_str(e.bytes()?) ?? (fail no_rest()) }
+
+priv fn Eye.ends(mut e: Eye, n: u64) -> Vec<u64> fails { SqlError } {
+    let wide = e.byte()? == 1
+    let at = e.skip(n * if wide { 8 } else { 4 })?
+    let out: Vec<u64> = Vec.filled(n, 0)
+    if wide { for i in 0..n { out[i] = std.bytes.load_u64_le(e.data, at + 8 * i) } } else { for i in 0..n { out[i] = std.bytes.load_u32_le(e.data, at + 4 * i).to_u64() } }
+    out
+}
+
+priv fn Eye.tag(mut e: Eye) -> Tag fails { SqlError } { match e.number()? { 0 => .Whole, 1 => .Date, 2 => .Moment, 3 => .Units(e.signed()?), _ => fail no_rest() } }
+
+priv fn Eye.values(mut e: Eye, n: u64) -> Vec<Value> fails { SqlError } { let out: Vec<Value> = []; for _ in 0..n { out.push(e.value()?) }; out }
+
+priv fn Eye.value(mut e: Eye) -> Value fails { SqlError } {
+    match e.byte()? {
+        0 => .Null,
+        1 => .Bool(e.byte()? == 1),
+        2 => .Whole(e.signed()?),
+        3 => .Double(f64.from_bits(e.number()?)),
+        4 => .Text(e.text()?),
+        5 => .Bytes(e.bytes()?),
+        6 => .Date(e.signed()?),
+        7 => .Moment(e.signed()?),
+        8 => { let units = e.signed()?; .Decimal { units, scale: e.signed()? } },
+        9 => { let digits = e.text()?; let units = std.bigint.BigInt.parse_radix(digits, 10) catch { std.Malformed { .. } => fail no_rest() }; .Big { units, scale: e.signed()? } },
+        10 => { let n = e.number()?; .List(e.values(n)?) },
+        11 => { let n = e.number()?; .Record(e.values(n)?) },
+        12 => { let n = e.number()?; .Map(e.values(n)?) },
+        13 => { let n = e.signed()?; let from = e.signed()?; .Span { n, from, to: e.signed()? } },
+        14 => { let months = e.signed()?; let days = e.signed()?; .Calendar { months, days, micros: e.signed()? } },
+        15 => .Variant(e.text()?),
+        _ => fail no_rest(),
+    }
+}
+
+priv fn Eye.col(mut e: Eye) -> Col fails { SqlError } {
+    let n = e.number()?
+    let holes: Vec<bool> = if e.byte()? == 1 { e.flags(n)? } else { [] }
+    let cells: Cells = match e.byte()? {
+        0 => .Unread(n),
+        1 => { let tag = e.tag()?; let at = e.skip(n * 8)?; let of: Vec<i64> = Vec.filled(n, 0); for i in 0..n { of[i] = std.bytes.load_i64_le(e.data, at + 8 * i) }; .Whole { of, tag } },
+        2 => { let at = e.skip(n * 8)?; let v: Vec<f64> = Vec.filled(n, 0.0); for i in 0..n { v[i] = f64.from_bits(std.bytes.load_u64_le(e.data, at + 8 * i)) }; .Double(v) },
+        3 => .Flag(e.flags(n)?),
+        4 => { let ends = e.ends(n)?; .Text { bytes: e.bytes()?, ends } },
+        5 => { let ends = e.ends(n)?; .Blob { bytes: e.bytes()?, ends } },
+        6 => { let ends = e.ends(n)?; .Form { bytes: e.bytes()?, ends } },
+        7 => { let ends = e.ends(n)?; .Lists { ends, items: Box.new(e.col()?) } },
+        8 => { let many = e.number()?; let fields: Vec<Col> = []; for _ in 0..many { fields.push(e.col()?) }; .Records { fields, count: n } },
+        9 => .Any(e.values(n)?),
+        _ => fail no_rest(),
+    }
+    Col { cells, holes }
+}
+
+/// The cells of a chunk, or those at `kept`.
+fn cells_at_rest(data: [u8], all: bool, kept: [u64]) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let e = Eye { data, at: 0 }
+    let c = e.col()?
+    if all { c } else { c.pick(kept) }
+}
+
+/// Whether a cell in it, also inside of a struct or a list, could not be worked out.
+fn Col.any_wrong(c: Col) -> bool {
+    if c.wrong.len() > 0 { return true }
+    match c.cells {
+        .Lists { items, .. } => items.view().any_wrong(),
+        .Records { fields, .. } => { for f in fields { if f.any_wrong() { return true } }; false },
+        .Same { each, .. } => each.view().any_wrong(),
+        _ => false,
+    }
+}
+
+/// What one column has in its file: where its chunks lie. `None`: it could not be written.
+priv fn column_at_rest(c: Col, path: str, lot: u64) -> Option<Vec<Chunk>> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        let done = try { std.sys.set_file_mode(fd, 384)?; chunks_written(c, fd, lot)? } catch { std.sys.IoError { .. } => .None }
+        std.sys.Fs.close(move fd)?
+        done
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn chunks_written(c: Col, fd: std.os.Fd, lot: u64) -> Option<Vec<Chunk>> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out: Vec<Chunk> = []
+    let from: u64 = 0
+    let a: u64 = 0
+    while a < c.len() {
+        let b = if a + lot < c.len() { a + lot } else { c.len() }
+        let p = Pen { out: [] }
+        p.col(c.cut(a, b))
+        std.sys.Fs.write_all(fd, p.out.view_of())?
+        out.push(Chunk { codec: OWN, values: b - a, from, size: p.out.len() })
+        from += p.out.len()
+        a = b
+    }
+    .Some(out)
+}
+
+/// The same table with its cells in files of `folder`, each with a name that begins with `mark`. A small one stays as it is, and so does one that
+/// holds what a file cannot say, or for which the disk has no room.
+/// `from`: how large it has to be. `between`: nobody has said that the rows stay.
+fn laid_to_rest(move t: Table, folder: str, mark: str, from: u64, between: bool) -> Table needs { std.sys.Fs, std.tasks.Tasks } {
+    if folder == "" || t.count == 0 || t.behind.len() > 0 || !(t.far is .None) || t.held() < (if between { from * BETWEEN } else { from }) { return t }
+    for c in t.cols { if c.any_wrong() || c.len() != t.count { return t } }
+    if !(std.sys.Fs.exists(folder) ?? false) { return t }
+    let lot = lot_of(t)
+    let paths: Vec<str> = []
+    for i in 0..t.cols.len() { paths.push("$folder/$mark-$i") }
+    let done = std.tasks.par_map(in_places(t.cols.len()), |i| column_at_rest(t.cols[i], paths[i], lot))
+    let far = Far { request: "", files: [], leaves: [], groups: [] }
+    let whole = true
+    for d in done { if d is .None { whole = false } }
+    if !whole { for p in paths { std.sys.Fs.remove(p) ?? () }; return t }
+    let groups = (t.count + lot - 1) / lot
+    for g in 0..groups { far.groups.push(FarGroup { file: 0, rows: if (g + 1) * lot < t.count { lot } else { t.count - g * lot }, chunks: [] }) }
+    for i in 0..done.len() {
+        far.files.push(FarFile { path: paths[i].clone(), size: 0, time: OURS })
+        far.leaves.push(own_leaf())
+        if done[i] is .Some(chunks) { for g in 0..groups { let c = chunks[g]; c.file = i; far.groups[g].chunks.push(c) } }
+    }
+    let out = far_table(t.columns, far)
+    out.stands = t.stands.clone()
+    out.parts = t.parts.clone()
+    out.bytes = t.bytes.clone()
+    out.files = t.files.clone()
+    out
+}
+
+/// Each of the columns in one piece, in files whose names begin with `mark`. `None`: the disk took no more, or there is no folder.
+fn laid_apart(cols: Vec<Col>, folder: str, mark: str) -> Option<InFiles> needs { std.sys.Fs, std.tasks.Tasks } {
+    if folder == "" || !(std.sys.Fs.exists(folder) ?? false) { return .None }
+    let many = if cols.len() < SHARES { cols.len() } else { SHARES }
+    let files: Vec<str> = []
+    for s in 0..many { files.push("$folder/$mark-$s") }
+    let done: Vec<Option<Vec<Chunk>>> = std.tasks.par_map(in_places(many), |s| share_laid(cols, s, many, files[s]))
+    let whole = true
+    for d in done { if d is .None { whole = false } }
+    if !whole { for f in files { std.sys.Fs.remove(f) ?? () }; return .None }
+    let chunks: Vec<Chunk> = []
+    for i in 0..cols.len() { if done[i % many] is .Some(own) { chunks.push(own[i / many]) } }
+    .Some(InFiles { files, chunks })
+}
+
+/// So many files are written at once.
+priv const SHARES: u64 = 8
+
+/// Every column whose number leaves `s` when it is divided by `many`.
+priv fn share_laid(cols: Vec<Col>, s: u64, many: u64, path: str) -> Option<Vec<Chunk>> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        let done: Option<Vec<Chunk>> = try {
+            std.sys.set_file_mode(fd, 384)?
+            let out: Vec<Chunk> = []
+            let (i, from): (u64, u64) = (s, 0)
+            while i < cols.len() {
+                let p = Pen { out: [] }
+                p.col(cols[i])
+                std.sys.Fs.write_all(fd, p.out.view_of())?
+                out.push(Chunk { codec: OWN, values: cols[i].len(), from, size: p.out.len(), file: s })
+                from += p.out.len()
+                i += many
+            }
+            .Some(out)
+        } catch { std.sys.IoError { .. } => .None }
+        std.sys.Fs.close(move fd)?
+        done
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether the cells of a table lie in files of this server.
+fn Table.is_at_rest(t: Table) -> bool { if t.far is .Some(f) { f.files.len() > 0 && f.files[0].time == OURS } else { false } }

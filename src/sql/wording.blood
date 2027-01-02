@@ -5,6 +5,7 @@ namespace ferrorod
 fn about(e: SqlError, what: Expr, s: Scope) -> SqlError {
     if e.class == "INVALID_EXTRACT_BASE_FIELD_TYPE" { if e.message.contains("a value. Need") { if what is .Name { of, .. } { if !of.contains("\0") { return SqlError { class: e.class.clone(), message: e.message.replace("a value. Need", "a value from \"$of\". Need") } } } } }
     if !e.class.starts_with("DATATYPE_MISMATCH.") || e.message.starts_with("Cannot resolve \"") || what is .Name { .. } || what is .Attr { .. } { return e.clone() }
+    // Only the words of an error: it keeps those that it has.
     let text = shown(what, s) catch { SqlError { .. } => return e.clone() }
     if text.contains("\0") { return e.clone() }
     let said = e.message.clone()
@@ -35,6 +36,7 @@ priv fn sides_named(what: Expr) -> Vec<Expr> {
 priv fn part_with(what: Expr, said: str, s: Scope) -> Option<str> {
     for p in sides_named(what) {
         if !said.ends_with("$IT_HAS \"${sql_name(kind_of(p, s))}\".") { continue }
+        // The same here.
         let text = shown(p, s) catch { SqlError { .. } => return .None }
         return if text.contains("\0") { .None } else { .Some(text) }
     }
@@ -130,7 +132,7 @@ fn no_cast(from: Type, to: Type) -> SqlError {
     SqlError { class: "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION", message: "$text.\nTo convert values from \"${sql_name(from)}\" to \"${sql_name(to)}\", you can use the functions $how instead." }
 }
 
-/// unionByName() of tables that do not have the same names.
+/// unionByName() of tables that do not have the same names, and dropDuplicates() by a name that is not there.
 fn no_name_among(name: str, among: Vec<Column>) -> SqlError {
     let all: Vec<str> = []
     for c in among { all.push(c.name.clone()) }
@@ -145,10 +147,12 @@ fn no_key(name: str, side: str, among: Vec<Column>) -> SqlError {
     SqlError { class: "UNRESOLVED_USING_COLUMN_FOR_JOIN", message: "USING column `$name` cannot be resolved on the $side side of the join. The $side-side columns: [${std.text.join(all, ", ")}]." }
 }
 
-/// Several columns are called this.
+/// Several columns are called this. Those that USING hides are only told when there are no others.
 fn several_columns(s: Scope, of: str, name: str) -> SqlError {
     let all: Vec<str> = []
-    for c in s.columns { if same_name(c.name, name) && c.is_of(of) { all.push(whole_name(c.of, c.name)) } }
+    for hidden in [false, true] { if all.len() == 0 { for c in s.columns {
+        if c.of.starts_with(BEHIND) == hidden && same_name(c.name, name) && c.is_of(of) { all.push(whole_name(if hidden { c.of[BEHIND.len()..c.of.len()].clone() } else { c.of.clone() }, c.name)) }
+    } } }
     SqlError { class: "AMBIGUOUS_REFERENCE", message: "Reference ${whole_name(of, name)} is ambiguous, could be: [${std.text.join(all, ", ")}]." }
 }
 

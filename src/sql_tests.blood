@@ -10,13 +10,13 @@ priv fn people() -> Vec<View> {
         [.Whole(5), .Null, .Whole(7)],
         [.Whole(6), .Text("a"), .Whole(30)],
     ]
-    [View { name: "people", table: Table.of(columns, rows, false) }]
+    [View { name: "people", table: Table.of(columns, rows, .Sure) }]
 }
 
 /// Rows as text: columns with `,` and rows with `;` between them.
-priv fn show(sql: str) -> str needs { std.tasks.Tasks } {
+priv fn show(sql: str) -> str needs { std.tasks.Tasks, Python } {
     try {
-        let t = run(parse(sql)?, people())?
+        let t = run(parse(sql, false, [], .None, Tongue { bricks: true })?, people())?
         let lines: Vec<str> = []
         for r in t.rows()? {
             let cells: Vec<str> = []
@@ -27,13 +27,13 @@ priv fn show(sql: str) -> str needs { std.tasks.Tasks } {
     } catch { SqlError { class, .. } => "! $class" }
 }
 
-test "a query without a table" { provide { std.tasks.PoolTasks } {
+test "a query without a table" { provide { std.tasks.PoolTasks, NoPython } {
     assert show("SELECT 1") == "1"
     assert show("select 1 + 2 * 3 as n, 'x' || 'y', NULL IS NULL") == "7,xy,true"
     assert show("SELECT 7 / 2, -7 % 3, 1 = NULL") == "3.5,-1,NULL"
 } }
 
-test "errors have the classes of Spark" { provide { std.tasks.PoolTasks } {
+test "errors have the classes of Spark" { provide { std.tasks.PoolTasks, NoPython } {
     assert show("SELECT nope FROM people") == "! UNRESOLVED_COLUMN.WITH_SUGGESTION"
     assert show("SELECT * FROM nope") == "! TABLE_OR_VIEW_NOT_FOUND"
     assert show("SELECT 1 / 0") == "! DIVIDE_BY_ZERO"
@@ -44,26 +44,26 @@ test "errors have the classes of Spark" { provide { std.tasks.PoolTasks } {
     assert show("SELECT 1 +") == "! PARSE_SYNTAX_ERROR"
 } }
 
-test "what is not supported says so" { provide { std.tasks.PoolTasks } {
+test "what is not supported says so" { provide { std.tasks.PoolTasks, NoPython } {
     for sql in ["SELECT version()"] {
         assert show(sql) == "! UNSUPPORTED_FEATURE"
     }
 } }
 
-test "NULL in conditions" { provide { std.tasks.PoolTasks } {
+test "NULL in conditions" { provide { std.tasks.PoolTasks, NoPython } {
     assert show("SELECT id FROM people WHERE points > 6") == "1;2;5;6"
     assert show("SELECT id FROM people WHERE NOT points > 6") == "4"
     assert show("SELECT id FROM people WHERE points IS NULL OR team = 'b'") == "3;4"
     assert show("SELECT FALSE AND NULL, TRUE OR NULL, TRUE AND NULL") == "false,true,NULL"
 } }
 
-test "NULL comes first when rising and last when falling" { provide { std.tasks.PoolTasks } {
+test "NULL comes first when rising and last when falling" { provide { std.tasks.PoolTasks, NoPython } {
     assert show("SELECT id FROM people ORDER BY points, id") == "3;4;5;1;2;6"
     assert show("SELECT id FROM people ORDER BY points DESC, id DESC") == "6;2;1;5;4;3"
     assert show("SELECT id FROM people ORDER BY points NULLS LAST, id LIMIT 2") == "4;5"
 } }
 
-test "window functions and QUALIFY" { provide { std.tasks.PoolTasks } {
+test "window functions and QUALIFY" { provide { std.tasks.PoolTasks, NoPython } {
     assert show("SELECT id, row_number() OVER (PARTITION BY team ORDER BY points DESC, id) AS n FROM people ORDER BY id") == "1,3;2,1;3,2;4,1;5,1;6,2"
     assert show("SELECT id, rank() OVER (ORDER BY points DESC) r, dense_rank() OVER (ORDER BY points DESC) d FROM people ORDER BY id") == "1,3,2;2,1,1;3,6,5;4,5,4;5,4,3;6,1,1"
     assert show("SELECT id FROM people QUALIFY row_number() OVER (PARTITION BY team ORDER BY points DESC, id) = 1 ORDER BY id") == "2;4;5"
@@ -71,7 +71,7 @@ test "window functions and QUALIFY" { provide { std.tasks.PoolTasks } {
     assert show("SELECT x.id FROM (SELECT id, team FROM people WHERE team = 'a') AS x ORDER BY x.id DESC") == "6;2;1"
 } }
 
-test "regular expressions replace as in Java" { provide { std.tasks.PoolTasks } {
+test "regular expressions replace as in Java" { provide { std.tasks.PoolTasks, NoPython } {
     assert show(r"SELECT regexp_replace('1234567', '(\\d)(?=(\\d{3})+$)', '$1,')") == "1,234,567"
     assert show(r"SELECT regexp_replace('foobar foobaz', 'foo(?!bar)', 'X')") == "foobar Xbaz"
     assert show(r"SELECT regexp_replace('price: 5', '(?<=: )\\d', '\\$')") == "price: $"
@@ -79,25 +79,43 @@ test "regular expressions replace as in Java" { provide { std.tasks.PoolTasks } 
     assert show("SELECT regexp_replace('aé', '', '-')") == "-a-é-"
     assert show("SELECT regexp_replace(NULL, 'a', 'b')") == "NULL"
     assert show("SELECT regexp_replace('a', '(', 'b')") == "! INVALID_PARAMETER_VALUE.PATTERN"
-    assert show("SELECT regexp_replace('a', '[a-z&&[^b]]', 'b')") == "! UNSUPPORTED_FEATURE"
+    assert show("SELECT regexp_replace('ab', '[a-z&&[^b]]', 'x')") == "xb"
+    assert show("SELECT regexp_replace('ab', '[a-z&&[^b]&&[^c]]', 'x')") == "! UNSUPPORTED_FEATURE"
 } }
 
-test "groups, and what is not in them" { provide { std.tasks.PoolTasks } {
+test "groups, and what is not in them" { provide { std.tasks.PoolTasks, NoPython } {
     assert show("SELECT team, count(*), sum(points) FROM people GROUP BY team ORDER BY team").contains(";")
     assert show("SELECT id FROM people GROUP BY team") == "! MISSING_AGGREGATION"
     assert show("SELECT count(*), sum(points) FROM people WHERE id > 100") == "0,NULL"
     assert show("SELECT team FROM people GROUP BY 1 HAVING count(*) > 100") == ""
 } }
 
-test "NULL in a list" { provide { std.tasks.PoolTasks } {
+test "NULL in a list" { provide { std.tasks.PoolTasks, NoPython } {
     assert show("SELECT 1 IN (1, NULL) AS a, 2 IN (1, NULL) AS b, 2 NOT IN (1, NULL) AS c, 2 NOT IN (1, 3) AS d") == "true,NULL,NULL,true"
 } }
 
 /// The first 12 bytes of what AES-GCM gives, which must be others for another text.
-priv fn start_of(text: str, more: str) -> str needs { std.tasks.Tasks } { show("SELECT substr(hex(aes_encrypt('$text', '0000111122223333', 'GCM', 'DEFAULT', '', '$more')), 1, 24)") }
+priv fn start_of(text: str, more: str) -> str needs { std.tasks.Tasks, Python } { show("SELECT substr(hex(aes_encrypt('$text', '0000111122223333', 'GCM', 'DEFAULT', '', '$more')), 1, 24)") }
 
-test "no two texts are encrypted with the same start" { provide { std.tasks.PoolTasks } {
+test "no two texts are encrypted with the same start" { provide { std.tasks.PoolTasks, NoPython } {
     assert start_of("ab", "c").len() == 24
     assert start_of("ab", "c") != start_of("a", "bc")
     assert show("SELECT cast(aes_decrypt(aes_encrypt('ab', '0000111122223333', 'GCM', 'DEFAULT', '', 'c'), '0000111122223333', 'GCM', 'DEFAULT', 'c') AS STRING)") == "ab"
 } }
+
+test "the hash of whole columns is the one of their values" {
+    let cases: Vec<(Type, Vec<Value>)> = [
+        (.Long, [.Whole(-1), .Whole(1 << 40), .Whole(0)]), (.Int, [.Whole(-7), .Whole(7), .Whole(2147483647)]), (.Date, [.Date(-1), .Date(20000), .Date(0)]),
+        (.Moment, [.Moment(-1), .Moment(1 << 50), .Moment(0)]), (.Double, [.Double(-0.0), .Double(1.5), .Double(-2.25)]), (.Float, [.Double(-0.0), .Double(1.5), .Double(0.1)]),
+        (.Bool, [.Bool(true), .Bool(false), .Bool(true)]), (.Text, [.Text(""), .Text("abc"), .Text("đông và tây")]), (.Decimal { precision: 12, scale: 2 }, [.Decimal { units: -5, scale: 2 }, .Decimal { units: 5, scale: 2 }, .Decimal { units: 0, scale: 2 }]),
+    ]
+    let (cols, kinds): (Vec<Col>, Vec<Column>) = ([], [])
+    for (kind, values) in cases { let all = values.clone(); all.push(.Null); cols.push(Col.of(all)); kinds.push(plain_column("c", kind, true)) }
+    let all = murmurs_of(cols, kinds, 4) ?? []
+    assert all.len() == 4
+    for i in 0..4 {
+        let h: u32 = 42
+        for k in 0..cols.len() { h = murmur_of(cols[k].at(i), sql_name(kinds[k].kind), h) catch { SqlError { .. } => 0 } }
+        assert all[i] == h
+    }
+}

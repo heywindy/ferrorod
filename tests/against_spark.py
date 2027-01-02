@@ -1,6 +1,7 @@
 """Asks several Spark Connect servers the same questions with the same client, and takes real Spark for right.
 usage: against_spark.py servers.json [questions.json...]   (each server must listen on the port in $PORT)"""
 import json, math, os, re, signal, socket, statistics, subprocess, sys, time
+from ports import free_port
 from pyspark.sql import SparkSession
 
 # The servers run the functions of the user in this Python.
@@ -75,13 +76,6 @@ SELECT cast(1.10 AS decimal(5,2)) AS d
 def rivals(path):
     """The servers that are all asked the same: `delta` and `classic` in servers.json are for other tests."""
     return {n: c for n, c in json.load(open(path)).items() if n not in ("delta", "classic")}
-
-
-def free_port():
-    """So that two checks at the same time never speak to the server of the other."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def serve(command, port, tries=3):

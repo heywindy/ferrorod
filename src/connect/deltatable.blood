@@ -1,0 +1,286 @@
+/// `DeltaTable`, the Python class of Delta. Its client packs messages of its own into those of Spark, and they mean what SQL means too.
+namespace ferrorod
+
+/// The fields of a message: the number of each, and its bytes or its number.
+priv struct Said_field { number: u64, bytes: Vec<u8>, whole: u64 }
+
+priv struct Message { fields: Vec<Said_field> }
+
+priv fn parts_of_message(data: [u8]) -> Message fails { SqlError } { try { fields_in(data)? } catch { Broken { .. } => fail unsupported("such a message of Delta") } }
+
+priv fn fields_in(data: [u8]) -> Message fails { Broken } {
+    let out: Vec<Said_field> = []
+    let at: u64 = 0
+    while at < data.len {
+        let tag = varint(data, mut at)?
+        let end = end_of(data, tag, at)?
+        let f = Said_field { number: tag >> 3, bytes: [], whole: 0 }
+        if tag & 7 == 2 { let _ = varint(data, mut at)?; f.bytes = data[at..end].to_vec() } else if tag & 7 == 0 { f.whole = varint(data, mut at)? }
+        out.push(f)
+        at = end
+    }
+    Message { fields: out }
+}
+
+priv fn Message.bytes(m: Message, number: u64) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = .None
+    for f in m.fields { if f.number == number { found = .Some(f.bytes.clone()) } }
+    found
+}
+
+priv fn Message.whole(m: Message, number: u64) -> u64 { let n: u64 = 0; for f in m.fields { if f.number == number { n = f.whole + 0 } }; n }
+
+priv fn Message.part(m: Message, number: u64) -> Message fails { SqlError } { match m.bytes(number) { .Some(b) => parts_of_message(b.view_of())?, .None => Message { fields: [] } } }
+
+priv fn Message.parts(m: Message, number: u64) -> Vec<Message> fails { SqlError } {
+    let out: Vec<Message> = []
+    for f in m.fields { if f.number == number { out.push(parts_of_message(f.bytes.view_of())?) } }
+    out
+}
+
+priv fn Message.text(m: Message, number: u64) -> str fails { SqlError } {
+    let .Some(b) = m.bytes(number) else { return "" }
+    std.text.from_utf8(b) catch { _ => fail unsupported("such a message of Delta") }
+}
+
+priv fn Message.texts(m: Message, number: u64) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = []
+    for f in m.fields { if f.number == number { out.push(std.text.from_utf8(f.bytes.clone()) catch { _ => fail unsupported("such a message of Delta") }) } }
+    out
+}
+
+priv fn Message.relation(m: Message, number: u64) -> spark.connect.Relation fails { SqlError } {
+    let .Some(b) = m.bytes(number) else { fail unsupported("such a message of Delta") }
+    spark.connect.Relation.decode(b.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("such a message of Delta") }
+}
+
+priv fn Message.expression(m: Message, number: u64) -> Option<spark.connect.Expression> fails { SqlError } {
+    let .Some(b) = m.bytes(number) else { return .None }
+    .Some(spark.connect.Expression.decode(b.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("such a message of Delta") })
+}
+
+priv fn said_to_delta(x: google.protobuf.Any, kind: str) -> Message fails { SqlError } {
+    if !x.type_url.ends_with("/delta.connect.$kind") { fail unsupported("an extension of Spark that is not of Delta") }
+    parts_of_message(x.value.view_of())?
+}
+
+/// The table that a message names. A place counts when a table is known to be there.
+priv fn table_named(m: Message, views: Vec<View>) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if m.bytes(1) is .Some(_) {
+        let place = bare_path(m.part(1)?.text(1)?)?
+        if folder_at(views, place, false)? is .None { fail not_a_folder(place) }
+        return "delta\0$place"
+    }
+    let said = m.text(2)?
+    let name = std.text.join(name_parts(said)?, "\0")
+    let missing = SqlError { class: "DELTA_MISSING_DELTA_TABLE", message: "`${name.replace("\0", "`.`")}` is not a Delta table." }
+    if folder_of(views, name) is .Some(path) { if folder_at(views, path, false)? is .None { fail not_a_folder(path) }; return name }
+    let .Some(at) = place_of_view(views, name) else { fail missing }
+    if views[at].waits { let _ = load(.Named { name: name.clone(), alias: "" }, views, Reads.everything())? }
+    if views[at].home == "" || views[at].query != "" { fail unsupported("DeltaTable.forName of a view") }
+    if views[at].versions.len() == 0 { fail missing }
+    name
+}
+
+/// A DataFrame that Delta makes: the rows of a table, its versions, what it is, or whether it is one.
+/// The table that `DeltaTable.toDF` reads. `None`: something else is asked.
+fn table_of_delta(x: google.protobuf.Any, views: Vec<View>) -> Option<str> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = said_to_delta(x, "DeltaRelation")?
+    if m.fields.len() == 0 || m.fields[0].number != 1 { return .None }
+    .Some(table_named(m.part(1)?.part(1)?, views)?)
+}
+
+fn asked_of_delta(x: google.protobuf.Any, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = said_to_delta(x, "DeltaRelation")?
+    if m.fields.len() == 0 { fail unsupported("such a message of Delta") }
+    let first = m.fields[0].number + 0
+    let of = m.part(first)?
+    match first {
+        1 => {
+            let name = table_named(of.part(1)?, views)?
+            let parts = name.split("\0")
+            load(.Named { name, alias: parts[parts.len() - 1].clone() }, views, Reads.everything())?
+        },
+        2 => history_of(views, table_named(of.part(1)?, views)?, .None)?,
+        3 => detail_of(views, table_named(of.part(1)?, views)?)?,
+        6 => single(.Bool(!(folder_at(views, bare_path(of.text(1)?)?, false)? is .None)), .Bool),
+        _ => fail unsupported("this operation of DeltaTable"),
+    }
+}
+
+/// The table under `alias` and nothing else, as the target of a command: its name, the name of its columns, and the number of its plan.
+priv struct Target { name: str, alias: str, plan: Option<i64> }
+
+priv fn target_of(r: spark.connect.Relation, views: Vec<View>) -> Target needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let plan: Option<i64> = if r.common is .Some(c) { if c.plan_id is .Some(id) { .Some(id + 0) } else { .None } } else { .None }
+    match r.rel_type {
+        .Some(.SubqueryAlias(a)) => {
+            let a_in = a.view(); let .Some(input) = a_in.input else { fail unsupported("changing such a DataFrame") }
+            let t = target_of(input.view(), views)?
+            Target { name: t.name.clone(), alias: a.view().alias.clone(), plan }
+        },
+        .Some(.Extension(x)) => {
+            let m = said_to_delta(x, "DeltaRelation")?
+            if m.bytes(1) is .None { fail unsupported("changing such a DataFrame") }
+            let name = table_named(m.part(1)?.part(1)?, views)?
+            let parts = name.split("\0")
+            Target { name: name.clone(), alias: parts[parts.len() - 1].clone(), plan }
+        },
+        _ => fail unsupported("changing such a DataFrame"),
+    }
+}
+
+priv const EVERYTHING: str = ""
+
+/// The table that this relation changes when somebody asks for its rows, as effects name it.
+fn changed_by_delta(x: google.protobuf.Any) -> Option<str> {
+    let m = said_to_delta(x, "DeltaRelation") catch { SqlError { .. } => return .None }
+    if m.fields.len() == 0 { return .None }
+    let first = m.fields[0].number + 0
+    if first < 4 || first == 6 { return .None }
+    // Without a name it counts as changing anything.
+    let name = try { if first == 5 || first == 10 { m.part(first)?.part(1)?.text(2)? } else { let r = m.part(first)?.relation(1)?; name_in(r)? } } catch { SqlError { .. } => EVERYTHING }
+    .Some(name)
+}
+
+priv fn name_in(r: spark.connect.Relation) -> str fails { SqlError } {
+    match r.rel_type {
+        .Some(.SubqueryAlias(a)) => if a.view().input is .Some(i) { name_in(i.view())? } else { "" },
+        .Some(.Extension(x)) => said_to_delta(x, "DeltaRelation")?.part(1)?.part(1)?.text(2)?,
+        _ => "",
+    }
+}
+
+/// `{"a": …}` as the client packs it. The columns come first, then the values, each at its place in `all`.
+priv struct Sets { from: u64, count: u64 }
+
+priv fn put_sets(m: Message, mut all: Vec<spark.connect.Expression>) -> Sets fails { SqlError } {
+    let from = all.len()
+    let each = m.parts(1)?
+    for a in each { let .Some(e) = a.expression(1)? else { fail unsupported("an empty column") }; all.push(e) }
+    for a in each { let .Some(e) = a.expression(2)? else { fail unsupported("an empty column") }; all.push(e) }
+    Sets { from, count: each.len() }
+}
+
+priv fn sets_from(s: Sets, all: Vec<Expr>, alias: str) -> Vec<(str, Expr)> fails { SqlError } {
+    let out: Vec<(str, Expr)> = []
+    for i in 0..s.count {
+        let .Name { of, name } = all[s.from + i] else { fail unsupported("SET of such a column") }
+        if of != "" && !same_name(of, alias) { fail unsupported("SET of $of.$name") }
+        out.push((name.clone(), all[s.from + s.count + i].clone()))
+    }
+    out
+}
+
+/// One of the WHEN clauses, before its expressions are read: where they are.
+priv struct Raw_clause { of: Of, check: Option<u64>, act: u64, sets: Sets }
+
+priv fn raw_clause(m: Message, move of: Of, mut all: Vec<spark.connect.Expression>) -> Raw_clause fails { SqlError } {
+    let check: Option<u64> = .None
+    if m.expression(1)? is .Some(e) { check = .Some(all.len()); all.push(e) }
+    let act: u64 = 0
+    for f in m.fields { if f.number > 1 { act = f.number + 0 } }
+    let sets = if act == 3 || act == 5 { put_sets(m.part(act)?, mut all)? } else { Sets { from: 0, count: 0 } }
+    Raw_clause { of, check, act, sets }
+}
+
+/// `restoreToVersion`, `restoreToTimestamp` and `optimize()`.
+priv fn Service.files_by_delta(mut s: Service, of: Message, what: u64) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let name = table_named(of.part(1)?, s.views)?
+    if what == 5 { return s.restore(name, if of.bytes(3) is .Some(_) { .None } else { .Some(of.whole(2).to_i64()) }, of.text(3)?)? }
+    let place: Vec<Expr> = []
+    for text in of.texts(2)? { place.push(condition_in(text, s.views)?) }
+    s.optimize(name, place, of.texts(3)?)?
+}
+
+/// Does what such a relation asks for, if it is one that changes a table.
+fn Service.change_by_delta(mut s: Service, x: google.protobuf.Any) -> Option<Table> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = said_to_delta(x, "DeltaRelation")?
+    if m.fields.len() == 0 { fail unsupported("such a message of Delta") }
+    let first = m.fields[0].number + 0
+    let of = m.part(first)?
+    if first == 5 || first == 10 { return .Some(s.files_by_delta(of, first)?) }
+    if first < 7 || first > 9 { return .None }
+    s.leave_unchecked(x.value.len())
+    let t = target_of(of.relation(1)?, s.views)?
+    let own: Option<(i64, str)> = if t.plan is .Some(id) { .Some((id + 0, t.alias.clone())) } else { .None }
+    let all: Vec<spark.connect.Expression> = []
+    if first == 9 { return .Some(s.merge_by_delta(of, t, own)?) }
+    let filter: Option<u64> = .None
+    if of.expression(2)? is .Some(e) { filter = .Some(0); all.push(e) }
+    let sets: Sets = Sets { from: all.len(), count: 0 }
+    if first == 8 {
+        // The message has them in its own field 3, as an action has them in its field 1.
+        let each: Vec<Said_field> = []
+        for f in of.fields { if f.number == 3 { each.push(Said_field { number: 1, bytes: f.bytes.clone(), whole: 0 }) } }
+        sets = put_sets(Message { fields: each }, mut all)?
+    }
+    let (_, read) = with_expressions(.None, all, own, s.views)?
+    let check: Option<Expr> = if filter is .Some(i) { .Some(read[i].clone()) } else { .None }
+    let what: Statement = if first == 7 { .Delete { name: t.name.clone(), alias: t.alias.clone(), filter: check } } else { .Update { name: t.name.clone(), alias: t.alias.clone(), sets: sets_from(sets, read, t.alias)?, filter: check } }
+    .Some(s.obey(what)?)
+}
+
+/// Only the last clause of a kind may do without a condition.
+priv fn only_last_without_check(raw: Vec<Raw_clause>) fails { SqlError } {
+    for i in 0..raw.len() { for j in i + 1..raw.len() { if raw[i].of == raw[j].of && raw[i].check is .None {
+        let kind = match raw[i].of { .Both => "MATCHED", .Source => "NOT_MATCHED", .Target => "NOT_MATCHED_BY_SOURCE" }
+        fail SqlError { class: "DELTA_NON_LAST_${kind}_CLAUSE_OMIT_CONDITION", message: "When there are more than one ${kind.replace("_", " ")} clauses in a MERGE statement, only the last ${kind.replace("_", " ")} clause can omit the condition${if kind == "NOT_MATCHED" { "" } else { "." }}" }
+    } } }
+}
+
+/// Only columns of the target can be set.
+priv fn only_own_columns(r: Raw_clause, read: Vec<Expr>, alias: str) fails { SqlError } {
+    for i in 0..r.sets.count { if read[r.sets.from + i] is .Name { of, name } {
+        if of != "" && !same_name(of, alias) { fail SqlError { class: "DELTA_MERGE_UNRESOLVED_EXPRESSION", message: "Cannot resolve $of.$name in ${if r.act == 3 { "UPDATE" } else { "INSERT" }} clause." } }
+    } }
+}
+
+priv fn Service.merge_by_delta(mut s: Service, of: Message, t: Target, own: Option<(i64, str)>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let all: Vec<spark.connect.Expression> = []
+    let .Some(on) = of.expression(3)? else { fail unsupported("MERGE without a condition") }
+    all.push(on)
+    let raw: Vec<Raw_clause> = []
+    for a in of.parts(4)? { raw.push(raw_clause(a, .Both, mut all)?) }
+    for a in of.parts(5)? { raw.push(raw_clause(a, .Source, mut all)?) }
+    for a in of.parts(6)? { raw.push(raw_clause(a, .Target, mut all)?) }
+    if raw.len() == 0 { fail SqlError { class: "DELTA_MERGE_MISSING_WHEN", message: "There must be at least one WHEN clause in a MERGE statement." } }
+    only_last_without_check(raw)?
+    let input = of.relation(2)?
+    check_views(input, s.views, mut s.trees)?
+    let (source, read) = with_expressions(.Some(input), all, own, s.views)?
+    let whens: Vec<Clause> = []
+    for r in raw {
+        let act: Act = match r.act { 2 => .Delete, 3 | 5 => { only_own_columns(r, read, t.alias)?; .Set(sets_from(r.sets, read, t.alias)?) }, 4 | 6 => .All, _ => fail unsupported("such a clause of MERGE") }
+        whens.push(Clause { of: match r.of { .Both => .Both, .Source => .Source, .Target => .Target }, check: if r.check is .Some(i) { .Some(read[i].clone()) } else { .None }, act })
+    }
+    s.obey(.Merge { name: t.name.clone(), alias: t.alias.clone(), from: .Given(source), on: read[0].clone(), whens, grows: of.whole(7) != 0 })?
+}
+
+/// `DeltaTable.create(…).execute()` and its like.
+fn Service.command_of_delta(mut s: Service, x: google.protobuf.Any) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = said_to_delta(x, "DeltaCommand")?
+    if m.fields.len() == 0 { fail unsupported("such a message of Delta") }
+    let first = m.fields[0].number + 0
+    if first != 5 { fail unsupported("this operation of DeltaTable") }
+    let of = m.part(5)?
+    let said = of.text(2)?
+    let about: Vec<(str, str)> = []
+    let place = if of.bytes(3) is .Some(_) { place_named(of.text(3)?)? } else { "" }
+    if said != "" && place != "" { about.push((PLACE, place.clone())) }
+    if of.bytes(4) is .Some(_) { about.push((REMARK, of.text(4)?)) }
+    let mapped = false
+    for e in of.parts(7)? { if property_kept(mut about, e.text(1)?, e.text(2)?)? is .Some(how) { mapped = how == "name" } }
+    let columns: Vec<Column> = []
+    for c in of.parts(5)? {
+        if c.bytes(4) is .Some(_) || c.bytes(6) is .Some(_) { fail unsupported("a column that is generated") }
+        let .Some(kind) = c.bytes(2) else { fail unsupported("a column without a type") }
+        let kind = spark.connect.DataType.decode(kind.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("such a message of Delta") }
+        let notes = if c.bytes(5) is .Some(_) { "{\"comment\":${quoted(c.text(5)?)}}" } else { "" }
+        columns.push(Column { of: "", name: c.text(1)?, kind: type_of(kind)?, nullable: c.whole(3) != 0, notes })
+    }
+    let parts = of.texts(6)?
+    if of.bytes(8) is .Some(_) { fail unsupported("clusterBy of DeltaTable") }
+    let how: Making = match of.whole(1) { 1 => .New, 2 => .IfNew, 3 => .Replace, 4 => .OrReplace, _ => fail unsupported("such a message of Delta") }
+    let _ = s.obey(.MakeDelta { name: if said == "" { "delta\0$place" } else { full_name(said, .None)? }, columns, of: .None, parts, how, mapped, about })?
+}

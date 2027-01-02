@@ -1,6 +1,6 @@
 /// Delta tables: every change makes a version, and the rows of the old ones stay.
 ///
-/// What Delta says about files (OPTIMIZE, VACUUM) is refused, because there are none.
+/// A table in memory has no files, so their numbers are NULL. For folders see folders.blood, and for OPTIMIZE and RESTORE optimize.blood.
 namespace ferrorod
 
 /// The class of an error of Delta that has none of its own.
@@ -20,7 +20,7 @@ enum Act {
 }
 
 /// What may stand behind the columns. Properties that begin with `delta.` can change what a table does.
-fn Parser.about_delta(mut p: Parser) needs { std.tasks.Tasks } fails { SqlError } {
+fn Parser.about_delta(mut p: Parser) needs { std.tasks.Tasks, Python } fails { SqlError } {
     loop {
         if p.word("COMMENT") { p.about.push((REMARK, p.text()?)) } else if p.word("TBLPROPERTIES") { p.properties()? }
         else if p.word("LOCATION") { p.about.push((PLACE, place_named(p.text()?)?)) }
@@ -105,6 +105,14 @@ fn with_clusters(about: Vec<(str, str)>, columns: Vec<Column>, parts: Vec<str>) 
     out
 }
 
+/// The properties of a new table, with what the session has set for all of them.
+priv fn with_usual(about: Vec<(str, str)>, vectors: str, there: bool) -> Vec<(str, str)> {
+    let all = about.clone()
+    for (k, _) in about { if k.lower() == "delta.enabledeletionvectors" { return all } }
+    if vectors != "" && !there { all.push(("delta.enableDeletionVectors", vectors.clone())) }
+    all
+}
+
 /// The place of a table as a path from the root.
 fn place_named(given: str) -> str fails { SqlError } {
     if given == "" { fail SqlError { class: "", message: "Can not create a Path from an empty string" } }
@@ -113,25 +121,15 @@ fn place_named(given: str) -> str fails { SqlError } {
     path
 }
 
-fn Parser.properties(mut p: Parser) needs { std.tasks.Tasks } fails { SqlError } {
+fn Parser.properties(mut p: Parser) needs { std.tasks.Tasks, Python } fails { SqlError } {
     p.need_sign("(")?
     loop {
         let key = if p.peek() is .Text(_) { p.text()? } else { p.whole_name()?.replace("\0", ".") }
+        no_mark(key)?
         let _ = p.sign("=")
         let value = match p.peek() { .Text(t) | .Number(t) | .Word(t) => t.clone(), _ => fail p.wrong() }
         p.at += 1
-        for own in ["comment", "location", "provider", "owner", "external", "is_managed_location"] { if key.lower() == own { fail unsupported("the property $key") } }
-        p.about.retain { a => a.0 != key }
-        p.about.push((key.clone(), value.clone()))
-        if key.lower() == "delta.columnmapping.mode" {
-            p.mapping = value.lower()
-            if p.mapping != "name" && p.mapping != "none" { fail unsupported("the property $key = $value") }
-            if !p.sign(",") { break }
-            continue
-        }
-        if key.lower() == "delta.enablechangedatafeed" && value.lower() == "false" { if !p.sign(",") { break }; continue }
-        let harmless: Vec<str> = ["delta.enabletypewidening", "delta.enabledeletionvectors", "delta.minreaderversion", "delta.minwriterversion", "delta.autooptimize.optimizewrite", "delta.autooptimize.autocompact", "delta.logretentionduration", "delta.deletedfileretentionduration"]
-        if key.lower().starts_with("delta.") && !harmless.contains(key.lower()) { fail unsupported("the property $key") }
+        if property_kept(mut p.about, key, value)? is .Some(m) { p.mapping = m }
         if !p.sign(",") { break }
     }
     p.need_sign(")")?
@@ -147,8 +145,11 @@ enum Making { New, IfNew, OrReplace, Replace }
 // ---- the text ----
 
 /// `UPDATE t SET …`, `DELETE FROM t …` and `MERGE INTO t …`, behind the first word.
-fn Parser.change(mut p: Parser, first: str) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
-    if first == "MERGE" && p.word("WITH") { fail unsupported("MERGE with a new schema") }
+fn Parser.change(mut p: Parser, first: str) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if first == "OPTIMIZE" || first == "RESTORE" { return p.of_delta(first)? }
+    let grows = first == "MERGE" && p.word("WITH")
+    // Delta 4.0 takes these words, and adds no columns for them.
+    if grows { p.need_word("SCHEMA")?; p.need_word("EVOLUTION")? }
     if first == "DELETE" { p.need_word("FROM")? }
     if first == "MERGE" { p.need_word("INTO")? }
     let name = p.whole_name()?
@@ -169,16 +170,16 @@ fn Parser.change(mut p: Parser, first: str) -> Statement needs { std.tasks.Tasks
         let kind = match whens[i].of { .Both => "MATCHED", .Source => "NOT_MATCHED_BY_TARGET", .Target => "NOT_MATCHED_BY_SOURCE" }
         fail SqlError { class: "NON_LAST_${kind}_CLAUSE_OMIT_CONDITION", message: "When there are more than one ${kind.replace("_", " ")} clauses in a MERGE statement, only the last ${kind.replace("_", " ")} clause can omit the condition." }
     } } }
-    .Merge { name, alias, from, on, whens }
+    .Merge { name, alias, from, on, whens, grows: false }
 }
 
-priv fn Parser.update(mut p: Parser, name: str, alias: str) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Parser.update(mut p: Parser, name: str, alias: str) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
     let sets = p.sets(alias)?
     .Update { name: name.clone(), alias: alias.clone(), sets, filter: if p.word("WHERE") { .Some(p.expr()?) } else { .None } }
 }
 
 /// `a = 1, t.b = 2`. A name before the column must be the one of the table.
-priv fn Parser.sets(mut p: Parser, alias: str) -> Vec<(str, Expr)> needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Parser.sets(mut p: Parser, alias: str) -> Vec<(str, Expr)> needs { std.tasks.Tasks, Python } fails { SqlError } {
     let out: Vec<(str, Expr)> = []
     loop {
         let parts = p.whole_name()?.split("\0")
@@ -189,7 +190,7 @@ priv fn Parser.sets(mut p: Parser, alias: str) -> Vec<(str, Expr)> needs { std.t
     }
 }
 
-priv fn Parser.clause(mut p: Parser, alias: str) -> Clause needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Parser.clause(mut p: Parser, alias: str) -> Clause needs { std.tasks.Tasks, Python } fails { SqlError } {
     let not = p.word("NOT")
     p.need_word("MATCHED")?
     let of: Of = if not { .Source } else { .Both }
@@ -224,7 +225,7 @@ priv fn Parser.clause(mut p: Parser, alias: str) -> Clause needs { std.tasks.Tas
 }
 
 /// `VERSION AS OF 1` behind the name of a table.
-fn Parser.travel(mut p: Parser) -> Option<(Expr, bool)> needs { std.tasks.Tasks } fails { SqlError } {
+fn Parser.travel(mut p: Parser) -> Option<(Expr, bool)> needs { std.tasks.Tasks, Python } fails { SqlError } {
     let start = p.at
     let _ = p.word("FOR")
     let time = p.word("TIMESTAMP") || p.word("SYSTEM_TIME")
@@ -243,25 +244,26 @@ const TRAVEL: str = "\0travel"
 // ---- the rows ----
 
 /// The rows that a table had.
-fn rows_then(args: Vec<Expr>, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn rows_then(args: Vec<Expr>, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let name = is_text(args[0]) ?? ""
     let time = args[1] == (Expr.Literal { value: .Bool(true), kind: .Bool })
-    let named = name.split("\0")
-    if named.len() == 2 && named[0].lower() == "delta" {
+    if folder_of(views, name) is .Some(path) {
         if time { fail unsupported("a folder of Delta at a time") }
         let .Literal { value, .. } = args[2] else { fail unsupported("such a version") }
         let option = spark.connect.Read_DataSource_OptionsEntry { key: "versionAsOf", value: written(value, "") }
-        return under_name(load(file_source(spark.connect.Read_DataSource { format: .Some("delta"), paths: [named[1].clone()], options: [option] }), views, Reads.everything())?, alias)
+        return under_name(load(file_source(spark.connect.Read_DataSource { format: .Some("delta"), paths: [path], options: [option] }), views, Reads.everything())?, alias)
     }
     let .Some(at) = place_of_view(views, name) else { fail not_found(name) }
     let v = views[at]
+    if v.home == TEMPORARY { fail unsupported("an old version of a temporary table") }
     if v.versions.len() == 0 {
         let shown = if v.home == "" { "`$name`" } else { "`spark_catalog`.`${v.home}`.`${v.name}`" }
         fail SqlError { class: "UNSUPPORTED_FEATURE.TIME_TRAVEL", message: "The feature is not supported: Time travel on the relation: $shown." }
     }
+    v.whole_history()?
     let last = v.versions.len() - 1
     let to: Type = if time { .Moment } else { .Long }
-    let got = run(query([Item { what: .Cast { of: Box.new(args[2].clone()), to, lenient: false }, name: .Some("v") }], Table { columns: [], cols: [], count: 1 }), views)?
+    let got = run(query([Item { what: .Cast { of: Box.new(args[2].clone()), to, lenient: false }, name: .Some("v") }], Table { columns: [], cols: [], stands: .Sure, count: 1 }), views)?
     let .Whole(n) = got.cols[0].at(0) else {
         let .Moment(m) = got.cols[0].at(0) else { fail unsupported("a version that is NULL") }
         // The last version that was there at that time.
@@ -269,21 +271,37 @@ fn rows_then(args: Vec<Expr>, alias: str, views: Vec<View>) -> Table needs { std
         if m < v.versions[0].at { fail unsupported("a time before the table was made") }
         let k = last
         while v.versions[k].at > m { k -= 1 }
-        return under_name(v.versions[k].table, alias)
+        return under_name(v.version_kept(k)?, alias)
     }
     if n < 0 || n.to_u64() > last { fail SqlError { class: DELTA, message: "Cannot time travel Delta table to version $n. Available versions: [0, $last]." } }
-    under_name(v.versions[n.to_u64()].table, alias)
+    under_name(v.version_kept(n.to_u64())?, alias)
+}
+
+/// The rows of a version, unless a VACUUM may have taken them.
+fn View.version_kept(v: View, at: u64) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    if v.said(EMPTIED) is .Some(t) { if at < (std.num.parse_i64(t) ?? 0).to_u64() { fail unsupported("a version of a table from before a VACUUM with a short RETAIN") } }
+    let had = v.versions[at].table
+    if !v.versions[at].shares { return copy_of(had) }
+    // The rows are in the first version after it that has its own.
+    let from = at
+    while from < v.versions.len() && v.versions[from].shares { from += 1 }
+    // Who wants to know the columns has the table without its rows.
+    if from == v.versions.len() && v.table.count < had.count { return Table.of(had.columns.clone(), [], .Sure) }
+    let rows: Vec<u64> = []
+    for i in 0..had.count { rows.push(i) }
+    let all = if from < v.versions.len() { v.versions[from].table.pick(rows, .Sure) } else { v.table.pick(rows, .Sure) }
+    Table { columns: had.columns.clone(), cols: std.mem.replace(mut all.cols, []), count: had.count, stands: had.stands.clone(), parts: had.parts.clone(), bytes: had.bytes.clone() }
 }
 
 /// The same rows under another name.
-priv fn under_name(t: Table, alias: str) -> Table {
+fn under_name(t: Table, alias: str) -> Table {
     let out = copy_of(t)
     for c in mut out.columns { c.of = alias.clone() }
     out
 }
 
 /// Expressions for every row, in the order of the rows.
-priv fn worked_out(t: Table, what: Vec<Expr>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn worked_out(t: Table, what: Vec<Expr>, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let items: Vec<Item> = []
     for i in 0..what.len() { items.push(Item { what: what[i].clone(), name: .Some("_$i") }) }
     let out = run(query(items, copy_of(t)), views)?
@@ -292,7 +310,7 @@ priv fn worked_out(t: Table, what: Vec<Expr>, views: Vec<View>) -> Table needs {
 }
 
 /// The rows for which a condition holds, and the others.
-priv fn sorted_out(t: Table, check: Option<Expr>, views: Vec<View>) -> (Vec<u64>, Vec<u64>) needs { std.tasks.Tasks } fails { SqlError } {
+fn sorted_out(t: Table, check: Option<Expr>, views: Vec<View>) -> (Vec<u64>, Vec<u64>) needs { std.tasks.Tasks, Python } fails { SqlError } {
     let yes: Vec<u64> = []
     let no: Vec<u64> = []
     let .Some(e) = check else { for i in 0..t.count { yes.push(i) }; return (yes, no) }
@@ -303,34 +321,44 @@ priv fn sorted_out(t: Table, check: Option<Expr>, views: Vec<View>) -> (Vec<u64>
 }
 
 /// Values for the columns of a table. `from`: the class of the error when one is too large.
-priv fn cast_for(t: Table, what: Vec<Expr>, own: Vec<Column>, from: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+priv fn cast_for(t: Table, what: Vec<Expr>, own: Vec<Column>, from: str, views: Vec<View>, rules: Vec<(str, str)>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     if Memory.of(views).zone.old {
         // A table takes values by the rules of ANSI in every mode. What the values are is another matter.
         let values = worked_out(t, what, views)?
         let places: Vec<Expr> = []
         for i in 0..own.len() { places.push(.At(i)) }
-        return cast_for(values, places, own, from, with_ansi(views))?
+        return cast_for(values, places, own, from, with_ansi(views), rules)?
     }
+    let zone = Memory.of(views).zone
+    for i in 0..own.len() { if zone.asks.len() > 0 { let kind = bind(what[i], Scope.of(t.columns, zone.old, zone.asks))?.kind; if !(kind is .Null) && kind != own[i].kind { asked(zone.asks, .Stored)? } } }
     let casts: Vec<Expr> = []
     for i in 0..own.len() { casts.push(.Cast { of: Box.new(what[i].clone()), to: own[i].kind.clone(), lenient: false }) }
     let got = worked_out(t, casts, views) catch { e => {
         if e.class.starts_with("CAST_OVERFLOW") || e.class.starts_with("NUMERIC_VALUE_OUT_OF_RANGE") { fail SqlError { class: from.clone(), message: "Failed to write a value into the column of the table due to an overflow.\nUse `try_cast` on the input value to tolerate overflow and return NULL instead." } }
         fail e
     } }
+    if has_rules(rules) { obey_rules(Table { columns: own.clone(), cols: got.cols.clone(), count: got.count, stands: .Open(.Stored) }, rules, views)? }
     for i in 0..own.len() { if !own[i].nullable { for k in 0..got.count { if got.cols[i].at(k) is .Null {
         fail SqlError { class: "DELTA_NOT_NULL_CONSTRAINT_VIOLATED", message: "NOT NULL constraint violated for column: ${own[i].name}.\n" }
     } } } }
-    Table { columns: own.clone(), cols: got.cols.clone(), count: got.count, loose: true }
+    let out = Table { columns: own.clone(), cols: got.cols.clone(), count: got.count, stands: t.stands.clone(), parts: t.parts.clone() }
+    ask_for_rows(out, zone.asks)?
+    out
+}
+
+/// The same for rows that take the place of others. `place`: the condition for these, or nothing.
+priv fn cast_in_place(t: Table, what: Vec<Expr>, own: Vec<Column>, from: str, views: Vec<View>, rules: Vec<(str, str)>, place: str, over: bool = true) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    cast_for(t, what, own, from, views, rules) catch { e => fail if place == "" || !over { e } else { not_in_place(e, place) } }
 }
 
 priv const OVERFLOW: str = "DELTA_CAST_OVERFLOW_IN_TABLE_WRITE"
 
 /// One table under the other.
-priv fn one_under(a: Table, b: Table) -> Table {
+fn one_under(a: Table, b: Table) -> Table {
     let cols: Vec<Col> = []
     for i in 0..a.cols.len() { cols.push(a.cols[i].followed_by(b.cols[i])) }
     let count = a.count + b.count
-    Table { columns: a.columns.clone(), cols, count, loose: count > 1 }
+    Table { columns: a.columns.clone(), cols, count, stands: Stands.of(count > 1, .Stored) }
 }
 
 fn asks(e: Expr) -> bool { let r = Reads {}; r.add(e); r.queries }
@@ -357,32 +385,35 @@ priv fn affected(n: u64) -> Table { answer_of([("num_affected_rows", .Long, true
 priv fn Service.delta_at(s: Service, name: str, what: str) -> u64 fails { SqlError } {
     let never = SqlError { class: "_LEGACY_ERROR_TEMP_2096", message: "$what TABLE is not supported temporarily." }
     if !name.contains("\0") { for v in s.views { if v.home == "" && same_name(v.name, name) { if what == "DELETE" { fail unsupported("DELETE from a view") }; fail never } } }
+    s.rows_there(name)?
     let at = s.table_at(name)?
     if s.views[at].versions.len() > 0 { return at }
     if what == "DELETE" { fail SqlError { class: "UNSUPPORTED_FEATURE.TABLE_OPERATION", message: "The feature is not supported: Table `spark_catalog`.`${s.views[at].home}`.`${s.views[at].name}` does not support DELETE. Please check the current catalog and namespace to make sure the qualified table name is expected." } }
     fail never
 }
 
-fn Service.delete(mut s: Service, name: str, alias: str, filter: Option<Expr>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.delete(mut s: Service, name: str, alias: str, filter: Option<Expr>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let at = s.delta_at(name, "DELETE")?
     let now = s.commit_time(at)?
     if filter is .Some(e) { if asks(e) { fail SqlError { class: "DELTA_UNSUPPORTED_SUBQUERY", message: "Subqueries are not supported in the DELETE." } } }
+    s.views[at].may_change()?
     let t = under_name(s.views[at].table, alias)
     let (gone, kept) = sorted_out(t, filter, s.views)?
-    if gone.len() > 0 { let rest = s.views[at].table.pick(kept, kept.len() > 1); s.commit(at, now, rest, Doing { name: "DELETE", counts: [("numDeletedRows", gone.len())], blind: .Some(false) }) }
+    if gone.len() > 0 { let rest = s.views[at].table.pick(kept, Stands.of(kept.len() > 1, .Stored)); s.commit(at, now, rest, Doing { name: "DELETE", counts: [("numDeletedRows", gone.len())], blind: .Some(false) }) }
     affected(gone.len())
 }
 
-fn Service.update(mut s: Service, name: str, alias: str, sets: Vec<(str, Expr)>, filter: Option<Expr>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.update(mut s: Service, name: str, alias: str, sets: Vec<(str, Expr)>, filter: Option<Expr>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let at = s.delta_at(name, "UPDATE")?
     let now = s.commit_time(at)?
     if filter is .Some(e) { if asks(e) { fail SqlError { class: "DELTA_UNSUPPORTED_SUBQUERY", message: "Subqueries are not supported in the UPDATE." } } }
+    s.views[at].may_change()?
     let own = s.views[at].table.columns.clone()
     let t = under_name(s.views[at].table, alias)
     let what = settings(sets, own, 0)?
     let (hit, kept) = sorted_out(t, filter, s.views)?
-    let fresh = cast_for(t.pick(hit, false), what, own, OVERFLOW, s.views)?
-    if hit.len() > 0 { let all = one_under(s.views[at].table.pick(kept, true), fresh); s.commit(at, now, all, Doing { name: "UPDATE", counts: [("numUpdatedRows", hit.len())], blind: .Some(false) }) }
+    let fresh = cast_for(t.pick(hit, t.stands), what, own, OVERFLOW, s.views, s.views[at].about)?
+    if hit.len() > 0 { let all = one_under(s.views[at].table.pick(kept, .Open(.Stored)), fresh); s.commit(at, now, all, Doing { name: "UPDATE", counts: [("numUpdatedRows", hit.len())], blind: .Some(false) }) }
     affected(hit.len())
 }
 
@@ -391,17 +422,45 @@ priv fn in_merge(e: SqlError) -> SqlError {
     if e.class.starts_with("UNRESOLVED_COLUMN") { SqlError { class: "DELTA_MERGE_UNRESOLVED_EXPRESSION", message: "Cannot resolve an expression of MERGE: ${e.message}" } } else { e.clone() }
 }
 
-fn Service.merge(mut s: Service, name: str, alias: str, from: Source, on: Expr, whens: Vec<Clause>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.merge(mut s: Service, name: str, alias: str, from: Source, on: Expr, whens: Vec<Clause>, grows: bool) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let at = s.delta_at(name, "MERGE INTO")?
+    s.ask(.Cross)?
     let now = s.commit_time(at)?
     let source = load(from, s.views, Reads.everything())?
-    let (all, counts) = after_merge(s.views[at].table, alias, source, on, whens, s.views) catch { e => fail in_merge(e) }
-    if counts[0] > 0 {
+    let grows = grows || Memory.of(s.views).grows
+    let more: Vec<Column> = if grows { new_in_merge(source.columns, s.views[at].table.columns, whens) } else { [] }
+    let target = with_more(s.views[at].table, more)
+    let wider = grows && widen_for_merge(mut target, mut source)
+    if more.len() > 0 || wider { let after = s.views[at].as_columns(); after.table.columns = target.columns.clone(); settle_features(mut after, false)? }
+    let (all, counts) = after_merge(target, alias, source, on, whens, s.views, s.views[at].about, grows) catch { e => fail in_merge(e) }
+    if counts[1] + counts[2] > 0 { s.views[at].may_change()? }
+    if counts[0] > 0 || more.len() > 0 || wider {
         s.commit(at, now, all, Doing { name: "MERGE", blind: .Some(false), counts: [("numSourceRows", source.count), ("numTargetRowsUpdated", counts[1]), ("numTargetRowsDeleted", counts[2]), ("numTargetRowsInserted", counts[3])] })
     }
     let row: Vec<Value> = []
     for n in counts { row.push(.Whole(n.to_i64())) }
     answer_of([("num_affected_rows", .Long, true), ("num_updated_rows", .Long, true), ("num_deleted_rows", .Long, true), ("num_inserted_rows", .Long, true)], [row])
+}
+
+/// The columns of the source that a MERGE may add to its target: all of them for `*`, and otherwise those that are set by name.
+priv fn new_in_merge(source: Vec<Column>, own: Vec<Column>, whens: Vec<Clause>) -> Vec<Column> {
+    let every = false
+    let named: Vec<str> = []
+    for w in whens { match w.act { .All => { every = true }, .Set(sets) => for (n, _) in sets { named.push(n.lower()) }, .Delete => {} } }
+    let out: Vec<Column> = []
+    for c in source {
+        let there = false
+        for o in own { if same_name(o.name, c.name) { there = true } }
+        if !there && (every || named.contains(c.name.lower())) { out.push(Column { of: "", name: c.name.clone(), kind: opened(c.kind), nullable: true }) }
+    }
+    out
+}
+
+/// The same rows with NULL in new columns.
+priv fn with_more(t: Table, more: Vec<Column>) -> Table {
+    let out = copy_of(t)
+    for c in more { out.columns.push(c.clone()); out.cols.push(Col.of(Vec.filled(out.count, .Null))) }
+    out
 }
 
 /// A table with the number of each row as its last column.
@@ -412,8 +471,36 @@ priv fn numbered(t: Table) -> Table {
     out
 }
 
+/// What a clause of MERGE puts into each column. `first`: where the columns of the source begin.
+priv fn taken(w: Clause, own: Vec<Column>, source: Vec<Column>, first: u64, grows: bool) -> Vec<Expr> fails { SqlError } {
+    match w.act {
+        .Delete => [],
+        .All => {
+            let each: Vec<Expr> = []
+            for k in 0..own.len() { match place_in(source, own[k].name) {
+                .Some(i) => each.push(.At(first + i)),
+                .None => {
+                    if !grows { fail SqlError { class: "DELTA_MERGE_UNRESOLVED_EXPRESSION", message: "Cannot resolve ${own[k].name} in ${if w.of == Of.Source { "INSERT" } else { "UPDATE" }} clause." } }
+                    each.push(if w.of == Of.Source { .Literal { value: .Null, kind: .Null } } else { .At(k) })
+                },
+            } }
+            each
+        },
+        .Set(sets) => {
+            if w.of != Of.Source { return settings(sets, own, 0)? }
+            let names: Vec<str> = []
+            for (n, _) in sets { if names.contains(n.lower()) { fail SqlError { class: "DELTA_DUPLICATE_COLUMNS_ON_INSERT", message: "Duplicate column names in INSERT clause" } }; names.push(n.lower()) }
+            // Only what is named; the rest is NULL.
+            let named = settings(sets, own, 0)?
+            let each: Vec<Expr> = Vec.filled(own.len(), .Literal { value: .Null, kind: .Null })
+            for i in 0..own.len() { if names.contains(own[i].name.lower()) { each[i] = named[i].clone() } }
+            each
+        },
+    }
+}
+
 /// The rows after MERGE, and how many it changed: all, updated, deleted, inserted.
-priv fn after_merge(target: Table, alias: str, source: Table, on: Expr, whens: Vec<Clause>, views: Vec<View>) -> (Table, Vec<u64>) needs { std.tasks.Tasks } fails { SqlError } {
+priv fn after_merge(target: Table, alias: str, source: Table, on: Expr, whens: Vec<Clause>, views: Vec<View>, rules: Vec<(str, str)>, grows: bool) -> (Table, Vec<u64>) needs { std.tasks.Tasks, Python } fails { SqlError } {
     let own = target.columns.clone()
     let width = own.len()
     if asks(on) { fail SqlError { class: "DELTA_UNSUPPORTED_SUBQUERY", message: "Subqueries are not supported in the MERGE." } }
@@ -446,7 +533,7 @@ priv fn after_merge(target: Table, alias: str, source: Table, on: Expr, whens: V
     let updated: u64 = 0
     let deleted: u64 = 0
     let inserted: u64 = 0
-    let fresh = Table.of(own, [], false)
+    let fresh = Table.of(own, [], .Sure)
     // Rows that no clause took so far.
     let open_pairs: Vec<u64> = []
     for i in 0..pairs.count { open_pairs.push(i) }
@@ -455,7 +542,7 @@ priv fn after_merge(target: Table, alias: str, source: Table, on: Expr, whens: V
     let open_new: Vec<u64> = []
     for i in 0..source.count { if !used[i] { open_new.push(i) } }
     for w in whens {
-        let (rows, places) = match w.of { .Both => (pairs.pick(open_pairs, false), open_pairs.clone()), .Target => (t.pick(open_mine, false), open_mine.clone()), .Source => (source.pick(open_new, false), open_new.clone()) }
+        let (rows, places) = match w.of { .Both => (pairs.pick(open_pairs, pairs.stands), open_pairs.clone()), .Target => (t.pick(open_mine, t.stands), open_mine.clone()), .Source => (source.pick(open_new, source.stands), open_new.clone()) }
         let (yes, no) = sorted_out(rows, w.check, views)?
         let rest: Vec<u64> = []
         for i in no { rest.push(places[i]) }
@@ -466,35 +553,15 @@ priv fn after_merge(target: Table, alias: str, source: Table, on: Expr, whens: V
             gone[row] = true
         } }
         let first = if w.of == Of.Both { width + 1 } else { 0 }
-        let what: Vec<Expr> = match w.act {
-            .Delete => continue,
-            .All => {
-                let each: Vec<Expr> = []
-                for c in own {
-                    let found: Option<u64> = .None
-                    for i in 0..source.columns.len() { if same_name(source.columns[i].name, c.name) { found = .Some(first + i) } }
-                    let .Some(i) = found else { fail SqlError { class: "DELTA_MERGE_UNRESOLVED_EXPRESSION", message: "Cannot resolve ${c.name} in ${if w.of == Of.Source { "INSERT" } else { "UPDATE" }} clause." } }
-                    each.push(.At(i))
-                }
-                each
-            },
-            .Set(sets) => if w.of == Of.Source {
-                let each: Vec<Expr> = Vec.filled(width, .Literal { value: .Null, kind: .Null })
-                let names: Vec<str> = []
-                for (n, _) in sets { if names.contains(n.lower()) { fail SqlError { class: "DELTA_DUPLICATE_COLUMNS_ON_INSERT", message: "Duplicate column names in INSERT clause" } }; names.push(n.lower()) }
-                // Only what is named; the rest is NULL.
-                let named = settings(sets, own, 0)?
-                for i in 0..width { if names.contains(own[i].name.lower()) { each[i] = named[i].clone() } }
-                each
-            } else { settings(sets, own, 0)? },
-        }
-        let made = cast_for(rows.pick(yes, false), what, own, OVERFLOW, views)?
+        if w.act is .Delete { continue }
+        let what = taken(w, own, source.columns, first, grows)?
+        let made = cast_for(rows.pick(yes, rows.stands), what, own, OVERFLOW, views, rules)?
         if w.of == Of.Source { inserted += made.count } else { updated += made.count }
         fresh = one_under(fresh, made)
     }
     let kept: Vec<u64> = []
     for i in 0..target.count { if !gone[i] { kept.push(i) } }
-    (one_under(target.pick(kept, true), fresh), [updated + deleted + inserted, updated, deleted, inserted])
+    (one_under(target.pick(kept, .Open(.Stored)), fresh), [updated + deleted + inserted, updated, deleted, inserted])
 }
 
 // ---- the versions ----
@@ -502,11 +569,11 @@ priv fn after_merge(target: Table, alias: str, source: Table, on: Expr, whens: V
 /// What a DataFrame does to a table that it writes over.
 const OVER: str = "CREATE OR REPLACE TABLE AS SELECT"
 
-pub fn Doing.again(d: Doing) -> Doing { Doing { name: d.name.clone(), words: d.words.clone(), counts: d.counts.clone(), blind: d.blind.clone() } }
+pub fn Doing.again(d: Doing) -> Doing { Doing { name: d.name.clone(), words: d.words.clone(), counts: d.counts.clone(), blind: d.blind.clone(), by: d.by.clone() } }
 
 /// How many rows came. Delta also says how many files went, and there are none here. Without that, no rows at all
 /// over a table that had some would look like a command that changed nothing, so then nothing is said.
-priv fn rows_written(n: u64, before: u64) -> Vec<(str, u64)> { if n == 0 && before > 0 { [] } else { [("numOutputRows", n)] } }
+fn rows_written(n: u64, before: u64) -> Vec<(str, u64)> { if n == 0 && before > 0 { [] } else { [("numOutputRows", n)] } }
 
 fn json_pairs(about: Vec<(str, str)>) -> str {
     let out: Vec<str> = []
@@ -514,30 +581,37 @@ fn json_pairs(about: Vec<(str, str)>) -> str {
     "{${std.text.join(out, ",")}}"
 }
 
-priv fn deed_of_making(made: str, t: Table, parts: Vec<str>, about: Vec<(str, str)>, before: u64) -> Doing {
+priv fn deed_of_making(made: str, t: Table, parts: Vec<str>, v: View, before: u64) -> Doing {
     let by: Vec<str> = []
     for p in parts { by.push(quoted(p)) }
+    if made.starts_with(WRITES) {
+        let mode = made[WRITES.len()..made.len()].clone()
+        return Doing { name: "WRITE", words: [("mode", .Some(mode.clone())), ("partitionBy", .Some("[${std.text.join(by, ",")}]"))], counts: rows_written(t.count, before), blind: .Some(mode != "Overwrite") }
+    }
     let clusters: Vec<str> = []
-    for c in clustered_by(about) { clusters.push(quoted(std.text.join(c, "."))) }
+    for c in clustered_by(v.about) { clusters.push(quoted(std.text.join(c, "."))) }
     let said: Option<str> = .None
     let own: Vec<(str, str)> = []
-    let mapped = false
-    for (k, x) in about { if k == REMARK { said = .Some(x.clone()) } else { own.push((k.clone(), x.clone())) }; if k.lower() == "delta.columnmapping.mode" { mapped = true } }
-    let words: Vec<(str, Option<str>)> = [("partitionBy", .Some("[${std.text.join(by, ",")}]")), ("clusterBy", .Some("[${std.text.join(clusters, ",")}]")), ("description", said), ("isManaged", .Some("true"))]
-    // Delta adds numbers of its own to these properties.
-    if !mapped { words.push(("properties", .Some(json_pairs(own)))) }
-    Doing { name: made.clone(), words, counts: if made.ends_with("AS SELECT") { rows_written(t.count, before) } else { [] }, blind: if made == "CREATE OR REPLACE TABLE" { .None } else { .Some(made.starts_with("CREATE TABLE")) } }
+    for (k, x) in v.about { if k == REMARK { said = .Some(x.clone()) } else { own.push((k.clone(), x.clone())) } }
+    let words: Vec<(str, Option<str>)> = [("partitionBy", .Some("[${std.text.join(by, ",")}]")), ("clusterBy", .Some("[${std.text.join(clusters, ",")}]")), ("description", said), ("isManaged", .Some("${v.home != FOLDER}"))]
+    // The number of the last column is not always known.
+    if v.mapped { own.push(("delta.columnMapping.maxColumnId", "${v.ids}")) }
+    if v.ids >= 0 { words.push(("properties", .Some(json_pairs(own)))) }
+    Doing { name: made.clone(), words, counts: if made.ends_with("AS SELECT") { rows_written(t.count, before) } else { [] }, blind: .Some(made.starts_with("CREATE TABLE")) }
 }
 
 /// A column as Delta writes it down.
 fn json_of_column(c: Column) -> str { let all = json_of_columns([c.clone()]); let from = "{\"type\":\"struct\",\"fields\":[".len(); "${all[from..all.len() - 2]}" }
 
 /// DESCRIBE HISTORY: the newest version first. What only files could tell is left out, or NULL.
-fn Service.history(s: Service, name: str, most: Option<u64>) -> Table fails { SqlError } {
-    let .Some(at) = place_of_view(s.views, name) else { fail not_found(name) }
-    let v = s.views[at]
+fn history_of(views: Vec<View>, name: str, most: Option<u64>) -> Table fails { SqlError } {
+    if folder_of(views, name) is .Some(path) { if folder_at(views, path, false)? is .None { fail SqlError { class: "DELTA_TABLE_ONLY_OPERATION", message: "`$path` is not a Delta table. DESCRIBE HISTORY is only supported for Delta tables." } } }
+    let at = known_at(views, name)?
+    let v = views[at]
+    if v.home == TEMPORARY { fail unsupported("DESCRIBE HISTORY of a temporary table") }
     if v.home == "" || v.query != "" { fail SqlError { class: "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE", message: "'DESCRIBE HISTORY' expects a table but `${v.name}` is a view." } }
     if v.versions.len() == 0 { fail SqlError { class: "DELTA_ONLY_OPERATION", message: "DESCRIBE HISTORY is only supported for Delta tables." } }
+    v.whole_history()?
     let rows: Vec<Vec<Value>> = []
     let n = v.versions.len()
     while n > 0 && rows.len() < (most ?? n + rows.len()) {
@@ -549,8 +623,8 @@ fn Service.history(s: Service, name: str, most: Option<u64>) -> Table fails { Sq
         for (k, x) in d.counts { counts.push(.Record([.Text(k.clone()), .Text("$x")])) }
         rows.push([
             .Whole(n.to_i64()), .Moment(v.versions[n].at), .Null, .Null, .Text(d.name.clone()), .Map(words), .Null, .Null, .Null,
-            if n > 0 { .Whole(n.to_i64() - 1) } else { .Null }, .Text("Serializable"), match d.blind { .Some(b) => .Bool(b), .None => .Null },
-            .Map(counts), .Null, .Text("ferrorod/$VERSION"),
+            if n > 0 { .Whole(n.to_i64() - 1) } else { .Null }, .Text(isolation_of(d)), match d.blind { .Some(b) => .Bool(b), .None => .Null },
+            .Map(counts), .Null, .Text(if d.by == "" { "ferrorod/$VERSION" } else { d.by.clone() }),
         ])
     }
     let text: Type = .Text
@@ -565,11 +639,21 @@ fn Service.history(s: Service, name: str, most: Option<u64>) -> Table fails { Sq
     ], rows)
 }
 
-/// DESCRIBE DETAIL. There are no files, so nothing is said about them, nor about the versions of the protocol that they would need.
+/// The name of a table, the place of its files, how many there are and how large they are. Only a folder has any.
+priv fn View.detail_of_files(v: View, views: Vec<View>, name: str) -> (Value, Value, Value, Value) {
+    if v.home != FOLDER { return (.Text("spark_catalog.${v.home}.${v.name}"), .Null, .Null, .Null) }
+    let called: Value = .Null
+    if folder_in(name) is .None { if place_of_view(views, name) is .Some(i) { called = .Text("spark_catalog.${views[i].home}.${views[i].name}") } }
+    let told = (v.said(FILES) ?? "0 0").split(" ")
+    (called, .Text("file:${v.name}"), .Whole(std.num.parse_i64(told[0]) ?? 0), .Whole(std.num.parse_i64(told[1]) ?? 0))
+}
+
+/// DESCRIBE DETAIL. There are no files, so nothing is said about them.
 /// The id is another one once the table is made again, and only then.
-fn Service.detail(s: Service, name: str) -> Table fails { SqlError } {
-    let .Some(at) = place_of_view(s.views, name) else { fail not_found(name) }
-    let v = s.views[at]
+fn detail_of(views: Vec<View>, name: str) -> Table fails { SqlError } {
+    let at = known_at(views, name)?
+    let v = views[at]
+    if v.home == TEMPORARY { fail unsupported("DESCRIBE DETAIL of a temporary table") }
     if v.home == "" || v.query != "" { fail SqlError { class: "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE", message: "'DESCRIBE DETAIL' expects a table but `${v.name}` is a view." } }
     if v.versions.len() == 0 { fail unsupported("DESCRIBE DETAIL of a table that is not of Delta") }
     let h = std.text.to_hex(std.hash.blake3(std.bytes.of_str("${v.home}\0${v.name}\0${v.born}").view_of())[0..16].to_vec())
@@ -578,42 +662,59 @@ fn Service.detail(s: Service, name: str) -> Table fails { SqlError } {
     let clusters: Vec<Value> = []
     for c in clustered_by(v.about) { clusters.push(.Text(std.text.join(c, "."))) }
     let said: Value = .Null
-    // Delta adds numbers of its own to the properties of a table whose columns have other names in the files.
     let own: Vec<Value> = []
-    for (k, x) in v.about { if k == REMARK { said = .Text(x.clone()) } else if k != CLUSTERED { own.push(.Record([.Text(k.clone()), .Text(x.clone())])) } }
+    for (k, x) in v.with_last_id()? { if k == REMARK { said = .Text(x.clone()) } else if k != CLUSTERED && !k.starts_with("\0") { own.push(.Record([.Text(k.clone()), .Text(x.clone())])) } }
+    let (called, place, count, size) = v.detail_of_files(views, name)
+    let id = v.said(ID) ?? "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+    let (reader, writer) = v.versions_needed()
+    let needs: Vec<Value> = []
+    for f in v.features { needs.push(.Text(f.clone())) }
     let names: Type = .List { of: Box.new(Type.Text), nulls: true }
     answer_of([
         ("format", .Text, true), ("id", .Text, true), ("name", .Text, true), ("description", .Text, true), ("location", .Text, true), ("createdAt", .Moment, true), ("lastModified", .Moment, true),
         ("partitionColumns", names.clone(), true), ("clusteringColumns", names.clone(), true), ("numFiles", .Long, true), ("sizeInBytes", .Long, true),
         ("properties", .Map { key: Box.new(Type.Text), value: Box.new(Type.Text), nulls: true }, true), ("minReaderVersion", .Int, true), ("minWriterVersion", .Int, true), ("tableFeatures", names, true),
     ], [[
-        .Text("delta"), .Text("${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"), .Text("spark_catalog.${v.home}.${v.name}"), said, .Null, .Moment(v.born.div_floor(1000) * 1000), .Moment(v.versions[v.versions.len() - 1].at),
-        .List(parts), .List(clusters), .Null, .Null, if v.mapped { .Null } else { .Map(own) }, .Null, .Null, .Null,
+        .Text("delta"), .Text(id), called, said, place, .Moment(v.born.div_floor(1000) * 1000), .Moment(v.versions[v.versions.len() - 1].at),
+        .List(parts), .List(clusters), count, size, .Map(own), .Whole(reader), .Whole(writer), .List(needs),
     ]])
 }
 
 /// When the next version is made. Delta counts milliseconds and never goes back.
 fn Service.commit_time(s: Service, at: u64) -> i64 fails { SqlError } {
+    ask_for_rows(s.views[at].table, s.memory().zone.asks.filter({ a => a.use_ == Use.RowsInFile }))?
     let now = Memory.of(s.views).time()?.div_floor(1000) * 1000
     let old = s.views[at].versions
     if old.len() > 0 && now <= old[old.len() - 1].at { old[old.len() - 1].at + 1000 } else { now }
 }
 
-fn Service.commit(mut s: Service, at: u64, now: i64, table: Table, deed: Doing) needs { std.tasks.Tasks } {
+/// `counted`: the columns have their numbers already. `more`: the rows of the table before are the first ones of `table`.
+fn Service.commit(mut s: Service, at: u64, now: i64, table: Table, deed: Doing, counted: bool = false, more: bool = false) needs { std.tasks.Tasks, Python } {
     let v = s.views[at].again()
-    v.versions.push(Version { at: now, table: copy_of(table), deed: deed.again() })
+    if v.home != FOLDER { v.leave_rows(more) }
+    if !counted && deed.name != "RENAME COLUMN" { v.ids = v.last_id(table.columns, false) }
+    v.versions.push(if v.home == FOLDER { Version { at: now, table: copy_of(table), deed: deed.again() } } else { shared_version(now, table, deed) })
     v.table = copy_of(table)
     s.put(v)
 }
 
-/// Makes a table, or a new version with other columns. `same`: it stays the table that it was, whatever it holds.
-fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how: Making, made: str, mapped: bool = false, about: Vec<(str, str)> = [], same: bool = false) needs { std.tasks.Tasks } fails { SqlError } {
-    let (home, last) = s.address(name)?
-    s.need_folder(home)?
-    let there = s.there(home, last)
-    if there && how == Making.IfNew { return }
-    if there && how == Making.New { fail exists_already(home, last) }
-    if !there && how == Making.Replace { fail not_found(name) }
+/// A version whose rows are those that the table has now.
+priv fn shared_version(at: i64, t: Table, deed: Doing) -> Version {
+    if t.is_at_rest() { return Version { at, table: copy_of(t), deed: deed.again() } }
+    let bare = Table { columns: t.columns.clone(), cols: [], count: t.count, stands: t.stands.clone(), parts: t.parts.clone(), bytes: t.bytes.clone() }
+    Version { at, table: bare, deed: deed.again(), shares: true }
+}
+
+/// The last version keeps its rows itself, before the table gets other ones. After an append it need not: its rows are still the first ones.
+priv fn View.leave_rows(mut v: View, more: bool) {
+    let last = v.versions.len() - 1
+    if more || !v.versions[last].shares { return }
+    v.versions[last].table.cols = std.mem.replace(mut v.table.cols, [])
+    v.versions[last].shares = false
+}
+
+/// Whether Delta takes columns with these names and types.
+priv fn can_be_columns(t: Table, mapped: bool) fails { SqlError } {
     if t.columns.len() == 0 { fail unsupported("a table without columns") }
     for i in 0..t.columns.len() {
         let c = t.columns[i]
@@ -622,35 +723,64 @@ fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how:
         // With names of their own in the files, columns can be called anything.
         if !mapped { for k in 0..c.name.len() { let x = c.name.byte(k); if x == ' ' || x == ',' || x == ';' || x == '{' || x == '}' || x == '(' || x == ')' || x == 10 || x == 9 || x == '=' { fail SqlError { class: "DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES", message: "Found invalid character(s) among ' ,;{}()\\n\\t=' in the column names of your schema." } } } }
     }
-    let about = with_clusters(about, t.columns, parts)?
-    for p in parts { let found = false; for c in t.columns { if same_name(c.name, p) { found = true } }; if !found { fail unsupported("PARTITIONED BY a column that is not there") } }
-    let table = Table { columns: t.columns.clone(), cols: t.cols.clone(), count: t.count, loose: t.loose || t.count > 1 }
-    table.bytes = weight_of_files(table)
-    if parts.len() == 0 { table.parts = parts_in_files(t, Memory.of(s.views)) }
-    for c in mut table.columns { c.of = ""; c.kind = opened(c.kind) }
-    if there {
-        let at = s.table_at(name)?
-        if s.views[at].versions.len() > 0 {
-            let now = s.commit_time(at)?
-            s.views[at].parts = parts.clone()
-            if mapped { s.views[at].mapped = true }
-            s.views[at].about = about.clone()
-            let deed = deed_of_making(made, table, parts, about, s.views[at].table.count)
-            if !same { s.views[at].born = Memory.of(s.views).time()? }
-            return s.commit(at, now, table, deed)
-        }
-    }
-    let now = Memory.of(s.views).time()?.div_floor(1000) * 1000
-    s.put(View { name: last, table: copy_of(table), home: home.clone(), here: home == s.here, parts: parts.clone(), versions: [Version { at: now, deed: deed_of_making(made, table, parts, about, 0), table }], mapped, about: about.clone(), born: Memory.of(s.views).time()? })
 }
 
-/// INSERT for a table of Delta. `columns`: those that are named.
-fn Service.insert_delta(mut s: Service, at: u64, rows: Table, columns: Vec<str>, over: bool) needs { std.tasks.Tasks } fails { SqlError } {
-    let now = s.commit_time(at)?
-    let own = s.views[at].table.columns.clone()
-    let full = "spark_catalog.${s.views[at].home}.${s.views[at].name}"
-    let what: Vec<Expr> = Vec.filled(own.len(), .Literal { value: .Null, kind: .Null })
-    if columns.len() > 0 {
+/// Makes a table, or a new version with other columns. `same`: it stays the table that it was, whatever it holds.
+fn Service.make_delta(mut s: Service, name: str, t: Table, parts: Vec<str>, how: Making, made: str, mapped: bool = false, about: Vec<(str, str)> = [], same: bool = false) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let placed = s.is_placed(name)
+    for (k, _) in about { if k == PLACE { placed = true } }
+    if placed { s.ask(.NewTable)?; return s.make_placed(name, t, parts, how, made, mapped, about, same)? }
+    let (home, last) = s.address_or_folder(name)?
+    if home != FOLDER { s.need_folder(home)? }
+    let there = if home == FOLDER { !(folder_at(s.views, last, false)? is .None) } else { s.there(home, last) }
+    if !there && home == FOLDER && found_there(s.views, last) == .Some("full") && !made.starts_with(WRITES) { fail unsupported("a new table of Delta in a folder that has something else in it") }
+    if there && how == Making.IfNew { return }
+    if there && how == Making.New { fail exists_already(home, last) }
+    if !there && how == Making.Replace { fail not_found(name) }
+    let (about, mapped) = with_properties(about, mapped, if there { [] } else { s.memory().zone.asks })?
+    can_be_columns(t, mapped)?
+    ask_for_rows(t, s.memory().zone.asks)?
+    let about = with_usual(with_clusters(about, t.columns, parts)?, Memory.of(s.views).vectors, there)
+    for p in parts { let found = false; for c in t.columns { if same_name(c.name, p) { found = true } }; if !found { fail unsupported("PARTITIONED BY a column that is not there") } }
+    let table = Table { columns: t.columns.clone(), cols: t.cols.clone(), count: t.count, stands: t.stands.or(t.count > 1, .Stored) }
+    if parts.len() == 0 { table.in_files(t, Memory.of(s.views))? } else { table.in_many_files() }
+    for c in mut table.columns { c.of = ""; c.kind = opened(c.kind) }
+    if has_rules(about) { obey_rules(table, about, s.views)? }
+    let old: Option<u64> = if !there { .None } else if home == FOLDER { folder_at(s.views, last, false)? } else { .Some(s.table_at(name)?) }
+    if old is .Some(at) { if s.views[at].versions.len() > 0 {
+        s.views[at].may_change()?
+        let v = s.views[at].as_columns()
+        let was = clustered_by(v.about).len() > 0 || v.said(CLUSTERED) is .Some(_)
+        v.parts = parts.clone()
+        v.about = about.clone()
+        if was && v.said(CLUSTERED) is .None { v.about.push((CLUSTERED, "[]")) }
+        v.mapped = if same { v.mapped } else { mapped }
+        v.ids = v.last_id(table.columns, !same)
+        v.table.columns = table.columns.clone()
+        settle_features(mut v, false)?
+        let now = s.commit_time(at)?
+        let deed = deed_of_making(made, table, parts, v, s.views[at].table.count)
+        s.views[at].parts = v.parts.clone()
+        s.views[at].about = v.about.clone()
+        s.views[at].mapped = v.mapped
+        s.views[at].features = v.features.clone()
+        s.views[at].ids = v.ids
+        if !same { s.views[at].born = Memory.of(s.views).time()? }
+        return s.commit(at, now, table, deed, true)
+    } }
+    let now = Memory.of(s.views).time()?.div_floor(1000) * 1000
+    let v = View { name: last, table: Table.of(table.columns, [], .Sure), home: home.clone(), here: home == s.here, parts: parts.clone(), mapped, about: about.clone(), born: Memory.of(s.views).time()? }
+    v.ids = v.last_id(table.columns, true)
+    settle_features(mut v, true)?
+    let deed = deed_of_making(made, table, parts, v, 0)
+    v.versions = [if home == FOLDER { Version { at: now, deed, table: copy_of(table) } } else { shared_version(now, table, deed) }]
+    v.table = table
+    s.put(v)
+}
+
+/// What each column of the table gets, by the names that INSERT gives.
+priv fn places_named(own: Vec<Column>, rows: Table, columns: Vec<str>, full: str) -> Vec<Expr> fails { SqlError } {
+        let what: Vec<Expr> = Vec.filled(own.len(), .Literal { value: .Null, kind: .Null })
         let given: Vec<bool> = Vec.filled(own.len(), false)
         for i in 0..columns.len() {
             let found = false
@@ -664,71 +794,129 @@ fn Service.insert_delta(mut s: Service, at: u64, rows: Table, columns: Vec<str>,
         }
         if columns.len() != rows.columns.len() { fail SqlError { class: "INSERT_COLUMN_ARITY_MISMATCH.${if rows.columns.len() < columns.len() { "NOT_ENOUGH_DATA_COLUMNS" } else { "TOO_MANY_DATA_COLUMNS" }}", message: "Cannot write to `$full`, the reason is not the same number of columns." } }
         for j in 0..own.len() { if !given[j] && !own[j].nullable { fail SqlError { class: "DELTA_INSERT_COLUMN_MISMATCH", message: "Column ${own[j].name} is not specified in INSERT" } } }
+        what
+}
+
+/// INSERT for a table of Delta. `columns`: those that are named.
+/// Where the column of this name is.
+fn place_in(own: Vec<Column>, name: str) -> Option<u64> { for i in 0..own.len() { if same_name(own[i].name, name) { return .Some(i) } }; .None }
+
+/// The rows of an INSERT with the names of the columns that they go to, when some of these are new.
+priv fn grown_rows(own: Vec<Column>, rows: Table, by_name: bool) -> Option<Table> {
+    let out = copy_of(rows)
+    if by_name {
+        for c in rows.columns { if place_in(own, c.name) is .None { return .Some(out) } }
+        return .None
+    }
+    if rows.columns.len() <= own.len() { return .None }
+    for i in 0..own.len() { out.columns[i].name = own[i].name.clone() }
+    .Some(out)
+}
+
+fn Service.insert_delta(mut s: Service, at: u64, rows: Table, columns: Vec<str>, by_name: bool, over: bool, blind: Option<bool>, place: Option<Expr> = .None) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if over || !(place is .None) { s.views[at].may_change()? }
+    if over && place is .None && s.views[at].parts.len() > 0 { s.ask(.Overwriting)? }
+    let now = s.commit_time(at)?
+    let own = s.views[at].table.columns.clone()
+    let full = s.views[at].told()
+    if Memory.of(s.views).grows { if grown_rows(own, rows, by_name) is .Some(all) { if !(place is .None) { fail unsupported("new columns for some partitions of a table of Delta") }; return s.save_delta(at, all, over, [("mergeSchema", "true")], [], blind, true)? } }
+    let what: Vec<Expr> = Vec.filled(own.len(), .Literal { value: .Null, kind: .Null })
+    if by_name { for c in rows.columns { if place_in(own, c.name) is .None { fail other_schema() } } }
+    if columns.len() > 0 {
+        what = places_named(own, rows, columns, full)?
+        if columns.len() < own.len() { s.ask(.Missing)? }
     } else {
         if rows.columns.len() < own.len() { fail SqlError { class: "DELTA_INSERT_COLUMN_ARITY_MISMATCH", message: "Cannot write to '$full', not enough data columns; target table has ${own.len()} column(s) but the inserted data has ${rows.columns.len()} column(s)" } }
         if rows.columns.len() > own.len() { fail other_schema() }
         for i in 0..own.len() { what[i] = .At(i) }
     }
-    let fresh = cast_for(rows, what, own, "CAST_OVERFLOW_IN_TABLE_INSERT", s.views)?
-    s.add_delta(at, now, fresh, over)
+    let fresh = cast_in_place(rows, what, own, "CAST_OVERFLOW_IN_TABLE_INSERT", s.views, s.views[at].about, if place is .Some(p) { condition_shown(p, own, s.views)? } else { "" })?
+    if place is .Some(e) { return s.replace_where(at, now, fresh, e, .None)? }
+    s.add_delta(at, now, fresh, over, blind)?
 }
 
 /// Writes rows that fit. Without any there is no new version.
-priv fn Service.add_delta(mut s: Service, at: u64, now: i64, fresh: Table, over: bool, made: Option<str> = .None) needs { std.tasks.Tasks } {
-    let deed = Doing { name: "WRITE", words: [("mode", .Some(if over { "Overwrite" } else { "Append" })), ("partitionBy", .Some("[]"))], counts: rows_written(fresh.count, if over { s.views[at].table.count } else { 0 }), blind: if over { .Some(false) } else { .None } }
-    if over && !(made is .None) { deed = deed_of_making(made ?? "", fresh, [], [], s.views[at].table.count) }
+priv fn Service.add_delta(mut s: Service, at: u64, now: i64, fresh: Table, over: bool, blind: Option<bool>, made: Option<str> = .None, by: Vec<str> = []) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let named: Vec<str> = []
+    for p in by { named.push(quoted(p)) }
+    let deed = Doing { name: "WRITE", words: [("mode", .Some(if over { "Overwrite" } else { "Append" })), ("partitionBy", .Some("[${std.text.join(named, ",")}]"))], counts: rows_written(fresh.count, if over { s.views[at].table.count } else { 0 }), blind: if over { .Some(false) } else { blind } }
+    if over && !(made is .None) { deed = deed_of_making(made ?? "", fresh, [], View { name: "", home: if s.views[at].home == FOLDER { FOLDER } else { "" }, table: Table.of([], [], .Sure) }, s.views[at].table.count) }
     let m = Memory.of(s.views)
     let split = s.views[at].parts.len() > 0
     if over {
         let all = copy_of(fresh)
-        all.parts = if split { .Unknown } else { parts_in_files(fresh, m) }
-        all.bytes = weight_of_files(all)
+        if split { all.in_many_files() } else { all.in_files(fresh, m)? }
         s.commit(at, now, all, deed)
     } else if fresh.count > 0 {
         let all = one_under(s.views[at].table, fresh)
-        if !split { all.parts = parts_with_more(s.views[at].table, fresh, m) }
-        all.bytes = weight_of_files(all)
-        s.commit(at, now, all, deed)
+        if split { all.in_many_files() } else { all.in_more_files(s.views[at].table, fresh, m)? }
+        s.commit(at, now, all, deed, false, !s.views[at].table.is_at_rest() && !all.is_at_rest())
     }
 }
 
 fn other_schema() -> SqlError { SqlError { class: "_LEGACY_ERROR_TEMP_DELTA_0007", message: "A schema mismatch detected when writing to the Delta table.\nTo enable schema migration using DataFrameWriter or DataStreamWriter, please set:\n'.option(\"mergeSchema\", \"true\")'." } }
 
-/// `df.write.format("delta").saveAsTable` for a table that is there. Columns go by their names.
-fn Service.save_delta(mut s: Service, at: u64, rows: Table, over: bool, options: Vec<(str, str)>, parts: Vec<str>) needs { std.tasks.Tasks } fails { SqlError } {
-    let now = s.commit_time(at)?
+/// The options mergeSchema, overwriteSchema and replaceWhere.
+fn options_of_delta(options: Vec<(str, str)>) -> (bool, bool, str) fails { SqlError } {
     let merge = false
     let fresh_schema = false
+    let place = ""
     for (k, v) in options { match k.lower() {
         "mergeschema" => { merge = v.lower() == "true" },
         "overwriteschema" => { fresh_schema = v.lower() == "true" },
+        "replacewhere" => { place = v.clone() },
         _ => fail unsupported("the option $k for a table of Delta"),
     } }
+    (merge, fresh_schema, place)
+}
+
+/// The same with overwriteSchema: the table has the partitions that are named now, or none.
+priv fn Service.save_other_delta(mut s: Service, at: u64, rows: Table, parts: Vec<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
     let v = s.views[at]
+    for c in v.table.columns { if !c.nullable { fail unsupported("overwriteSchema of a table with NOT NULL") } }
+    let name = if v.home == FOLDER { "delta\0${v.name}" } else { "${v.home}\0${v.name}" }
+    let about = v.about.clone()
+    s.make_delta(name, rows, parts, .Replace, if v.home == FOLDER { "${WRITES}Overwrite" } else { OVER }, false, about, true)?
+}
+
+/// `df.write.format("delta").saveAsTable` for a table that is not there yet.
+fn Service.save_new_delta(mut s: Service, name: str, rows: Table, over: bool, options: Vec<(str, str)>, parts: Vec<str>, about: Vec<(str, str)>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (_, _, place) = options_of_delta(options)?
+    if over && place != "" { all_in_place(rows, place, s.views)? }
+    s.make_delta(name, rows, parts, .New, if over { OVER } else { "CREATE TABLE AS SELECT" }, false, about)?
+}
+
+/// Whether an overwrite may take away the rows of this table. `place`: of which rows alone.
+priv fn View.may_be_replaced(v: View, place: str, asks: Vec<Ask>) fails { SqlError } {
+    v.may_change()?
+    asked_if(place == "" && v.parts.len() > 0, asks, .Overwriting)?
+}
+
+/// `df.write.format("delta").saveAsTable` for a table that is there. Columns go by their names.
+fn Service.save_delta(mut s: Service, at: u64, rows: Table, over: bool, options: Vec<(str, str)>, parts: Vec<str>, blind: Option<bool>, by_path: bool = false) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let now = s.commit_time(at)?
+    let (merge, fresh_schema, place) = options_of_delta(options)?
+    if Memory.of(s.views).grows && place == "" && !(over && fresh_schema) { merge = true }
+    let v = s.views[at]
+    if place != "" && over && (merge || fresh_schema) { fail unsupported("replaceWhere with another schema") }
+    if over { v.may_be_replaced(place, s.memory().zone.asks)? }
     if !(over && fresh_schema) && parts.len() > 0 && parts != v.parts { fail unsupported("other partitions than the table has") }
-    if over && fresh_schema {
-        for c in v.table.columns { if !c.nullable { fail unsupported("overwriteSchema of a table with NOT NULL") } }
-        let name = "${v.home}\0${v.name}"
-        // With another schema, the table has the partitions that are named now, or none.
-        let about = v.about.clone()
-        return s.make_delta(name, rows, parts, .Replace, OVER, false, about, true)?
-    }
+    if over && fresh_schema { return s.save_other_delta(at, rows, parts)? }
     let own = v.table.columns.clone()
+    let rows = copy_of(rows)
     let what: Vec<Expr> = Vec.filled(own.len(), .Literal { value: .Null, kind: .Null })
     let more: Vec<u64> = []
+    let wider = false
     for i in 0..rows.columns.len() {
-        let found: Option<u64> = .None
-        for j in 0..own.len() { if same_name(own[j].name, rows.columns[i].name) { found = .Some(j) } }
-        let .Some(j) = found else { more.push(i); continue }
-        let (a, b) = (rows.columns[i].kind.clone(), own[j].kind.clone())
-        if !shaped(a, b) {
-            if a.is_number() && b.is_number() || a is .Null { fail unsupported("adding ${sql_name(a)} to a column of ${sql_name(b)}") }
-            fail SqlError { class: "DELTA_FAILED_TO_MERGE_FIELDS", message: "Failed to merge fields '${own[j].name}' and '${rows.columns[i].name}'" }
-        }
+        let .Some(j) = place_in(own, rows.columns[i].name) else { more.push(i); continue }
+        let (k, grew) = kinds_merged(rows.columns[i].kind, own[j].kind, own[j].name)?
+        if grew { if !merge { fail other_schema() }; own[j].kind = k.clone(); wider = true }
+        lay_column(mut rows, i, k)
         what[j] = .At(i)
     }
     if more.len() > 0 && !merge { fail other_schema() }
     let old = copy_of(v.table)
+    if wider { for j in 0..own.len() { lay_column(mut old, j, own[j].kind) }; old = cast_for(old, each_place(own.len()), own, OVERFLOW, s.views, v.about)? }
     for i in more {
         let c = rows.columns[i]
         own.push(Column { of: "", name: c.name.clone(), kind: opened(c.kind), nullable: true })
@@ -736,11 +924,15 @@ fn Service.save_delta(mut s: Service, at: u64, rows: Table, over: bool, options:
         old.cols.push(Col.of(Vec.filled(old.count, .Null)))
     }
     old.columns = own.clone()
-    let fresh = cast_for(rows, what, own, OVERFLOW, s.views)?
-    if over || more.len() == 0 { return s.add_delta(at, now, fresh, over, .Some(OVER)) }
+    if more.len() > 0 { let after = v.as_columns(); after.table.columns = own.clone(); settle_features(mut after, false)? }
+    let fresh = cast_in_place(rows, what, own, OVERFLOW, s.views, s.views[at].about, place, over)?
+    if over && place != "" { return s.replace_where(at, now, fresh, condition_in(place, s.views)?, .Some(place))? }
+    if (over && !wider) || more.len() == 0 && !wider { return s.add_delta(at, now, fresh, over, blind, if by_path { .None } else { .Some(OVER) }, if by_path { parts } else { [] })? }
     let all = one_under(old, fresh)
-    s.commit(at, now, all, Doing { name: "WRITE", words: [("mode", .Some("Append")), ("partitionBy", .Some("[]"))], counts: rows_written(fresh.count, 0), blind: .None })
+    s.commit(at, now, all, Doing { name: "WRITE", words: [("mode", .Some("Append")), ("partitionBy", .Some("[]"))], counts: rows_written(fresh.count, 0), blind })
 }
+
+priv fn each_place(n: u64) -> Vec<Expr> { let out: Vec<Expr> = []; for i in 0..n { out.push(.At(i)) }; out }
 
 /// The table whose columns are to change, and the place of one of them.
 priv fn Service.column_to_change(s: Service, name: str, column: str, what: str) -> (u64, Option<u64>) fails { SqlError } {
@@ -753,21 +945,24 @@ priv fn Service.column_to_change(s: Service, name: str, column: str, what: str) 
 }
 
 /// ALTER TABLE … RENAME COLUMN.
-fn Service.recall(mut s: Service, name: str, from: str, to: str) needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.recall(mut s: Service, name: str, from: str, to: str) needs { std.tasks.Tasks, Python } fails { SqlError } {
     let (at, place) = s.column_to_change(name, from, "RENAME COLUMN")?
     let .Some(i) = place else { fail unknown_column(from, s.views[at].table.columns) }
     let v = s.views[at].again()
     for c in v.table.columns { if same_name(c.name, to) { fail SqlError { class: "FIELD_ALREADY_EXISTS", message: "Cannot rename column, because `$to` already exists." } } }
+    free_of_rules(v.about, from, s.views)?
     if !v.mapped { fail SqlError { class: "DELTA_UNSUPPORTED_RENAME_COLUMN", message: "Column rename is not supported for your Delta table. Please enable Column Mapping on your Delta table with mapping mode 'name'." } }
     for p in mut v.parts { if same_name(p, from) { p = to.clone() } }
     v.table.columns[i].name = to.clone()
+    follow_stats(mut v.about, from, .Some(to.clone()))?
     s.views[at].parts = v.parts.clone()
+    s.views[at].about = v.about.clone()
     let now = s.commit_time(at)?
     s.commit(at, now, v.table, Doing { name: "RENAME COLUMN", words: [("oldColumnPath", .Some(from.clone())), ("newColumnPath", .Some(to.clone()))] })
 }
 
 /// ALTER TABLE … DROP COLUMN.
-fn Service.without(mut s: Service, name: str, columns: Vec<str>, if_there: bool) needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.without(mut s: Service, name: str, columns: Vec<str>, if_there: bool) needs { std.tasks.Tasks, Python } fails { SqlError } {
     let gone: Vec<u64> = []
     let at = s.table_at(name)?
     for c in columns {
@@ -778,9 +973,12 @@ fn Service.without(mut s: Service, name: str, columns: Vec<str>, if_there: bool)
     let v = s.views[at].again()
     if !v.mapped { fail SqlError { class: "DELTA_UNSUPPORTED_DROP_COLUMN", message: "DROP COLUMN is not supported for your Delta table. Please enable Column Mapping on your Delta table with mapping mode 'name'." } }
     for i in gone { for p in v.parts { if same_name(p, v.table.columns[i].name) { fail SqlError { class: "DELTA_UNSUPPORTED_DROP_PARTITION_COLUMN", message: "Dropping partition columns ($p) is not allowed." } } } }
+    for i in gone { free_of_rules(v.about, v.table.columns[i].name, s.views)? }
     if gone.len() >= v.table.columns.len() { fail SqlError { class: "DELTA_DROP_COLUMN_ON_SINGLE_FIELD_SCHEMA", message: "Cannot drop column from a schema with a single column." } }
-    let left = Table { columns: [], cols: [], count: v.table.count, loose: v.table.loose }
+    let left = Table { columns: [], cols: [], count: v.table.count, stands: v.table.stands.clone() }
     for i in 0..v.table.columns.len() { if !gone.contains(i) { left.columns.push(v.table.columns[i].clone()); left.cols.push(v.table.cols[i].clone()) } }
+    for i in gone { follow_stats(mut v.about, v.table.columns[i].name, .None)? }
+    s.views[at].about = v.about.clone()
     let now = s.commit_time(at)?
     let names: Vec<str> = []
     for i in gone { names.push(quoted(v.table.columns[i].name)) }

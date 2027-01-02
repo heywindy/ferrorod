@@ -45,54 +45,69 @@ priv fn Words.name(mut w: Words) -> str {
 }
 
 priv fn last_part(name: str) -> str {
+    // A name that is no SQL is taken as it is.
     let w = Words { tokens: lex(name) catch { SqlError { .. } => [.End] }, at: 0 }
     let last = w.name()
     if last == "" { name.lower() } else { last }
 }
 
+priv fn Words.has(w: Words, word: str) -> bool {
+    for t in w.tokens { if t is .Word(x) { if is_word(x, word) { return true } } }
+    false
+}
+
+priv fn Words.after_create(mut w: Words) -> Effect {
+    let fresh = w.eat("OR") && w.eat("REPLACE")
+    if w.eat("GLOBAL") { return .World }
+    let temporary = w.eat("TEMPORARY") || w.eat("TEMP")
+    let _ = w.eat("EXTERNAL")
+    let kind: Kind = match w.here() { "VIEW" => if temporary { .Temporary } else { .Kept }, "TABLE" => .Kept, "FUNCTION" => .Function, _ => return .World }
+    w.at += 1
+    if w.eat("IF") { w.skip(["NOT", "EXISTS"]) }
+    .Makes { name: w.name(), kind, fresh }
+}
+
+priv fn Words.after_drop(mut w: Words) -> Effect {
+    let _ = w.eat("TEMPORARY") || w.eat("TEMP")
+    // Without a temporary view of this name, DROP VIEW drops a kept one.
+    let kind: Kind = match w.here() { "VIEW" => .Temporary, "TABLE" => .Kept, "FUNCTION" => .Function, _ => return .World }
+    w.at += 1
+    if w.eat("IF") { let _ = w.eat("EXISTS") }
+    .Drops { name: w.name(), kind }
+}
+
+priv fn Words.after_insert(mut w: Words) -> Effect {
+    if !w.eat("INTO") && !w.eat("OVERWRITE") { return .World }
+    if w.here() == "DIRECTORY" || w.here() == "LOCAL" { return .World }
+    let _ = w.eat("TABLE")
+    .Changes(w.name())
+}
+
+priv fn Words.after_alter(mut w: Words) -> Effect {
+    if w.has("RENAME") { return .World }
+    if w.eat("TABLE") || w.eat("VIEW") { .Changes(w.name()) } else { .World }
+}
+
 fn effect_of_sql(sql: str) -> Effect {
+    // Nothing behind the first word of these can change anything.
+    match first_word(sql) { "SELECT" | "VALUES" | "TABLE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" => return .None, _ => () }
+    // What cannot be read does nothing, and the query itself says so.
     let w = Words { tokens: lex(sql) catch { SqlError { .. } => return .None }, at: 0 }
     w.skip(["("])
     let first = w.here()
     w.at += if w.tokens[w.at] is .End { 0 } else { 1 }
     let effect: Effect = match first {
         "SELECT" | "VALUES" | "TABLE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" => return .None,
-        "WITH" | "FROM" => {
-            for t in w.tokens { if t is .Word(x) { if is_word(x, "INSERT") { return .World } } }
-            return .None
-        },
-        "CREATE" => {
-            let fresh = w.eat("OR") && w.eat("REPLACE")
-            if w.eat("GLOBAL") { return .World }
-            let temporary = w.eat("TEMPORARY") || w.eat("TEMP")
-            let _ = w.eat("EXTERNAL")
-            let kind: Kind = match w.here() { "VIEW" => if temporary { .Temporary } else { .Kept }, "TABLE" => .Kept, "FUNCTION" => .Function, _ => return .World }
-            w.at += 1
-            if w.eat("IF") { w.skip(["NOT", "EXISTS"]) }
-            .Makes { name: w.name(), kind, fresh }
-        },
-        "DROP" => {
-            let _ = w.eat("TEMPORARY")
-            // Without a temporary view of this name, DROP VIEW drops a kept one.
-            let kind: Kind = match w.here() { "VIEW" => .Temporary, "TABLE" => .Kept, "FUNCTION" => .Function, _ => return .World }
-            w.at += 1
-            if w.eat("IF") { let _ = w.eat("EXISTS") }
-            .Drops { name: w.name(), kind }
-        },
-        "INSERT" => {
-            if !w.eat("INTO") && !w.eat("OVERWRITE") { return .World }
-            if w.here() == "DIRECTORY" || w.here() == "LOCAL" { return .World }
-            let _ = w.eat("TABLE")
-            .Changes(w.name())
-        },
+        "WITH" | "FROM" => return if w.has("INSERT") { .World } else { .None },
+        "CREATE" => w.after_create(),
+        "DROP" => w.after_drop(),
+        "INSERT" => w.after_insert(),
         "DELETE" => if w.eat("FROM") { .Changes(w.name()) } else { .World },
         "MERGE" => if w.eat("INTO") { .Changes(w.name()) } else { .World },
-        "UPDATE" => .Changes(w.name()),
+        "UPDATE" | "OPTIMIZE" => .Changes(w.name()),
+        "RESTORE" => { let _ = w.eat("TABLE"); .Changes(w.name()) },
         "TRUNCATE" => if w.eat("TABLE") { .Changes(w.name()) } else { .World },
-        "ALTER" => {
-            for t in w.tokens { if t is .Word(x) { if is_word(x, "RENAME") { return .World } } }
-            if w.eat("TABLE") || w.eat("VIEW") { .Changes(w.name()) } else { .World }
-        },
+        "ALTER" => w.after_alter(),
         _ => .World,
     }
     let known = match effect { .Makes { name, .. } => name != "", .Changes(name) => name != "", .Drops { name, .. } => name != "", _ => true }
@@ -120,7 +135,7 @@ fn effect_of(req: spark.connect.ExecutePlanRequest) -> Effect {
             .Some(.SetCurrentDatabase(_)) | .Some(.SetCurrentCatalog(_)) | .Some(.CreateTable(_)) | .Some(.CreateExternalTable(_)) | .Some(.RecoverPartitions(_)) | .Some(.DropGlobalTempView(_))
                 | .Some(.CacheTable(_)) | .Some(.UncacheTable(_)) | .Some(.ClearCache(_)) | .Some(.RefreshTable(_)) | .Some(.RefreshByPath(_)) => .World,
             _ => .None,
-        } } else { .None },
+        } } else if r.rel_type is .Some(.Extension(x)) { match changed_by_delta(x) { .Some(name) => if name == "" { .World } else { .Changes(last_part(name)) }, .None => .None } } else { .None },
         .Command(c) => match c.command_type {
             .Some(.SqlCommand(q)) => effect_of_sql(sql_of(q)),
             .Some(.CreateDataframeView(v)) => if v.is_global { .World } else { .Makes { name: v.name.lower(), kind: .Temporary, fresh: v.replace } },
@@ -143,10 +158,25 @@ fn asks_for_all(req: spark.connect.ExecutePlanRequest) -> bool {
     false
 }
 
+priv fn in_small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else if c < 32 || c >= 127 { ' ' } else { c } }
+
 fn lower_text(data: [u8]) -> str {
     let b = std.bytes.Bytes.with_capacity(data.len)
     // Bytes that are no letters become spaces, so this is always text.
-    for c in data { b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else if c < 32 || c >= 127 { ' ' } else { c }) }
+    let may = false
+    for c in data { b.push_byte(in_small(c)); may = may || c == 226 }
+    if !may { return b.to_str() ?? "" }
+    // The sign of Kelvin is the one letter beyond ASCII whose small letter is in it. A text with it stands here a second time, with that letter.
+    let sign = std.bytes.of_str("\u{212A}")
+    if has_bytes(data, sign.view_of()) {
+        let at: u64 = 0
+        b.push_byte(' ')
+        while at < data.len {
+            let here = at + 3 <= data.len && data[at] == sign[0] && data[at + 1] == sign[1] && data[at + 2] == sign[2]
+            b.push_byte(if here { 'k' } else { in_small(data[at]) })
+            at += if here { 3 } else { 1 }
+        }
+    }
     b.to_str() ?? ""
 }
 

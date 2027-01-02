@@ -1,14 +1,62 @@
-/// Functions that the user wrote in Python. The engine starts nothing itself: it hands out the arguments of all rows at once
-/// by failing with `NEEDS_PYTHON`, and is asked again when the results are there.
+/// Functions that the user wrote in Python. The engine starts nothing itself: it hands the arguments of all rows at once to
+/// the service `Python`, which whoever runs the engine provides.
 namespace ferrorod
 
 /// A call: the pickled function, NULL of the type that it returns, its name, how to run it, and then what it is given.
 pub const PYTHON: str = "\0python"
-pub const NEEDS_PYTHON: str = "\0needs python"
 /// The views that hold the functions with a name.
 pub const FUNCTION: str = "\0function\0"
 /// The column of results that only stand in, because just the types are asked for.
 pub const GUESS: str = "guess"
+/// Runs the functions. A query goes on where it stands when the results are there, so nothing is worked out twice or kept for later.
+pub shareable service Python {
+    /// The results for all rows. `how` is JSON about the call without its braces, `command` the function and `data` its arguments
+    /// as an Arrow stream. The same question gets the same answer for as long as one request takes.
+    fn results(how: str, command: Vec<u8>, move data: Vec<u8>) -> Table fails { SqlError }
+    /// The rows that the program gave and that the plan has only by this name (src/connect/given.blood), with the cells of the columns that somebody reads.
+    fn given(name: str, r: Reads) -> Table fails { SqlError }
+    /// Keeps what was pickled for the function with this number. Everybody else has only what `body_number` makes of it, and `results` takes that too.
+    fn keep_body(id: u64, command: Vec<u8>)
+    /// Not of Python, but as far outside: the columns of a table in files, one for each of the jobs.
+    fn columns_of(far: Far, jobs: Vec<FarJob>) -> Vec<Col> fails { SqlError }
+    /// The same table, with its cells in files if it is large. `between`: only for the next step.
+    fn at_rest(move t: Table, between: bool) -> Table
+    /// Puts columns into files of this server. `None`: they did not take them.
+    fn laid(cols: Vec<Col>) -> Option<InFiles>
+    /// Files of `laid` that nobody reads any more.
+    fn done_with(files: Vec<str>)
+    /// Notes that a way was taken which an answer does not show, for a test that asks for it.
+    fn took(way: str)
+}
+
+/// For whoever has no Python.
+pub layer NoPython: Python {
+    fn results(how: str, command: Vec<u8>, move data: Vec<u8>) -> Table fails { SqlError } {
+        fail unsupported("a Python function here ($how, ${command.len() + data.len()} bytes)")
+    }
+    fn given(name: str, r: Reads) -> Table fails { SqlError } { fail unsupported("rows with the name $name here, for ${r.names.len()} columns") }
+    fn keep_body(id: u64, command: Vec<u8>) { let _ = id + command.len() }
+    fn columns_of(far: Far, jobs: Vec<FarJob>) -> Vec<Col> fails { SqlError } { fail unsupported("files here (${far.files.len()} of them, for ${jobs.len()} columns)") }
+    fn at_rest(move t: Table, between: bool) -> Table { let _ = between; t }
+    fn laid(cols: Vec<Col>) -> Option<InFiles> { if cols.len() == 0 { .Some(InFiles { files: [], chunks: [] }) } else { .None } }
+    fn done_with(files: Vec<str>) { let _ = files.len() }
+    fn took(way: str) { let _ = way.len() }
+}
+
+/// What was pickled for a function can be large: it has all that the function reads from around it. A view is copied for each question that may read it, and so is an expression for each step. So
+/// both have the number of the body, and the body itself is read where it runs (`bodies` in spec/Holds.lean). It names no view, as no function in Python can read one.
+priv const BODY: str = "\0body\0"
+
+fn body_number(id: u64) -> Vec<u8> { std.bytes.of_str("$BODY$id") }
+
+/// The number in it. None: it is what was pickled, as for a function without a name.
+fn number_of_body(command: Vec<u8>) -> Option<u64> {
+    let n = BODY.len()
+    if command.len() <= n || command.len() > n + 20 || !std.bytes.eq(command.view_of()[0..n], std.bytes.of_str(BODY).view_of()) { return .None }
+    let text = std.bytes.to_str(command.view_of()[n..command.len()]) ?? ""
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed => .None, std.Overflow => .None }
+}
+
 /// How many arguments of a call are about the function.
 priv const FIRST: u64 = 4
 
@@ -25,7 +73,7 @@ priv fn loose_column(name: str, kind: Type) -> Column { Column { of: "", name: n
 /// A function with a name as a view, so that it goes wherever views go.
 fn function_view(command: Vec<u8>, kind: Type, name: str, how: str) -> View {
     let row: Vec<Value> = [.Bytes(command.clone()), .Null, .Text(name.clone()), .Text(how.clone())]
-    View { name: "$FUNCTION${name.lower()}", table: Table.of([loose_column("command", .Binary), loose_column("result", kind), loose_column("name", .Text), loose_column("how", .Text)], [row], false), home: FUNCTION }
+    View { name: "$FUNCTION${name.lower()}", table: Table.of([loose_column("command", .Binary), loose_column("result", kind), loose_column("name", .Text), loose_column("how", .Text)], [row], .Sure), home: FUNCTION }
 }
 
 /// The name, the text and the kind of the SQL function that a call means.
@@ -54,8 +102,9 @@ priv fn function_at(name: str, views: Vec<View>) -> Option<u64> {
     let last = parts[n - 1].clone()
     if n == 1 { for i in 0..views.len() { if views[i].name == "$FUNCTION$last" { return .Some(i) } } }
     if n == 1 { for i in 0..views.len() { if views[i].here && views[i].is_kept_function() && views[i].name.ends_with("\0$last") { return .Some(i) } }; return .None }
-    if n > 3 || (n == 3 && parts[0] != "spark_catalog") { return .None }
-    for i in 0..views.len() { if views[i].name == "$FUNCTION${parts[n - 2]}\0$last" { return .Some(i) } }
+    if n > 3 { return .None }
+    let home = home_from(parts[0..n - 1].to_vec(), catalog_now(views))
+    for i in 0..views.len() { if views[i].name == "$FUNCTION$home\0$last" { return .Some(i) } }
     .None
 }
 
@@ -66,6 +115,7 @@ priv fn full_names(text: str, views: Vec<View>) -> str {
         if !v.is_kept_function() { continue }
         let own = v.name[FUNCTION.len()..v.name.len()].clone()
         let full = "spark_catalog.${own.replace("\0", ".")}("
+        if own.contains(IN_CATALOG) { full = "${own.replace(IN_CATALOG, ".").replace("\0", ".")}("; out = out.replace("$NO_ROUTINE${own.replace(IN_CATALOG, "\0")}(", full) }
         out = out.replace("$NO_ROUTINE$own(", full).replace("${NO_ROUTINE}spark_catalog\0$own(", full)
         let parts = own.split("\0")
         let hidden = false
@@ -195,7 +245,7 @@ fn with_bodies(text: str, views: Vec<View>) -> str {
 }
 
 /// The query with the functions that have a name put in, or `None` when it has none.
-fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec<Column>) -> Option<(Select, Vec<Order>)> needs { std.tasks.Tasks } fails { SqlError } {
+fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec<Column>) -> Option<(Select, Vec<Order>)> needs { std.tasks.Tasks, Python } fails { SqlError } {
     let any = false
     for v in views { if v.home == FUNCTION { any = true } }
     if !any { return .None }
@@ -225,7 +275,7 @@ fn with_functions(q: Select, sorting: Vec<Order>, views: Vec<View>, columns: Vec
         if e == i.what { continue }
         same = false
         // The column has the name of the call, not of what it becomes. A Python function says its name itself.
-        if i.name is .None { if has_sql_call(i.what, known) { i.name = .Some(full_names(title(changed(i.what, .Arranged(copies(known)))?, Scope.of(columns, Memory.of(views).zone.old))?, known)) } }
+        if i.name is .None { if has_sql_call(i.what, known) { i.name = .Some(full_names(title(changed(i.what, .Arranged(copies(known)))?, Scope.of(columns, Memory.of(views).zone.old, Memory.of(views).zone.asks))?, known)) } }
         i.what = e
     }
     if out.filter is .Some(f) { out.filter = .Some(changed(f, c)?) }
@@ -274,7 +324,7 @@ fn no_sql_call(all: Vec<Expr>, part: str, views: Vec<View>) fails { SqlError } {
     if known.len() == 0 { return }
     for e in all { for c in sought(e, .Named) { if !(named_sql(c, known) is .None) {
         if part != "" { fail not_there(c, part, known) }
-        fail SqlError { class: "INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE", message: "Cannot evaluate the expression \"${title(e, Scope.of([], Memory.of(views).zone.old))?.replace(NO_ROUTINE, "")}\" in inline table definition." }
+        fail SqlError { class: "INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE", message: "Cannot evaluate the expression \"${title(e, Scope.of([], Memory.of(views).zone.old, Memory.of(views).zone.asks))?.replace(NO_ROUTINE, "")}\" in inline table definition." }
     } } }
 }
 
@@ -296,7 +346,7 @@ priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
     match e {
         .Call { name, args, .. } => {
             if what is .Folds && (is_python_fold(e) || is_aggregate(name) || name == "\0filter") { out.push(e.clone()); return }
-            if what is .Times && name == "\0at" { out.push(e.clone()); return }
+            if what is .Times && (name == "\0at" || name == "\0here") { out.push(e.clone()); return }
             if what is .Named && name.starts_with(NO_ROUTINE) { out.push(e.clone()) }
             if what is .Calls { out.push(e.clone()); return }
             for a in args { seek(a, what, mut out) }
@@ -321,16 +371,49 @@ priv fn seek(e: Expr, what: Sought, mut out: Vec<Expr>) {
 
 fn sought(e: Expr, what: Sought) -> Vec<Expr> { let out: Vec<Expr> = []; seek(e, what, mut out); out }
 
-/// Whether a TIMESTAMP is written with a zone. In names Spark shows it in the zone of the session.
-fn has_times(e: Expr) -> bool { sought(e, .Times).len() > 0 }
+/// Whether `seek` goes no further down than this one.
+priv fn ends_seeking(e: Expr, what: Sought) -> bool {
+    match e {
+        .Call { name, .. } => what is .Calls || what is .Folds && (is_python_fold(e) || is_aggregate(name) || name == "\0filter") || what is .Times && (name == "\0at" || name == "\0here"),
+        .Window { .. } => what is .Windows || what is .Folds,
+        .Lambda { .. } => what is .Lambdas,
+        _ => false,
+    }
+}
 
-fn with_times(given: Expr, mut m: Memory) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+/// Whether `yes` is true of one of those that `sought` would give. Who only asks takes none of them out.
+fn some_sought(e: Expr, what: Sought, yes: |Expr| -> bool) -> bool {
+    // No aggregate is looked for in a window.
+    if ends_seeking(e, what) { return !(what is .Folds && e is .Window { .. }) && yes(e) }
+    match e {
+        .Call { name, args, .. } => what is .Named && name.starts_with(NO_ROUTINE) && yes(e) || args.any(|a| some_sought(a, what, yes)) || what is .Python && name == PYTHON && !is_python_fold(e) && yes(e),
+        .Window { args, partition, order, .. } => args.any(|a| some_sought(a, what, yes)) || partition.any(|a| some_sought(a, what, yes)) || order.any(|o| some_sought(o.by, what, yes)),
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => some_sought(of.view(), what, yes),
+        .Binary { left, right, .. } => some_sought(left.view(), what, yes) || some_sought(right.view(), what, yes),
+        .Case { whens, other, .. } => whens.any(|w| some_sought(w.on, what, yes) || some_sought(w.then, what, yes)) || some_sought(other.view(), what, yes),
+        .In { of, list } => some_sought(of.view(), what, yes) || list.any(|a| some_sought(a, what, yes)),
+        .Lambda { body, .. } => some_sought(body.view(), what, yes),
+        _ => false,
+    }
+}
+
+fn has_sought(e: Expr, what: Sought) -> bool { some_sought(e, what, |_| true) }
+
+/// Whether a TIMESTAMP is written with a zone. In names Spark shows it in the zone of the session.
+fn has_times(e: Expr) -> bool { has_sought(e, .Times) }
+
+/// The same with these as plain values, which are what a clock in the zone of the session shows. Only for names and messages.
+fn with_times(given: Expr, mut m: Memory) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
     let e = given.clone()
-    for t in sought(given, .Times) { e = changed(e, .Put { what: t.clone(), by: .Literal { value: eval(bind(t, Scope.of([], m.zone.old))?.what, [], mut m)?, kind: .Moment } })? }
+    for t in sought(given, .Times) {
+        let value = eval(bind(t, Scope.of([], m.zone.old, m.zone.asks))?.what, [], mut m)?
+        if value is .Moment(at) { value = .Moment(m.zone.to_local(at)) }
+        e = changed(e, .Put { what: t.clone(), by: .Literal { value, kind: .Moment } })?
+    }
     e
 }
 
-fn has_python(e: Expr) -> bool { if sought(e, .Python).len() > 0 { return true }; for f in sought(e, .Folds) { if is_python_fold(f) { return true } }; false }
+fn has_python(e: Expr) -> bool { has_sought(e, .Python) || some_sought(e, .Folds, |f| is_python_fold(f)) }
 
 priv fn python_in(q: Select, sorting: Vec<Order>) -> bool {
     for i in q.items { if has_python(i.what) { return true } }
@@ -346,7 +429,7 @@ priv fn python_in(q: Select, sorting: Vec<Order>) -> bool {
 priv struct Snakes { table: Table, seen: Vec<(Expr, Expr)> = [] }
 
 /// The expression with a column in place of every Python function that the rows of the table are enough for.
-priv fn Snakes.put(mut s: Snakes, given: Expr, views: Vec<View>, mut m: Memory) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Snakes.put(mut s: Snakes, given: Expr, views: Vec<View>, mut m: Memory) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
     let e = given.clone()
     if asks(e) { e = changed(answered(e, mut s.table, views)?, .Queries(nearest(views)))? }
     loop {
@@ -355,7 +438,7 @@ priv fn Snakes.put(mut s: Snakes, given: Expr, views: Vec<View>, mut m: Memory) 
         for c in sought(e, .Python) {
             let .Call { args, .. } = c else { continue }
             let ready = true
-            for a in args { if sought(a, .Python).len() + sought(a, .Folds).len() + sought(a, .Windows).len() > 0 { ready = false } }
+            for a in args { if has_sought(a, .Python) || has_sought(a, .Folds) || has_sought(a, .Windows) { ready = false } }
             if ready { next = .Some(c.clone()); break }
         }
         let .Some(call) = next else { return e }
@@ -363,41 +446,58 @@ priv fn Snakes.put(mut s: Snakes, given: Expr, views: Vec<View>, mut m: Memory) 
         let .Call { args, .. } = call else { return e }
         let .Literal { kind, .. } = args[1] else { return e }
         let at = s.table.columns.len()
-        s.table.columns.push(Column { of: "", name: "$PYTHON$at", kind: kind.clone(), nullable: true })
-        s.table.cols.push(c)
+        // The report says which function it is, and not only which column.
+        let name = if m.ties { "$PYTHON$at\0${told_python(call, s.table, m)}\0" } else { "$PYTHON$at" }
+        s.table.columns.push(Column { of: "", name: name.clone(), kind: kind.clone(), nullable: true })
+        if s.table.is_at_rest() { s.table.lay([c])? } else { s.table.cols.push(c) }
         // By name, since ORDER BY counts the columns of the result first.
-        s.seen.push((call.clone(), own_name("$PYTHON$at")))
+        s.seen.push((call.clone(), own_name(name)))
     }
 }
 
+/// The call as the user reads it, without values, and a number made from the whole of it.
+priv fn told_python(call: Expr, t: Table, m: Memory) -> str {
+    let s = Scope.of(t.columns, m.zone.old, m.zone.asks)
+    let whole = shown(call, s) catch { SqlError { .. } => "a Python function()" }
+    let bare = call.clone()
+    if bare is .Call { name, args, distinct } { let all = args[0..FIRST].to_vec(); for i in FIRST..args.len() { all.push(without_values(args[i])) }; bare = .Call { name: name.clone(), args: all, distinct } }
+    "${plain_names(shown(bare, s) catch { SqlError { .. } => "a Python function()" })}\0${m.look.name(whole, .Sure)}"
+}
+
 /// The results of one function for all rows.
-priv fn python_column(call: Expr, t: Table, views: Vec<View>, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+priv fn python_column(call: Expr, t: Table, views: Vec<View>, mut m: Memory) -> Col needs { std.tasks.Tasks, Python } fails { SqlError } {
     let .Call { args, .. } = call else { fail unsupported("this Python function") }
     let .Literal { value: .Bytes(command), .. } = args[0] else { fail unsupported("this Python function") }
     let .Literal { kind, .. } = args[1] else { fail unsupported("this Python function") }
     let how = is_text(args[3]) ?? ""
-    let given = Table { columns: [], cols: [], count: t.count }
+    let given = Table { columns: [], cols: [], stands: .Sure, count: t.count }
     let places: Vec<str> = []
     for i in FIRST..args.len() {
-        let b = bind(unlabelled(args[i]), Scope.of(t.columns, m.zone.old))?
+        let b = bind(unlabelled(args[i]), Scope.of(t.columns, m.zone.old, m.zone.asks))?
         if has_variant(b.kind) { fail unsupported("a VARIANT for a Python function") }
         places.push(place_of_argument(args[i], i - FIRST))
         given.columns.push(Column { of: "", name: "_${i - FIRST}", kind: b.kind, nullable: true })
-        given.cols.push(column(b.what, t.cols, t.count, mut m)?)
+        given.cols.push(if t.is_at_rest() { one_apart(b.what, t, given.columns[given.columns.len() - 1], m)? } else { column(b.what, t.cols, t.count, mut m)? })
     }
     if t.count == 0 { return Col.of([]) }
     let got = python_answer("$how, \"cuts\": ${cuts_of(t, m)?}", std.text.join(places, ", "), command, given, views)?
     one_column(got, t.count, kind)?
 }
 
-/// The results as they come back, or a failure that asks for them.
-priv fn python_answer(how: str, places: str, command: Vec<u8>, given: Table, views: Vec<View>) -> Table fails { SqlError } {
-    if is_dry(views) { return Table.of([Column { of: "", name: GUESS, kind: .Null, nullable: true }], [], false) }
-    let data = to_arrow(given, "UTC")?
-    let message = "{$how, \"places\": [$places]}\n${base64_text(command.view_of())}\n${base64_text(data.view_of())}"
-    let name = python_result(message)
-    for v in views { if v.name == "$NEEDS_FILE\0$name" { return v.table.clone() } }
-    fail SqlError { class: NEEDS_PYTHON, message }
+/// An argument over a table in files.
+priv fn one_apart(what: Expr, t: Table, as_column: Column, m: Memory) -> Col needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (of, at): (Table, u64) = if what is .At(i) { (copy_of(t), i + 0) } else { (t.with_made([what.clone()], [as_column.clone()], m)?, t.columns.len()) }
+    let got = of.with_cells([at], m)?
+    std.mem.replace(mut got.cols[at], Col { cells: .Unread(0), holes: [] })
+}
+
+priv fn python_answer(how: str, places: str, command: Vec<u8>, move given: Table, views: Vec<View>) -> Table needs { Python } fails { SqlError } {
+    if is_dry(views) { return Table.of([Column { of: "", name: GUESS, kind: .Null, nullable: true }], [], .Sure) }
+    let sent = given
+    let data = to_arrow(sent, "UTC")?
+    // Only one form of the arguments stays while Python works.
+    sent = Table.of([], [], .Sure)
+    Python.results("$how, \"places\": [$places]", command, data)?
 }
 
 /// How many rows each partition has, as JSON.
@@ -409,14 +509,15 @@ priv fn cuts_of(t: Table, m: Memory) -> str fails { SqlError } {
 }
 
 /// The groups with the items that numbers and aliases stand for.
-fn plain_groups(q: Select, input: Table) -> Vec<Expr> fails { SqlError } {
+fn plain_groups(q: Select, input: Table, asks: Vec<Ask>) -> Vec<Expr> fails { SqlError } {
     let items: Vec<Expr> = []
     for i in q.items { items.push(i.what.clone()) }
     let out: Vec<Expr> = []
     for g in q.group {
-        let e = at_number(g, items, "GROUP_BY_POS_OUT_OF_RANGE")?
+        let e = at_number(g, items, "GROUP_BY_POS_OUT_OF_RANGE", asks)?
+        // A name that is no column of the input may be one of the items.
         if e is .Name { of: "", name } { if (try { let _ = bind(e, Scope.of(input.columns, false))?; false } catch { SqlError { .. } => true }) {
-            for i in q.items { if i.name is .Some(n) { if same_name(n, name) { e = i.what.clone(); break } } }
+            for i in q.items { if i.name is .Some(n) { if same_name(n, name) { asked(asks, .GroupNames)?; e = i.what.clone(); break } } }
         } }
         out.push(e)
     }
@@ -457,7 +558,7 @@ priv fn grouped_rows(keys: Vec<Col>, n: u64) -> (Vec<u64>, Vec<str>, Vec<u64>) n
 }
 
 /// Aggregates in Python: every row gets the value of its group, and any aggregate then finds it.
-priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, late: bool, mut m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     if q.sets.len() > 0 { fail unsupported("a Python aggregate with more than one grouping") }
     if input.count == 0 && q.group.len() == 0 && !is_dry(views) { fail unsupported("a Python aggregate of no rows") }
     let s = Snakes { table: input.clone() }
@@ -466,7 +567,7 @@ priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>
     let keys: Vec<Col> = []
     for g in q.group {
         let by = s.put(g, views, mut m)?
-        let b = bind(by, Scope.of(s.table.columns, m.zone.old)) catch { SqlError { .. } => fail unsupported("GROUP BY of this with a Python aggregate") }
+        let b = bind(by, Scope.of(s.table.columns, m.zone.old, m.zone.asks)) catch { e => fail if is_no_answer(e) { e } else { unsupported("GROUP BY of this with a Python aggregate") } }
         if g is .Literal { .. } { fail unsupported("GROUP BY of a number with a Python aggregate") }
         keys.push(column(b.what, s.table.cols, s.table.count, mut m)?)
         less.group.push(by)
@@ -478,11 +579,11 @@ priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>
         let .Literal { value: .Bytes(command), .. } = args[0] else { continue }
         let .Literal { kind, .. } = args[1] else { continue }
         if kind is .List { .. } || kind is .Record(_) || kind is .Map { .. } || kind is .Binary { fail unsupported("a Python aggregate of this type") }
-        let given = Table { columns: [], cols: [], count: input.count }
+        let given = Table { columns: [], cols: [], stands: .Sure, count: input.count }
         let places: Vec<str> = []
         for i in FIRST..args.len() {
             let e = s.put(unlabelled(args[i]), views, mut m)?
-            let b = bind(e, Scope.of(s.table.columns, m.zone.old))?
+            let b = bind(e, Scope.of(s.table.columns, m.zone.old, m.zone.asks))?
             places.push(place_of_argument(args[i], i - FIRST))
             given.columns.push(Column { of: "", name: "_${i - FIRST}", kind: b.kind, nullable: true })
             given.cols.push(column(b.what, s.table.cols, s.table.count, mut m)?.pick(rows))
@@ -507,11 +608,11 @@ priv fn python_folds(q: Select, input: Table, folds: Vec<Expr>, views: Vec<View>
     let order: Vec<Order> = []
     for o in sorting { order.push(Order { by: marked(o.by, marks)?, down: o.down, nulls_first: o.nulls_first }) }
     less.source = .Given(s.table)
-    run_one(less, views, order, limit)?
+    run_one(less, views, order, limit, late)?
 }
 
 /// A function over whole tables: one for each partition, or one for each group of `keys`.
-fn python_table(t: Table, command: Vec<u8>, kind: Type, how: str, keys: Option<Vec<Expr>>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn python_table(t: Table, command: Vec<u8>, kind: Type, how: str, keys: Option<Vec<Expr>>, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let .Record(fields) = kind else { fail unsupported("a Python function that returns no table") }
     let m = Memory.of(views)
     let columns: Vec<Column> = []
@@ -524,7 +625,7 @@ fn python_table(t: Table, command: Vec<u8>, kind: Type, how: str, keys: Option<V
         let by: Vec<Col> = []
         let at: Vec<str> = []
         for e in list {
-            let b = bind(e, Scope.of(t.columns, m.zone.old))?
+            let b = bind(e, Scope.of(t.columns, m.zone.old, m.zone.asks))?
             let c = column(b.what, t.cols, t.count, mut m)?
             by.push(c.clone())
             if b.what is .At(k) { at.push("$k") } else { at.push("${given.columns.len()}"); given.columns.push(Column { of: "", name: "\0key${at.len()}", kind: b.kind, nullable: true }); given.cols.push(c) }
@@ -536,27 +637,19 @@ fn python_table(t: Table, command: Vec<u8>, kind: Type, how: str, keys: Option<V
         for k in at { all.push(k.clone()) }
         for i in 0..t.columns.len() { all.push("$i") }
         places = std.text.join(all, ", ")
-        if t.count == 0 { return Table.of(columns, [], false) }
+        if t.count == 0 { return Table.of(columns, [], .Sure) }
     } else {
         cuts.push(cuts_of(t, m)?)
     }
     let list = std.text.join(cuts, ", ")
     let got = python_answer("$how, \"cuts\": ${if keys is .None { list.clone() } else { "[$list]" }}", places, command, given, views)?
-    if is_guess(got) || got.columns.len() == 0 { return Table.of(columns, [], false) }
+    if is_guess(got) || got.columns.len() == 0 { return Table.of(columns, [], .Sure) }
     if got.columns.len() != columns.len() { fail unsupported("a Python function that returned other columns than it said") }
     for i in 0..columns.len() { if !same_shape(got.columns[i].kind, columns[i].kind) { fail unsupported("a Python function that returned ${sql_name(got.columns[i].kind)} for ${sql_name(columns[i].kind)}") } }
     // Which group comes first is open.
-    Table { columns, cols: got.cols.clone(), count: got.count, loose: t.loose || !(keys is .None) }
+    Table { columns, cols: got.cols.clone(), count: got.count, stands: t.stands.or(!(keys is .None), .Python) }
 }
 
-/// Under which name the results for a question are laid down.
-fn python_result(message: str) -> str { "$PYTHON ${std.text.to_hex(std.hash.blake3(std.bytes.of_str(message).view_of())[0..32].to_vec())}" }
-
-priv fn base64_text(data: [u8]) -> str {
-    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(data.len, .Standard), 0)
-    let _ = std.enc.base64_encode_into(data, .Standard, mut out)
-    std.bytes.to_str(out.view_of()) ?? ""
-}
 
 priv fn and_also(a: Option<Expr>, b: Expr) -> Option<Expr> { .Some(match a { .Some(x) => .Binary { op: "AND", left: Box.new(x.clone()), right: Box.new(b.clone()) }, .None => b.clone() }) }
 
@@ -568,9 +661,9 @@ priv fn parted(e: Expr, mut plain: Option<Expr>, mut snakes: Option<Expr>) {
 
 fn shown_name(i: Item, t: Table) -> Option<str> fails { SqlError } { .Some(match i.name { .Some(n) => n.clone(), .None => title(i.what, Scope.of(t.columns, false))? }) }
 
-/// The answer to a query with Python functions, or `None` when it has none.
-fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, mut m: Memory) -> Option<Table> needs { std.tasks.Tasks } fails { SqlError } {
-    if !python_in(q, sorting) { return .None }
+/// The answer to a query with Python functions over `input`. `late`: as for `run`. The steps on the way never ask
+/// for more than they read, so that a function gets its arguments even if another column is not known.
+fn with_python(q: Select, move input: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, late: bool, mut m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     for i in q.items { no_lambda(i.what)? }
     if q.filter is .Some(f) { no_lambda(f)? }
     // Spark starts Python only for the rows that the rest of WHERE keeps.
@@ -578,29 +671,23 @@ fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, l
         let plain: Option<Expr> = .None
         let snakes: Option<Expr> = .None
         parted(f, mut plain, mut snakes)
-        let rest = input.clone()
-        if plain is .Some(e) {
-            let all = select_of([Item { what: .Star(""), name: .None }], input.clone(), [])
-            all.filter = .Some(e.clone())
-            rest = run_filtered(all, input, views)?
-        }
+        let width = input.columns.len()
+        let rest = input
+        if plain is .Some(e) { rest = rows_where(rest, e, width, views)? }
         if snakes is .Some(e) {
-            let s = Snakes { table: rest.clone() }
+            let s = Snakes { table: rest }
             let what = s.put(e, views, mut m)?
-            let b = bind(what, Scope.of(s.table.columns, m.zone.old))?
-            must_be_bool(b, e, Scope.of(s.table.columns, m.zone.old))?
-            let wide = select_of([Item { what: .Star(""), name: .None }], s.table.clone(), [])
-            wide.filter = .Some(what)
-            rest = run_filtered(wide, rest, views)?
+            let b = bind(what, Scope.of(s.table.columns, m.zone.old, m.zone.asks))?
+            must_be_bool(b, e, Scope.of(s.table.columns, m.zone.old, m.zone.asks))?
+            rest = rows_where(s.table, what, width, views)?
         }
         let less = own_select(q)
         less.filter = .None
-        less.source = .Given(rest)
-        return .Some(run_one(less, views, sorting, limit)?)
+        return run_on(less, rest, views, sorting, limit, late)?
     }
     if q.group.len() > 0 {
-        let groups = plain_groups(q, input)?
-        if groups != q.group { let same = own_select(q); same.group = groups; same.source = .Given(input.clone()); return .Some(run_one(same, views, sorting, limit)?) }
+        let groups = plain_groups(q, input, Memory.of(views).zone.asks)?
+        if groups != q.group { let same = own_select(q); same.group = groups; return run_on(same, input, views, sorting, limit, late)? }
     }
     let whole: Vec<Expr> = []
     for i in q.items { seek(i.what, .Folds, mut whole) }
@@ -608,25 +695,26 @@ fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, l
     for o in sorting { seek(o.by, .Folds, mut whole) }
     let own: Vec<Expr> = []
     for f in whole { if is_python_fold(f) && !own.contains(f) { own.push(f.clone()) } }
-    if own.len() > 0 { return .Some(python_folds(q, input, own, views, sorting, limit, mut m)?) }
+    if own.len() > 0 { return python_folds(q, input, own, views, sorting, limit, late, mut m)? }
     let folds = q.group.len() > 0 || q.having is .Some(_)
     for i in q.items { folds = folds || aggregates_in(i.what) }
-    for o in sorting { folds = folds || sought(o.by, .Folds).len() > 0 }
-    if folds { if over_folds(q, input, views, sorting, limit)? is .Some(t) { return .Some(t.clone()) } }
+    for o in sorting { folds = folds || has_sought(o.by, .Folds) }
+    if folds { if over_folds(q, input, views, sorting, limit, late)? is .Some(t) { return t.clone() } }
     let windows: Vec<Expr> = []
     for i in q.items { for c in sought(i.what, .Python) { seek(c, .Windows, mut windows) } }
-    if windows.len() > 0 { return .Some(over_windows(q, input, windows, views, sorting, limit)?) }
-    let s = Snakes { table: input.clone() }
+    if windows.len() > 0 { return over_windows(q, input, windows, views, sorting, limit, late)? }
+    let before = Table.of(input.columns, [], .Sure)
+    let s = Snakes { table: input }
     let less = own_select(q)
     let items: Vec<Item> = []
     for i in q.items {
         // A star is for the columns that were there before.
         if i.what is .Star(of) {
-            for k in starred(of, input.columns)? { items.push(Item { what: .At(k), name: .None }) }
+            for k in starred(of, before.columns)? { items.push(Item { what: .At(k), name: .None }) }
             continue
         }
         if !has_python(i.what) { items.push(Item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone(), made_up: i.name is .None && is_made_up(i.what) }); continue }
-        items.push(Item { what: s.put(i.what, views, mut m)?, name: if i.more.len() > 0 { i.name.clone() } else { shown_name(i, input)? }, more: i.more.clone(), made_up: i.name is .None && is_made_up(i.what) })
+        items.push(Item { what: s.put(i.what, views, mut m)?, name: if i.more.len() > 0 { i.name.clone() } else { shown_name(i, before)? }, more: i.more.clone(), made_up: i.name is .None && is_made_up(i.what) })
     }
     less.items = items
     less.group = []
@@ -636,20 +724,23 @@ fn with_python(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, l
     let order: Vec<Order> = []
     for o in sorting { order.push(Order { by: s.put(o.by, views, mut m)?, down: o.down, nulls_first: o.nulls_first }) }
     if python_in(less, order) { fail unsupported("a Python function at this place") }
-    less.source = .Given(s.table)
-    .Some(run_one(less, views, order, limit)?)
+    run_on(less, s.table, views, order, limit, late)?
 }
 
-/// The rows of `input` for which the filter of `q` is true. `q` may read more columns.
-priv fn run_filtered(q: Select, input: Table, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
-    let t = run_one(q, views, [], .None)?
-    t.columns = input.columns.clone()
-    t.cols.truncate(input.columns.len())
-    t
+/// The rows for which a condition is true, with the first `width` columns. The condition may read more.
+priv fn rows_where(move t: Table, e: Expr, width: u64, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let columns = t.columns[0..width].to_vec()
+    let q = select_of([Item { what: .Star(""), name: .None }], Table.of([], [], .Sure), [])
+    q.filter = .Some(e.clone())
+    let out = run_on(q, t, views, [], .None, true)?
+    out.columns = columns
+    out.cols.truncate(width)
+    if out.far is .Some(far) { let less = far.clone(); less.leaves.truncate(width); for g in mut less.groups { g.chunks.truncate(width) }; out.far = .Some(less) }
+    out
 }
 
 /// Python functions of aggregates: first the groups, and then the functions over them.
-priv fn over_folds(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>) -> Option<Table> needs { std.tasks.Tasks } fails { SqlError } {
+priv fn over_folds(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, late: bool) -> Option<Table> needs { std.tasks.Tasks, Python } fails { SqlError } {
     let outside: Vec<Expr> = []
     let marks: Vec<(Expr, Expr)> = []
     for i in 0..q.group.len() { marks.push((q.group[i].clone(), own_name("\0g$i"))) }
@@ -671,7 +762,7 @@ priv fn over_folds(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order
     for i in 0..q.group.len() { inner.items.push(Item { what: q.group[i].clone(), name: .Some("\0g$i") }) }
     for i in 0..folds.len() { inner.items.push(Item { what: folds[i].clone(), name: .Some("\0f$i") }) }
     inner.source = .Given(input.clone())
-    let groups = run_one(inner, views, [], .None)?
+    let groups = run_one(inner, views, [], .None, true)?
     let outer = own_select(q)
     outer.group = []
     outer.having = .None
@@ -685,20 +776,20 @@ priv fn over_folds(q: Select, input: Table, views: Vec<View>, sorting: Vec<Order
     let order: Vec<Order> = []
     for o in sorting { order.push(Order { by: all[at].clone(), down: o.down, nulls_first: o.nulls_first }); at += 1 }
     outer.source = .Given(groups)
-    .Some(run_one(outer, views, order, limit) catch { x => fail if x.class.starts_with("UNRESOLVED_COLUMN") { unsupported("a Python function of a column that is no group") } else { x } })
+    .Some(run_one(outer, views, order, limit, late) catch { x => fail if x.class.starts_with("UNRESOLVED_COLUMN") { unsupported("a Python function of a column that is no group") } else { x } })
 }
 
 /// The name of the first of these functions.
 priv fn first_call(list: Vec<Expr>) -> Expr { if list[0] is .Call { args, .. } { args[2].clone() } else { list[0].clone() } }
 
-priv fn marked(e: Expr, marks: Vec<(Expr, Expr)>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+priv fn marked(e: Expr, marks: Vec<(Expr, Expr)>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
     let out = e.clone()
     for (what, by) in marks { out = changed(out, .Put { what: what.clone(), by: by.clone() })? }
     out
 }
 
 /// Python functions of windows: first the windows, and then the functions over them.
-priv fn over_windows(q: Select, input: Table, windows: Vec<Expr>, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+priv fn over_windows(q: Select, input: Table, windows: Vec<Expr>, views: Vec<View>, sorting: Vec<Order>, limit: Option<u64>, late: bool) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let marks: Vec<(Expr, Expr)> = []
     let first = select_of([Item { what: .Star(""), name: .None }], input.clone(), [])
     for w in windows {
@@ -713,12 +804,12 @@ priv fn over_windows(q: Select, input: Table, windows: Vec<Expr>, views: Vec<Vie
         if i.what is .Star(_) { fail unsupported("* with a Python function of a window") }
         less.items.push(Item { what: marked(i.what, marks)?, name: shown_name(i, input)?, more: i.more.clone(), made_up: i.name is .None && is_made_up(i.what) })
     }
-    less.source = .Given(run_one(first, views, [], .None)?)
-    run_one(less, views, sorting, limit)?
+    less.source = .Given(run_one(first, views, [], .None, true)?)
+    run_one(less, views, sorting, limit, late)?
 }
 
 /// A join whose condition may ask Python functions, each of one side.
-fn join_with_python(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, views: Vec<View>, mut m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn join_with_python(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: Vec<str>, r: Reads, views: Vec<View>, mut m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let asked: Vec<Expr> = []
     if on is .Some(e) { asked.push(e.clone()) }
     let known = functions_called(asked, views)
@@ -731,14 +822,17 @@ fn join_with_python(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: 
     for c in sought(e, .Python) {
         let own = [a.columns.clone(), b.columns.clone()].to_vec()
         let fits: Vec<bool> = []
-        for side in own { fits.push(try { let _ = bind(c, Scope.of(side, m.zone.old))?; true } catch { _ => false }) }
+        // A side that does not know a name is not the one that is meant.
+        for side in own { fits.push(try { let _ = bind(c, Scope.of(side, m.zone.old, m.zone.asks))?; true } catch { SqlError { .. } => false }) }
         if fits[0] == fits[1] { fail unsupported("a Python function of both sides in ON") }
         let s = if fits[0] { left.put(c, views, mut m)? } else { right.put(c, views, mut m)? }
         let .Name { name, .. } = s else { fail unsupported("this Python function in ON") }
-        let k = std.num.parse_u64(name[PYTHON.len()..name.len()]) ?? 0
+        let tail = name[PYTHON.len()..name.len()].clone()
+        let digits = tail.split("\0")[0].clone()
+        let k: u64 = std.num.parse_u64(digits) ?? 0
         let side = if fits[0] { "l" } else { "r" }
         if fits[0] { left.table.columns[k].of = "\0$side" } else { right.table.columns[k].of = "\0$side" }
-        what = changed(what, .Put { what: c.clone(), by: .Name { of: "\0$side", name: "$PYTHON$k" } })?
+        what = changed(what, .Put { what: c.clone(), by: .Name { of: "\0$side", name: name.clone() } })?
     }
     let t = join(left.table, right.table, kind, .Some(what), using, Reads.everything(), mut m)?
     let keep: Vec<u64> = []
@@ -746,5 +840,5 @@ fn join_with_python(a: Table, b: Table, kind: Joining, on: Option<Expr>, using: 
     let columns: Vec<Column> = []
     let cols: Vec<Col> = []
     for i in keep { columns.push(t.columns[i].clone()); cols.push(t.cols[i].clone()) }
-    Table { columns, cols, count: t.count, loose: t.loose, parts: t.parts, bytes: t.bytes }
+    Table { columns, cols, count: t.count, stands: t.stands.clone(), parts: t.parts, bytes: t.bytes }
 }

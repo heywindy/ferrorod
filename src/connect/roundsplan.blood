@@ -1,0 +1,460 @@
+/// The rounds of the analyzer for DataFrames: see rounds.blood.
+namespace ferrorod
+
+/// What a step makes that Spark analyzes by itself: the plan above it starts anew.
+priv fn Rounds.apart_from(mut r: Rounds, p: Timed_plan) -> Timed_plan {
+    r.apart = r.apart.with(p.last)
+    Timed_plan { columns: known_again(p.columns), open: p.open }
+}
+
+priv fn Rounds.below(mut r: Rounds, of: Option<Box<spark.connect.Relation>>, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } { match of { .Some(x) => r.relation(x.view(), v)?, .None => Timed_plan {} } }
+
+/// The same after steps of which nothing is certain but what is below them.
+priv fn Timed_plan.unclear(move p: Timed_plan, rounds: i64) -> Timed_plan { p.done = p.done.vague(rounds); p.last = p.last.vague(rounds); p.columns = []; p.open = true; p }
+
+/// A DataFrame.
+fn Rounds.relation(mut r: Rounds, x: spark.connect.Relation, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(kind) = x.rel_type else { return r.part(x, v)? }
+    match kind {
+        .Sql(q) => r.text(q.query, given_to(q, r.zone)?, v)?,
+        .Read(f) => r.read(f, v)?,
+        .LocalRelation(l) => {
+            // Its columns get their names and types by a small plan.
+            if !(l.schema is .None) && !(l.data is .None) { r.apart = r.apart.with(START) }
+            local_columns(l, r.zone.asks)
+        },
+        .Range(_) => Timed_plan { columns: [Known_column { of: "", name: "id", kind: .Some(.Long) }] },
+        .CachedRemoteRelation(c) => { let name = "${KEPT}${c.relation_id}"; r.leaves.push(Read_there { name: KEPT_HOME.clone(), at: START, sure: false }); for w in v { if w.name == name { return Timed_plan { columns: known_columns(w.table.columns) } } }; Timed_plan { open: true } },
+        .SubqueryAlias(a) => r.below(a.view().input, v)?.under(a.view().alias),
+        .Project(p) => r.project(p.view(), v)?,
+        .WithColumns(w) => r.with_columns(w.view(), v)?,
+        .WithColumnsRenamed(w) => { let p = r.below(w.view().input, v)?; p.done = p.done.then(REFERENCES); p.last = p.last.with(p.done); rename_columns(mut p, w.view()); p },
+        .ToDf(t) => { let p = r.below(t.view().input, v)?; p.done = p.done.then(RENAMES); p.last = p.last.with(p.done); if p.columns.len() == t.view().column_names.len() { for i in 0..p.columns.len() { p.columns[i].name = t.view().column_names[i].clone() } } else { p.open = true; p.columns = [] }; p },
+        .Filter(f) => { let p = r.below(f.view().input, v)?; match f.view().condition { .Some(e) => { let c = r.told(e, p.inside(), v)?; stepped(p, [c]) }, .None => p } },
+        .Sort(o) => { let p = r.below(o.view().input, v)?; let by = r.all_orders(o.view().order, p.inside(), v)?; stepped(p, by) },
+        .RepartitionByExpression(o) => { let p = r.below(o.view().input, v)?; let by = r.all_told(o.view().partition_exprs, p.inside(), v)?; stepped(p, by) },
+        .Limit(l) => r.below(l.view().input, v)?,
+        .Offset(l) => r.below(l.view().input, v)?,
+        .Tail(l) => r.below(l.view().input, v)?,
+        .Hint(l) => r.below(l.view().input, v)?,
+        .Repartition(l) => r.below(l.view().input, v)?,
+        .Aggregate(a) => r.aggregate(a.view(), v)?,
+        .Join(j) => r.join(j.view(), v)?,
+        .SetOp(o) => r.set_operation(o.view(), v)?,
+        .WithRelations(w) => r.with_others(w.view(), v)?,
+        .Drop(_) | .Deduplicate(_) | .FillNa(_) | .DropNa(_) | .Sample(_) | .Replace(_) | .SampleBy(_) | .ToSchema(_) => r.cut(kind, v)?,
+        .CollectMetrics(m) => r.below(m.view().input, v)?.unclear(2),
+        .MapPartitions(m) => r.below(m.view().input, v)?.unclear(2),
+        .Unpivot(m) => r.below(m.view().input, v)?.unclear(3),
+        .ShowString(m) => r.below(m.view().input, v)?,
+        .LateralJoin(j) => { let a = r.below(j.view().left, v)?; let b = { let j_in = j.view(); if j_in.right is .Some(x) { r.whole(x.view(), v)? } else { Timed_plan {} } }; timed_beside(Timed_plan { done: START, last: Turn {}, open: true }, timed_beside(a, b)).unclear(3) },
+        _ => { let start = Timed_plan { open: true }; start.unclear(4) },
+    }
+}
+
+/// A part that is only named here. What was found of it before holds here too.
+priv fn Rounds.part(mut r: Rounds, x: spark.connect.Relation, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(number) = plan_number(x) else { return Timed_plan { open: true } }
+    let id = number.to_u64()
+    for i in 0..r.parts.len() { if r.parts[i].id == id && r.parts[i].scene == r.scene {
+        for l in r.parts[i].leaves { r.leaves.push(l.clone()) }
+        return r.parts[i].plan.copied()
+    } }
+    let of: spark.connect.Relation = match r.named.get_view(id) { .Some(p) => p.to_owned(), .None => return Timed_plan { open: true } }
+    let from = r.leaves.len()
+    let plan = r.relation(of, v)?
+    r.no_third(from)
+    let leaves: Vec<Read_there> = []
+    for i in from..r.leaves.len() { leaves.push(r.leaves[i].clone()) }
+    r.parts.push(Timed_part { id, scene: r.scene, plan: plan.copied(), leaves })
+    plan
+}
+
+/// A plan that stands by itself, and may name parts of its own.
+priv fn Rounds.whole(mut r: Rounds, x: spark.connect.Relation, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let found = parts_named(x.encode().view_of()) catch { Broken { what } => fail unsupported(what) }
+    let .Some((plan, parts)) = found else { return r.relation(x, v)? }
+    for (id, part) in parts { if !r.named.contains(id) { r.named.insert(id, plan_in(part)?) } }
+    r.relation(plan_in(plan)?, v)?
+}
+
+priv fn plan_in(data: Vec<u8>) -> spark.connect.Relation fails { SqlError } { spark.connect.Relation.decode(data.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("a plan that is nested too deep") } }
+
+priv fn Rounds.other_scene(mut r: Rounds) { r.scenes += 1; r.scene = r.scenes }
+
+fn known_columns(list: Vec<Column>) -> Vec<Known_column> { let out: Vec<Known_column> = []; for c in list { out.push(Known_column { of: "", name: c.name.clone(), kind: .Some(c.kind.clone()) }) }; out }
+
+/// The tree of a text.
+/// A query of SQL. Its tree is the one that the answer is made of (`text_tree`).
+priv fn Rounds.text(mut r: Rounds, text: str, given: Vec<(str, Expr)>, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let there = r.zone.steps.len() > 0
+    if given.len() > 0 {
+        let out = r.query_of_text(parse(text, there, given, .None, r.zone.tongue())?, v)?
+        out.done = out.done.vague(1)
+        out.last = out.last.vague(1)
+        return out
+    }
+    let at = text_tree(mut r.trees, text, there, r.zone)?
+    let trees = std.mem.replace(mut r.trees, [])
+    let done: std.Result<Timed_plan, SqlError> = try { .Ok(r.query_of_text(trees[at].of, v)?) } catch { e => .Err(e) }
+    r.trees = trees
+    match done { .Ok(out) => out, .Err(e) => fail e }
+}
+
+priv fn Rounds.query_of_text(mut r: Rounds, q: Select, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let before = r.withs
+    r.withs = Withs { many: withs_in(q) > 1, outside: r.queries.len() }
+    let out = r.query(q, [], v)?
+    r.withs = before
+    out
+}
+
+priv fn Rounds.read(mut r: Rounds, x: spark.connect.Read, v: Vec<View>) -> Timed_plan fails { SqlError } {
+    match x.read_type {
+        .Some(.NamedTable(n)) => { let t = r.table_named(std.text.join(name_parts(n.unparsed_identifier)?, "\0"), v); if n.options.len() > 0 { t.done = t.done.vague(1); t.last = t.last.vague(1) }; t },
+        .Some(.DataSource(f)) => if file_source(f) is .Named { name, .. } { r.table_named(name, v) } else { Timed_plan { open: true } },
+        _ => Timed_plan { open: true },
+    }
+}
+
+priv fn local_columns(l: spark.connect.LocalRelation, asks: Vec<Ask>) -> Timed_plan {
+    let .Some(s) = l.schema else { return Timed_plan { open: true } }
+    try { Timed_plan { columns: known_columns(if s.trim().starts_with("{") { columns_of_json(s)? } else { columns_of(s, asks)? }) } } catch { SqlError { .. } => Timed_plan { open: true } }
+}
+
+priv fn Rounds.project(mut r: Rounds, x: spark.connect.Project, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let p = r.below(x.input, v)?
+    let star = false
+    for e in x.expressions { if star_told(e) is .Some(_) || counts_star(e) { star = true } }
+    let items = r.items_told(x.expressions, p.beside_star(star), v)?
+    projected_from(p, items)
+}
+
+priv fn counts_star(e: spark.connect.Expression) -> bool {
+    match e.expr_type {
+        .Some(.Alias(a)) => { let a_in = a.view(); if a_in.expr is .Some(of) { counts_star(of.view()) } else { false } },
+        .Some(.UnresolvedFunction(f)) => { for a in f.arguments { if a.expr_type is .Some(.UnresolvedStar(_)) || counts_star(a) { return true } }; false },
+        _ => false,
+    }
+}
+
+priv fn star_told(e: spark.connect.Expression) -> Option<str> {
+    match e.expr_type {
+        .Some(.UnresolvedStar(s)) => .Some(match s.unparsed_target { .Some(t) => if t.len() > 2 { t[0..t.len() - 2].clone() } else { "" }, .None => "" }),
+        .Some(.ExpressionString(s)) => if s.expression.trim() == "*" { .Some("") } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn Rounds.items_told(mut r: Rounds, list: Vec<spark.connect.Expression>, given: Place_in_plan, v: Vec<View>) -> Vec<Timed_item> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out: Vec<Timed_item> = []
+    let s = given.copied()
+    for e in list {
+        let star = star_told(e)
+        if !(star is .None) { out.push(Timed_item { of: Timed {}, name: "", star }); continue }
+        match e.expr_type {
+            .Some(.Alias(a)) => { { let a_in = a.view(); if a_in.expr is .Some(of) { let t = r.told(of.view(), s, v)?; for n in a.view().name { s.after_item(n.clone(), t); out.push(Timed_item { of: t.copied(), name: n.clone() }) } } } },
+            .Some(.UnresolvedAttribute(a)) => { let parts = name_parts(a.unparsed_identifier)?; out.push(Timed_item { of: r.told(e, s, v)?, name: parts[parts.len() - 1].clone() }) },
+            .Some(.ExpressionString(t)) => {
+                let i = parse_item(t.expression, r.zone.steps.len() > 0, r.zone.tongue())?
+                let own = !(i.name is .None)
+                for one in r.items([i], s, v)? { if own { s.after_item(one.name, one.of) }; out.push(Timed_item { of: one.of.copied(), name: one.name.clone(), star: one.star.clone() }) }
+            },
+            _ => { let t = r.told(e, s, v)?; out.push(Timed_item { of: t.titled(), name: "\0" }) },
+        }
+    }
+    out
+}
+
+priv fn Rounds.with_columns(mut r: Rounds, x: spark.connect.WithColumns, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let p = r.below(x.input, v)?
+    let s = p.beside_star(true)
+    let items: Vec<Timed_item> = [Timed_item { of: Timed {}, name: "", star: .Some("") }]
+    for a in x.aliases { if a.expr is .Some(e) { let t = r.told(e.view(), s, v)?; items.push(Timed_item { of: t.copied(), name: if a.name.len() > 0 { a.name[0].clone() } else { "" } }) } }
+    let out = projected_from(p, items)
+    out.columns = known_again(p.columns)
+    out.open = p.open
+    for i in items {
+        if !(i.star is .None) { continue }
+        let there = false
+        for c in mut out.columns { if same_name(c.name, i.name) { c.kind = i.of.kind.clone(); there = true } }
+        if !there { out.columns.push(Known_column { of: "", name: i.name.clone(), kind: i.of.kind.clone() }) }
+    }
+    for c in mut out.columns { c.of = "" }
+    out
+}
+
+priv fn rename_columns(mut p: Timed_plan, x: spark.connect.WithColumnsRenamed) {
+    for n in x.renames { for c in mut p.columns { if same_name(c.name, n.col_name) { c.name = n.new_col_name.clone() } } }
+    for e in x.rename_columns_map { for c in mut p.columns { if same_name(c.name, e.key) { c.name = e.value.clone() } } }
+}
+
+priv fn Rounds.aggregate(mut r: Rounds, x: spark.connect.Aggregate, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let p = r.below(x.input, v)?
+    // count("*") is a star first, and what is beside it waits as beside any other.
+    let star = false
+    for e in x.aggregate_expressions { if counts_star(e) { star = true } }
+    let list = r.items_told(x.grouping_expressions, p.beside_star(star), v)?
+    for i in r.items_told(x.aggregate_expressions, p.beside_star(star), v)? { list.push(Timed_item { of: i.of.copied(), name: i.name.clone(), star: i.star.clone() }) }
+    let all: Vec<Timed> = []
+    for i in list { all.push(i.of.copied()) }
+    let t = timed_all(all)
+    let (columns, open) = columns_timed(list, p)
+    let out = Timed_plan { done: p.done.with(t.done), last: p.last.with(t.last), columns, open }
+    match x.group_type {
+        .Groupby => out,
+        .Rollup | .Cube | .GroupingSets => { let done = out.done.then(GROUPINGS, false); Timed_plan { done, last: out.last.with(done), columns: known_again(out.columns), open: out.open } },
+        _ => out.unclear(4),
+    }
+}
+
+priv fn Rounds.join(mut r: Rounds, x: spark.connect.Join, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let a = r.below(x.left, v)?
+    let b = r.below(x.right, v)?
+    let half = x.join_type is .LeftSemi || x.join_type is .LeftAnti
+    let both = timed_beside(a, b)
+    if x.using_columns.len() > 0 { return joined_using(both, a, b, x.using_columns, if half { .Semi } else { .Inner }) }
+    if x.join_condition is .Some(e) { let c = r.told(e, both.inside(), v)?; both = stepped(both, [c]) }
+    if half { both.columns = known_again(a.columns); both.open = a.open }
+    both
+}
+
+priv fn Rounds.set_operation(mut r: Rounds, x: spark.connect.SetOperation, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let a = r.below(x.left_input, v)?
+    let b = r.below(x.right_input, v)?
+    if !(x.by_name ?? false) { return set_over(a, b) }
+    let columns: Vec<Known_column> = []
+    for c in a.columns { for d in b.columns { if same_name(c.name, d.name) { columns.push(Known_column { of: "", name: d.name.clone(), kind: d.kind.clone() }); break } } }
+    b.open = b.open || columns.len() != a.columns.len()
+    b.columns = columns
+    let named = a.done.with(b.done).then(SETS_BY_NAME)
+    let out = set_over(a, b)
+    out.done = out.done.with(named)
+    out.last = out.last.with(named)
+    out
+}
+
+/// A plan that comes with others: DataFrames that a text names are analyzed by themselves, and queries in expressions where they stand.
+priv fn Rounds.with_others(mut r: Rounds, x: spark.connect.WithRelations, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let text = if x.root is .Some(root) { root.view().rel_type is .Some(.Sql(_)) } else { false }
+    let before = r.given.len()
+    let scene = r.scene
+    for f in x.references {
+        if text { if f.rel_type is .Some(.SubqueryAlias(a)) {
+            let t = r.whole(f, v)?
+            r.apart = r.apart.with(t.last)
+            if r.looked.contains(a.view().alias.lower()) { r.other_scene() }
+            r.given.push((a.view().alias.clone(), t))
+            continue
+        } }
+        if f.common is .Some(c) { if c.plan_id is .Some(id) { r.frames.push((id + 0, f.clone())) } }
+    }
+    let p = r.below(x.root, v)?
+    r.given.truncate(before)
+    if text { if r.found { r.other_scene() } else { r.scene = scene } }
+    r.found = r.found && before > 0
+    if text { return r.apart_from(p) }
+    // Above it stands a step with a star.
+    p.done = p.done.then(REFERENCES)
+    p.last = p.last.with(p.done)
+    p
+}
+
+/// Steps for which Spark analyzes their input at once.
+priv fn Rounds.cut(mut r: Rounds, kind: spark.connect.Relation_RelType, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let few = if kind is .FillNa(_) || kind is .Replace(_) || kind is .ToSchema(_) || kind is .DropNa(_) { 3 } else { 1 }
+    r.apart = r.apart.with(Turn { low: 0, high: few * A_ROUND })
+    match kind {
+        .Drop(d) => {
+            let p = r.apart_from(r.below(d.view().input, v)?)
+            for n in d.view().column_names { p.columns.retain { c => !same_name(c.name, n) } }
+            if d.view().columns.len() > 0 { p.columns = []; p.open = true }
+            p
+        },
+        .Deduplicate(d) => r.apart_from(r.below(d.view().input, v)?),
+        .FillNa(d) => r.apart_from(r.below(d.view().input, v)?).open_kinds(),
+        .DropNa(d) => r.apart_from(r.below(d.view().input, v)?),
+        .Replace(d) => r.apart_from(r.below(d.view().input, v)?).open_kinds(),
+        .SampleBy(d) => r.apart_from(r.below(d.view().input, v)?),
+        .Sample(d) => { let p = r.below(d.view().input, v)?; if d.view().deterministic_order { r.apart_from(p) } else { p } },
+        .ToSchema(d) => { let p = r.apart_from(r.below(d.view().input, v)?); p.columns = []; p.open = true; p },
+        _ => Timed_plan { open: true },
+    }
+}
+priv fn Timed_plan.open_kinds(move p: Timed_plan) -> Timed_plan { for c in mut p.columns { c.kind = .None }; p }
+
+// ── Expressions of a DataFrame, where operators are functions too ───────
+
+priv fn Rounds.all_told(mut r: Rounds, list: Vec<spark.connect.Expression>, s: Place_in_plan, v: Vec<View>) -> Vec<Timed> needs { std.tasks.Tasks, Python } fails { SqlError } { let out: Vec<Timed> = []; for e in list { out.push(r.told(e, s, v)?) }; out }
+priv fn Rounds.all_orders(mut r: Rounds, list: Vec<spark.connect.Expression_SortOrder>, s: Place_in_plan, v: Vec<View>) -> Vec<Timed> needs { std.tasks.Tasks, Python } fails { SqlError } { let out: Vec<Timed> = []; for o in list { if o.child is .Some(e) { out.push(r.told(e.view(), s, v)?) } }; out }
+
+priv fn Rounds.told(mut r: Rounds, e: spark.connect.Expression, s: Place_in_plan, v: Vec<View>) -> Timed needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(kind) = e.expr_type else { return Timed {} }
+    match kind {
+        .Literal(_) => { let k: Option<Type> = try { match r.literal_kind(e)? { .Some(k) => .Some(k), .None => .None } } catch { SqlError { .. } => .None }; Timed { kind: k } },
+        .UnresolvedStar(_) => { let t = s.below.then(REFERENCES); Timed { done: t, last: t, kind: .Some(.Int) } },
+        .UnresolvedAttribute(a) => { let parts = name_parts(a.unparsed_identifier)?; if parts.len() == 1 { s.named("", parts[0]) } else { let t = s.named(parts[parts.len() - 2], parts[parts.len() - 1]); t } },
+        .UnresolvedNamedLambdaVariable(n) => s.named(LAMBDA, std.text.join(n.name_parts, ".")),
+        .ExpressionString(t) => { let i = parse_item(t.expression, r.zone.steps.len() > 0, r.zone.tongue())?; r.expr(i.what, s, v)? },
+        .UnresolvedFunction(f) => r.call_told(f.function_name.lower(), f.arguments, s, v)?,
+        .CallFunction(f) => r.call_told(f.function_name.lower(), f.arguments, s, v)?,
+        .Cast(c) => {
+            let c_in = c.view(); let .Some(of) = c_in.expr else { return Timed {} }
+            let t = r.told(of.view(), s, v)?
+            let to: Type = match c.view().cast_to_type { .Some(.Type(k)) => type_of(k)?, .Some(.TypeStr(k)) => parse_kind(k, r.zone.asks)?, .None => .Null }
+            cast_there_by(t, to)
+        },
+        .Alias(a) => { let a_in = a.view(); let .Some(of) = a_in.expr else { return Timed {} }; let t = r.told(of.view(), s, v)?; t.named = true; t },
+        .Window(w) => r.window_told(w.view(), s, v)?,
+        .CommonInlineUserDefinedFunction(f) => { let t = timed_all(r.all_told(f.arguments, s, v)?); t.done = t.done.vague(1); t.last = t.last.vague(1); if f.function is .Some(.PythonUdf(u)) { if u.output_type is .Some(k) { t.kind = .Some(type_of(k)?) } }; t },
+        .UnresolvedExtractValue(x) => { let args: Vec<Timed> = []; { let x_in = x.view(); if x_in.child is .Some(c) { args.push(r.told(c.view(), s, v)?) } }; { let x_in = x.view(); if x_in.extraction is .Some(c) { args.push(r.told(c.view(), s, v)?) } }; let t = timed_all(args); t.cast_for(.Perhaps, s.below); t.last = t.last.vague(1); t.done = t.done.vague(1); t },
+        .SubqueryExpression(q) => r.query_told(q, s, v)?,
+        _ => { let t = Timed { done: s.at.vague(2), last: s.at.vague(3) }; t.done.low = 0; t.last.low = 0; t },
+    }
+}
+
+priv fn Rounds.literal_kind(r: Rounds, e: spark.connect.Expression) -> Option<Type> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    match item_alone(e, r.zone) { .Some(i) => match i.what { .Literal { kind, .. } => .Some(kind.clone()), _ => .None }, .None => .None }
+}
+
+priv fn Rounds.call_told(mut r: Rounds, name: str, list: Vec<spark.connect.Expression>, s: Place_in_plan, v: Vec<View>) -> Timed needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let plain: Vec<Timed> = []
+    let any = false
+    for a in list { if a.expr_type is .Some(.LambdaFunction(_)) { any = true } else { plain.push(r.told(a, s, v)?) } }
+    if any {
+        let bound = bound_after(plain)
+        let bodies: Vec<Timed> = []
+        for a in list { if a.expr_type is .Some(.LambdaFunction(l)) {
+            let names: Vec<str> = []
+            for n in l.view().arguments { names.push(std.text.join(n.name_parts, ".")) }
+            { let l_in = l.view(); if l_in.function is .Some(body) { let t = r.told(body.view(), s.in_lambda(names, lambda_kinds(name, plain, names.len()), bound), v)?; bodies.push(t) } }
+        } }
+        if bodies.len() > 0 { return with_lambdas(name, plain, bodies, bound, s.below) }
+    }
+    if name != "when" { return called_timed(name, plain, false, s.below) }
+    let tests: Vec<Timed> = []
+    let values: Vec<Timed> = []
+    for i in 0..plain.len() { if i % 2 == 0 && i + 1 < plain.len() { tests.push(plain[i].copied()) } else { values.push(plain[i].copied()) } }
+    chosen(tests, values, false, s.below)
+}
+
+priv fn Rounds.window_told(mut r: Rounds, w: spark.connect.Expression_Window, s: Place_in_plan, v: Vec<View>) -> Timed needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(of) = w.window_function else { return Timed {} }
+    let call = r.told(of.view(), s, v)?
+    let name = if of.view().expr_type is .Some(.UnresolvedFunction(f)) { f.function_name.lower() } else { "" }
+    let by = r.all_told(w.partition_spec, s, v)?
+    for o in r.all_orders(w.order_spec, s, v)? { by.push(o.copied()) }
+    windowed(name, call, by, !(w.frame_spec is .None))
+}
+
+priv fn Rounds.query_told(mut r: Rounds, q: spark.connect.SubqueryExpression, s: Place_in_plan, v: Vec<View>) -> Timed needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let of: Option<spark.connect.Relation> = .None
+    for (id, f) in r.frames { if id == q.plan_id { of = .Some(f.clone()) } }
+    if of is .Some(f) { let from = r.leaves.len(); let t = r.whole(f, v)?; r.numbered_apart(from, s.below.then(SUBQUERIES)); r.apart = r.apart.with(Turn { low: 0, high: t.last.high + A_ROUND }) }
+    let done = s.below.then(SUBQUERIES)
+    Timed { done: done.vague(1), last: done.vague(1) }
+}
+
+// ── The answer ──────────────────────────────────────────────────────────
+
+/// The setting that says how many rounds there may be.
+const MOST_ROUNDS: str = "spark.sql.analyzer.maxIterations"
+
+/// How many rounds there may be when the program does not say it.
+pub const USUAL_ROUNDS: i64 = 100
+/// No round is made by fewer bytes of a plan. A shorter one needs no counting.
+priv const BYTES_A_ROUND: i64 = 5
+
+/// What the setting allows. `None`: Spark does not take it, or it fails in another way, as with 1.
+fn most_rounds(value: str) -> Option<i64> { let n = std.num.parse_i64(value.trim()) catch { std.Malformed => return .None, std.Overflow => return .None }; if n >= 2 && n <= 2147483647 { .Some(n) } else { .None } }
+
+/// The least limits with which Spark analyzes what was counted. The round after the last change finds nothing to do, and Spark has to begin
+/// one more to see that.
+priv fn Rounds.limits(r: Rounds, p: Timed_plan) -> (i64, i64) {
+    let last = p.last.with(r.apart).with(r.numbered_anew(0))
+    // What a checkpoint keeps has the numbers of the plan that it was made from. A join with that plan makes new ones, once both are resolved.
+    if r.leaves.len() > 1 { for l in r.leaves { if l.name == KEPT_HOME { last = last.vague(2); break } } }
+    (last.low / A_ROUND + 2, last.high / A_ROUND + 2)
+}
+
+/// The least limit with which Spark analyzes this plan: at least, and at most.
+fn Service.rounds_needed(mut s: Service, r: spark.connect.Relation) -> (i64, i64) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let w = Rounds { zone: Memory.of(s.views).zone.clone(), trees: std.mem.replace(mut s.trees, []) }
+    let done: std.Result<Timed_plan, SqlError> = try { .Ok(w.whole(r, s.views)?) } catch { e => .Err(e) }
+    s.trees = std.mem.replace(mut w.trees, [])
+    match done { .Ok(p) => w.limits(p), .Err(e) => fail e }
+}
+
+/// The same for the query of a command. What the command does with it afterwards may take a round or two more.
+priv fn Service.rounds_of_query(s: Service, q: Select) -> (i64, i64) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let w = Rounds { zone: Memory.of(s.views).zone.clone() }
+    w.withs = Withs { many: withs_in(q) > 1 }
+    let p = w.query(q, [], s.views)?
+    let (low, high) = w.limits(p)
+    (low, high + 2)
+}
+
+/// Whether a plan of so many bytes may need more rounds than there are.
+fn Service.is_long(s: Service, bytes: u64) -> bool { bytes.to_i64() > BYTES_A_ROUND * s.most }
+
+/// Fails as Spark does when the plan surely needs more rounds than the setting allows. Where that is not sure, it is noted for a warning.
+/// `size`: the bytes of the plan.
+fn Service.check_rounds(mut s: Service, r: spark.connect.Relation, size: u64) needs { std.tasks.Tasks, Python } fails { SqlError } { let _ = s.rounds_checked(r, size)? }
+
+/// The same, and gives how many rounds it needs at most.
+fn Service.rounds_checked(mut s: Service, r: spark.connect.Relation, size: u64) -> i64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if !s.is_long(size) { return size.to_i64() / BYTES_A_ROUND + 1 }
+    // With a JVM every step is analyzed when it is made, and only a text has more than one.
+    if s.classic && !is_by_text(r) { return UNCOUNTED }
+    let need = s.rounds_if_known(r)
+    if need is .Some((_, high)) && high <= s.most { return high }
+    // A plan that is wrong fails for its own reason, and what is missing for it is asked for.
+    let _ = s.planned(r, r.encode())?
+    if need is .None { need = s.rounds_if_known(r) }
+    let .Some(n) = need else { return UNCOUNTED }
+    s.judge(n)?
+    n.1
+}
+
+/// The rounds of a plan that is made of these known steps and of so many bytes more: no more than this. `None`: it has to be counted, as there
+/// may be more than the setting allows. In a program with a JVM every step is analyzed when it is made.
+fn Service.rounds_above(s: Service, at: Vec<u64>, more: u64) -> Option<i64> {
+    if s.classic { return .Some(UNCOUNTED) }
+    let high: i64 = 0
+    for k in at { let n = s.steps.list[k].rounds; if n == UNCOUNTED { return .None }; if n > high { high = n } }
+    // Tables that come together for the first time get new numbers, or what was kept of them does.
+    high += more.to_i64() / BYTES_A_ROUND + 4
+    if high > s.most { .None } else { .Some(high) }
+}
+
+fn Service.note_rounds(mut s: Service, r: spark.connect.Relation, high: i64) { if plan_number(r) is .Some(id) { if s.steps.find(id) is .Some(k) { s.steps.list[k].rounds = high } } }
+
+/// Counting never makes a question fail: what it cannot read it does not judge.
+priv fn Service.rounds_if_known(mut s: Service, r: spark.connect.Relation) -> Option<(i64, i64)> needs { std.tasks.Tasks, Python } { try { .Some(s.rounds_needed(r)?) } catch { SqlError { .. } => .None } }
+
+/// The error of Spark when a plan needs more than there are, and a note when it may.
+priv fn Service.judge(mut s: Service, need: (i64, i64)) fails { SqlError } {
+    let (low, high) = need
+    if low > s.most { fail SqlError { class: "\0rounds", message: "Max iterations (${s.most}) reached for batch Resolution, please set '$MOST_ROUNDS' to a larger value." } }
+    if high > s.most && s.doubt is .None { s.doubt = .Some("ferrorod: this plan needs from $low to $high rounds of Spark's analyzer, and $MOST_ROUNDS allows ${s.most}. Spark may refuse it.") }
+}
+
+/// Delta makes other plans of these commands, whose rounds nobody has measured.
+fn Service.leave_unchecked(mut s: Service, size: u64) {
+    if s.is_long(size) && s.doubt is .None { s.doubt = .Some("ferrorod: $MOST_ROUNDS is not checked for this MERGE, UPDATE or DELETE. Spark may refuse it.") }
+}
+
+/// The same for a command of SQL that contains a query. Views are looked at where they are made.
+fn Service.check_command(mut s: Service, what: Statement, size: u64) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if !s.is_long(size) { return }
+    if what is .Merge { .. } || what is .Update { .. } || what is .Delete { .. } { s.leave_unchecked(size) }
+    let of: Option<Select> = match what { .MakeTable { of, .. } => of.clone(), .MakeDelta { of, .. } => of.clone(), .Insert { of, .. } => .Some(of.clone()), .Result(q) => .Some(q.clone()), _ => .None }
+    if of is .Some(q) { let n = try { s.rounds_of_query(q)? } catch { SqlError { .. } => return }; s.judge(n)? }
+}
+
+priv fn is_by_text(r: spark.connect.Relation) -> bool { match r.rel_type { .Some(.Sql(_)) => true, .Some(.WithRelations(w)) => { let w_in = w.view(); if w_in.root is .Some(x) { is_by_text(x.view()) } else { false } }, _ => false } }
+
+test "what the setting of rounds allows" {
+    assert most_rounds("100") == .Some(100) && most_rounds(" 2 ") == .Some(2)
+    assert most_rounds("1") is .None && most_rounds("x") is .None && most_rounds("99999999999") is .None
+}

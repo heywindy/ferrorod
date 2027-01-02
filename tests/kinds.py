@@ -3,6 +3,7 @@
 usage: kinds.py servers.json [--fresh]   (`spark` in servers.json is the port of a real Spark, or a command that starts one at $PORT)
 """
 import json, os, socket, subprocess, sys, time
+from ports import free_port
 from concurrent.futures import ThreadPoolExecutor
 
 from pyspark.sql.connect.session import SparkSession
@@ -65,10 +66,10 @@ def main():
 
     def answers(which):
         if isinstance(which, int): return ask(which, all)
-        with socket.socket() as s: s.bind(("localhost", 0)); port = s.getsockname()[1]
+        port = free_port()
         p = subprocess.Popen(which, env=dict(os.environ, PORT=str(port)), stdout=-3, stderr=-3)
         try: return ask(port, all)
-        finally: p.kill()
+        finally: p.kill(); p.wait()
     if "--fresh" in sys.argv:
         got = answers(servers["spark"]); kinds = sorted(set(got)); at = {k: i for i, k in enumerate(kinds)}
         json.dump({"answers": kinds, "of": [at[g] for g in got]}, open(path, "w"), separators=(",", ":"))

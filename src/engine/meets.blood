@@ -1,0 +1,477 @@
+/// How Spark works out a join, and so in which order its rows come and which task gives them. It sends the small side to the large one. When it takes both for large, both are
+/// sent by the key, and it decides again by what it sees of them. The laws are in spec/Joins.lean.
+namespace ferrorod
+
+/// Which row of each side stands in which row of a join, and whether it is there. No list of what is there: all are.
+struct Joined_rows { pub left: Vec<u64>, pub there_left: Vec<bool>, pub right: Vec<u64>, pub there_right: Vec<bool> }
+
+fn Joined_rows.of(a: Table, b: Table, kind: Joining, move lefts: Vec<u64>, move rights: Vec<u64>) -> Joined_rows {
+    if kind is .Inner { return Joined_rows { left: lefts, there_left: [], right: rights, there_right: [] } }
+    let hit: Vec<bool> = Vec.filled(a.count, false)
+    let used: Vec<bool> = Vec.filled(b.count, false)
+    for l in lefts { hit[l] = true }
+    for r in rights { used[r] = true }
+    if kind is .Semi || kind is .Anti {
+        let kept: Vec<u64> = []
+        for l in 0..a.count { if hit[l] == (kind is .Semi) { kept.push(l) } }
+        return Joined_rows { left: kept, there_left: [], right: [], there_right: [] }
+    }
+    let (l, there_l, r, there_r) = pairs_with_nobody(hit, used, lefts, rights, kind)
+    Joined_rows { left: l, there_left: there_l, right: r, there_right: there_r }
+}
+
+/// Puts the rows in the order in which Spark gives them, where this is known: the side that stays gives its rows one after the other, and a row with several
+/// matches gets them from the last to the first, as the table of the other side hands them out.
+fn Joined_rows.lined(mut j: Joined_rows, a: Table, b: Table, kind: Joining, equal: bool, left: Weight, right: Weight) -> bool {
+    if !equal { return false }
+    let .Some(of_left) = sent_right(kind, left, right) else {
+        if !(kind is .Inner) || !is_either(left, right) { return false }
+        if !a.stands.is_open() && !b.stands.is_open() && rises(j.left) && rises(j.right) { return true }
+        // Nobody knows it. The rows stand as they most likely do, and so over those that stand so themselves.
+        let _ = if middle_of(right) <= middle_of(left) { turned_matches(mut j.left, mut j.right, mut j.there_right, false) } else { turned_matches(mut j.right, mut j.left, mut j.there_left, false) }
+        return false
+    }
+    let loose = if of_left { a.stands.is_open() } else { b.stands.is_open() }
+    if kind is .Semi || kind is .Anti { return !loose }
+    let open = if of_left { b.stands.is_open() } else { a.stands.is_open() }
+    let known = if of_left { turned_matches(mut j.left, mut j.right, mut j.there_right, open) } else { turned_matches(mut j.right, mut j.left, mut j.there_left, open) }
+    known && !loose
+}
+
+/// Whether one of the two sides goes for sure, and only the sizes say which.
+fn is_either(left: Weight, right: Weight) -> bool {
+    let free = !(left.sent == .Some(false) || right.sent == .Some(false))
+    free && left.high > 0.0 && left.high <= left.bound && right.high > 0.0 && right.high <= right.bound
+}
+
+/// Each place is behind the one before. Pairs that do so on both sides come in this order whichever side stays (`rises_on_both` in spec/Joins.lean).
+priv fn rises(of: Vec<u64>) -> bool { for i in 1..of.len() { if of[i] <= of[i - 1] { return false } }; true }
+
+/// Both sides are sent by the key and sorted by it, and then merged (`Merged`). The rows come in the order of the side that is read row by row, which is the right one of a
+/// RIGHT JOIN, and a row with several matches gets them as the other side is sorted. Of a FULL JOIN rows without a key come first, those of the left before those of the right.
+/// False: more than one task reads them, or what comes in is open.
+fn Joined_rows.merged(mut j: Joined_rows, a: Table, b: Table, kind: Joining, sides: Vec<Matched>, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    let n = if j.left.len() > j.right.len() { j.left.len() } else { j.right.len() }
+    if a.stands.is_open() || b.stands.is_open() || sides.len() == 0 || n == 0 { return false }
+    let most = m.one_task()
+    if !(m.reading(a.count + b.count, bytes_of_rows(a.cols, a.count, most) + bytes_of_rows(b.cols, b.count, most), a.count + b.count) is .Together) { return false }
+    let whole = kind is .Full
+    // Two sides of which Spark knows that they are one partition are not sent at all.
+    let stays = is_planned_as_one(a, m) && is_planned_as_one(b, m)
+    let .Some(rank_left) = ranks_by_key(a, stays, sides, true, whole || kind is .Left || kind is .Anti, mut m) else { return false }
+    let .Some(rank_right) = ranks_by_key(b, stays, sides, false, whole || kind is .Right, mut m) else { return false }
+    let only_left = j.right.len() == 0
+    let order: Vec<(bool, u64, u64, u64)> = []
+    for i in 0..n {
+        let (in_left, in_right) = (j.there_left.len() == 0 || j.there_left[i], !only_left && (j.there_right.len() == 0 || j.there_right[i]))
+        let (x, y) = (if in_left { rank_left[j.left[i]] } else { 0 }, if in_right { rank_right[j.right[i]] } else { 0 })
+        order.push(if kind is .Right { (false, y, x, i) } else { (!in_left, x, y, i) })
+    }
+    order.sort_by(|x, y| if (!x.0 && y.0) || x.0 == y.0 && (x.1 < y.1 || x.1 == y.1 && x.2 < y.2) { .Less } else if x.3 == y.3 { .Equal } else { .Greater })
+    let line: Vec<u64> = []
+    for (_, _, _, i) in order { line.push(i + 0) }
+    j.stand(if whole { j.by_either_key(line, sides) } else { line })
+    true
+}
+
+/// Of a FULL JOIN the rows of both sides stand by the key that they have.
+priv fn Joined_rows.by_either_key(j: Joined_rows, line: Vec<u64>, sides: Vec<Matched>) -> Vec<u64> needs { std.tasks.Tasks } {
+    let (by, keys): (Vec<Col>, Vec<Key>) = ([], [])
+    for s in sides {
+        let cells: Vec<Value> = []
+        for i in line { cells.push(if j.there_left[i] { s.left.at(j.left[i]) } else { s.right.at(j.right[i]) }) }
+        by.push(Col { cells: .Any(cells), holes: [] })
+        keys.push(Key { down: false, nulls_first: true })
+    }
+    let sorted: Vec<u64> = []
+    for p in places_by(by, keys, line.len(), .None) { sorted.push(line[p] + 0) }
+    sorted
+}
+
+/// The rows of one side (`table_left`: the left one) are in a table by their key, and those of the other one come as they were sent. A row with several matches gets them from the
+/// last to the first. A row of the table that nobody met comes at the end; of several such rows it is open which is first. False: as for `merged`.
+fn Joined_rows.looked_up(mut j: Joined_rows, a: Table, b: Table, table_left: bool, sides: Vec<Matched>, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    let comes = if table_left { b } else { a }
+    if a.stands.is_open() || b.stands.is_open() || a.bytes.staged || b.bytes.staged { return false }
+    let most = m.one_task()
+    if !(m.reading(a.count + b.count, bytes_of_rows(a.cols, a.count, most) + bytes_of_rows(b.cols, b.count, most), a.count + b.count) is .Together) { return false }
+    let stays = is_planned_as_one(a, m) && is_planned_as_one(b, m)
+    let homes: Vec<u64> = if stays { Vec.filled(comes.count, 0) } else { homes_of_side(comes.count, !table_left, sides, mut m) ?? (return false) }
+    let part: Vec<u64> = if stays { Vec.filled(comes.count, 0) } else { each_part(comes, m) ?? (return false) }
+    let only_left = j.right.len() == 0
+    let (order, alone): (Vec<(u64, u64, u64, u64, u64)>, Vec<u64>) = ([], [])
+    for i in 0..j.left.len() {
+        let (in_left, in_right) = (j.there_left.len() == 0 || j.there_left[i], !only_left && (j.there_right.len() == 0 || j.there_right[i]))
+        if !(if table_left { in_right } else { in_left }) { alone.push(i); continue }
+        let row = if table_left { j.right[i] } else { j.left[i] }
+        let met: u64 = if table_left { if in_left { a.count - j.left[i] } else { 0 } } else if in_right { b.count - j.right[i] } else { 0 }
+        order.push((part[row] + 0, homes[row] + 0, row + 0, met, i))
+    }
+    order.sort_by(|x, y| if x.0 < y.0 || x.0 == y.0 && (x.1 < y.1 || x.1 == y.1 && (x.2 < y.2 || x.2 == y.2 && x.3 < y.3)) { .Less } else if x.4 == y.4 { .Equal } else { .Greater })
+    let line: Vec<u64> = []
+    for (_, _, _, _, i) in order { line.push(i + 0) }
+    for i in alone { line.push(i + 0) }
+    j.stand(line)
+    alone.len() <= 1
+}
+
+/// Which place each row of one side has once it is sorted by the keys. `kept`: rows without a key are still there. `stays`: they were not sent. `None`: it is open how these move.
+priv fn ranks_by_key(t: Table, stays: bool, sides: Vec<Matched>, left: bool, kept: bool, mut m: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let n = t.count
+    let (by, keys): (Vec<Col>, Vec<Key>) = ([], [])
+    for s in sides { if s.nulls { return .None }; by.push(if left { s.left.clone() } else { s.right.clone() }); keys.push(Key { down: false, nulls_first: true }) }
+    let places: Vec<u64> = []
+    if (kept || sides.any(|s| s.holes)) && in_places(n).any(|i| by.any(|c| c.is_hole(i))) {
+        // One number with NULL moves rows while it is sorted, and that follows the order in which they came.
+        if sides.len() > 1 { return .None }
+        let (Option.Some(kind), Option.Some(homes)) = (sides[0].kind.clone(), homes_of_side(n, left, sides, mut m)) else { return .None }
+        let sizes: Vec<u64> = if t.bytes.staged || stays { [n] } else { (laid_out_in(t, m) catch { SqlError { .. } => .None }) ?? (return .None) }
+        places = sorted_as_they_come(by, keys, kind, n, if t.bytes.staged || stays { Vec.filled(n, 0) } else { homes }, sizes) ?? (return .None)
+    } else { places = places_by(by, keys, n, .None) }
+    let rank: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { rank[places[i]] = i }
+    .Some(rank)
+}
+
+/// The same rows in this order.
+priv fn Joined_rows.stand(mut j: Joined_rows, line: Vec<u64>) {
+    if j.left.len() > 0 { j.left = those_at(j.left, line) }
+    if j.right.len() > 0 { j.right = those_at(j.right, line) }
+    let (l, r): (Vec<bool>, Vec<bool>) = ([], [])
+    if j.there_left.len() > 0 { for i in line { l.push(j.there_left[i]) } }
+    if j.there_right.len() > 0 { for i in line { r.push(j.there_right[i]) } }
+    j.there_left = l
+    j.there_right = r
+}
+
+/// `stay`: the rows that stay, and `sent`: their matches. Nothing is known if somebody has several of an open table, and then they stand as they most likely do.
+fn turned_matches(mut stay: Vec<u64>, mut sent: Vec<u64>, mut there: Vec<bool>, open: bool) -> bool {
+    let rising = true
+    for i in 1..stay.len() { if stay[i] < stay[i - 1] { rising = false; break } }
+    if !rising {
+        let order: Vec<(u64, u64)> = []
+        for i in 0..stay.len() { order.push((stay[i] + 0, i)) }
+        order.sort_by(|a, b| if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.1 == b.1 { .Equal } else { .Greater })
+        let (s, t, u): (Vec<u64>, Vec<u64>, Vec<bool>) = ([], [], [])
+        for (_, i) in order { s.push(stay[i] + 0); t.push(sent[i] + 0); if there.len() > 0 { u.push(there[i]) } }
+        stay = s
+        sent = t
+        there = u
+    }
+    let (i, sure): (u64, bool) = (0, true)
+    while i < stay.len() {
+        let end = i + 1
+        while end < stay.len() && stay[end] == stay[i] { end += 1 }
+        if end - i > 1 { sure = sure && !open; let own = sent[i..end].to_vec(); own.sort_by(|a, b| if a > b { .Less } else if a == b { .Equal } else { .Greater }); for k in i..end { sent[k] = own[k - i] + 0 } }
+        i = end
+    }
+    sure
+}
+
+/// A side that goes for sure, or one that never does.
+fn Weight.goes(yes: bool) -> Weight { if yes { Weight { low: 1.0, high: 1.0 } } else { Weight { low: NO_BOUND, high: NO_BOUND } } }
+
+/// What a sort leaves open. After a LIMIT that is which rows these are.
+fn ranged(unsure: bool, cut: bool, m: Memory) -> Stands { if !unsure { .Sure } else if cut { m.unknown_after(.Ranged) } else { .Open(.Ranged) } }
+
+/// How Spark works out a join. `As_weighed`: what it takes for small enough is sent to where the other side is. Else both sides are sent by the key, and then Spark looks at what
+/// came. `Moved`: one of them is small now and goes to the other, which is read by where it was sent from. `Raced`: both are small, the one that is there first goes, and
+/// nobody knows which that is. `Merged`: neither goes, both are sorted by the key. `Short`: most often so, as the side that stays fills few partitions. It is open as well: the
+/// other one goes if it is there before that is known. `Looked_up`: a hint says so (`is_looked_up`); of the left side, or of the right one.
+enum Meets { As_weighed, Moved, Raced, Merged, Short, Looked_up(bool) }
+
+/// Which of these it is. Only a side of which no row can stand alone may go: the right one of a LEFT JOIN, and either one of an inner join. One of its own rows never goes when
+/// fewer than a fifth of the partitions got a row, as a join may have nothing to do in the others then. Where rows without a match stay, it is the side that stays which
+/// has to fill them, if Spark knows that side by then. The left side is asked for first. One that is grouped always can go. Of an inner join, the side of its own rows is
+/// there before one that is grouped first
+/// (seen in `tests/nested.txt`). What goes is light from here on.
+fn first_there(mut weights: (Weight, Weight, Weight), a: Table, b: Table, kind: Joining, sides: Vec<Matched>, mut m: Memory) -> Meets needs { std.tasks.Tasks } {
+    let (left_goes, right_goes) = (kind is .Inner || kind is .Right, kind is .Inner || kind is .Left || kind is .Semi || kind is .Anti)
+    let hinted = weights.0.sent is .Some(_) || weights.1.sent is .Some(_)
+    if hinted { return as_hinted(weights, a, b, kind, sides) }
+    if kind is .Full || sides.len() == 0 || a.count == 0 || b.count == 0 { return .As_weighed }
+    // Nobody may go: both are sorted.
+    if weights.0.bound <= 0.0 { return .Merged }
+    if !m.exchange.together || left_goes && weights.0.low <= weights.0.bound || right_goes && weights.1.low <= weights.1.bound { return .As_weighed }
+    if !(kind is .Inner) { return outer_first_there(mut weights, if left_goes { a } else { b }, if left_goes { b } else { a }, left_goes, kind, sides, mut m) }
+    let (plain_left, plain_right) = (!a.was_sent(), !b.was_sent())
+    if !plain_left && !plain_right { return .Moved }
+    let (may_left, may_right) = (!plain_left || fills_enough(a, true, false, sides, mut m), !plain_right || fills_enough(b, false, false, sides, mut m))
+    if !may_left && !may_right { return .Merged }
+    if plain_left && !may_left && !plain_right && !gives_groups(b) { return .Merged }
+    let both = may_left && may_right
+    if plain_left && plain_right && both { return .Raced }
+    let left = if plain_left && plain_right { may_left } else if both { plain_left } else { may_left }
+    let how = sent_as_small(mut weights, if left { a } else { b }, left)
+    if how is .Moved && both { .Raced } else { how }
+}
+
+/// What the hints say. One for a join by sorting goes before one by looking up.
+priv fn as_hinted(weights: (Weight, Weight, Weight), a: Table, b: Table, kind: Joining, sides: Vec<Matched>) -> Meets {
+    if sides.len() == 0 || sent_right(kind, weights.0, weights.1) is .Some(_) { return .As_weighed }
+    if weights.0.sorted || weights.1.sorted { return if kind is .Full || a.count == 0 || b.count == 0 { .As_weighed } else { .Merged } }
+    let (left, right) = (is_looked_up(kind, weights.0, true), is_looked_up(kind, weights.1, false))
+    if left != right { .Looked_up(left) } else { .As_weighed }
+}
+
+/// The same where only one side may go, `small`, which is the left one if `left`.
+priv fn outer_first_there(mut weights: (Weight, Weight, Weight), small: Table, stay: Table, left: bool, kind: Joining, sides: Vec<Matched>, mut m: Memory) -> Meets needs { std.tasks.Tasks } {
+    if !small.bytes.staged && small.bytes.divided.sent { return .Merged }
+    if small.bytes.staged { return if gives_groups(small) { sent_as_small(mut weights, small, left) } else { .As_weighed } }
+    let full = fills_enough(small, left, false, sides, mut m)
+    if kind is .Semi { return if full { sent_as_small(mut weights, small, left) } else { .Merged } }
+    if !full || stay.was_sent() || fills_enough(stay, !left, true, sides, mut m) { return sent_as_small(mut weights, small, left) }
+    if !left { return .Short }
+    if sent_as_small(mut weights, small, true) is .Moved { .Raced } else { .As_weighed }
+}
+
+priv fn sent_as_small(mut weights: (Weight, Weight, Weight), t: Table, left: bool) -> Meets {
+    let bound = if left { weights.0.bound } else { weights.1.bound }
+    if bytes_of_rows(t.cols, t.count, bound) > bound { return .As_weighed }
+    let light = Weight { low: 1.0, high: 1.0, bound, sent: if left { weights.0.sent } else { weights.1.sent } }
+    if left { weights.0 = light } else { weights.1 = light }
+    .Moved
+}
+
+/// The order of the rows of a join. `line`: it is known. `by_key`: one task gives them, as both sides were sent and nobody went.
+struct Stood { line: bool = false, by_key: bool = false, meets: Meets = .As_weighed, stay: Stay = .Kept, fed: Option<Fed> = .None, divided: Divided = Divided {}, again: Again = .Never }
+
+/// Whether the rows of a join below would be sent once more by this key, unless the other side is there before. `Seen`: below a FULL JOIN Spark was seen to do both.
+enum Again { Never, Perhaps, Seen }
+
+/// Puts the rows in the order in which Spark gives them. `asked`: how many conditions the join has.
+fn Joined_rows.stood(mut j: Joined_rows, a: Table, b: Table, kind: Joining, sides: Vec<Matched>, asked: u64, mut weights: (Weight, Weight, Weight), mut m: Memory) -> Stood needs { std.tasks.Tasks } {
+    let meets = first_there(mut weights, a, b, kind, sides, mut m)
+    if meets is .Looked_up(table_left) {
+        let line = j.looked_up(a, b, table_left, sides, mut m)
+        return Stood { divided: divided_by_join(a, b, kind, sides, !table_left, true, false), line, by_key: true, fed: if line { j.fed(a, b, kind, sides, false, mut m) } else { .None }, meets }
+    }
+    if meets is .Merged || meets is .Short || kind is .Full && asked == sides.len() && asked > 0 {
+        let line = j.merged(a, b, kind, sides, mut m)
+        return Stood { divided: divided_by_join(a, b, kind, sides, !(kind is .Right), true, false), line, by_key: true, fed: if line && !(kind is .Full) { j.fed(a, b, kind, sides, false, mut m) } else { .None }, meets }
+    }
+    let at_last = weighed_at_last(kind, a, b, weights.0, weights.1)
+    let line = j.lined(a, b, kind, sides.len() > 0, at_last.0, at_last.1)
+    let stay: Stay = if line && (meets is .Moved || meets is .Raced) { j.in_homes(a, b, kind, weights, sides, mut m) } else { .Kept }
+    // Either side may go. Nobody knows which, and the rows stand as where the right one does.
+    if !line && kind is .Inner && meets is .Raced && at_last.0.sent is .None { let goes = (Weight.goes(false), Weight.goes(true), weights.2.clone()); if j.lined(a, b, kind, true, goes.0, goes.1) { let _ = j.in_homes(a, b, kind, goes, sides, mut m) } }
+    let of_left = sent_right(kind, at_last.0, at_last.1)
+    let divided = if of_left is .Some(yes) { divided_by_join(a, b, kind, sides, yes, (meets is .Moved || meets is .Raced) && !(if yes { a } else { b }).was_sent(), stay is .Local(_)) } else { Divided {} }
+    let again: Again = if of_left is .Some(yes) && (meets is .Moved || meets is .Raced) { sent_again(if yes { a } else { b }, sides, yes) } else { .Never }
+    Stood { again, divided, line, fed: if stay is .Local(_) { j.fed(a, b, kind, sides, true, mut m) } else { .None }, stay, meets }
+}
+
+priv fn sent_again(stay: Table, sides: Vec<Matched>, left: bool) -> Again {
+    if stay.bytes.staged || !stay.bytes.divided.sent || stay.is_divided_by(sides, left) { .Never } else if stay.bytes.divided.keys.len() == 0 { .Seen } else { .Perhaps }
+}
+
+/// Says to the table of the join what is open, and where its rows are.
+fn Stood.tell(s: Stood, mut t: Table, kind: Joining, m: Memory) {
+    let outer = !(kind is .Inner)
+    t.bytes.divided = s.divided.clone()
+    let was = t.stands.is_open()
+    // Of an outer join Spark was seen to go both ways, and of an inner one of rows with groups hardly ever.
+    if s.meets is .Short || s.meets is .Raced && outer { t.stands = .Open(.Joined(join_named(t, .Some(kind.word())))) } else if s.meets is .Raced || s.stay is .Lost { t.stands = t.stands.and(m.unknown(if s.stay is .Lost { .Apart } else { .Race })) }
+    if s.again is .Seen { let which = join_named(t, .Some(kind.word())); t.stands = .Open(if was { .Joined(which) } else { .Resent(which) }) } else if s.again is .Perhaps { t.stands = t.stands.and(m.unknown(.Race)) }
+    if s.stay is .Local(one) {
+        let many = (kind is .Left || kind is .Right) && !(t.parts is .Joined(_))
+        t.parts = read_by_one(t.parts, t.count, one == .Some(1), s.fed)
+        if many { t.stands = .Open(.Joined(join_named(t, .Some(kind.word())))) }
+    }
+    // One task by what it read and not by the plan, so a window above sends the rows again.
+    if s.by_key && s.line { t.parts = read_by_one(t.parts, t.count, true, s.fed) }
+}
+
+/// What is known of the rows that stay after both sides were sent by the key. `Kept`: they stand as they stood, as they were grouped or sorted there. `Local`: in the order
+/// in which they were sent, and read by so many tasks as is said here, if it is known. `Lost`: nobody knows.
+enum Stay { Kept, Local(Option<u64>), Lost }
+
+/// The order of the rows that stay (`Moved`, `Raced`).
+fn Joined_rows.in_homes(mut j: Joined_rows, a: Table, b: Table, kind: Joining, weights: (Weight, Weight, Weight), sides: Vec<Matched>, mut m: Memory) -> Stay needs { std.tasks.Tasks } {
+    let left = sent_right(kind, weights.0, weights.1) == .Some(true)
+    let stay = if left { a } else { b }
+    if !stay.was_sent() { return j.by_home(stay, left, sides, mut m) }
+    if stay.parts is .Gathered(g) { if g.windows && (m.ways() ?? 0) != 1 { return .Lost } }
+    .Kept
+}
+
+/// Each partition of the rows that stay comes as it was sent, by where the rows were to go. Small parts are read together first, and then as many tasks read the partitions
+/// that sent them (`localRead` in spec/Joins.lean).
+priv fn Joined_rows.by_home(mut j: Joined_rows, t: Table, left: bool, sides: Vec<Matched>, mut m: Memory) -> Stay needs { std.tasks.Tasks } {
+    let .Some(homes) = homes_of_side(t.count, left, sides, mut m) else { return .Lost }
+    let .Some(part) = each_part(t, m) else { return .Lost }
+    j.stand(in_homes_line(part, homes, if left { j.left.view_of() } else { j.right.view_of() }))
+    let many = if part.len() > 0 { part[part.len() - 1] + 1 } else { 1 }
+    let together = many == 1 || m.reading(t.count, bytes_of_rows(t.cols, t.count, m.one_task()), many) is .Together
+    .Local(if together { .Some(1) } else { .None })
+}
+
+/// Groups, or those of them that met a condition over what only they know.
+priv fn gives_groups(t: Table) -> bool { if t.parts is .Gathered(g) { !g.windows } else { t.parts is .Known(_) && !(t.bytes.grouped is .None) } }
+
+/// Whether rows were sent before this join and it does not send them again.
+priv fn Table.was_sent(t: Table) -> bool { t.bytes.staged || t.bytes.divided.sent }
+
+/// To which partition each of the `n` rows of this side goes.
+priv fn homes_of_side(n: u64, left: bool, sides: Vec<Matched>, mut m: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let .Some(ways) = m.ways() else { return .None }
+    let (kinds, keys): (Vec<Column>, Vec<Col>) = ([], [])
+    for s in sides {
+        // `<=>` sends by another key.
+        if s.nulls { return .None }
+        let .Some(kind) = s.kind.clone() else { return .None }
+        kinds.push(plain_column("", kind, true))
+        keys.push(if left { s.left.clone() } else { s.right.clone() })
+    }
+    if n == 0 { return .Some([]) }
+    homes_by_hash(keys, kinds, ways, mut m)
+}
+
+/// Whether the rows go to a fifth of all partitions at least. `kept`: also those without a key are sent.
+priv fn fills_enough(t: Table, left: bool, kept: bool, sides: Vec<Matched>, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    let (Option.Some(ways), Option.Some(homes)) = (m.ways(), homes_of_side(t.count, left, sides, mut m)) else { return true }
+    let (met, full): (Vec<bool>, u64) = (Vec.filled(ways, false), 0)
+    for i in 0..homes.len() {
+        let gone = false
+        for s in sides { gone = gone || !kept && !s.nulls && !s.holes && (if left { s.left.is_hole(i) } else { s.right.is_hole(i) }) }
+        if !gone && !met[homes[i]] { met[homes[i]] = true; full += 1 }
+    }
+    full * 5 >= ways
+}
+
+/// Spark asks a LIMIT over an outer join of the side that stays as well, before it is sent: each partition of it gives its first rows only. `may_race`: these few may not fill
+/// enough partitions, so that it is open whether both sides are sorted then. `None`: a LIMIT takes the first rows as they stand.
+fn Joined_rows.fed(j: Joined_rows, a: Table, b: Table, kind: Joining, sides: Vec<Matched>, may_race: bool, mut m: Memory) -> Option<Fed> needs { std.tasks.Tasks } {
+    if !(kind is .Left || kind is .Right) { return .None }
+    let left = kind is .Left
+    let stay = if left { a } else { b }
+    let of = if left { j.left.view_of() } else { j.right.view_of() }
+    let (Option.Some(parts), Option.Some(homes)) = (each_part(stay, m), homes_of_side(stay.count, left, sides, mut m)) else { return .None }
+    let count: Vec<u32> = []
+    for i in 0..parts.len() { count.push(if i > 0 && parts[i] == parts[i - 1] { count[i - 1] + 1 } else { 0 }) }
+    let fed = Fed { ways: m.ways() ?? 1 }
+    for r in of { fed.place.push(count[r] + 0) }
+    if may_race && !(if left { b } else { a }).bytes.staged { for r in of { fed.home.push(homes[r] + 0) } }
+    .Some(fed)
+}
+
+/// The partition of each row. `None`: nobody can say.
+priv fn each_part(t: Table, m: Memory) -> Option<Vec<u64>> {
+    let sizes: Vec<u64> = (laid_out_in(t, m) catch { SqlError { .. } => .None }) ?? []
+    let part: Vec<u64> = Vec.with_capacity(t.count)
+    for p in 0..sizes.len() { for _ in 0..sizes[p] { part.push(p + 0) } }
+    if part.len() == t.count { .Some(part) } else { .None }
+}
+
+/// Places of a list, of whose rows `of` says which each is, by partition and then by where they go.
+priv fn in_homes_line(part: Vec<u64>, homes: Vec<u64>, of: [u64]) -> Vec<u64> {
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..of.len() { order.push((part[of[i]] + 0, homes[of[i]] + 0, i)) }
+    order.sort_by(|x, y| if x.0 < y.0 || x.0 == y.0 && (x.1 < y.1 || x.1 == y.1 && x.2 < y.2) { .Less } else if x.2 == y.2 { .Equal } else { .Greater })
+    let line: Vec<u64> = []
+    for (_, _, i) in order { line.push(i + 0) }
+    line
+}
+
+/// Whether Spark leaves an outer join out, as nobody reads anything of its other side: no row has two matches by the plan, as that side is grouped by what it is joined by, or who
+/// reads it does not count rows.
+/// `hidden`: the keys of that side which USING does not give out.
+fn join_left_out(a: Table, b: Table, kind: Joining, sides: Vec<Matched>, check: Option<Expr>, hidden: Vec<u64>, r: Reads) -> bool {
+    if !(kind is .Left || kind is .Right) { return false }
+    if r.once {
+        let (own, from): (Vec<u64>, u64) = ([], if kind is .Left { a.columns.len() } else { 0 })
+        for i in hidden { own.push(i - from) }
+        if !is_read(if kind is .Left { b } else { a }, if kind is .Left { a } else { b }, own, r) { return true }
+    }
+    if sides.len() == 0 { return false }
+    let t = if kind is .Left { b } else { a }
+    let (first, used): (u64, Vec<u64>) = (if kind is .Left { a.columns.len() } else { 0 }, [])
+    if check is .Some(e) { keys_met(e, mut used) }
+    // One row has no second one, whatever the key is.
+    if !(t.bytes.one && used.len() > 0) {
+        let .Gathered(g) = t.parts else { return false }
+        let .Some(by) = t.bytes.grouped else { return false }
+        if g.windows || by.keys.any(|k| !used.contains(first + k)) { return false }
+    }
+    if sides.any(|s| s.kind is .None) { return false }
+    let own: Vec<u64> = []
+    for i in hidden { own.push(i - first) }
+    !is_read(t, if kind is .Left { a } else { b }, own, r)
+}
+
+/// The columns that have to be equal.
+priv fn keys_met(e: Expr, mut out: Vec<u64>) {
+    let .Binary { op, left, right } = e else { return }
+    if op == "AND" { keys_met(left.view(), mut out); keys_met(right.view(), mut out) }
+    if op == "=" { if left.view() is .At(i) { if right.view() is .At(k) { out.push(i + 0); out.push(k + 0) } } }
+}
+
+/// The rows of the side that stays, each once and as they stood.
+fn Joined_rows.as_they_stood(mut j: Joined_rows, kind: Joining) {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..j.left.len() { order.push((if kind is .Left { j.left[i] + 0 } else { j.right[i] + 0 }, i)) }
+    order.sort_by(|x, y| if x.0 < y.0 { .Less } else if x.0 == y.0 { .Equal } else { .Greater })
+    let line: Vec<u64> = []
+    // A row with several matches is there once, as in the plan without the join.
+    for k in 0..order.len() { if k == 0 || order[k].0 != order[k - 1].0 { line.push(order[k].1 + 0) } }
+    j.stand(line)
+}
+
+/// Of a join that is left out: its table has the rows of `stay` where these are. What is known of groups stays as it is.
+fn left_in_place(mut t: Table, stay: Table, m: Memory) {
+    // Rows that came with the question are read then as if they stood there alone.
+    if stay.parts is .Local { t.parts = .Local; t.stands = stay.stands.clone(); return }
+    if !stay.bytes.staged { t.parts = parts_stood(stay, m) }
+    t.stands = stay.stands.clone()
+}
+
+/// Where these rows are then.
+priv fn parts_stood(t: Table, m: Memory) -> Parts {
+    if is_planned_as_one(t, m) { return .Known([t.count]) }
+    if t.count <= m.followed() { if ways_of(t, m) is .Some(ways) { return .Homes { ways: ways.clone(), dealt: is_dealt(t) } } }
+    let sizes: Option<Vec<u64>> = laid_out_in(t, m) catch { SqlError { .. } => .None }
+    if sizes is .Some(s) { .Counted { sizes: s.clone(), dealt: is_dealt(t) } } else { .Unknown }
+}
+
+/// Where the rows of a join are that one task reads, or nobody knows how many. `fed`: for a LIMIT over an outer join.
+fn read_by_one(p: Parts, count: u64, one: bool, fed: Option<Fed>) -> Parts {
+    if p is .Joined(j) { return .Joined(Joined { ways: if one { [Vec.filled(count, 0)] } else { [] }, alone: j.alone.clone(), hard: j.hard.clone(), firm: j.firm, fed: fed.clone() }) }
+    if !one { return .Unknown }
+    .Counted { sizes: [count], dealt: false }
+}
+
+/// The partitions of the side that stays, with the rows `of` it that are left. `homes`: where these are by the rows alone.
+priv fn parts_that_stay(move homes: Parts, stay: Table, of: Vec<u64>, m: Memory) -> Parts {
+    let sizes: Option<Vec<u64>> = laid_out_in(stay, m) catch { SqlError { .. } => .None }
+    let .Some(s) = sizes else { return homes }
+    if homes is .Homes { dealt: true, .. } { return homes }
+    let left = counted(s, of)
+    if left.len() != 1 || is_planned_as_one(stay, m) { .Known(left) } else { .Counted { sizes: left, dealt: false } }
+}
+
+/// What opened the order of the sides of a join and stays the reason behind it, whichever way the join is worked out: first several files, then a draw.
+fn opened_below(sides: Vec<Stands>, told: str) -> Option<Stands> {
+    for s in sides { if s is .Open(.Files(_)) { return .Some(s.through(told)) } }
+    for s in sides { if s is .Open(.Drawn) { return .Some(.Open(.Drawn)) } }
+    .None
+}
+
+/// The table of a join, with the cells `cols`.
+fn Joined_rows.table(j: Joined_rows, a: Table, b: Table, kind: Joining, weights: (Weight, Weight, Weight), equal: bool, line: bool, m: Memory, move cols: Vec<Col>) -> Table {
+    let only_left = kind is .Semi || kind is .Anti
+    let all = a.columns.clone()
+    if !only_left { for c in b.columns { all.push(c.clone()) } }
+    // How large Spark takes the sides for decides which of them stays where it is.
+    let (left, right) = weighed_at_last(kind, a, b, weights.0, weights.1)
+    let homes = homes_joined(a, b, kind, j.left, j.right, left, right, equal, m)
+    if line && !(kind is .Left || kind is .Right || kind is .Full) { let of_left = sent_right(kind, left, right) == .Some(true); homes = parts_that_stay(homes, if of_left { a } else { b }, if of_left { j.left } else { j.right }, m) }
+    // The side that may have no match can be NULL everywhere.
+    if kind is .Left || kind is .Full { for i in a.columns.len()..all.len() { all[i].nullable = true } }
+    if kind is .Right || kind is .Full { for i in 0..a.columns.len() { all[i].nullable = true } }
+    let out = Table { columns: all, cols, count: j.left.len(), stands: .Sure, parts: homes, bytes: weights.2.clone() }
+    if line { return out }
+    let told = join_named(out, .Some(kind.word()))
+    let sides: Vec<Stands> = [a.stands.clone(), if only_left && b.stands is .Open(.Drawn) { .Sure } else { b.stands.clone() }]
+    out.stands = opened_below(sides, told) ?? (if equal && kind is .Inner && is_either(left, right) { .Open(.Weighed) } else { .Open(.Joined(told)) })
+    out
+}

@@ -1,0 +1,478 @@
+/// What functions of a program add to its accumulators. Spark adds up what each task of an action added, so the sum depends on how often its plan
+/// runs a function: twice to sort by what comes after it, not at all when nobody reads the column, and once when the rows are kept.
+///
+/// Here every function runs once for each row that comes to it. This file knows the plans for which that is what Spark does. For any other the
+/// accumulator has no value until the program gives it one, and says why.
+namespace ferrorod
+
+/// What the program beside writes into a function that has an accumulator with it, before the number of that one.
+const ADDS: str = "ferrorod accumulator "
+
+/// What one request means for the sums. `sure`: this is counted. `open`: only Spark knows, and why. `done`: it was
+/// counted before, when the rows were kept. `dead`: nobody reads what the function makes. `keep`: DataFrames whose rows are kept from now on.
+/// `moved`: rows go to new partitions above it. `kept`: which kept rows are read.
+struct Counts { sure: Vec<i64> = [], open: Vec<(i64, str)> = [], done: Vec<i64> = [], dead: Vec<i64> = [], moved: Vec<i64> = [], kept: Vec<u64> = [], keep: Vec<spark.connect.Relation> = [], partly: Vec<Vec<u8>> = [] }
+
+/// How the rows of a step are used above it. `why`: Spark may run it more than once, or for fewer rows. `part`: not all rows are asked for.
+/// `asked`: which columns. `moved`: they go to new partitions. `free`: their order does not matter. `again`: only which rows there are matters,
+/// so that Spark may leave out a grouping below.
+priv struct Above { why: str = "", part: bool = false, asked: Asked = Asked { all: true }, moved: bool = false, free: bool = false, again: bool = false }
+
+priv fn Above.because(a: Above, why: str) -> Above { let out = a.clone(); if a.why == "" { out.why = why.clone() }; out }
+priv fn Above.fewer(a: Above) -> Above { let out = a.clone(); out.part = true; out }
+priv fn Above.asking(a: Above, move asked: Asked) -> Above { let out = a.clone(); out.asked = asked; out }
+priv fn Above.moving(a: Above) -> Above { let out = a.clone(); out.moved = true; out.free = true; out }
+
+const PERHAPS: str = "Spark may leave out the column with it"
+
+/// The numbers of the accumulators in these bytes.
+fn adders_in(data: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let mark = std.bytes.of_str(ADDS)
+    let n = mark.len()
+    let at: u64 = 0
+    while at + n < data.len {
+        if data[at] != mark[0] || !std.bytes.eq(data[at..at + n], mark.view_of()) { at += 1; continue }
+        at += n
+        let id: i64 = 0
+        while at < data.len && data[at] >= '0' && data[at] <= '9' && id < 1000000000000 { id = id * 10 + (data[at] - '0').to_i64(); at += 1 }
+        if !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn add_ids(mut to: Vec<i64>, ids: Vec<i64>) { for i in ids { if !to.contains(i) { to.push(i + 0) } } }
+
+priv fn Counts.leave(mut t: Counts, ids: Vec<i64>, why: str) { for i in ids { t.open.push((i + 0, why.clone())) } }
+
+/// A step runs these functions itself.
+priv fn Counts.runs(mut t: Counts, ids: Vec<i64>, at: Above) {
+    if at.why != "" { t.leave(ids, at.why); return }
+    if at.part { t.leave(ids, "not all rows are asked for, and Spark stops somewhere"); return }
+    add_ids(mut t.sure, ids)
+    if at.moved { add_ids(mut t.moved, ids) }
+}
+
+/// The same for the functions of one column.
+priv fn Counts.makes(mut t: Counts, ids: Vec<i64>, life: Life, at: Above) {
+    match life { .Yes => t.runs(ids, at), .No => add_ids(mut t.dead, ids), .Maybe => t.leave(ids, PERHAPS) }
+}
+
+/// What a function with a name says about itself: its accumulators.
+const ADDERS: str = "\0adders"
+
+/// The accumulators of the functions and views that a text names, and of those that they read.
+fn Service.adders_of(s: Service, data: [u8]) -> Vec<i64> {
+    let out = adders_in(data)
+    let done: Vec<str> = []
+    let texts = [lower_text(data)].to_vec()
+    let at: u64 = 0
+    while at < texts.len() {
+        for v in s.views {
+            let name = v.name.lower()
+            if v.home == FUNCTION { let parts = name.split("\0"); name = parts[parts.len() - 1].clone() } else if v.home != "" && v.query == "" { continue }
+            if done.contains(name) || !mentions(texts[at], name) { continue }
+            done.push(name)
+            if v.home == FUNCTION { if v.said(ADDERS) is .Some(ids) { for i in ids.split(",") { add_ids(mut out, [std.num.parse_i64(i) ?? 0]) } }; texts.push(sql_body(v)) }
+            else if v.query != "" { texts.push(v.query.lower()) }
+            else { add_ids(mut out, adders_in(v.made.view_of())); texts.push(lower_text(v.made.view_of())) }
+        }
+        at += 1
+    }
+    out
+}
+
+/// The same, before the request is looked at.
+fn Service.adders_asked(mut s: Service, data: [u8]) -> Vec<i64> { s.lay_text(lower_text(data), true); s.adders_of(data) }
+
+/// What an action does to the accumulators in its plan.
+fn Service.tallied(s: Service, r: spark.connect.Relation) -> Counts needs { std.tasks.Tasks, Python } {
+    let t = Counts {}
+    let all = s.adders_of(r.encode().view_of())
+    if all.len() == 0 { return t }
+    s.tally(r, Above {}, mut t)
+    // Whatever was not understood.
+    let known: Vec<i64> = []
+    add_ids(mut known, t.sure)
+    add_ids(mut known, t.done)
+    add_ids(mut known, t.dead)
+    for (i, _) in t.open { known.push(i + 0) }
+    for i in all { if !known.contains(i) { t.leave([i], "ferrorod cannot tell how often Spark runs such a plan") } }
+    // Somewhere it was counted before, and somewhere else it is counted now.
+    for i in t.done { if t.sure.contains(i) { t.leave([i], "a function with it is also in rows that are kept") } }
+    for i in t.dead { if t.sure.contains(i) { t.leave([i], "one column with it is read and another one is not") } }
+    t
+}
+
+fn Service.tallied_open(s: Service, data: [u8], why: str) -> Counts { let t = Counts {}; t.leave(s.adders_of(data), why); t }
+
+priv fn own_bytes(r: spark.connect.Relation) -> Vec<u8> {
+    let bare = on_input(r, spark.connect.Relation {})
+    bare.common = .None
+    bare.encode()
+}
+
+priv fn Service.tally(s: Service, r: spark.connect.Relation, at: Above, mut t: Counts) needs { std.tasks.Tasks, Python } {
+    let whole = s.adders_of(r.encode().view_of())
+    if whole.len() == 0 { return }
+    if s.held.len() > 0 {
+        let of = known_by(r)
+        if s.held.find(of) is .Some(i) {
+            let h = s.held.list[i]
+            t.kept.push(h.id + 0)
+            if h.part || (!h.read && at.part) { t.leave(whole, "rows are kept of which not all were read"); t.partly.push(of); return }
+            if h.read { add_ids(mut t.done, whole); return }
+            // Spark works all of it out now, whatever is read of it.
+            for k in t.keep { if known_by(k) == of { return } }
+            if input_of(r) is .Some(x) { let own = own_bytes(r); s.tally_step(r, x, own, Above {}, mut t) } else { s.tally_leaf(r, Above {}, mut t) }
+            t.keep.push(r.clone())
+            return
+        }
+    }
+    if input_of(r) is .Some(x) { let own = own_bytes(r); s.tally_step(r, x, own, at, mut t) } else { s.tally_leaf(r, at, mut t) }
+}
+
+/// What is known of the rows of a DataFrame.
+priv fn Service.rows_below(s: Service, r: spark.connect.Relation) -> Below needs { std.tasks.Tasks, Python } {
+    let names: Vec<str> = []
+    let folds = false
+    let once = false
+    let now = r.clone()
+    loop {
+        if now.rel_type is .Some(.SubqueryAlias(x)) { names.push(x.view().alias.lower()) }
+        if now.rel_type is .Some(.FillNa(_)) { folds = true }
+        if now.rel_type is .Some(.Aggregate(_)) || now.rel_type is .Some(.Deduplicate(_)) || now.rel_type is .Some(.Limit(_)) { once = true }
+        if !folds { for e in columns_made(now) { let i = item_alone(e, Memory.of(s.views).zone); if i is .Some(x) { if may_fold(x.what) { folds = true } } else { folds = true } } }
+        if input_of(now) is .Some(x) { now = x; continue }
+        let sides = other_inputs(now)
+        if sides.len() == 1 { now = sides[0].clone(); continue }
+        let known = now.rel_type is .Some(.Range(_)) || now.rel_type is .Some(.LocalRelation(_))
+        let plain = known || now.rel_type is .Some(.Read(_)) || now.rel_type is .Some(.CachedRemoteRelation(_))
+        return Below { tables: if known { .Some(names) } else { .None }, folds: folds || !plain, once: once || !plain }
+    }
+}
+
+/// The expressions of the columns that a step makes.
+priv fn columns_made(r: spark.connect.Relation) -> Vec<spark.connect.Expression> {
+    if r.rel_type is .Some(.Project(x)) { return x.view().expressions.clone() }
+    if r.rel_type is .Some(.Aggregate(x)) { return x.view().aggregate_expressions.clone() }
+    let out: Vec<spark.connect.Expression> = []
+    if r.rel_type is .Some(.WithColumns(x)) { for a in x.view().aliases { out.push(spark.connect.Expression { expr_type: .Some(.Alias(Box.new(a.clone()))) }) } }
+    out
+}
+
+/// Notes the functions of these columns, and gives what is asked of the rows below: `below` and what those columns read that are read themselves.
+priv fn Service.tally_items(s: Service, list: Vec<spark.connect.Expression>, rows: Below, at: Above, move below: Asked, mut t: Counts) -> Asked needs { std.tasks.Tasks, Python } {
+    let items: Vec<Option<Item>> = []
+    let made: Vec<str> = []
+    for e in list { let i = item_alone(e, Memory.of(s.views).zone); if i is .Some(x) { if x.what is .Star(_) {} else if name_given(x) is .Some(n) { made.push(n.lower()) } }; items.push(i) }
+    let out = below
+    for k in 0..list.len() {
+        let ids = s.adders_of(list[k].encode().view_of())
+        let .Some(i) = items[k] else { t.makes(ids, .Maybe, at); out.vague = true; continue }
+        if i.what is .Star(of) { if of == "" { out.star(at.asked, made) } else { out.vague = true }; continue }
+        let life = at.asked.life_of(i)
+        out.doubt = false
+        if life != Life.No { out.add(i.what, life == Life.Yes, rows) }
+        t.makes(ids, if life == Life.Yes && out.doubt { .Maybe } else { life }, at)
+    }
+    out
+}
+
+/// The same for expressions that are not columns: they are worked out in any case, or perhaps.
+priv fn Service.tally_keys(s: Service, list: Vec<spark.connect.Expression>, sure: bool, rows: Below, at: Above, move below: Asked, mut t: Counts) -> Asked needs { std.tasks.Tasks, Python } {
+    let all = if sure { Asked.whole() } else { Asked { vague: true } }
+    let above = at.asking(all)
+    s.tally_items(list, rows, above, below, mut t)
+}
+
+/// A step with one input.
+priv fn Service.tally_step(s: Service, r: spark.connect.Relation, input: spark.connect.Relation, own: Vec<u8>, at: Above, mut t: Counts) needs { std.tasks.Tasks, Python } {
+    let .Some(kind) = r.rel_type else { return }
+    let rows = s.rows_below(input)
+    match kind {
+        .Project(x) => s.tally_columns(r, x.view().expressions, input, rows, at, Asked {}, mut t),
+        .WithColumns(x) => {
+            let below = at.asked.clone()
+            for a in x.view().aliases { for n in a.name { below = below.without(n) } }
+            s.tally_columns(r, columns_made(r), input, rows, at, below, mut t)
+        },
+        .WithColumnsRenamed(x) => s.tally(input, at.asking(renamed_back(x.view().to_owned(), at.asked)), mut t),
+        .Drop(x) => s.tally(input, at.asking(s.kept_by(x.view().to_owned(), at.asked)), mut t),
+        .Aggregate(x) => s.tally_groups(x.view().to_owned(), input, rows, at, mut t),
+        .SubqueryAlias(_) | .Hint(_) => s.tally(input, at, mut t),
+        .CollectMetrics(x) => { let below = s.tally_keys(x.view().metrics, true, rows, at, at.asked.clone(), mut t); s.tally(input, at.asking(below), mut t) },
+        .Deduplicate(x) => {
+            let below = at.asked.clone()
+            if x.view().all_columns_as_keys ?? false { if at.again || rows.once { below.vague = true } else { below = Asked.whole() } }
+            for n in x.view().column_names { below.reads(n, !at.again && !rows.once) }
+            let above = at.asking(below).moving()
+            above.again = true
+            s.tally(input, above, mut t)
+        },
+        .Filter(x) => {
+            // Of several conditions Spark asks the cheap ones first.
+            let several = has_bytes(own.view_of(), std.bytes.of_str("\u{3}and").view_of()) || has_bytes(own.view_of(), std.bytes.of_str("\u{2}or").view_of()) || lower_text(own.view_of()).contains(" and ") || lower_text(own.view_of()).contains(" or ")
+            let list: Vec<spark.connect.Expression> = []
+            { let x_in = x.view(); if x_in.condition is .Some(e) { list.push(e.clone()) } }
+            let below = s.tally_keys(list, true, rows, if several { at.because("it is in one of several conditions") } else { at }, at.asked.clone(), mut t)
+            s.tally(input, at.asking(below).because("a filter is above it, which Spark may ask first"), mut t)
+        },
+        .Limit(_) | .Offset(_) | .Tail(_) => s.tally(input, at.fewer(), mut t),
+        .Sort(x) => s.tally_sorted(x.view().to_owned(), input, rows, at, mut t),
+        .Repartition(x) => s.tally(input, if x.view().shuffle ?? false { at.moving() } else { at }, mut t),
+        _ => t.leave(s.adders_of(r.encode().view_of()), "ferrorod cannot tell how often Spark runs such a step"),
+    }
+}
+
+/// `select` and `withColumn`.
+priv fn Service.tally_columns(s: Service, r: spark.connect.Relation, list: Vec<spark.connect.Expression>, input: spark.connect.Relation, rows: Below, at: Above, move below: Asked, mut t: Counts) needs { std.tasks.Tasks, Python } {
+    let above = at.asking(s.tally_items(list, rows, at, below, mut t))
+    if has_window(r) { above = above.moving() }
+    s.tally(input, above, mut t)
+}
+
+/// What is asked of the columns before `drop`.
+priv fn Service.kept_by(s: Service, x: spark.connect.Drop, asked: Asked) -> Asked needs { std.tasks.Tasks, Python } {
+    let out = asked.clone()
+    for n in x.column_names { out = out.without(n) }
+    for e in x.columns {
+        let .Some(i) = item_alone(e, Memory.of(s.views).zone) else { continue }
+        let .Some(n) = name_given(i) else { continue }
+        out = out.without(n)
+        // The column of another DataFrame is perhaps not there.
+        if asked.life(.Some(n.clone())) != Life.No { out.reads(n, false) }
+    }
+    out
+}
+
+priv fn Service.tally_sorted(s: Service, x: spark.connect.Sort, input: spark.connect.Relation, rows: Below, at: Above, mut t: Counts) needs { std.tasks.Tasks, Python } {
+    let list: Vec<spark.connect.Expression> = []
+    for o in x.order { if o.child is .Some(c) { list.push(c.view().to_owned()) } }
+    let all = x.is_global ?? true
+    let above = if all { at.because("a sort is at or above it, for which Spark reads the rows twice").moving() } else { at.clone() }
+    // Nobody sees the order below a grouping, and Spark leaves the sort out.
+    let below = s.tally_keys(list, !all && !at.free, rows, above, at.asked.clone(), mut t)
+    s.tally(input, above.asking(below), mut t)
+}
+
+/// `groupBy` and `agg`.
+priv fn Service.tally_groups(s: Service, x: spark.connect.Aggregate, input: spark.connect.Relation, rows: Below, at: Above, mut t: Counts) needs { std.tasks.Tasks, Python } {
+    let up = if x.group_type is .Pivot { at.because("a pivot is above it") } else { at.clone() }
+    let minds = false
+    for e in x.aggregate_expressions { if item_alone(e, Memory.of(s.views).zone) is .Some(i) { if minds_repeats(i.what) && up.asked.life(name_given(i)) == Life.Yes { minds = true } } }
+    let sure = !at.again && (!rows.once || minds)
+    let below = s.tally_keys(x.grouping_expressions, sure, rows, up, Asked {}, mut t)
+    for g in x.grouping_sets { below = s.tally_keys(g.grouping_set, sure, rows, up, below, mut t) }
+    if x.pivot is .Some(p) { if p.col is .Some(c) { below = s.tally_keys([c.clone()], true, rows, up, below, mut t) } }
+    // The columns of a pivot have other names.
+    if x.group_type is .Pivot { up.asked = up.asked.unnamed() }
+    below = s.tally_items(x.aggregate_expressions, rows, up, below, mut t)
+    let above = up.asking(below).moving()
+    above.again = !minds
+    s.tally(input, above, mut t)
+}
+
+/// What is asked of the columns before they got other names.
+priv fn renamed_back(x: spark.connect.WithColumnsRenamed, asked: Asked) -> Asked {
+    let pairs: Vec<(str, str)> = []
+    for e in x.renames { pairs.push((e.col_name.clone(), e.new_col_name.clone())) }
+    if pairs.len() == 0 { for e in x.rename_columns_map { pairs.push((e.key.clone(), e.value.clone())) } }
+    let out = asked.clone()
+    let at = pairs.len()
+    while at > 0 {
+        at -= 1
+        let (old, new) = pairs[at].clone()
+        let life = out.life(.Some(new.clone()))
+        out = out.without(new).without(old)
+        // Without a column `old` nothing gets another name.
+        match life { .Yes => { out.reads(old, true); out.reads(new, false) }, .Maybe => { out.reads(old, false); out.reads(new, false) }, .No => {} }
+    }
+    out
+}
+
+/// Whether a step has a window among its own expressions.
+priv fn has_window(r: spark.connect.Relation) -> bool {
+    let list = columns_made(r)
+    // In a text it has this word. One too many only leaves a value open that is asked for twice.
+    for e in list { if e.expr_type is .Some(.Window(_)) { return true }; let own = e.encode(); if lower_text(own.view_of()).contains("over") { return true }; if e.expr_type is .Some(.Alias(a)) { { let a_in = a.view(); if a_in.expr is .Some(b) { if b.view().expr_type is .Some(.Window(_)) { return true } } } } }
+    false
+}
+
+priv fn Service.tally_leaf(s: Service, r: spark.connect.Relation, at: Above, mut t: Counts) needs { std.tasks.Tasks, Python } {
+    let .Some(kind) = r.rel_type else { return }
+    let above = at.clone()
+    match kind {
+        .FillNa(_) => {},
+        .ToDf(_) => above.asked = at.asked.unnamed(),
+        .ShowString(_) | .HtmlString(_) => above = at.fewer(),
+        .MapPartitions(x) => { if x.view().func is .Some(f) { t.runs(adders_in(f.encode().view_of()), at) }; above = at.asking(Asked.whole()); above.free = false; above.again = false },
+        .GroupMap(x) => { if x.view().func is .Some(f) { t.runs(adders_in(f.encode().view_of()), at) }; above = at.asking(Asked.whole()).moving(); above.again = false },
+        .SetOp(x) => { s.tally_sides(x.view().to_owned(), other_inputs(r), at, mut t); return },
+        .Join(_) => { above = at.because("a join is at or above it").moving(); above.asked.vague = true },
+        .Sql(q) => { s.tally_text(q, at, mut t); return },
+        _ => { t.leave(s.adders_of(r.encode().view_of()), "ferrorod cannot tell how often Spark runs such a step"); return },
+    }
+    for side in other_inputs(r) { s.tally(side, above, mut t) }
+}
+
+/// `union` and its like. The columns of the second side go by their places.
+priv fn Service.tally_sides(s: Service, x: spark.connect.SetOperation, sides: Vec<spark.connect.Relation>, at: Above, mut t: Counts) needs { std.tasks.Tasks, Python } {
+    let above = at.clone()
+    if !(x.set_op_type is .Union) { above = above.because("a difference or an intersection is above it") } else if s.share_adders(sides) { above = above.because("it is on both sides of a union") }
+    if !(x.set_op_type is .Union) || !(x.is_all ?? false) { above = above.asking(Asked.whole()).moving() }
+    for i in 0..sides.len() { s.tally(sides[i], if i == 0 || (x.by_name ?? false) { above } else { above.asking(above.asked.unnamed()) }, mut t) }
+}
+
+/// Whether two sides have an accumulator in common.
+priv fn Service.share_adders(s: Service, sides: Vec<spark.connect.Relation>) -> bool {
+    let known: Vec<i64> = []
+    for side in sides {
+        let own = s.adders_of(side.encode().view_of())
+        for i in own { if known.contains(i) { return true } }
+        add_ids(mut known, own)
+    }
+    false
+}
+
+priv fn Service.tally_text(s: Service, q: spark.connect.SQL, at: Above, mut t: Counts) needs { std.tasks.Tasks, Python } {
+    let m = Memory.of(s.views)
+    let read: Option<Select> = try { .Some(parse(q.query, s.zone != "UTC", given_to(q, m.zone)?, .None, m.zone.tongue())?) } catch { SqlError { .. } => .None }
+    if read is .Some(x) { s.tally_query(x, at, mut t) }
+}
+
+/// Whether the rows of a query may be there once for each key.
+priv fn is_once(of: Source) -> bool { if of is .Query { of, .. } { let q = of.view(); q.distinct || q.group.len() > 0 || q.limit is .Some(_) || is_once(q.source) } else { false } }
+
+priv fn is_plain_query(q: Select) -> bool { q.with.len() == 0 && q.more.len() == 0 && q.order.len() == 0 && q.having is .None && q.qualify is .None && q.filter is .None }
+
+/// A query in SQL that takes one table and calls functions for each of its rows. Of any other one only the names are known.
+priv fn Service.tally_query(s: Service, q: Select, at: Above, mut t: Counts) {
+    if !is_plain_query(q) { return }
+    let grouped = q.distinct || q.group.len() > 0
+    if grouped && (at.again || is_once(q.source)) { return }
+    let above = if q.limit is .Some(_) || q.skip > 0 { at.fewer() } else { at }
+    if q.distinct { above = above.asking(Asked.whole()).moving() }
+    let below = Asked {}
+    let made: Vec<str> = []
+    for i in q.items { if asks_inside(i.what) { return }; if name_given(i) is .Some(n) { made.push(n.lower()) } }
+    // Nothing is noted before the source is known.
+    let ran: Vec<(Vec<i64>, Life)> = []
+    for i in q.items {
+        if i.what is .Star(of) { if of == "" { below.star(above.asked, made) } else { below.vague = true }; continue }
+        let life = above.asked.life_of(i)
+        below.doubt = false
+        if life != Life.No { below.add(i.what, life == Life.Yes, Below {}) }
+        ran.push((s.adders_called(i.what), if life == Life.Yes && below.doubt { .Maybe } else { life }))
+    }
+    for e in q.group { ran.push((s.adders_called(e), .Yes)); below.add(e, !(e is .Literal { .. }), Below {}); if e is .Literal { .. } { below.vague = true } }
+    match q.source {
+        .Nothing | .Range { .. } | .Values { .. } => {},
+        .Named { name, .. } => { if s.adders_of(std.bytes.of_str(name).view_of()).len() > 0 { return } },
+        .Query { of, .. } => { let under = above.asking(below); if grouped { under = under.moving(); under.again = true }; s.tally_query(of.view(), under, mut t) },
+        _ => return,
+    }
+    for (ids, life) in ran { t.makes(ids, life, above) }
+}
+
+priv fn Service.adders_called(s: Service, e: Expr) -> Vec<i64> {
+    let names: Vec<str> = []
+    called_in(e, mut names)
+    let out: Vec<i64> = []
+    for n in names { add_ids(mut out, s.adders_of(std.bytes.of_str(n).view_of())) }
+    out
+}
+
+/// The same plan with the rows of `of` in the place of the step that makes them.
+priv fn with_kept(r: spark.connect.Relation, of: Vec<u8>, id: str) -> spark.connect.Relation {
+    if known_by(r) == of { return spark.connect.Relation { common: r.common.clone(), rel_type: .Some(.CachedRemoteRelation(spark.connect.CachedRemoteRelation { relation_id: id.clone() })) } }
+    if input_of(r) is .Some(x) { return on_input(r, with_kept(x, of, id)) }
+    let sides: Vec<spark.connect.Relation> = []
+    for x in other_inputs(r) { sides.push(with_kept(x, of, id)) }
+    if sides.len() > 0 { on_other_inputs(r, sides) } else { r.clone() }
+}
+
+const FOR_NOW: str = "\0now-"
+
+/// Spark keeps how it runs a DataFrame when it is asked for its rows, with the files of its shuffles and with what was kept then.
+priv fn Service.note_asking(mut s: Service, r: spark.connect.Relation, mut t: Counts) {
+    let .Some(about) = r.common else { return }
+    let .Some(id) = about.plan_id else { return }
+    s.asking = .Some((id + 0, t.kept.clone()))
+    if s.asked_for.get_cloned(id) is .Some(kept) {
+        let moved: Vec<i64> = []
+        for i in t.moved { if t.sure.contains(i) { moved.push(i + 0) } }
+        t.leave(moved, "the same DataFrame was asked for its rows before, and Spark may still have them from then")
+        for k in t.kept { if !kept.contains(k) { let all = t.done.clone(); add_ids(mut all, t.sure); t.leave(all, "the same DataFrame was asked for its rows before they were kept, and Spark goes on without them"); return } }
+        return
+    }
+}
+
+/// Gets ready to run a plan: says what it adds, and works out whole what is kept from now on. Gives the plan that is left to run.
+/// `itself`: the DataFrame is asked for its rows, and not written.
+fn Service.counting_on(mut s: Service, r: spark.connect.Relation, itself: bool) -> spark.connect.Relation needs { std.tasks.Tasks, Python } fails { SqlError } {
+    s.tally = .None
+    if !s.counting { return r.clone() }
+    s.end_keeping()
+    let t = s.tallied(r)
+    s.asking = .None
+    if itself && t.sure.len() + t.done.len() > 0 { s.note_asking(r, mut t) }
+    for p in t.partly { if s.held.find(p) is .Some(i) { if !s.held.lent { s.held.list[i].part = true } } }
+    let left = r.clone()
+    // Those deeper down come first.
+    let keep: Vec<spark.connect.Relation> = []
+    for k in t.keep { keep.push(k.clone()) }
+    if t.sure.len() + t.open.len() + t.done.len() > 0 { s.unsettle(false) }
+    s.tally = .Some(t)
+    let made: Vec<(Vec<u8>, str)> = []
+    for k in keep {
+        let now = k.clone()
+        for (of, id) in made { now = with_kept(now, of, id) }
+        check_views(now, s.views, mut s.trees)?
+        let table = table_of(now, s.views, true)?.put_away()?
+        s.born += 1
+        let id = "$FOR_NOW${s.born}"
+        // Only for this request: it does not rest with the others.
+        s.views.push(View { name: "${KEPT}$id", table, home: KEPT_HOME, id: s.born, about: [(FAR, "")] })
+        left = with_kept(left, known_by(k), id)
+        made.push((known_by(k), id))
+    }
+    left
+}
+
+/// The rows that were kept for one request go.
+fn Service.end_keeping(mut s: Service) { s.views.retain { v => !(v.home == KEPT_HOME && v.name.starts_with("$KEPT$FOR_NOW")) } }
+
+priv fn Service.keep_asking(mut s: Service, id: i64, kept: Vec<u64>) {
+    if !s.asked_for.contains(id) { s.asked_for.insert(id + 0, kept.clone()) }
+}
+
+/// After a request: what the functions added, as the worker says it, and whether it went well.
+fn Service.count_added(mut s: Service, added: Vec<str>, well: bool) {
+    if !s.counting { return }
+    s.end_keeping()
+    let now: Option<Counts> = .None
+    std.mem.swap(mut now, mut s.tally)
+    let .Some(t) = now else { return }
+    let one: Option<(i64, Vec<u64>)> = .None
+    std.mem.swap(mut one, mut s.asking)
+    if well { if one is .Some((id, kept)) { s.keep_asking(id, kept) } }
+    if !well { for i in t.sure { s.sums.push("$i ? an action with it failed, and what its other tasks added stays in Spark") } }
+    for (i, why) in t.open { s.sums.push("$i ? $why") }
+    if !well { return }
+    for one in added { if one == TWICE { for i in t.sure { s.sums.push("$i ? the plan has the same call twice") } } }
+    for one in added { if one == TWICE { continue }; for w in one.split(" ") {
+        let parts = w.split(":")
+        let id = std.num.parse_i64(parts[0]) catch { std.Malformed => continue, std.Overflow => continue }
+        if !t.sure.contains(id) { continue }
+        s.sums.push("$id = ${parts[1]}")
+    } }
+}
+
+/// What came together since somebody asked last.
+fn Service.sums_told(mut s: Service) -> str { let out = std.text.join(s.sums, "\n"); s.sums = []; out }
+
+test "accumulators are found in the bytes of a function" {
+    assert adders_in(std.bytes.of_str("x ferrorod accumulator 12;y ferrorod accumulator 3; ferrorod accumulator 12;").view_of()) == [12i64, 3].to_vec()
+    assert adders_in(std.bytes.of_str("ferrorod accumulator").view_of()).len() == 0
+}

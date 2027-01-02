@@ -35,7 +35,7 @@ fn xml_text(t: str) -> str fails { SqlError } {
             "amp" => out.push("&"), "lt" => out.push("<"), "gt" => out.push(">"), "quot" => out.push("\""), "apos" => out.push("'"),
             _ => {
                 if !name.starts_with("#") { fail broken_xml("the entity $name") }
-                let n = if name.starts_with("#x") { let v: u64 = 0; for k in 2..name.len() { v = v * 16 + (std.num.parse_u64_radix(name[k..k + 1], 16) catch { _ => fail broken_xml("this entity") }) }; v } else { std.num.parse_u64(name[1..name.len()]) catch { _ => fail broken_xml("this entity") } }
+                let n = if name.starts_with("#x") { let v: u64 = 0; for k in 2..name.len() { v = v * 16 + (std.num.parse_u64_radix(name[k..k + 1], 16) catch { std.Malformed { .. } | std.Overflow => fail broken_xml("this entity") }) }; v } else { std.num.parse_u64(name[1..name.len()]) catch { std.Malformed { .. } | std.Overflow => fail broken_xml("this entity") } }
                 out.push(char_text(n))
             },
         }
@@ -226,7 +226,7 @@ priv fn Path.single(mut p: Path, here: u64, place: u64, size: u64) -> Seen fails
         let from = p.at
         p.at += 1
         while p.at < p.s.len() && (is_digit(p.s.byte(p.at)) || p.s.byte(p.at) == '.') { p.at += 1 }
-        return .Number(std.num.parse_f64(p.s[from..p.at]) catch { _ => fail broken_path(p.s) })
+        return .Number(std.num.parse_f64(p.s[from..p.at]) catch { std.Malformed { .. } => fail broken_path(p.s) })
     }
     if p.sign("(") { let f = p.either(here, place, size)?; if !p.sign(")") { fail broken_path(p.s) }; return f }
     // A function, or the first step of a path.

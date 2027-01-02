@@ -140,7 +140,58 @@ df.join(other, "c")
 df.join(other, df.a == other.a).select("a")
 df.union(df.select("a"))
 df.unionByName(other)
+df.limit(-1)
+df.offset(-1)
 df.select(F.col("b").cast("int"))
 df.select(F.col("a") + F.array("a"))
 df.select(F.when(F.col("a"), 1))
 df.select(F.expr("nofn(a)"))
+# Sizes
+select count_min_sketch(1, 0.5D, 1, 1)
+select count_min_sketch(1, 1, 0.5D, 1)
+select count_min_sketch(1, 0.5D, 1.0D, 1)
+select count_min_sketch(1, 0.0D, 0.5D, 1)
+select count_min_sketch(1, 0.5D, -1.0D, 1)
+select count_min_sketch(1, 0.5D, 0.5D, 'a')
+select histogram_numeric(1, 1)
+select histogram_numeric(1, 2147483648)
+select percentile_approx(1, 0.5, 2147483648)
+select nth_value(1, 0) over (order by 1)
+select ntile(2L) over (order by 1)
+select lead(1, 2L) over (order by 1)
+~ select sum(1) over (order by 1 rows between 2L preceding and current row)
+select array_repeat('a', 2L)
+select array_insert(array(1), 2L, 5)
+select array_insert(array(1), 2147483647, 5)
+select date_add(DATE'2024-01-01', 2L)
+select date_sub(DATE'2024-01-01', 2L)
+select format_number(1.5, 2L)
+select substring('abc', 2147483648)
+select round(1.5, 2147483648)
+select conv('11', 10, 2147483648)
+select make_date(2147483647, 1, 1)
+select -a from values (-2147483648) t(a)
+select * from range(3) limit 1 offset 2147483647
+~ select cast('a' as char(-1))
+# Statements that Spark reads
+begin select 1; end
+select transform(a) using 'cat' as (b) from values (1) t(a)
+select * from (select transform(a) using 'cat' from values (1) t(a))
+map a using 'cat' from values (1) t(a)
+from values (1) t(a) reduce a using 'cat'
+from values (1) t(a) insert into nosuch select a
+alter database default set location '/nowhere'
+alter table nosuch set location '/nowhere'
+alter table nosuch set serdeproperties ('a' = 'b')
+repair table nosuch
+export table nosuch to '/nowhere'
+import table nosuch from '/nowhere'
+lock table nosuch shared
+unlock database nosuch
+start transaction
+commit
+rollback
+alter index i on nosuch rebuild
+create temporary macro m(x int) x
+dfs -ls
+create role r

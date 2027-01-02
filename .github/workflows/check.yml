@@ -19,12 +19,12 @@ jobs:
           - system: macos
             runner: macos-26
             archive: macos-arm64
-            sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
             bandage: 0db0b0637937126bae798ed9e8c7af765fc47ad02f9b2d8fab6ca4a860139768
           - system: linux
             runner: ubuntu-24.04
             archive: linux-x86_64
-            sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
             bandage: 4636d90674c002607208c80a74270d73a7b91409bac55cf9865ee30db2a3e6b3
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -39,9 +39,9 @@ jobs:
           python-version: "3.12"
       - name: Install the linker
         run: if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y clang lld; else brew install lld; fi
-      - name: Install Blood 0.0.27
+      - name: Install Blood 0.0.28
         run: |
-          curl -fsSL --retry 4 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-${{ matrix.archive }}.tar.gz"
+          curl -fsSL --retry 4 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-${{ matrix.archive }}.tar.gz"
           echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
           mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
@@ -52,7 +52,7 @@ jobs:
           mkdir "$RUNNER_TEMP/bandage" && tar -xzf "$RUNNER_TEMP/bandage.tar.gz" -C "$RUNNER_TEMP/bandage"
           dirname "$(find "$RUNNER_TEMP/bandage" -type f -name bandage)" >> "$GITHUB_PATH"
       - name: Install PySpark's client, which has no JVM
-        run: python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q -r tests/requirements.txt
+        run: python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q -r tests/requirements.txt && "$RUNNER_TEMP/v/bin/pip" install -q --no-deps delta-spark==4.0.0
       - run: tools/check.sh "$RUNNER_TEMP/v/bin/python"
         env:
           CHECK_SECONDS: "900"

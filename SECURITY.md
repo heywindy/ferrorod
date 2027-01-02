@@ -6,19 +6,19 @@ What to know before you use it:
 
 - It is for tests. The server listens on 127.0.0.1 only and asks nobody for a password, as Spark Connect does. Every program on the computer that finds the port can run queries, read and write files, and run functions in Python as you.
 - `ferrorod run` starts a server for each Python process and ends it with the process.
+- It sends nothing to anybody: no counts, no reports, no look for a new version. It listens on 127.0.0.1, its Python worker calls it there, and the one connection that it opens itself goes to the Spark that `FERROROD_SPARK` names. What your own program, PySpark or your functions in Python send is theirs.
 - Nobody has audited the code. Blood is a language in early development.
 
 ## Programs it starts
 
 None through a shell, and none is chosen by a query, a file or a setting of the session.
 
-- `ferrorod run program …` starts that program, through `env`, with the arguments you gave. In it, PySpark starts `ferrorod beside`, the server.
+- `ferrorod run program …` starts that program, through `env`, with the arguments you gave. In it, PySpark starts `ferrorod beside`, the server. Next to it runs `ferrorod guard`, which hears of signals and cleans up when `ferrorod run` is killed.
 - The first Python function of a session starts Python: `FERROROD_PYTHON`, else `PYSPARK_PYTHON`, else `python3`. That one starts itself once more as the worker. The code of the functions reaches it over a connection on 127.0.0.1, not as an argument. It runs as you, without a sandbox.
-- On a Mac, `/usr/sbin/sysctl -n hw.logicalcpu` tells the number of cores, when `FERROROD_CORES` does not.
 
 ## Native code
 
-One file, [src/c/stack.c](src/c/stack.c), gives threads a stack of 512 MiB instead of 8, because plans nest deeply. It reads no data.
+Two files. [src/c/stack.c](src/c/stack.c) gives threads a stack of 512 MiB instead of 8, because plans nest deeply. [src/c/memory.c](src/c/memory.c) asks the system how much memory this process holds and the machine has, and how many cores there are. Neither reads data.
 
 ## Cryptography
 

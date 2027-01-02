@@ -28,7 +28,7 @@ fn connect_type(t: Type) -> spark.connect.DataType {
 
 priv fn connect_fields(fields: Vec<Field>) -> Vec<spark.connect.DataType_StructField> {
     let out: Vec<spark.connect.DataType_StructField> = []
-    for f in fields { out.push(spark.connect.DataType_StructField { name: f.name.clone(), data_type: .Some(connect_type(f.kind)), nullable: f.nullable }) }
+    for f in fields { out.push(spark.connect.DataType_StructField { name: f.name.clone(), data_type: .Some(connect_type(f.kind)), nullable: f.nullable, metadata: if f.notes == "" { .None } else { .Some(f.notes.clone()) } }) }
     out
 }
 
@@ -44,7 +44,7 @@ fn type_of(t: spark.connect.DataType) -> Type fails { SqlError } {
         .Some(.Long(_)) => .Long,
         .Some(.Double(_)) => .Double,
         .Some(.Float(_)) => .Float,
-        .Some(.Map(m)) => { let .Some(key) = m.view().key_type else { fail unsupported("a map of nothing") }; let .Some(value) = m.view().value_type else { fail unsupported("a map of nothing") }; .Map { key: Box.new(type_of(key.view())?), value: Box.new(type_of(value.view())?), nulls: m.view().value_contains_null } },
+        .Some(.Map(m)) => { let m_in = m.view(); let .Some(key) = m_in.key_type else { fail unsupported("a map of nothing") }; let m_in = m.view(); let .Some(value) = m_in.value_type else { fail unsupported("a map of nothing") }; .Map { key: Box.new(type_of(key.view())?), value: Box.new(type_of(value.view())?), nulls: m.view().value_contains_null } },
         .Some(.r#String(s)) => if s.collation == "" || s.collation == "UTF8_BINARY" { .Text } else { fail unsupported("collations") },
         .Some(.Date(_)) => .Date,
         .Some(.Timestamp(_)) => .Moment,
@@ -53,10 +53,10 @@ fn type_of(t: spark.connect.DataType) -> Type fails { SqlError } {
         .Some(.CalendarInterval(_)) => .Calendar,
         .Some(.Variant(_)) => .Variant,
         .Some(.Decimal(d)) => .Decimal { precision: (d.precision ?? 10).to_i64(), scale: (d.scale ?? 0).to_i64() },
-        .Some(.Array(a)) => { let .Some(of) = a.view().element_type else { fail unsupported("an array of nothing") }; .List { of: Box.new(type_of(of.view())?), nulls: a.view().contains_null } },
+        .Some(.Array(a)) => { let a_in = a.view(); let .Some(of) = a_in.element_type else { fail unsupported("an array of nothing") }; .List { of: Box.new(type_of(of.view())?), nulls: a.view().contains_null } },
         .Some(.Struct(s)) => {
             let out: Vec<Field> = []
-            for f in s.fields { let .Some(k) = f.data_type else { fail unsupported("a field without a type") }; out.push(Field { name: f.name.clone(), kind: type_of(k)?, nullable: f.nullable }) }
+            for f in s.fields { let .Some(k) = f.data_type else { fail unsupported("a field without a type") }; out.push(Field { name: f.name.clone(), kind: type_of(k)?, nullable: f.nullable, notes: match f.metadata { .Some(m) if m != "{}" => m.clone(), _ => "" } }) }
             .Record(out)
         },
         .Some(.Unparsed(u)) => parse_kind(u.data_type_string)?,
@@ -64,7 +64,7 @@ fn type_of(t: spark.connect.DataType) -> Type fails { SqlError } {
     }
 }
 
-priv fn text_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { Option.None } }
+fn text_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { Option.None } }
 
 fn columns_of_json(text: str) -> Vec<Column> fails { SqlError } {
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail unsupported("a schema that is no JSON") }
@@ -100,7 +100,7 @@ priv fn type_of_json(v: std.json.Value) -> Type fails { SqlError } {
         "struct" => {
             let notes: Vec<str> = []
             let fields = fields_of_json(v, mut notes)?
-            for n in notes { if n != "" { fail unsupported("metadata of a field in a struct") } }
+            for i in 0..fields.len() { fields[i].notes = notes[i].clone() }
             .Record(fields)
         },
         "map" => {

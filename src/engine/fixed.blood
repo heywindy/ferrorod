@@ -1,0 +1,567 @@
+/// Whether a query fixes its answer, or leaves it to luck (spec/Fixed.lean). SQL says nothing of the order in which rows come to a step, so an answer is fixed when every order gives the same one.
+///
+/// The plan is a list of steps, each over the columns of those below it by their places. It is asked from above: `rows` whether the rows are the same in the columns that somebody reads, and `line` whether they
+/// come in the same order too. Each rule here is a theorem there, and where none fits the query is open.
+///
+/// Assumed: an expression is a function of the columns that it reads, and so is a function of Python; values that are equal are the same; sums of whole numbers do not overflow in one order only.
+namespace ferrorod
+
+/// What is open. `kind`: the order of rows alone, other rows, the last digits of a sum, or an error. `by`: the step that opens it. `close`: what would fix it, or nothing. `other`: what another order gives, in one cell.
+@derive(Eq)
+pub struct Luck { pub kind: str, pub by: str, pub close: str = "", pub other: str = "" }
+
+const ORDER_ALONE: str = "luck-order"
+const OTHER_ROWS: str = "luck-rows"
+const LAST_DIGITS: str = "luck-digits"
+const OR_ERROR: str = "luck-error"
+/// Nobody looked, or there is no rule for the step: that counts as open.
+const NO_LAW: str = "luck-unknown"
+
+@derive(Eq, Copy)
+enum Rule_of {
+    /// A table or a file.
+    Rows,
+    /// Nobody knows.
+    Open,
+    /// `what`: the conditions. A row stays if all are true.
+    Filter,
+    /// `what`: the columns.
+    Make,
+    /// What SQL gives no order, as a query in FROM.
+    Loose,
+    Sort, Cut,
+    /// `what`: the keys, `split` of them, and the aggregates. With `sets` a last column says which set a row is of.
+    Groups,
+    /// `what`: the windows, whose columns stand behind those from below.
+    Windows,
+    /// `what`: the conditions of the join, over both sides.
+    Meet,
+    /// UNION ALL.
+    Add,
+    /// INTERSECT and EXCEPT.
+    Apart,
+    Distinct,
+    /// dropDuplicates: `what` are the keys.
+    First,
+    /// explode and its like: `what` is the call, and what it gives stands behind the columns from below.
+    Rises,
+    /// A join with something that is made again for each row: `what` is what that reads of the row.
+    Each,
+}
+
+/// `skip`, `most`: what a LIMIT leaves out, and how many rows it takes, if that is known. `how`, `all`: of a set operation. `source`, `frame`: where the rows of a table come from, or the step of a DataFrame that ends here, with the `parts` that it names. `lots`: which keys each set of groups has.
+struct Law_step {
+    doing: Rule_of, below: Vec<u64> = [], cols: Vec<Column> = [], what: Vec<Expr> = [], order: Vec<Order> = [], kind: Joining = .Inner, split: u64 = 0, sets: bool = false, why: Luck = Luck { kind: "", by: "" },
+    skip: u64 = 0, most: Option<u64> = .None, how: Setting = .Add, all: bool = true, source: Option<Source> = .None, frame: Option<spark.connect.Relation> = .None, parts: Vec<(i64, spark.connect.Relation)> = [], lots: Vec<Vec<u64>> = [],
+}
+
+/// How much of a column is read: nothing, a list whose order nobody sees, or all.
+const AS_BAG: u64 = 1
+const WHOLE: u64 = 2
+
+/// A query inside an expression: the number of its step, what is asked of it (0: whether it has a row, 1: whether it has a value, 2: its value), which columns of the row around it reads, the value that is looked for, and then those columns.
+const ASKS_STEP: str = "\0asks"
+/// A column of the row around a query, which is one value for all of it.
+const OF_ROW_AROUND: str = "\0around"
+
+/// The steps, the lowest first. `found`: what is open. `done`: what was asked already, as a part of a plan may be read by several.
+/// `opened`: how often something was. `seen`: the rows, where they may be looked at (src/engine/looked.blood). `other`: what the last look found that another order gives. `sure`: what fails in every order, each with the class of its error, and `failed`: the class of the last one.
+struct Law { steps: Vec<Law_step> = [], found: Vec<Luck> = [], opened: u64 = 0, done: Vec<(u64, Vec<u64>, bool, Vec<Luck>)> = [], known: Vec<(u64, Vec<bool>, Vec<bool>)> = [], seen: Rows_seen = Rows_seen {}, other: str = "", sure: Vec<(str, Luck)> = [], failed: str = "" }
+
+fn Law.add(mut p: Law, move s: Law_step) -> u64 { p.steps.push(s); p.steps.len() - 1 }
+fn Law.find(mut p: Law, move l: Luck) { p.opened += 1; if !p.found.any(|x| x.kind == l.kind && x.by == l.by && x.close == l.close) { p.found.push(l) } }
+
+/// The parts of an expression, one step down. What a window is divided and sorted by is among them.
+fn inner_of(e: Expr) -> Vec<Expr> {
+    match e {
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => [of.view().to_owned()],
+        .Binary { left, right, .. } => [left.view().to_owned(), right.view().to_owned()],
+        .Call { args, .. } => args.clone(),
+        .Case { whens, other, .. } => { let out: Vec<Expr> = []; for w in whens { out.push(w.on.clone()); out.push(w.then.clone()) }; out.push(other.view().to_owned()); out },
+        .In { of, list } => { let out = [of.view().to_owned()]; out.append_cloned(list); out },
+        .Window { args, partition, order, .. } => { let out = args.clone(); out.append_cloned(partition); for o in order { out.push(o.by.clone()) }; out },
+        .Lambda { body, .. } => [body.view().to_owned()],
+        .Ready { what, .. } => [what.view().to_owned()],
+        _ => [],
+    }
+}
+
+/// The same expression with other parts, as many as `inner_of` gives.
+fn with_inner(e: Expr, parts: Vec<Expr>) -> Expr {
+    match e {
+        .Unary { op, .. } => .Unary { op: op.clone(), of: Box.new(parts[0].clone()) },
+        .IsNull { negated, .. } => .IsNull { of: Box.new(parts[0].clone()), negated },
+        .Cast { to, lenient, .. } => .Cast { of: Box.new(parts[0].clone()), to: to.clone(), lenient },
+        .Binary { op, .. } => .Binary { op: op.clone(), left: Box.new(parts[0].clone()), right: Box.new(parts[1].clone()) },
+        .Call { name, distinct, .. } => .Call { name: name.clone(), args: parts.clone(), distinct },
+        .Case { whens, style, .. } => { let own: Vec<When> = []; for i in 0..whens.len() { own.push(When { on: parts[2 * i].clone(), then: parts[2 * i + 1].clone() }) }; .Case { whens: own, other: Box.new(parts[parts.len() - 1].clone()), style } },
+        .In { .. } => .In { of: Box.new(parts[0].clone()), list: parts[1..parts.len()].to_vec() },
+        .Window { name, args, partition, order, frame } => {
+            let (a, b) = (args.len(), args.len() + partition.len())
+            let own: Vec<Order> = []
+            for i in 0..order.len() { own.push(Order { by: parts[b + i].clone(), down: order[i].down, nulls_first: order[i].nulls_first }) }
+            .Window { name: name.clone(), args: parts[0..a].to_vec(), partition: parts[a..b].to_vec(), order: own, frame: same_frame(frame) }
+        },
+        .Lambda { names, .. } => .Lambda { names: names.clone(), body: Box.new(parts[0].clone()) },
+        .Ready { .. } => parts[0].clone(),
+        _ => e.clone(),
+    }
+}
+
+/// Notes how much an expression reads of each column. `much`: how much is read of itself.
+fn notes_read(e: Expr, much: u64, mut want: Vec<u64>) {
+    if e is .At(i) { if i < want.len() && want[i] < much { want[i] = much + 0 }; return }
+    // Who sorts a list, or counts it, does not see how it stood.
+    if e is .Call { name, args, .. } { if args.len() > 0 && reads_as_bag(name, args) { notes_read(args[0], AS_BAG, mut want); for a in args[1..args.len()] { notes_read(a, WHOLE, mut want) }; return } }
+    if e is .IsNull { of, .. } { notes_read(of.view(), AS_BAG, mut want); return }
+    for x in inner_of(e) { notes_read(x, WHOLE, mut want) }
+}
+
+priv fn reads_as_bag(name: str, args: Vec<Expr>) -> bool {
+    match name {
+        "sort_array" | "size" | "cardinality" | "array_size" | "array_max" | "array_min" | "array_contains" | "explode" | "explode_outer" => true,
+        // With a lambda of its own, equal ones stay as they stood.
+        "array_sort" => args.len() == 1,
+        _ => false,
+    }
+}
+
+fn columns_read_by(e: Expr, width: u64) -> Vec<bool> { let w: Vec<u64> = Vec.filled(width, 0); notes_read(e, WHOLE, mut w); w.map(|x| x > 0) }
+fn are_in(few: Vec<bool>, all: Vec<bool>) -> bool { for i in 0..few.len() { if few[i] && !all[i] { return false } }; true }
+priv fn none_of(n: u64) -> Vec<bool> { Vec.filled(n, false) }
+
+/// Whether it gives another value each time, or one that hangs on where the row stands.
+fn is_by_chance(e: Expr) -> bool { if e is .Call { name, .. } { if is_chance(name) { return true } }; inner_of(e).any(|x| is_by_chance(x)) }
+
+/// The columns that stand alone in a list: only these are told by it, as two values can give the same expression.
+fn plain_in(list: Vec<Expr>, width: u64) -> Vec<bool> { let out = none_of(width); for e in list { if e is .At(i) { if i < width { out[i] = true } } }; out }
+priv fn by_of(order: Vec<Order>) -> Vec<Expr> { order.map(|o| o.by.clone()) }
+
+/// Which columns are the same in all rows that agree in `keys` (`Tells` in spec/Fixed.lean). What is not known is left out.
+fn Law.tells(mut p: Law, n: u64, keys: Vec<bool>) -> Vec<bool> {
+    for k in p.known { if k.0 == n && k.1 == keys { return k.2.clone() } }
+    let out = keys.clone()
+    // What is told tells more.
+    loop {
+        let more = p.tells_once(n, out)
+        for i in 0..out.len() { more[i] = more[i] || out[i] }
+        if more == out { break }
+        out = more
+    }
+    p.known.push((n, keys.clone(), out.clone()))
+    out
+}
+
+priv fn Law.tells_once(mut p: Law, n: u64, keys: Vec<bool>) -> Vec<bool> {
+    let s = p.steps[n].clone()
+    match s.doing {
+        .Loose | .Sort | .Cut | .Distinct | .First | .Apart => p.tells(s.below[0], keys),
+        .Filter => {
+            let own = keys.clone()
+            same_by(s.what, mut own)
+            p.tells(s.below[0], own)
+        },
+        .Make => p.tells_made(s, keys),
+        .Groups => p.tells_groups(s, keys),
+        .Windows => p.tells_windows(s, keys),
+        .Meet => p.tells_joined(s, keys),
+        .Rises => {
+            let width = s.cols.len() - s.split
+            let out = p.tells(s.below[0], keys[0..width].to_vec())
+            out.append_cloned(keys[width..keys.len()].to_vec())
+            out
+        },
+        .Each => { let width = p.steps[s.below[0]].cols.len(); let out = p.tells(s.below[0], keys[0..width].to_vec()); out.append_cloned(keys[width..keys.len()].to_vec()); out },
+        .Rows | .Open | .Add => keys.clone(),
+    }
+}
+
+/// What conditions say of all rows that are left: a column that is one value, or the same as another one (`tells_where`).
+priv fn same_by(what: Vec<Expr>, mut keys: Vec<bool>) {
+    let parts: Vec<Expr> = []
+    for e in what { parts_in(e, mut parts) }
+    for _ in parts { for e in parts {
+        if e is .IsNull { of, negated: false } { if of.view() is .At(i) { keys[i] = true } }
+        let .Binary { op: "=" | "<=>", left, right } = e else { continue }
+        for turn in [false, true] {
+            let (a, b) = if turn { (right.view().to_owned(), left.view().to_owned()) } else { (left.view().to_owned(), right.view().to_owned()) }
+            let .At(i) = a else { continue }
+            if !is_by_chance(b) && are_in(columns_read_by(b, keys.len()), keys) { keys[i] = true }
+        }
+    } }
+}
+
+priv fn Law.tells_made(mut p: Law, s: Law_step, keys: Vec<bool>) -> Vec<bool> {
+    let width = p.steps[s.below[0]].cols.len()
+    let own = none_of(width)
+    for i in 0..s.what.len() { if keys[i] { if s.what[i] is .At(j) { own[j] = true } } }
+    let told = p.tells(s.below[0], own)
+    let out = keys.clone()
+    for i in 0..s.what.len() { if !is_by_chance(s.what[i]) && are_in(columns_read_by(s.what[i], width), told) { out[i] = true } }
+    out
+}
+
+/// A group is one row for its keys (`tells_group`). Of several sets the number of the set is one of them.
+priv fn Law.tells_groups(mut p: Law, s: Law_step, keys: Vec<bool>) -> Vec<bool> {
+    let width = p.steps[s.below[0]].cols.len()
+    let out = keys.clone()
+    if !s.sets {
+        let own = none_of(width)
+        for i in 0..s.split { if keys[i] { if s.what[i] is .At(j) { own[j] = true } } }
+        let told = p.tells(s.below[0], own)
+        for i in 0..s.split { if !is_by_chance(s.what[i]) && are_in(columns_read_by(s.what[i], width), told) { out[i] = true } }
+    }
+    let all = !s.sets || keys[keys.len() - 1]
+    for i in 0..s.split { all = all && out[i] }
+    if all { Vec.filled(out.len(), true) } else { out }
+}
+
+priv fn Law.tells_windows(mut p: Law, s: Law_step, keys: Vec<bool>) -> Vec<bool> {
+    let width = s.cols.len() - s.what.len()
+    let told = p.tells(s.below[0], keys[0..width].to_vec())
+    let out = told.clone()
+    out.append_cloned(keys[width..keys.len()].to_vec())
+    for i in 0..s.what.len() {
+        let .Window { name, partition, order, .. } = s.what[i] else { continue }
+        let here = partition.all(|x| are_in(columns_read_by(x, width), told))
+        if !here { continue }
+        // No two rows of a part have the same number (`first_of_part`).
+        if name == "row_number" && keys[width + i] { return Vec.filled(out.len(), true) }
+        // What goes by values is one for all rows that agree in them.
+        if is_by_value(s.what[i]) && by_of(order).all(|x| are_in(columns_read_by(x, width), told)) { out[width + i] = true }
+    }
+    if are_in(Vec.filled(width, true), told) { Vec.filled(out.len(), true) } else { out }
+}
+
+/// Rows of a join that agree in the keys of a side agree in that side. Of an outer join the other side may be missing for one and there for another: then only what stands in the keys is known, unless the join asks for these.
+priv fn Law.tells_joined(mut p: Law, s: Law_step, keys: Vec<bool>) -> Vec<bool> {
+    let split = p.steps[s.below[0]].cols.len()
+    if s.kind is .Semi || s.kind is .Anti { return p.tells(s.below[0], keys) }
+    if s.kind is .Full { return keys.clone() }
+    let own = keys.clone()
+    if s.kind is .Inner { same_by(s.what, mut own); return p.tells_sides(s, own, split) }
+    // The side that keeps its rows, and the other one by what the join asks of it.
+    let out = keys.clone()
+    let (near, far) = if s.kind is .Left { (s.below[0], s.below[1]) } else { (s.below[1], s.below[0]) }
+    let (from, to) = if s.kind is .Left { (0u64, split) } else { (split, keys.len()) }
+    let first = p.tells(near, keys[from..to].to_vec())
+    for i in from..to { out[i] = first[i - from] }
+    let asked = none_of(keys.len())
+    for e in s.what { let r = columns_read_by(e, keys.len()); for i in from..to { asked[i] = asked[i] || r[i] } }
+    if !are_in(asked, out) { return out }
+    // Here the rows that it meets are the same ones for all that agree.
+    let met = none_of(keys.len())
+    for i in from..to { met[i] = out[i] }
+    same_by(s.what, mut met)
+    let (a, b) = if s.kind is .Left { (split, keys.len()) } else { (0u64, split) }
+    let second = p.tells(far, met[a..b].to_vec())
+    if are_in(Vec.filled(b - a, true), second) { for i in a..b { out[i] = true } }
+    out
+}
+
+priv fn Law.tells_sides(mut p: Law, s: Law_step, keys: Vec<bool>, split: u64) -> Vec<bool> {
+    let out = p.tells(s.below[0], keys[0..split].to_vec())
+    out.append_cloned(p.tells(s.below[1], keys[split..keys.len()].to_vec()))
+    out
+}
+
+/// Whether a window gives rows that agree in what it is divided and sorted by the same value (`fixed_by_value`): a rank, and a frame that begins and ends by value or has the whole part.
+fn is_by_value(w: Expr) -> bool {
+    let .Window { name, order, frame, .. } = w else { return false }
+    match name {
+        "rank" | "dense_rank" | "percent_rank" | "cume_dist" => true,
+        "row_number" | "ntile" | "lag" | "lead" | "nth_value" => false,
+        _ => match frame { .Some(f) => !f.rows || f.from is .None && f.to is .None, .None => true },
+    }
+}
+
+/// Asks whether the rows of step `n` are the same ones in what is wanted of them, and notes what opens them.
+fn Law.rows(mut p: Law, n: u64, want: Vec<u64>) -> bool needs { std.tasks.Tasks, Python } {
+    for d in p.done { if d.0 == n && d.1 == want { let (fixed, found) = (d.2, d.3.clone()); if !fixed { p.opened += 1; for l in found { if !p.found.contains(l) { p.found.push(l.clone()) } } }; return fixed } }
+    let before = p.opened + 0
+    let above = std.mem.replace(mut p.found, [])
+    p.rows_asked(n, want)
+    let (fixed, found) = (p.opened == before, std.mem.replace(mut p.found, above))
+    for l in found { if !p.found.contains(l) { p.found.push(l.clone()) } }
+    p.done.push((n, want.clone(), fixed, found))
+    fixed
+}
+
+priv fn Law.rows_asked(mut p: Law, n: u64, want: Vec<u64>) needs { std.tasks.Tasks, Python } {
+    let s = p.steps[n].clone()
+    match s.doing {
+        .Rows => {},
+        .Open => { p.find(s.why); for b in s.below { let _ = p.rows(b, Vec.filled(p.steps[b].cols.len(), WHOLE)) } },
+        .Loose | .Sort => { let _ = p.rows(s.below[0], want) },
+        .Filter => { let own = want.clone(); for e in s.what { p.reads(e, WHOLE, mut own) }; let _ = p.rows(s.below[0], own) },
+        .Make => { let own = p.reads_made(s, want); let _ = p.rows(s.below[0], own) },
+        .Cut => {
+            if p.takes_all(s, want) || p.cuts_between(s, want) { let _ = p.rows(s.below[0], want); return }
+            // At the cut itself, if that was found.
+            let at_cut = p.other.clone()
+            if p.line(s.below[0], want) is .Some(l) { p.find(Luck { kind: OTHER_ROWS.clone(), by: "LIMIT over ${l.by}", close: l.close.clone(), other: if at_cut == "" { l.other.clone() } else { at_cut } }) }
+            let _ = p.rows(s.below[0], p.sorted_reads(s.below[0], want))
+        },
+        .Groups => p.rows_grouped(s, want),
+        .Windows => p.rows_windowed(s, want),
+        .Meet | .Each => p.rows_joined(s, want),
+        .Add => for b in s.below { let _ = p.rows(b, want) },
+        // All columns say which rows are the same.
+        .Apart | .Distinct => for b in s.below { let _ = p.rows(b, Vec.filled(p.steps[b].cols.len(), WHOLE)) },
+        .First => p.rows_first(s, want),
+        .Rises => {
+            let width = s.cols.len() - s.split
+            let own = want[0..width].to_vec()
+            for e in s.what { p.reads(e, WHOLE, mut own) }
+            let _ = p.rows(s.below[0], own)
+        },
+    }
+}
+
+/// What a LIMIT reads of a sort below it: also what that sorts by (`line_sort`).
+priv fn Law.sorted_reads(p: Law, n: u64, want: Vec<u64>) -> Vec<u64> {
+    let out = want.clone()
+    if p.steps[n].doing is .Sort { for o in p.steps[n].order { notes_read(o.by, WHOLE, mut out) } }
+    out
+}
+
+/// Notes what an expression reads. What is drawn, and a query inside that is open, opens this one too (`fixed_ask`).
+priv fn Law.reads(mut p: Law, e: Expr, much: u64, mut want: Vec<u64>) needs { std.tasks.Tasks, Python } {
+    notes_read(e, much, mut want)
+    p.asks_inside(e)
+}
+
+priv fn Law.asks_inside(mut p: Law, e: Expr) needs { std.tasks.Tasks, Python } {
+    if e is .Call { name, args, .. } {
+        if is_chance(name) { p.find(Luck { kind: OTHER_ROWS.clone(), by: "$name()", close: "a value that is not drawn" }) }
+        if name == ASKS_STEP { if args[0] is .Literal { value: .Whole(k), .. } && args[1] is .Literal { value: .Whole(how), .. } {
+            let _ = p.rows(k.to_u64(), Vec.filled(p.steps[k.to_u64()].cols.len(), if how == 0 { 0 } else { WHOLE }))
+        } }
+    }
+    for x in inner_of(e) { p.asks_inside(x) }
+}
+
+priv fn Law.reads_made(mut p: Law, s: Law_step, want: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks, Python } {
+    let own: Vec<u64> = Vec.filled(p.steps[s.below[0]].cols.len(), 0)
+    for i in 0..s.what.len() { if want[i] > 0 { p.reads(s.what[i], want[i], mut own) } }
+    own
+}
+
+/// The names of the columns that are wanted and not told.
+priv fn Law.untold(p: Law, n: u64, want: Vec<u64>, told: Vec<bool>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..told.len() { if want[i] > 0 && !told[i] { let c = p.steps[n].cols[i].name.clone(); if !out.contains(c) { out.push(c) } } }
+    out
+}
+
+priv fn listed_few(names: Vec<str>) -> str { if names.len() <= 4 { std.text.join(names.map(|n| if n == "" || n.starts_with("\0") { "another column" } else { n.clone() }), ", ") } else { "${std.text.join(names[0..3].to_vec(), ", ")} and ${names.len() - 3} more" } }
+
+priv fn word_within(e: Expr, cols: Vec<Column>) -> str { if e is .Binary { .. } { "(${word_of(e, cols)})" } else { word_of(e, cols) } }
+
+/// How an expression is called in a line.
+fn word_of(e: Expr, cols: Vec<Column>) -> str {
+    match e {
+        .At(i) => if i < cols.len() { cols[i].name.clone() } else { "?" },
+        .Call { name, args, .. } => if name.starts_with("\0") { "an expression" } else { "${name.split("\0")[0]}(${std.text.join(args.map(|a| if a is .Star(_) { "*" } else { word_of(a, cols) }), ", ")})" },
+        .Cast { of, .. } => word_of(of.view(), cols),
+        .Literal { value, .. } => match value { .Whole(n) => "$n", .Text(x) => "'$x'", .Bool(x) => "$x", .Null => "NULL", _ => "a literal" },
+        .Binary { op, left, right } => "${word_within(left.view(), cols)} $op ${word_within(right.view(), cols)}",
+        .Unary { op, of } => "$op ${word_within(of.view(), cols)}",
+        .IsNull { of, negated } => "${word_within(of.view(), cols)} IS ${if negated { "NOT " } else { "" }}NULL",
+        .In { of, .. } => "${word_within(of.view(), cols)} IN (…)",
+        .Case { .. } => "CASE … END",
+        _ => "an expression",
+    }
+}
+
+/// Whether the rows come in one order (`Line`): what opens it, or nothing.
+fn Law.line(mut p: Law, n: u64, want: Vec<u64>) -> Option<Luck> needs { std.tasks.Tasks, Python } {
+    let s = p.steps[n].clone()
+    // Where all rows are the same nobody sees their order.
+    if p.untold(n, want, p.tells(n, none_of(want.len()))).len() == 0 { return .None }
+    match s.doing {
+        .Sort => {
+            let told = p.tells(s.below[0], plain_in(by_of(s.order), s.cols.len()))
+            let left = p.untold(n, want, told)
+            if p.told_by_keys(left, s.below[0], by_of(s.order), want) { return .None }
+            // Other rows come here, and that is told already. Whether they would be equal in the order is not known.
+            if p.done.any(|d| d.0 == s.below[0] && d.1 == want && d.3.any(|l| l.kind == OTHER_ROWS)) { return .None }
+            let by = listed_few(by_of(s.order).map(|e| word_of(e, s.cols)))
+            .Some(Luck { kind: ORDER_ALONE.clone(), by: "ORDER BY $by", close: "rows that are equal in $by differ in ${told_to_add(left)} to ORDER BY", other: p.other.clone() })
+        },
+        .Cut => if p.stands_in_cut(s, want) { .None } else { p.line(s.below[0], want) },
+        .Filter => p.line_sifted(s, n, want),
+        .Make => { let own: Vec<u64> = Vec.filled(p.steps[s.below[0]].cols.len(), 0); for i in 0..s.what.len() { if want[i] > 0 { notes_read(s.what[i], want[i], mut own) } }; p.line(s.below[0], own) },
+        .Rises => { let own = want[0..s.cols.len() - s.split].to_vec(); for e in s.what { notes_read(e, WHOLE, mut own) }; p.line(s.below[0], own) },
+        // One row has no order, and neither have equal ones.
+        _ => if p.tells_here(n, [], want) { .None } else { .Some(Luck { kind: ORDER_ALONE.clone(), by: no_order_of(s.doing), close: "ORDER BY", other: p.other.clone() }) },
+    }
+}
+
+/// The order of the rows that a condition lets pass, which is the one of all of them without the others: an ORDER BY below it may as well come after it.
+priv fn Law.line_sifted(mut p: Law, s: Law_step, n: u64, want: Vec<u64>) -> Option<Luck> needs { std.tasks.Tasks, Python } {
+    let own = want.clone()
+    for e in s.what { notes_read(e, WHOLE, mut own) }
+    if p.sort_below(s.below[0], own) is .Some((k, read)) { if !s.what.any(|e| is_by_chance(e)) {
+        let asked = s.what.clone()
+        let at = s.below[0] + 0
+        while at != k { asked = asked.map(|e| in_their_place(e, p.steps[at].what)); at = p.steps[at].below[0] + 0 }
+        let sorted = p.steps[k].clone()
+        sorted.below = [p.add(Law_step { doing: .Filter, below: sorted.below.clone(), cols: sorted.cols.clone(), what: asked })]
+        return p.line(p.add(sorted), read)
+    } }
+    let .Some(l) = p.line(s.below[0], own) else { return .None }
+    if p.tells_here(n, [], want) { return .None }
+    if p.other != "" { l.other = p.other.clone() }
+    .Some(l)
+}
+
+/// Keys tell everything but the sign of a zero.
+priv fn told_to_add(left: Vec<str>) -> str { if left.len() == 0 { "the sign of a zero: add something else" } else { "${listed_few(left)}: add ${if left.len() == 1 { "it" } else { "them" }}" } }
+
+priv fn no_order_of(d: Rule_of) -> str {
+    match d {
+        .Groups => "groups without ORDER BY", .Windows => "a window without ORDER BY behind it", .Meet | .Each => "a join without ORDER BY", .Add => "UNION ALL without ORDER BY", .Distinct | .First | .Apart => "DISTINCT without ORDER BY",
+        .Loose => "a query in FROM, whose order is not kept", _ => "rows without ORDER BY",
+    }
+}
+
+/// Groups (`fixed_group`): the keys and what the aggregates read, and those that see an order only where the keys tell what they take.
+priv fn Law.rows_grouped(mut p: Law, s: Law_step, want: Vec<u64>) needs { std.tasks.Tasks, Python } {
+    let width = p.steps[s.below[0]].cols.len()
+    let own: Vec<u64> = Vec.filled(width, 0)
+    for k in s.what[0..s.split] { p.reads(k, WHOLE, mut own) }
+    // Of sets some keys are not there, so they tell nothing.
+    let keys = if s.sets { none_of(width) } else { plain_in(s.what[0..s.split].to_vec(), width) }
+    for i in s.split..s.what.len() { if want[i] > 0 { p.reads_gathered(s.what[i], want[i], keys, if s.sets { [.Literal { value: .Null, kind: .Null }] } else { s.what[0..s.split].to_vec() }, s.below[0], "the groups of ${if s.split == 0 { "all rows" } else { listed_few(s.what[0..s.split].to_vec().map(|e| word_of(e, p.steps[s.below[0]].cols))) }}", mut own) } }
+    let _ = p.rows(s.below[0], own)
+}
+
+fn Law.kind_below(p: Law, e: Expr, n: u64) -> Type {
+    if e is .At(i) { return p.steps[n].cols[i].kind.clone() }
+    if e is .Call { name, args, .. } { if name == ASKS_STEP { if args[0] is .Literal { value: .Whole(k), .. } { let c = p.steps[k.to_u64()].cols; return if c.len() > 0 { c[0].kind.clone() } else { .Bool } } } }
+    let b = bind(e, Scope.of(p.steps[n].cols, false)) catch { SqlError { .. } => return .Double }
+    b.kind.clone()
+}
+
+/// Notes what an aggregate reads, and whether it is the same over every order of the rows. `keys`: the columns that are one value for all rows that it gathers.
+priv fn Law.reads_gathered(mut p: Law, e: Expr, much: u64, keys: Vec<bool>, by: Vec<Expr>, n: u64, of: str, mut want: Vec<u64>) needs { std.tasks.Tasks, Python } {
+    let (name, args): (str, Vec<Expr>) = match e { .Call { name, args, .. } => (name.split("\0")[0].clone(), args.clone()), .Window { name, args, .. } => (name.split("\0")[0].clone(), args.clone()), _ => { p.reads(e, WHOLE, mut want); return } }
+    if e is .Call { name: "\0filter", args, .. } { for a in args[1..args.len()] { p.reads(a, WHOLE, mut want) }; p.reads_gathered(args[0], much, keys, by, n, of, mut want); return }
+    for a in args { if !(a is .Star(_)) { p.reads(a, WHOLE, mut want) } }
+    let told = p.tells(n, keys)
+    let one = args.all(|a| a is .Star(_) || are_in(columns_read_by(a, keys.len()), told) && !is_by_chance(a))
+    let collects = name.starts_with("collect") || name == "array_agg"
+    match sees_of_order(name) {
+        .Nothing => {},
+        .Digits => p.reads_digits(name, args, n, by, e is .Window { .. }),
+        // All of them are the same one.
+        .Order if one => {},
+        .Order if much == AS_BAG && collects => {},
+        .Best => p.reads_best(name, args, keys, by, n, of, e is .Call { .. } && !by.any(|x| x is .Literal { .. })),
+        .Order => p.reads_list(name, args, by, n, of, collects),
+    }
+}
+
+/// `by`: what its groups are made by, and for a window its ORDER BY too: a window adds its rows in that order, so only rows that are equal there can change places.
+priv fn Law.reads_digits(mut p: Law, name: str, args: Vec<Expr>, n: u64, by: Vec<Expr>, window: bool) needs { std.tasks.Tasks, Python } {
+    let kinds = args.map(|a| p.kind_below(a, n))
+    let exact = adds_up(name) && kinds.all(|k| !k.is_float() && !(k is .Long && name != "sum" && name != "try_sum") && !(k is .Text))
+    if exact || window && p.one_here(args, by, n) { return }
+    if !p.adds_exactly(name, args, n, if window { .None } else { .Some(by.clone()) }) { p.find(Luck { kind: LAST_DIGITS.clone(), by: "$name over ${listed_few(kinds.map(|k| sql_name(k)))}", close: "round() the result, or add DECIMAL", other: p.other.clone() }) }
+}
+
+priv fn Law.reads_best(mut p: Law, name: str, args: Vec<Expr>, keys: Vec<bool>, by: Vec<Expr>, n: u64, of: str, groups: bool) needs { std.tasks.Tasks, Python } {
+    let cols = p.steps[n].cols.clone()
+    let best = keys.clone()
+    if args.len() == 2 { if args[1] is .At(i) { best[i] = true } }
+    let all = p.tells(n, best)
+    if args.len() != 2 || !are_in(columns_read_by(args[0], keys.len()), all) && !p.best_here(name, args, by, n, groups) { p.find(Luck { kind: OTHER_ROWS.clone(), by: "${called_gathered(name, args, cols)} in $of", close: "several rows can be the best: a second argument that no two rows share, as struct(${listed_few(args[1..args.len()].to_vec().map(|a| word_of(a, cols)))}, …)", other: p.other.clone() }) }
+}
+
+priv fn Law.reads_list(mut p: Law, name: str, args: Vec<Expr>, by: Vec<Expr>, n: u64, of: str, collects: bool) needs { std.tasks.Tasks, Python } {
+    let cols = p.steps[n].cols.clone()
+    if !p.one_here(args, if collects { with_gaps(by, args) } else { by.clone() }, n) { p.find(Luck { kind: OTHER_ROWS.clone(), by: "${called_gathered(name, args, cols)} in $of", close: if collects { "sort_array() around it" } else if name == "first" || name == "last" || name == "any_value" || name == "first_value" || name == "last_value" { "min() or max(), or a window with ORDER BY" } else { "" }, other: p.other.clone() }) }
+}
+
+/// Who leaves NULL out sees only the rows with a value.
+priv fn with_gaps(by: Vec<Expr>, args: Vec<Expr>) -> Vec<Expr> { let out = by.clone(); for a in args { out.push(.IsNull { of: Box.new(a.clone()), negated: false }) }; out }
+
+priv fn called_gathered(name: str, args: Vec<Expr>, cols: Vec<Column>) -> str { "$name(${std.text.join(args.map(|a| word_of(a, cols)), ", ")})" }
+
+/// What an aggregate sees of the order of its rows.
+@derive(Eq, Copy)
+priv enum Sees { Nothing, Digits, Best, Order }
+
+priv fn sees_of_order(name: str) -> Sees {
+    match name {
+        "count" | "count_if" | "min" | "max" | "bool_and" | "bool_or" | "every" | "some" | "any" | "bit_and" | "bit_or" | "bit_xor" | "approx_count_distinct" | "percentile" | "percentile_cont" | "percentile_disc" | "median" | "regr_count" |
+        "bitmap_construct_agg" | "bitmap_or_agg" | "count_min_sketch" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "grouping" | "grouping_id" => .Nothing,
+        "sum" | "try_sum" | "avg" | "mean" | "try_avg" | "product" | "stddev" | "stddev_samp" | "std" | "stddev_pop" | "variance" | "var_samp" | "var_pop" | "skewness" | "kurtosis" | "corr" | "covar_pop" | "covar_samp" |
+        "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_slope" | "regr_intercept" | "regr_r2" => .Digits,
+        "max_by" | "min_by" => .Best,
+        // Whatever else there is counts as one that sees it.
+        _ => .Order,
+    }
+}
+
+/// Windows (`fixed_by_place`, `fixed_by_value`).
+priv fn Law.rows_windowed(mut p: Law, s: Law_step, want: Vec<u64>) needs { std.tasks.Tasks, Python } {
+    let (n, width) = (s.below[0], s.cols.len() - s.what.len())
+    let own = want[0..width].to_vec()
+    for i in 0..s.what.len() {
+        if want[width + i] == 0 { continue }
+        let .Window { name, args, partition, order, .. } = s.what[i] else { continue }
+        for x in partition { p.reads(x, WHOLE, mut own) }
+        for o in order { p.reads(o.by, WHOLE, mut own) }
+        let by = partition.clone()
+        by.append_cloned(by_of(order))
+        let plain = plain_in(by, width)
+        let cols = p.steps[n].cols.clone()
+        let over = if order.len() == 0 { "a part without ORDER BY" } else { "ORDER BY ${listed_few(by_of(order).map(|e| word_of(e, cols)))}" }
+        if is_by_value(s.what[i]) { p.reads_gathered(s.what[i], want[width + i], plain, by, n, "a window over $over", mut own); continue }
+        for a in args { p.reads(a, WHOLE, mut own) }
+        // Which of equal rows gets which place shows in every column that is read beside it.
+        let seen = want[0..width].to_vec()
+        for a in args { notes_read(a, WHOLE, mut seen) }
+        for k in 0..s.what.len() { if k != i && want[width + k] > 0 { for x in inner_of(s.what[k]) { notes_read(x, WHOLE, mut seen) } } }
+        let left = p.untold(n, seen, p.tells(n, plain))
+        let sure = p.told_by_keys(left, n, by, seen)
+        if !sure { p.find(Luck { kind: OTHER_ROWS.clone(), by: "$name over $over", close: "rows that are equal there differ in ${told_to_add(left)} to the ORDER BY of the window", other: p.other.clone() }) }
+        if !(name == "row_number" || name == "ntile" || name == "lag" || name == "lead" || name == "nth_value") { p.reads_gathered(s.what[i], want[width + i], left_as_told(sure, plain), by, n, "a window over $over", mut own) }
+    }
+    let _ = p.rows(n, own)
+}
+
+/// Where the place of every row is known, its frame is too.
+priv fn left_as_told(sure: bool, plain: Vec<bool>) -> Vec<bool> { if sure { Vec.filled(plain.len(), true) } else { plain.clone() } }
+
+/// Joins (`fixed_both`, `meets_reads`): each side in what is read of it, also by the condition.
+priv fn Law.rows_joined(mut p: Law, s: Law_step, want: Vec<u64>) needs { std.tasks.Tasks, Python } {
+    let (a, b) = (s.below[0], s.below[1])
+    let (split, all) = (p.steps[a].cols.len(), p.steps[a].cols.len() + p.steps[b].cols.len())
+    let own = want.clone()
+    while own.len() < all { own.push(0) }
+    for e in s.what { p.reads(e, WHOLE, mut own) }
+    let _ = p.rows(a, own[0..split].to_vec())
+    let _ = p.rows(b, own[split..all].to_vec())
+}
+
+priv fn Law.rows_first(mut p: Law, s: Law_step, want: Vec<u64>) needs { std.tasks.Tasks, Python } {
+    let own = want.clone()
+    for e in s.what { notes_read(e, WHOLE, mut own) }
+    let left = p.untold(s.below[0], want, p.tells(s.below[0], plain_in(s.what, want.len())))
+    if !p.told_by_keys(left, s.below[0], s.what, want) { p.find(Luck { kind: OTHER_ROWS.clone(), by: "dropDuplicates(${listed_few(s.what.map(|e| word_of(e, s.cols)))})", close: "it keeps any of the rows, which differ in ${if left.len() == 0 { "the sign of a zero" } else { listed_few(left) }}: row_number() = 1 over an ORDER BY", other: p.other.clone() }) }
+    let _ = p.rows(s.below[0], own)
+}
+
+/// All that is open in step `n` for who is given its rows.
+fn Law.opens(mut p: Law, n: u64) -> Vec<Luck> needs { std.tasks.Tasks, Python } {
+    let want: Vec<u64> = Vec.filled(p.steps[n].cols.len(), WHOLE)
+    let _ = p.rows(n, want)
+    if p.seen.may { let done: Vec<(u64, Vec<u64>, bool)> = []; p.errors(n, want, true, mut done); p.tell_which_error(); if p.found.any(|l| l.kind == OR_ERROR) { p.found.retain { l => l.kind != NO_LAW } } }
+    let out = p.found.clone()
+    // A LIMIT that cuts between equal rows is told once: what closes it gives the order too.
+    if p.line(n, want) is .Some(l) { if !out.any(|o| o.kind == OTHER_ROWS && o.close == l.close) { out.push(l.clone()) } }
+    out
+}

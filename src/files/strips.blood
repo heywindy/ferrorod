@@ -1,0 +1,529 @@
+/// Columns of files of Parquet as whole columns, without a value of its own for each cell. A large file is not read at once:
+/// the engine asks for the columns that a question names, and only for the rows that are left after its conditions.
+/// What is unusual here gives up, and `read_column` reads it value by value.
+namespace ferrorod
+
+/// Where a column lies in one group of rows.
+@derive(Eq, Copy)
+pub struct Chunk { pub codec: i64, pub values: u64, pub from: u64, pub size: u64,
+    /// Which of the files, only where every column has a file of its own.
+    pub file: u64 = 0 }
+
+@derive(Eq)
+pub struct FarFile { pub path: str, pub size: u64, pub time: i64 }
+
+/// A table whose columns are still in its files. `request`: what the reader asked for.
+@derive(Eq)
+pub struct Far { pub request: str, pub files: Vec<FarFile>, pub leaves: Vec<Leaf>, pub groups: Vec<FarGroup>,
+    /// If `lined`: where each row of the table stands among all rows of the groups. No row stands there twice.
+    pub line: Vec<u64> = [], pub lined: bool = false }
+
+/// So many rows in one place of a file, with a chunk for each of the leaves.
+@derive(Eq)
+pub struct FarGroup { pub file: u64, pub rows: u64, pub chunks: Vec<Chunk> }
+
+/// One column of one group: all rows, or those at `kept`. `coded`: as `Cells.Same` with a cell for each different value, where the file has it like that.
+pub struct FarJob { pub group: u64, pub leaf: u64, pub all: bool, pub kept: Vec<u64>, pub coded: bool = false }
+
+/// The footer of a file: how long it is, from the last eight bytes.
+fn footer_size(end: [u8]) -> u64 fails { SqlError } {
+    let n = end.len
+    if n < 8 || end[n - 4..n] != b"PAR1" { fail broken("it does not end like one") }
+    std.bytes.load_u32_le(end, n - 8).to_u64()
+}
+
+/// The schema and the groups in a footer. `None`: a VARIANT is in it.
+priv fn schema_and_lots(end: Vec<(i64, Thrift)>) -> Option<(Vec<Thrift>, Vec<Thrift>)> {
+    let schema: Vec<Thrift> = []
+    let lots: Vec<Thrift> = []
+    for (id, v) in end {
+        let .Items(x) = v else { continue }
+        match id {
+            2 => { schema = x.clone() },
+            4 => { lots = x.clone() },
+            5 => for pair in x { if pair.text(1) == TYPES && pair.text(2).contains("\"variant\"") { return .None } },
+            _ => (),
+        }
+    }
+    .Some((schema, lots))
+}
+
+/// Where a column of a group lies. `None`: it does not say so.
+priv fn chunk_in(c: Thrift) -> Option<Chunk> fails { SqlError } {
+    let .Some(meta) = c.get(3) else { return .None }
+    let start = meta.n(9) ?? 0
+    let dictionary = meta.n(11) ?? 0
+    if dictionary > 0 && dictionary < start { start = dictionary }
+    let size = meta.n(7) ?? 0
+    let values = meta.n(5) ?? 0
+    if start < 0 || size < 0 || values < 0 { fail broken("a column lies outside of it") }
+    .Some(Chunk { codec: meta.n(4) ?? 0, values: values.to_u64(), from: start.to_u64(), size: size.to_u64() })
+}
+
+/// What stands in a footer when every column is a flat one: the columns, how to read them, and where they are. `None`: something is unusual.
+fn far_end(footer: Vec<u8>, file: u64) -> Option<(Vec<Column>, Vec<Leaf>, Vec<FarGroup>)> fails { SqlError } {
+    let r = Reader { data: footer.clone(), at: 0 }
+    let .Fields(end) = r.value(12, 0)? else { return .None }
+    let .Some((schema, lots)) = schema_and_lots(end) else { return .None }
+    let plan = Plan { schema, at: 0, leaves: [] }
+    let root = plan.next()?
+    let columns: Vec<Column> = []
+    for _ in 0..(root.n(5) ?? 0) {
+        let (name, kind, _, s) = plan.shape("", 0, 0)?
+        if !(s is .One { repeated: 0, .. }) { return .None }
+        columns.push(Column { of: "", name, kind: opened(kind), nullable: true })
+    }
+    let groups: Vec<FarGroup> = []
+    for g in lots {
+        let chunks: Vec<Chunk> = []
+        for c in g.items(1) { let .Some(x) = chunk_in(c)? else { return .None }; chunks.push(x) }
+        if chunks.len() != plan.leaves.len() { fail broken("a group lacks columns") }
+        groups.push(FarGroup { file, rows: (g.n(3) ?? 0).to_u64(), chunks })
+    }
+    .Some((columns, plan.leaves, groups))
+}
+
+/// The table of which nothing has been read yet. Whoever takes such a cell for a value fails.
+fn far_table(columns: Vec<Column>, far: Far) -> Table {
+    let count: u64 = 0
+    for g in far.groups { count += g.rows }
+    let cols: Vec<Col> = []
+    let e = unsupported("a file that nobody has read")
+    for _ in columns { cols.push(Col { cells: .Unread(count), holes: [], wrong: [Wrong { row: 0, class: e.class.clone(), message: e.message.clone() }] }) }
+    Table { columns: columns.clone(), cols, count, stands: Stands.of(far.files.len() > 1, .Files("")), far: .Some(far.clone()) }
+}
+
+/// A number in as many bytes as it needs, seven bits in each. `None`: it does not end.
+priv fn length_at(data: [u8], mut at: u64) -> Option<u64> {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while at < data.len && shift <= 35 {
+        let b = data[at].to_u64()
+        at += 1
+        out = out | ((b & 127) << shift)
+        if b < 128 { return .Some(out + 0) }
+        shift += 7
+    }
+    .None
+}
+
+priv const BAD_SNAPPY: str = "its Snappy data is damaged"
+
+/// Bytes that stand there as they are. Gives how many.
+priv fn literal_into(data: [u8], head: u64, mut at: u64, mut out: Vec<u8>, to: u64, want: u64) -> u64 fails { SqlError } {
+    let n = head >> 2
+    if n >= 60 {
+        let more = n - 59
+        if at + more > data.len { fail broken(BAD_SNAPPY) }
+        n = 0
+        for i in 0..more { n = n | (data[at + i].to_u64() << (8 * i)) }
+        at += more
+    }
+    n += 1
+    if at + n > data.len || to + n > want { fail broken(BAD_SNAPPY) }
+    if n <= 64 && at + n + 8 <= data.len {
+        let k: u64 = 0
+        while k < n { out.put_u64_le(to + k, std.bytes.load_u64_le(data, at + k)); k += 8 }
+    } else { std.slice.copy_bytes(mut out[to..to + n], data[at..at + n]) }
+    at += n
+    n
+}
+
+/// How many bytes come from how far back.
+priv fn copy_told(data: [u8], head: u64, mut at: u64) -> (u64, u64) fails { SqlError } {
+    let form = head & 3
+    let size: u64 = if form == 3 { 4 } else { form }
+    if at + size > data.len { fail broken(BAD_SNAPPY) }
+    let from = at
+    at += size
+    match form {
+        1 => (((head >> 2) & 7) + 4, ((head >> 5) << 8) | data[from].to_u64()),
+        2 => ((head >> 2) + 1, std.bytes.load_u16_le(data, from).to_u64()),
+        _ => ((head >> 2) + 1, std.bytes.load_u32_le(data, from).to_u64()),
+    }
+}
+
+/// Snappy, eight bytes at a time.
+priv fn unsnapped_fast(data: [u8]) -> Vec<u8> fails { SqlError } {
+    let at: u64 = 0
+    let want = length_at(data, mut at) ?? (fail broken(BAD_SNAPPY))
+    if want > 1073741824 { fail broken(BAD_SNAPPY) }
+    // Copies may run over the end by less than eight bytes.
+    let out: Vec<u8> = Vec.filled(want + 8, 0)
+    let to: u64 = 0
+    while at < data.len {
+        let head = data[at].to_u64()
+        at += 1
+        if head & 3 == 0 { to += literal_into(data, head, mut at, mut out, to, want)?; continue }
+        let (n, back) = copy_told(data, head, mut at)?
+        if back == 0 || back > to || to + n > want { fail broken(BAD_SNAPPY) }
+        let from = to - back
+        if back >= 8 {
+            let k: u64 = 0
+            while k < n { out.put_u64_le(to + k, std.bytes.load_u64_le(out.view_of(), from + k)); k += 8 }
+        } else { for k in 0..n { out[to + k] = out[from + k] } }
+        to += n
+    }
+    if to != want { fail broken(BAD_SNAPPY) }
+    out.truncate(want)
+    out
+}
+
+/// `n` numbers of `width` bits from the byte `at` on.
+priv fn bits_into(data: [u8], at: u64, width: u64, mut out: [u32]) {
+    let n = out.len()
+    let mask = (1u64 << width) - 1
+    // Eight bytes can be taken as long as so many are there.
+    let safe: u64 = if data.len >= at + 8 { ((data.len - at - 8) * 8) / width } else { 0 }
+    if safe > n { safe = n }
+    for i in 0..safe { let bit = i * width; out[i] = ((std.bytes.load_u64_le(data, at + (bit >> 3)) >> (bit & 7)) & mask).to_u32() }
+    for i in safe..n {
+        let bit = i * width
+        let x: u64 = 0
+        for k in 0..5 { let p = at + (bit >> 3) + k; if p < data.len { x = x | (data[p].to_u64() << (8 * k)) } }
+        out[i] = ((x >> (bit & 7)) & mask).to_u32()
+    }
+}
+
+/// Runs and packed bits into `out` from `to` on, `count` numbers. False when they end too early or are too wide.
+priv fn unpacked_into(data: [u8], width: u64, count: u64, mut out: Vec<u32>, to: u64) -> bool {
+    if width == 0 { for i in to..to + count { out[i] = 0 }; return true }
+    if width > 32 { return false }
+    let bytes = (width + 7) / 8
+    let at: u64 = 0
+    let done: u64 = 0
+    while done < count {
+        let head = length_at(data, mut at) ?? (return false)
+        let packed = head & 1 == 1
+        let many = if packed { (head >> 1) * 8 } else { head >> 1 }
+        let n = if many < count - done { many } else { count - done }
+        let start = to + done
+        done += n
+        if packed { bits_into(data, at, width, mut out[start..start + n]); at += (head >> 1) * width; continue }
+        if n == 0 || at + bytes > data.len { return false }
+        let x: u64 = 0
+        for i in 0..bytes { x = x | (data[at + i].to_u64() << (8 * i)) }
+        at += bytes
+        let same = x.to_u32()
+        for i in start..start + n { out[i] = same }
+    }
+    true
+}
+
+/// What a column holds in the file: whole numbers, DOUBLE, or texts.
+@derive(Copy)
+priv enum InFile { Whole(Tag, i64), Double, Text, Blob }
+
+priv fn held_in(l: Leaf) -> Option<InFile> {
+    match l.physical {
+        1 | 2 | 7 | 6 => match l.kind {
+            .Decimal { scale, .. } => .Some(.Whole(.Units(scale), 1)),
+            .Text => if l.physical == 6 { .Some(.Text) } else { .None },
+            .Date => if l.physical < 3 { .Some(.Whole(.Date, 1)) } else { .None },
+            .Moment | .Local => if l.physical < 3 { .Some(.Whole(.Moment, l.unit)) } else { .None },
+            .Binary => if l.physical == 6 { .Some(.Blob) } else { .None },
+            _ => if l.physical < 3 && l.kind.is_whole() { .Some(.Whole(.Whole, 1)) } else { .None },
+        },
+        4 | 5 => .Some(.Double),
+        _ => .None,
+    }
+}
+
+/// A number of `n` bytes, the first of them the highest. `None`: it does not fit into 64 bits.
+priv fn number_of_bytes(data: [u8], n: u64) -> Option<i64> {
+    let x: i64 = if data[0] >= 128 { -1 } else { 0 }
+    let first: u64 = if n > 8 { n - 8 } else { 0 }
+    let sign: u8 = if x < 0 { 255 } else { 0 }
+    for j in 0..first { if data[j] != sign { return .None } }
+    if first > 0 && (data[first] >= 128) != (x < 0) { return .None }
+    for j in first..n { x = (x << 8) | data[j].to_i64() }
+    .Some(x + 0)
+}
+
+/// Whole numbers one after the other, behind those that are in `out`.
+priv fn plain_whole(data: [u8], l: Leaf, unit: i64, count: u64, mut out: Vec<i64>) -> bool {
+    let start = out.len()
+    let size: u64 = match l.physical { 1 => 4, 2 => 8, 7 => l.length.to_u64(), _ => 0 }
+    if size == 0 || data.len < size * count { return false }
+    append_zeros(mut out, count)
+    match l.physical {
+        1 => for i in 0..count { out[start + i] = std.bytes.load_i32_le(data, 4 * i).to_i64().wrapping_mul(unit) },
+        2 => for i in 0..count { out[start + i] = std.bytes.load_i64_le(data, 8 * i).wrapping_mul(unit) },
+        // What does not fit into 64 bits is for somebody else.
+        _ => for i in 0..count { out[start + i] = number_of_bytes(data[size * i..size * i + size], size) ?? (return false) },
+    }
+    true
+}
+
+priv fn append_zeros(mut v: Vec<i64>, n: u64) { let more: Vec<i64> = Vec.filled(n, 0); v.append_copy(more) }
+
+priv fn plain_double(data: [u8], l: Leaf, count: u64, mut out: Vec<f64>) -> bool {
+    if l.physical == 5 { if data.len < 8 * count { return false }; for i in 0..count { out.push(f64.from_bits(std.bytes.load_u64_le(data, 8 * i))) } }
+    else { if data.len < 4 * count { return false }; for i in 0..count { out.push(f32.from_bits(std.bytes.load_u32_le(data, 4 * i)).to_f64()) } }
+    true
+}
+
+/// Texts with their lengths in front. False when one of them is no text, unless `any` bytes will do.
+priv fn plain_texts(data: [u8], count: u64, mut bytes: std.bytes.Bytes, mut ends: Vec<u64>, any: bool) -> bool {
+    let at: u64 = 0
+    let from = bytes.len()
+    let first = ends.len()
+    for _ in 0..count {
+        if at + 4 > data.len { return false }
+        let n = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4
+        if at + n > data.len { return false }
+        bytes.push_bytes(data[at..at + n])
+        ends.push(bytes.len())
+        at += n
+    }
+    any || all_texts(bytes.view_of(), ends, from, first)
+}
+
+/// Whether what stands behind `from`, from the row `first` on, is text in every row.
+fn all_texts(bytes: [u8], ends: [u64], from: u64, first: u64) -> bool {
+    if !std.bytes.is_valid_utf8_range(bytes, from, bytes.len) { return false }
+    // All together may be good while a letter lies across two of them.
+    for i in first..ends.len { let e = ends[i]; if e < bytes.len { if bytes[e] & 192 == 128 { return false } } }
+    true
+}
+
+/// Reads a chunk. `kept`: only these rows, in order.
+fn far_column(data: [u8], c: Chunk, l: Leaf, rows: u64, all: bool, kept: [u64], coded: bool = false) -> Col fails { SqlError } {
+    if held_in(l) is .Some(h) { if strip_of(data, c, l, h, rows, all, kept, coded)? is .Some(col) { return col } }
+    let into = Levels { defined: [], repeated: [], values: [], at: 0, used: 0 }
+    read_pages(data.to_vec(), c.codec, c.values, l, mut into)?
+    if into.defined.len() < rows { fail broken("a column has too few rows") }
+    let cells: Vec<Value> = Vec.with_capacity(rows)
+    let form: Form = .One { leaf: 0, defined: l.defined, repeated: 0 }
+    let one: Vec<Levels> = [into]
+    for _ in 0..rows { cells.push(assembled(form, mut one)) }
+    if all { return Col.of(cells) }
+    let some: Vec<Value> = Vec.with_capacity(kept.len)
+    for k in kept { some.push(cells[k].clone()) }
+    Col.of(some)
+}
+
+/// The different values: first those of the dictionary, and behind them what the pages hold themselves. `which` says for every cell that is there which it is.
+priv struct Strip { whole: Vec<i64>, double: Vec<f64>, bytes: std.bytes.Bytes, ends: Vec<u64>, which: Vec<u32>, levels: Vec<u32>, words: u64, seen: u64, there: u64 }
+
+priv struct Page { head: Thrift, kind: i64, count: u64, body: Vec<u8>, before: u64 }
+
+priv fn Strip.different(s: Strip, h: InFile) -> u64 { match h { .Whole(_, _) => s.whole.len(), .Double => s.double.len(), .Text | .Blob => s.ends.len() } }
+
+/// Takes values that stand there as they are.
+priv fn Strip.take(mut s: Strip, data: [u8], l: Leaf, h: InFile, n: u64) -> bool {
+    match h {
+        .Whole(_, unit) => plain_whole(data, l, unit, n, mut s.whole),
+        .Double => plain_double(data, l, n, mut s.double),
+        .Text => plain_texts(data, n, mut s.bytes, mut s.ends, false),
+        .Blob => plain_texts(data, n, mut s.bytes, mut s.ends, true),
+    }
+}
+
+/// The page at `at`, unpacked behind its first `before` bytes, which are levels. `None`: an index.
+priv fn page_at(data: [u8], mut at: u64, codec: i64) -> Option<Page> fails { SqlError } {
+    // The head of a page is short.
+    let r = Reader { data: data[at..if at + 512 < data.len { at + 512 } else { data.len }].to_vec(), at: 0 }
+    let head = try { r.value(12, 0)? } catch { SqlError { .. } => { r.data = data[at..data.len].to_vec(); r.at = 0; r.value(12, 0)? } }
+    at += r.at
+    let packed = (head.n(3) ?? 0).to_u64()
+    if at + packed > data.len { fail broken("a page is too long") }
+    let body = data[at..at + packed]
+    at += packed
+    let kind = head.n(1) ?? -1
+    if kind == 1 { return .None }
+    let .Some(d) = head.get(match kind { 2 => 7, 0 => 5, _ => 8 }) else { fail broken("a page without a head") }
+    let before: u64 = if kind == 3 { (d.n(5) ?? 0).to_u64() + (d.n(6) ?? 0).to_u64() } else { 0 }
+    if before > body.len { fail broken("its levels are cut") }
+    let plain = codec == 0 || (kind == 3 && d.get(7) is .Some(.Flag(false)))
+    let rest = body[before..body.len]
+    let out = body[0..before].to_vec()
+    if plain { out.append_copy(rest.to_vec()) } else if codec == 1 { out.append_copy(unsnapped_fast(rest)?) } else { out.append_copy(squeezed_out(rest, codec, (head.n(2) ?? 0).to_u64())?) }
+    .Some(Page { head: d.clone(), kind, count: (d.n(1) ?? 0).to_u64(), body: out, before })
+}
+
+/// Reads which rows of a page have a value: how many do, and where the values begin.
+priv fn Strip.told(mut s: Strip, p: Page) -> (u64, u64) fails { SqlError } {
+    let cut = "its levels are cut"
+    let from = p.before
+    let start = (p.head.n(6) ?? 0).to_u64()
+    if p.kind == 0 {
+        if p.body.len() < 4 { fail broken(cut) }
+        start = 4
+        from = 4 + std.bytes.load_u32_le(p.body.view_of(), 0).to_u64()
+    }
+    if from > p.body.len() || start > from { fail broken(cut) }
+    if !unpacked_into(p.body[start..from], 1, p.count, mut s.levels, s.seen) { fail broken(cut) }
+    let some: u64 = 0
+    for i in s.seen..s.seen + p.count { some += s.levels[i].to_u64() }
+    (some, from)
+}
+
+/// The next `some` cells are places in the dictionary.
+priv fn Strip.places(mut s: Strip, rest: [u8], some: u64) -> bool fails { SqlError } {
+    if some == 0 { return true }
+    if rest.len == 0 { fail broken("a page is empty") }
+    if !unpacked_into(rest[1..rest.len], rest[0].to_u64(), some, mut s.which, s.there) { return false }
+    if largest(s.which[s.there..s.there + some]).to_u64() >= s.words { fail broken("a place is not in the dictionary") }
+    true
+}
+
+priv fn largest(of: [u32]) -> u32 { let top: u32 = 0; for x in of { if x > top { top = x } }; top }
+
+/// Takes a page of values. False: something about it is unusual.
+priv fn Strip.page(mut s: Strip, p: Page, l: Leaf, h: InFile, rows: u64) -> bool fails { SqlError } {
+    if (p.kind != 0 && p.kind != 3) || s.seen + p.count > rows || l.defined > 1 { return false }
+    let (some, from) = if l.defined == 1 { s.told(p)? } else { (p.count, p.before) }
+    let rest = p.body[from..p.body.len()]
+    match (if p.kind == 0 { p.head.n(2) } else { p.head.n(4) }) ?? 0 {
+        0 => {
+            let first = s.different(h)
+            if !s.take(rest, l, h, some) || first + some > 4294967295 { return false }
+            let one = first.to_u32()
+            for i in 0..some { s.which[s.there + i] = one + i.to_u32() }
+        },
+        2 | 8 => if !s.places(rest, some)? { return false },
+        _ => return false,
+    }
+    s.there += some
+    s.seen += p.count
+    true
+}
+
+/// The cells that are there move to their rows, from the last to the first. Gives which are not.
+priv fn Strip.spread(mut s: Strip, rows: u64) -> Vec<bool> {
+    if s.there == rows { return [] }
+    let holes: Vec<bool> = Vec.filled(rows, false)
+    let k = s.there
+    let i = rows
+    while i > 0 { i -= 1; if s.levels[i] == 1 { k -= 1; s.which[i] = s.which[k] } else { holes[i] = true; s.which[i] = 0 } }
+    holes
+}
+
+/// All values as a column, each of them once.
+priv fn Strip.as_cells(move s: Strip, h: InFile) -> Cells {
+    match h { .Whole(tag, _) => .Whole { of: s.whole, tag }, .Double => .Double(s.double), .Text => .Text { bytes: s.bytes.into_vec(), ends: s.ends }, .Blob => .Blob { bytes: s.bytes.into_vec(), ends: s.ends } }
+}
+
+/// The places in the dictionary instead of the values. NULL is one more of them.
+priv fn Strip.as_places(move s: Strip, h: InFile, holes: Vec<bool>) -> Col {
+    let which = s.which.clone()
+    let gone: Vec<bool> = []
+    if holes.len() > 0 {
+        let different = s.different(h)
+        for i in 0..which.len() { if holes[i] { which[i] = different.to_u32() } }
+        gone = Vec.filled(different + 1, false)
+        gone[different] = true
+        match h { .Whole(_, _) => s.whole.push(0), .Double => s.double.push(0.0), .Text | .Blob => s.ends.push(s.bytes.len()) }
+    }
+    Col { cells: .Same { of: which, each: Box.new(Col { cells: s.as_cells(h), holes: gone }) }, holes: [] }
+}
+
+/// The texts at these places, one behind the other.
+priv fn texts_at(all: [u8], ends: [u64], which: [u32], holes: [bool]) -> (Vec<u8>, Vec<u64>) {
+    let size: u64 = 0
+    for i in 0..which.len { let w = which[i].to_u64(); if holes.len == 0 || !holes[i] { size += ends[w] - begin_of(ends, w) } }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let to: Vec<u64> = Vec.filled(which.len, 0)
+    for i in 0..which.len {
+        if holes.len == 0 || !holes[i] { let w = which[i].to_u64(); out.push_bytes(all[begin_of(ends, w)..ends[w]]) }
+        to[i] = out.len()
+    }
+    (out.into_vec(), to)
+}
+
+/// The values themselves. With none there is no first value that the holes could stand for, but the column keeps its form:
+/// rows are grouped by it like by any other.
+priv fn Strip.as_values(s: Strip, h: InFile, holes: Vec<bool>) -> Cells {
+    let n = s.which.len()
+    let none = s.there == 0
+    match h {
+        .Whole(tag, _) => { let out: Vec<i64> = Vec.filled(n, 0); if !none { for i in 0..n { out[i] = s.whole[s.which[i].to_u64()] } }; .Whole { of: out, tag } },
+        .Double => { let out: Vec<f64> = Vec.filled(n, 0.0); if !none { for i in 0..n { out[i] = s.double[s.which[i].to_u64()] } }; .Double(out) },
+        .Text | .Blob => {
+            let (bytes, ends) = texts_at(s.bytes.view_of(), s.ends.view_of(), s.which.view_of(), holes.view_of())
+            if h is .Blob { .Blob { bytes, ends } } else { .Text { bytes, ends } }
+        },
+    }
+}
+
+/// `None`: something about the chunk is unusual, and the slow way knows it.
+priv fn strip_of(data: [u8], c: Chunk, l: Leaf, h: InFile, rows: u64, all: bool, kept: [u64], coded: bool) -> Option<Col> fails { SqlError } {
+    let s = Strip { whole: [], double: [], bytes: std.bytes.Bytes.new(), ends: [], which: Vec.filled(rows, 0), levels: if l.defined > 0 { Vec.filled(rows, 0) } else { [] }, words: 0, seen: 0, there: 0 }
+    let at: u64 = 0
+    while s.seen < rows {
+        let .Some(p) = page_at(data, mut at, c.codec)? else { continue }
+        if p.kind != 2 { if s.page(p, l, h, rows)? { continue }; return .None }
+        if s.words > 0 || !s.take(p.body.view_of(), l, h, p.count) { return .None }
+        s.words = p.count
+    }
+    let holes = s.spread(rows)
+    if !all {
+        let few: Vec<u32> = Vec.filled(kept.len, 0)
+        for i in 0..kept.len { few[i] = s.which[kept[i]] }
+        s.which = few
+        if holes.len() > 0 { holes = holes_at(holes.view_of(), kept) }
+    }
+    if s.there > 0 && coded && all && s.different(h) * 4 < rows { return .Some(s.as_places(h, holes)) }
+    .Some(Col { cells: s.as_values(h, holes), holes })
+}
+
+/// Which of these rows are holes. Empty: none.
+priv fn holes_at(holes: [bool], kept: [u64]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(kept.len, false)
+    let any = false
+    for i in 0..kept.len { out[i] = holes[kept[i]]; any = any || out[i] }
+    if any { out } else { [] }
+}
+
+/// Texts behind each other, or BINARY, or VARIANT. `None`: they are not all the same.
+priv fn bytes_behind(given: Vec<Col>, at: Vec<u64>) -> Option<Cells> {
+    let size: u64 = 0
+    let n: u64 = 0
+    let (blob, form) = (given[at[0]].cells is .Blob { .. }, given[at[0]].cells is .Form { .. })
+    for w in at {
+        if (given[w].cells is .Blob { .. }) != blob || (given[w].cells is .Form { .. }) != form { return .None }
+        match given[w].cells { .Text { bytes, ends } | .Blob { bytes, ends } | .Form { bytes, ends } => { size += bytes.len(); n += ends.len() }, _ => return .None }
+    }
+    let all: Vec<u8> = Vec.with_capacity(size)
+    let to: Vec<u64> = Vec.with_capacity(n)
+    for w in at { match given[w].cells { .Text { bytes, ends } | .Blob { bytes, ends } | .Form { bytes, ends } => { let base = all.len(); all.append_copy(bytes); for e in ends { to.push(base + e) } }, _ => () } }
+    .Some(given[at[0]].cells.with_bytes(all, to))
+}
+
+/// Some of the columns behind each other, without those that have no rows.
+fn all_behind(given: Vec<Col>, which: Vec<u64>) -> Col needs { std.tasks.Tasks } {
+    let at: Vec<u64> = []
+    for w in which { if given[w].len() > 0 { at.push(w) } }
+    if at.len() == 0 { return Col { cells: .Any([]), holes: [] } }
+    if at.len() == 1 { return given[at[0]].clone() }
+    let n: u64 = 0
+    let any = false
+    for w in at { n += given[w].len(); any = any || given[w].holes.len() > 0 }
+    let holes: Vec<bool> = []
+    if any { holes.reserve(n); for w in at { if given[w].holes.len() > 0 { holes.append_copy(given[w].holes) } else { holes.append_copy(Vec.filled(given[w].len(), false)) } } }
+    match move cells_behind(given, at, n) { .Some(cells) => return Col { cells, holes }, .None => () }
+    if !(given[at[0]].cells is .Any(_)) { let own: Vec<Col> = []; for w in at { own.push(given[w].clone()) }; return joined(own) }
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for w in at { for i in 0..given[w].len() { out.push(given[w].at(i)) } }
+    Col.of(out)
+}
+
+/// The cells of columns that all have the same form. `None`: they do not.
+priv fn cells_behind(given: Vec<Col>, at: Vec<u64>, n: u64) -> Option<Cells> {
+    match given[at[0]].cells {
+        .Whole { tag, .. } => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for w in at { if given[w].cells is .Whole { of, tag: t } { if t == tag { out.append_copy(of) } } }
+            if out.len() == n { .Some(.Whole { of: out, tag }) } else { .None }
+        },
+        .Double(_) => {
+            let out: Vec<f64> = Vec.with_capacity(n)
+            for w in at { if given[w].cells is .Double(v) { out.append_copy(v) } }
+            if out.len() == n { .Some(.Double(out)) } else { .None }
+        },
+        .Text { .. } | .Blob { .. } | .Form { .. } => bytes_behind(given, at),
+        _ => .None,
+    }
+}

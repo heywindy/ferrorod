@@ -1,0 +1,207 @@
+/// Which parts of a shuffle one task of Spark reads together. Each operator that does not work where its rows are sends them by a hash or by ranges into
+/// some parts, and with adaptive execution Spark looks at what was sent and reads small parts together. What a task sees decides in which
+/// order groups come, which rows a NULL moves in a sort, and which items a list has first. The law is in spec/Order.lean: an answer that
+/// depends on it is known while this is known, and is refused otherwise.
+namespace ferrorod
+
+/// What the settings of a session say about shuffles. `together`: small parts are read as one. `least`, `wished`: the sizes up to which that is
+/// done. `tasks`: how many Spark wants to keep busy, if it was told. `parts`: how many there are at first, if that is another number. `own`: there are settings whose ways are not followed.
+/// `sends`: see `Weight.bound`. Nothing is small enough for 0.
+@derive(Copy)
+struct Exchange { adaptive: bool = true, together: bool = true, least: u64 = 1048576, wished: u64 = 67108864, busy: bool = true, tasks: Option<u64> = .None, parts: Option<u64> = .None, own: bool = false, sends: f64 = SENT }
+
+/// `Together`: one task reads everything. `Apart`: there is one for each part. `Open`: Spark cuts by the sizes of its compressed blocks, which nobody can work out here.
+@derive(Eq)
+enum Reading { Together, Apart, Open }
+
+/// The setting, and its number. `None`: it says nothing about this, or has a value that is not understood.
+fn setting_of_exchange(name: str, value: str) -> Option<Vec<Value>> {
+    let what = match name {
+        "spark.sql.adaptive.enabled" => "adaptive",
+        "spark.sql.adaptive.coalescePartitions.enabled" => "together",
+        "spark.sql.adaptive.coalescePartitions.parallelismFirst" => "busy",
+        "spark.sql.adaptive.coalescePartitions.minPartitionSize" => "least",
+        "spark.sql.adaptive.advisoryPartitionSizeInBytes" => "wished",
+        "spark.sql.adaptive.coalescePartitions.minPartitionNum" => "tasks",
+        "spark.sql.adaptive.coalescePartitions.initialPartitionNum" => "parts",
+        "spark.sql.autoBroadcastJoinThreshold" => "sends",
+        _ => return .None,
+    }
+    let v = value.trim().lower()
+    if what == "sends" && v.starts_with("-") { return .Some(world_row("exchange", what, 0, [])) }
+    let n: Option<i64> = if v == "true" { .Some(1) } else if v == "false" { .Some(0) } else { bytes_told(v) }
+    if n is .Some(x) { .Some(world_row("exchange", what, x, [])) } else { .None }
+}
+
+/// A size as Spark takes it: `64MB`, `1048576b`, or only a number.
+priv fn bytes_told(text: str) -> Option<i64> {
+    for (unit, by) in [("kb", 1024i64), ("mb", 1048576), ("gb", 1073741824), ("k", 1024), ("m", 1048576), ("g", 1073741824), ("b", 1), ("", 1)] {
+        if !text.ends_with(unit) { continue }
+        let n = std.num.parse_i64(text[0..text.len() - unit.len()].trim()) ?? 0 - 1
+        return if n >= 0 && n < 8589934592 { .Some(n * by) } else { .None }
+    }
+    .None
+}
+
+fn Exchange.told(mut e: Exchange, what: str, n: i64) {
+    match what {
+        "adaptive" => { e.adaptive = n == 1; e.together = e.together && n == 1 },
+        "together" => e.together = e.together && n == 1,
+        "busy" => e.busy = n == 1,
+        "sends" => e.sends = n.to_f64(),
+        "least" => e.least = n.to_u64(),
+        "wished" => e.wished = n.to_u64(),
+        "tasks" => e.tasks = .Some(n.to_u64()),
+        _ => e.parts = .Some(n.to_u64()),
+    }
+}
+
+/// An order that nobody has a rule for: it is answered, but when the report of ties is asked it refuses, so that the report can tell it.
+fn Memory.unknown(m: Memory, plan: Gap) -> Stands { if m.ties { .Open(.NoRule(plan.clone())) } else { .Unknown(plan.clone()) } }
+
+/// The same where a step is open by this rule, and a LIMIT above it still takes rows that are sure.
+fn Memory.unknown_after(m: Memory, r: Rule) -> Stands { m.unknown(.Ordered(r.said())) }
+
+/// The same for whoever gives an answer over an order that is open by a rule, as no question has shown another answer of Spark there.
+fn Memory.asked(m: Memory, s: Stands) -> Stands {
+    // Of several files Spark was seen to take other rows first, and of rows that are dealt out.
+    if s is .Open(.Files(_)) || s is .Open(.Drawn) { return s.clone() }
+    if !m.ties { return .Sure }
+    match s { .Sure => .Sure, .Open(.NoRule(_)) => s.clone(), .Open(r) => .Open(.NoRule(.Ordered(r.said()))), .Unknown(f) => .Open(.NoRule(f.clone())) }
+}
+
+/// Whether somebody will ask how the rows of a group stand: where the order of all is open, and a refusal or the report hangs on it.
+fn Memory.asks_inside(m: Memory, s: Stands) -> bool { s is .Open(.Files(_)) || s is .Open(.Drawn) || m.ties && !(s is .Sure) }
+
+/// How many parts a shuffle has before anything is read together. `None`: Spark was told to work in a way that is not followed.
+fn Memory.ways(m: Memory) -> Option<u64> {
+    let n = if m.exchange.together { m.exchange.parts ?? m.shuffles ?? 200 } else { m.shuffles ?? 200 }
+    if m.exchange.own && n > 1 { .None } else { .Some(n) }
+}
+
+/// What may be sent at most while one task still reads it all.
+fn Memory.one_task(m: Memory) -> f64 {
+    let busy = m.exchange.tasks ?? if m.exchange.busy { m.cores ?? 2 } else { 1 }
+    (if busy <= 1 && m.exchange.wished > m.exchange.least { m.exchange.wished } else { m.exchange.least }).to_f64()
+}
+
+/// How what was sent is read. `bytes`: what its rows take, or more: too much is safe here, as it gives `Open`, and too little would be a guess. `rows`: how many they are.
+/// `sides`: how many partitions sent them.
+fn Memory.reading(m: Memory, rows: u64, bytes: f64, sides: u64) -> Reading {
+    let .Some(ways) = m.ways() else { return .Open }
+    if ways <= 1 { return .Together }
+    if !m.exchange.together { return .Apart }
+    // Each block that is not empty has a head and an end, each row its length, and Spark writes the size of a block down with a tenth of room.
+    let blocks = if rows < sides * ways { rows } else { sides * ways }
+    if (bytes * 1.01 + rows.to_f64() * 4.0 + blocks.to_f64() * 64.0) * 1.1 <= m.one_task() { .Together } else { .Open }
+}
+
+/// What these rows take when they are sent, or more. It stops counting above `most`. A column that nobody reads is not sent.
+fn bytes_of_rows(cols: Vec<Col>, n: u64, most: f64) -> f64 {
+    let sum = n.to_f64() * (8 * (cols.len() + cols.len() / 64 + 1)).to_f64()
+    for c in cols { if sum > most { break }; sum += bytes_beside(c, n, most - sum) }
+    sum
+}
+
+/// The same for a table whose cells may be in files. They are read only if so few rows could fit.
+fn Table.bytes_sent(t: Table, m: Memory) -> f64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let most = m.one_task()
+    let sum = bytes_of_rows(t.cols, t.count, most)
+    if sum > most || !t.is_at_rest() { return sum }
+    bytes_of_rows(t.with_cells(in_places(t.columns.len()), m)?.cols, t.count, most)
+}
+
+/// What a column takes besides eight bytes for each row.
+fn bytes_beside(c: Col, n: u64, most: f64) -> f64 {
+    match c.cells {
+        .Unread(_) | .Whole { .. } | .Double(_) | .Flag(_) => 0.0,
+        .Text { bytes, .. } | .Blob { bytes, .. } | .Form { bytes, .. } => (bytes.len() + 8 * n).to_f64(),
+        .Lists { items, .. } => { let own = items.view(); let many = own.len(); (24 * n + 9 * many).to_f64() + bytes_beside(own, many, most) },
+        .Records { fields, count } => { let sum = (16 * n).to_f64(); for f in fields { sum += (8 * count).to_f64() + bytes_beside(f, count, most) }; sum },
+        _ => { let sum = 0.0; for i in 0..n { sum += bytes_of_value(c.at(i)); if sum > most { break } }; sum },
+    }
+}
+
+fn bytes_of_value(v: Value) -> f64 {
+    match v {
+        .Text(t) => (t.len() + 8).to_f64(),
+        .Bytes(b) => (b.len() + 8).to_f64(),
+        .List(x) | .Record(x) | .Map(x) => { let sum = (48 + 9 * x.len()).to_f64(); for i in x { sum += bytes_of_value(i) }; sum },
+        .Variant(t) => (t.len() + 48).to_f64(),
+        .Big { .. } | .Calendar { .. } => 24.0,
+        _ => 0.0,
+    }
+}
+
+/// More than any task reads: nobody knows how much it is.
+const NO_BOUND: f64 = 1.0e300
+
+/// What the values of an expression take when they are sent, or more. An expression can make a value longer than all that it reads, so it is worked out,
+/// at first for a few rows, and no further than `most`. A cell that fails takes nothing: either the query fails too, or nobody reads it.
+fn bytes_of_made(what: Expr, kind: Type, t: Table, most: f64, mut m: Memory) -> f64 needs { std.tasks.Tasks } {
+    let n = t.count
+    if what is .At(i) { if i < t.cols.len() { return if t.cols[i].cells is .Unread(_) && !has_fixed_width(kind, false) { NO_BOUND } else { (8 * n).to_f64() + bytes_beside(t.cols[i], n, most) } } }
+    if what is .Literal { value, .. } { return n.to_f64() * (8.0 + bytes_of_value(value)) }
+    if has_fixed_width(kind, false) { return (n * if is_wide(kind) || kind is .Calendar { 32 } else { 8 }).to_f64() }
+    // Asked twice, these would not say the same.
+    if is_drawn(what) { return NO_BOUND }
+    let used: Vec<u64> = []
+    real_columns_in(what, t.cols.len(), mut used)
+    for i in used { if t.cols[i].cells is .Unread(_) { return NO_BOUND } }
+    let (sum, from, step) = ((8 * n).to_f64(), 0u64, 64u64)
+    while from < n && sum <= most {
+        let many = if step < n - from { step + 0 } else { n - from }
+        let c = column_late(what, piece_of(t, used, from, many), many, mut m) catch { SqlError { .. } => return NO_BOUND }
+        sum += bytes_beside(c, many, most)
+        from += many
+        step *= 2
+    }
+    sum
+}
+
+/// So many rows of a table from one on, with the columns that are used.
+fn piece_of(t: Table, used: Vec<u64>, from: u64, many: u64) -> Vec<Col> needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = []
+    for i in from..from + many { rows.push(i) }
+    let cols: Vec<Col> = []
+    for i in 0..t.cols.len() { cols.push(if used.contains(i) { t.cols[i].pick(rows) } else { Col { cells: .Unread(many), holes: [] } }) }
+    cols
+}
+
+/// The same for expressions that are not bound yet. A column of the table is not among them.
+fn bytes_of_all_made(all: Vec<Expr>, t: Table, most: f64, mut m: Memory) -> f64 needs { std.tasks.Tasks } {
+    let sum = 0.0
+    for e in all {
+        if sum > most { break }
+        let b = bind(e, Scope.of(t.columns, m.zone.old)) catch { SqlError { .. } => return NO_BOUND }
+        if !(b.what is .At(_)) { sum += bytes_of_made(b.what, b.kind, t, most - sum, mut m) }
+    }
+    sum
+}
+
+/// Whether an expression draws its values, or asks a program of somebody for them.
+fn is_drawn(e: Expr) -> bool {
+    match e {
+        .Call { name, args, .. } => is_chance(name) || name == PYTHON || args.any(|a| is_drawn(a)),
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => is_drawn(of.view()),
+        .Binary { left, right, .. } => is_drawn(left.view()) || is_drawn(right.view()),
+        .Case { whens, other, .. } => whens.any(|w| is_drawn(w.on) || is_drawn(w.then)) || is_drawn(other.view()),
+        .In { of, list } => is_drawn(of.view()) || list.any(|a| is_drawn(a)),
+        .Lambda { body, .. } => is_drawn(body.view()),
+        .Ready { what, .. } => is_drawn(what.view()),
+        _ => false,
+    }
+}
+
+/// What comes to each task, in the order in which it comes. `homes`: the part of each of `sent`.
+fn in_tasks(sent: u64, homes: Vec<u64>, how: Reading) -> Vec<Vec<u64>> {
+    if !(how is .Apart) { return [in_places(sent)] }
+    let most: u64 = 0
+    for h in homes { if h > most { most = h } }
+    let all: Vec<Vec<u64>> = []
+    for _ in 0..most + 1 { all.push([]) }
+    for i in 0..sent { all[homes[i]].push(i) }
+    let out: Vec<Vec<u64>> = []
+    for a in all { if a.len() > 0 { out.push(a.clone()) } }
+    out
+}

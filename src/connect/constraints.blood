@@ -1,0 +1,288 @@
+/// CHECK constraints: what every row of a table of Delta has to be. Delta keeps each as a property with its text.
+namespace ferrorod
+
+priv const RULE: str = "delta.constraints."
+
+fn is_rule(key: str) -> bool { key.lower().starts_with(RULE) }
+
+/// Whether the table has any.
+fn has_rules(about: Vec<(str, str)>) -> bool { for (k, _) in about { if is_rule(k) { return true } }; false }
+
+/// The text between the brackets of CHECK as Delta keeps it: its words and signs with one space between them.
+priv fn text_of_check(sql: str) -> str fails { SqlError } {
+    let places: Vec<(u64, u64)> = []
+    let all = lex_with_places(sql, mut places)?
+    let from: u64 = 0
+    while from + 1 < all.len() && !(all[from] is .Word(w) && is_word(w, "CHECK") && all[from + 1] == Token.Sign("(")) { from += 1 }
+    from += 2
+    let to = places.len()
+    while to > from && all[to - 1] != Token.Sign(")") { to -= 1 }
+    let out: Vec<str> = []
+    for i in from..to {
+        if i + 1 == to { break }
+        let (a, b) = places[i]
+        // These are two signs each in the grammar of Delta.
+        if all[i] == Token.Sign("->") { out.push("- >") } else if all[i] == Token.Sign("::") { out.push(": :") } else { out.push(sql[a..b].clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// `ADD CONSTRAINT c CHECK (…)`, behind ADD or DROP.
+fn Parser.constraint(mut p: Parser, name: str, sql: str, adds: bool) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+    p.need_word("CONSTRAINT")?
+    if !adds { let if_there = p.if_word(false)?; return .Rule { name: name.clone(), rule: p.name()?, check: .None, if_there } }
+    let rule = p.name()?
+    p.need_word("CHECK")?
+    if p.peek() != Token.Sign("(") { fail p.wrong() }
+    let end = p.tokens.len() - 1
+    while end > p.at && p.tokens[end] != Token.Sign(")") { end -= 1 }
+    if end == p.at { fail p.wrong() }
+    p.at = end + 1
+    .Rule { name: name.clone(), rule, check: .Some(text_of_check(sql)?), if_there: false }
+}
+
+/// A condition as Delta reads it again from the properties.
+fn condition_in(text: str, views: Vec<View>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let i = parse_item(text, Memory.of(views).zone.steps.len() > 0)?
+    if !(i.name is .None) { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${i.name ?? ""}'" } }
+    i.what
+}
+
+/// The columns that a condition reads, and the fields of structs, by their names in order.
+priv fn read_by(e: Expr, columns: Vec<Column>, mut out: Vec<(str, Expr)>) {
+    let own: Option<str> = match e {
+        .Name { of, name } => .Some(if of == "" { name.clone() } else { "$of.$name" }),
+        .Call { name, args, .. } if name == FIELD => if args[0] is .Name { of: "", name: outer } { .Some("$outer.${is_text(args[1]) ?? ""}") } else { .None },
+        _ => .None,
+    }
+    if own is .Some(n) { for (o, _) in out { if o == n { return } }; out.push((n.clone(), e.clone())); return }
+    match e {
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => read_by(of.view(), columns, mut out),
+        .Binary { left, right, .. } => { read_by(left.view(), columns, mut out); read_by(right.view(), columns, mut out) },
+        .Call { args, .. } => for a in args { read_by(a, columns, mut out) },
+        .Case { whens, other, .. } => { for w in whens { read_by(w.on, columns, mut out); read_by(w.then, columns, mut out) }; read_by(other.view(), columns, mut out) },
+        .In { of, list } => { read_by(of.view(), columns, mut out); for a in list { read_by(a, columns, mut out) } },
+        .Lambda { body, .. } => read_by(body.view(), columns, mut out),
+        _ => (),
+    }
+}
+
+/// A value as Delta keeps it inside, which is how its message shows it.
+priv fn bare_value(v: Value) -> str fails { SqlError } {
+    match v {
+        .Null => "null",
+        .Date(d) => "$d",
+        .Moment(t) => "$t",
+        _ => text_of(cast(v, .Text)?),
+    }
+}
+
+/// A condition as Spark writes it in SQL.
+fn condition_shown(e: Expr, columns: Vec<Column>, views: Vec<View>) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = Memory.of(views)
+    let s = Scope.of(columns, false)
+    s.quotes = true
+    shown(with_times(e, mut m)?, s)?
+}
+
+/// The error for the row `at`.
+priv fn broken_rule(rule: str, e: Expr, t: Table, at: u64, views: Vec<View>) -> SqlError needs { std.tasks.Tasks, Python } {
+    let read: Vec<(str, Expr)> = []
+    read_by(e, t.columns, mut read)
+    read.sort_by(|a, b| { if a.0 < b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater } })
+    let lines = ""
+    for (name, what) in read {
+        let value = try { bare_value(worked_out(t.pick([at], .Sure), [what.clone()], views)?.cols[0].at(0))? } catch { SqlError { .. } => "?" }
+        lines.push("\n - $name : $value")
+    }
+    let text = condition_shown(e, t.columns, views) catch { SqlError { .. } => rule.clone() }
+    SqlError { class: "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES", message: "CHECK constraint $rule $text violated by row with values:$lines" }
+}
+
+/// The first of these rows for which a condition does not hold, with the number of the condition.
+priv fn first_broken(t: Table, checks: Vec<Expr>, views: Vec<View>) -> Option<(u64, u64)> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let found: Option<(u64, u64)> = .None
+    for i in 0..checks.len() {
+        let (_, no) = sorted_out(t, .Some(checks[i].clone()), views)?
+        if no.len() == 0 { continue }
+        if found is .Some(f) { if f.0 <= no[0] { continue } }
+        found = .Some((no[0] + 0, i + 0))
+    }
+    found
+}
+
+/// Fails when a row that is to be written is not what the table asks for.
+fn obey_rules(t: Table, about: Vec<(str, str)>, views: Vec<View>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if t.count == 0 { return }
+    let names: Vec<str> = []
+    let checks: Vec<Expr> = []
+    for (k, x) in about { if is_rule(k) {
+        let e = condition_in(x, views)?
+        if asks(e) { fail unsupported("a query in the constraint ${k[RULE.len()..k.len()]}") }
+        names.push(k[RULE.len()..k.len()].clone())
+        checks.push(e)
+    } }
+    if first_broken(t, checks, views)? is .Some((row, i)) { fail broken_rule(names[i], checks[i], t, row, views) }
+}
+
+/// The error for a row that breaks a constraint where some rows are put in the place of others: Delta looks at both with one check.
+fn not_in_place(move e: SqlError, text: str) -> SqlError {
+    if e.class != "DELTA_NOT_NULL_CONSTRAINT_VIOLATED" && e.class != "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES" { return e }
+    SqlError { class: "DELTA_REPLACE_WHERE_MISMATCH", message: "Written data does not conform to partial table overwrite condition or constraint '$text'.
+[${e.class}] ${e.message}" }
+}
+
+/// Fails when a row is not what `replaceWhere` says.
+priv fn within_place(t: Table, e: Expr, text: str, views: Vec<View>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if first_broken(t, [e.clone()], views)? is .Some((row, _)) {
+        let why = broken_rule("EXPRESSION($text)", e, t, row, views)
+        fail SqlError { class: "DELTA_REPLACE_WHERE_MISMATCH", message: "Written data does not conform to partial table overwrite condition or constraint '$text'.\n[${why.class}] ${why.message}" }
+    }
+}
+
+/// Fails when `replaceWhere` for a table that is not there yet would leave a row out.
+fn all_in_place(rows: Table, text: str, views: Vec<View>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if first_broken(rows, [condition_in(text, views)?], views)? is .Some(_) { fail unsupported("replaceWhere for a new table with rows of another place") }
+}
+
+/// Fails when files are to be written where a table of Delta is, which is kept in memory.
+fn Service.no_table_there(mut s: Service, to: str) fails { SqlError } {
+    let path = bare_path(to)?
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    // A table says its place, or that has its name.
+    s.lay_marked(PLACED)
+    let parts = path.split("/")
+    s.lay_named(parts[parts.len() - 1])
+    for i in 0..s.views.len() { if s.views[i].versions.len() > 0 && s.views[i].home != FOLDER && s.place_of_table(i) == "file:$path" { fail unsupported("writing to the folder of the table ${s.views[i].name} instead of to the table") } }
+}
+
+/// Fails when a constraint reads a column that is to get another name, or to go.
+fn free_of_rules(about: Vec<(str, str)>, column: str, views: Vec<View>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let by: Vec<str> = []
+    for (k, x) in about { if is_rule(k) {
+        let r = Reads {}
+        r.add(condition_in(x, views)?)
+        if r.has(column) { by.push("$k -> $x") }
+    } }
+    if by.len() > 0 { fail SqlError { class: "DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE", message: "Cannot alter column $column because this column is referenced by the following check constraint(s):\n${std.text.join(by, "\n")}" } }
+}
+
+/// The table of Delta that a command is about.
+priv fn Service.delta_named(s: Service, name: str, what: str) -> u64 fails { SqlError } {
+    if place_of_view(s.views, name) is .Some(i) { let v = s.views[i]; if v.query != "" || v.home == "" || v.home == "global_temp" { fail SqlError { class: "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE", message: "'$what' expects a table but `${v.name}` is a view." } } }
+    let at = s.table_at(name)?
+    if s.views[at].home == FOLDER { return at }
+    if s.views[at].versions.len() == 0 { fail unsupported("$what for a table that is not of Delta") }
+    at
+}
+
+/// ALTER TABLE … ADD CONSTRAINT and DROP CONSTRAINT.
+fn Service.change_rule(mut s: Service, name: str, rule: str, check: Option<str>, if_there: bool) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let at = s.delta_named(name, "ALTER TABLE ... ${if check is .None { "DROP" } else { "ADD" }} CONSTRAINT")?
+    let v = s.views[at].as_columns()
+    let key = "$RULE${rule.lower()}"
+    let old = v.said(key)
+    let words: Vec<(str, Option<str>)> = [("name", .Some(rule.clone()))]
+    if check is .Some(text) {
+        if old is .Some(x) { fail SqlError { class: "DELTA_CONSTRAINT_ALREADY_EXISTS", message: "Constraint '$rule' already exists. Please delete the old constraint first.\nOld constraint:\n$x" } }
+        let e = condition_in(text, s.views)?
+        if asks(e) { fail unsupported("a query in a constraint") }
+        let t = s.views[at].table
+        let kind = worked_out(t.pick([], .Sure), [e.clone()], s.views)?.columns[0].kind.clone()
+        if !(kind is .Bool) { fail SqlError { class: "DELTA_NON_BOOLEAN_CHECK_CONSTRAINT", message: "CHECK constraint '$rule' ($text) should be a boolean expression." } }
+        let (_, no) = sorted_out(t, .Some(e), s.views)?
+        if no.len() > 0 { fail SqlError { class: "DELTA_NEW_CHECK_CONSTRAINT_VIOLATION", message: "${no.len()} rows in ${v.told()} violate the new CHECK constraint ($text)" } }
+        v.about.push((key.clone(), text.clone()))
+        words.push(("expr", .Some(text.clone())))
+    } else {
+        if old is .None && !if_there { fail SqlError { class: "DELTA_CONSTRAINT_DOES_NOT_EXIST", message: "Cannot drop nonexistent constraint $rule from table ${if v.home == FOLDER { v.told() } else { "`${v.home}`.`${v.name}`" }}. To avoid throwing an error, provide the parameter IF EXISTS or set the SQL session configuration spark.databricks.delta.constraints.assumesDropIfExists.enabled to true." } }
+        v.about.retain { a => a.0 != key }
+        if old is .Some(x) { words.push(("expr", .Some(x.clone()))) }
+        words.push(("existed", .Some(if old is .None { "false" } else { "true" })))
+    }
+    settle_features(mut v, false)?
+    // The time may have to be asked for first, and then all of this is done again.
+    let now = s.commit_time(at)?
+    s.views[at].about = v.about.clone()
+    s.views[at].features = v.features.clone()
+    let t = copy_of(s.views[at].table)
+    s.commit(at, now, t, Doing { name: if check is .None { "DROP CONSTRAINT" } else { "ADD CONSTRAINT" }, words, blind: .Some(check is .None) })
+}
+
+/// ALTER TABLE … ALTER COLUMN … SET NOT NULL. Delta takes back only what it never promised.
+fn Service.forbid_null(s: Service, name: str, column: str) fails { SqlError } {
+    let at = s.delta_named(name, "ALTER TABLE ... ALTER COLUMN")?
+    for c in s.views[at].table.columns { if same_name(c.name, column) {
+        if c.nullable { fail SqlError { class: DELTA, message: "Cannot change nullable column to non-nullable: ${c.name}." } }
+        fail unsupported("SET NOT NULL for a column that is NOT NULL already")
+    } }
+    fail unknown_column(column, s.views[at].table.columns)
+}
+
+/// ALTER TABLE … ALTER COLUMN … DROP NOT NULL.
+fn Service.allow_null(mut s: Service, name: str, column: str) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let at = s.delta_named(name, "ALTER TABLE ... ALTER COLUMN")?
+    let t = copy_of(s.views[at].table)
+    for i in 0..t.columns.len() { if same_name(t.columns[i].name, column) {
+        t.columns[i].nullable = true
+        let now = s.commit_time(at)?
+        s.commit(at, now, t, Doing { name: "CHANGE COLUMN", words: [("column", .Some(json_of_column(t.columns[i])))] })
+        return
+    } }
+    fail unknown_column(column, t.columns)
+}
+
+/// `df.write.mode("overwrite").option("replaceWhere", …)`: these rows take the place of those for which the condition holds.
+fn Service.replace_where(mut s: Service, at: u64, now: i64, fresh: Table, e: Expr, said: Option<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if asks(e) { fail unsupported("a query in replaceWhere") }
+    s.ask(.ReplaceWhere)?
+    let t = copy_of(s.views[at].table)
+    let (gone, kept) = sorted_out(t, .Some(e.clone()), s.views)?
+    let text = match said { .Some(x) => x.clone(), .None => condition_shown(e, t.columns, s.views)? }
+    within_place(fresh, e, text, s.views)?
+    let counts = rows_written(fresh.count, gone.len())
+    counts.push(("numAddedChangeFiles", 0))
+    if fresh.count > 0 { counts.push(("numDeletedRows", gone.len())) }
+    let all = one_under(t.pick(kept, .Open(.Stored)), fresh)
+    all.bytes = weight_of_files(all)
+    s.commit(at, now, all, Doing { name: "WRITE", words: [("mode", .Some("Overwrite")), ("partitionBy", .Some("[]")), ("predicate", .Some(text))], counts, blind: .Some(false) })
+}
+
+/// Where a table would have its files.
+fn Service.place_of_table(s: Service, at: u64) -> str {
+    let v = s.views[at]
+    if v.home == FOLDER { "file:${v.name}" } else if v.said(PLACE) is .Some(p) { "file:$p" } else { "${Memory.of(s.views).warehouse}${if v.home == "default" { "" } else { "/${v.home}.db" }}/${v.name}" }
+}
+
+/// The last version before a VACUUM that may have taken files of older ones.
+const EMPTIED: str = "\0emptied"
+
+/// VACUUM. The tables here have no files that nobody needs any more, so that nothing goes.
+fn Service.vacuum(mut s: Service, name: str, hours: Option<i64>, dry: bool) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let at = s.delta_named(name, "VACUUM")?
+    let memory = Memory.of(s.views)
+    let checked = !memory.short
+    let soon = hours is .Some(h) && h < 168
+    if soon && checked { fail unsupported("VACUUM with RETAIN less than 168 HOURS while spark.databricks.delta.retentionDurationCheck.enabled is not false") }
+    // The files of older versions go then. Which ones, and how many, is not known here: these versions can no longer be read.
+    if soon && s.views[at].version_now() > 0 && s.views[at].home != FOLDER {
+        if dry { fail unsupported("VACUUM DRY RUN with RETAIN less than 168 HOURS") }
+        s.views[at].about.retain { a => a.0 != EMPTIED }
+        s.views[at].about.push((EMPTIED, "${s.views[at].version_now()}"))
+    }
+    if s.views[at].said(LEFT) is .Some(since) {
+        let age = (memory.time()? - (std.num.parse_i64(since) ?? 0) * 1000).div_floor(3600000000)
+        if age >= (hours ?? 168) { fail unsupported("VACUUM of a folder of Delta with files that nobody needs any more") }
+    }
+    let place = s.place_of_table(at)
+    if dry { return answer_of([("path", .Text, true)], []) }
+    let words: Vec<(str, Option<str>)> = [("retentionCheckEnabled", .Some("$checked")), ("defaultRetentionMillis", .Some("604800000"))]
+    if hours is .Some(h) { words.push(("specifiedRetentionMillis", .Some("${h * 3600000}"))) }
+    let t = copy_of(s.views[at].table)
+    if memory.quiet { return answer_of([("path", .Text, true)], [[.Text(place)]]) }
+    let now = s.commit_time(at)?
+    s.commit(at, now, copy_of(t), Doing { name: "VACUUM START", words, counts: [("numFilesToDelete", 0), ("sizeOfDataToDelete", 0)] })
+    let then = s.commit_time(at)?
+    s.commit(at, then, t, Doing { name: "VACUUM END", words: [("status", .Some("COMPLETED"))], counts: [("numDeletedFiles", 0), ("numVacuumedDirectories", 1)] })
+    answer_of([("path", .Text, true)], [[.Text(place)]])
+}

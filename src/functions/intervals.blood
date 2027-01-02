@@ -185,7 +185,8 @@ fn bind_span_operation(op: str, a: Bound, b: Bound) -> Option<Bound> fails { Sql
     if op == "-" && times {
         if a.kind is .Date && b.kind is .Date { return .Some(Bound { what: call_of("\0between", [a.what.clone(), b.what.clone()]), kind: .Span { from: 2, to: 2 }, nullable: nulls }) }
         let kind: Type = .Span { from: 2, to: 5 }
-        let local = (a.kind is .Local || b.kind is .Local) && !(a.kind is .Moment || b.kind is .Moment)
+        // Beside a TIMESTAMP_NTZ counts what the clock shows at a TIMESTAMP.
+        let local = a.kind is .Local || b.kind is .Local
         let to: Type = if local { .Local } else { .Moment }
         let what = call_of("\0between", [widened(a, to), widened(b, to)])
         return .Some(Bound { what: if local { call_of("\0plain", [what]) } else { what }, kind, nullable: nulls || (local && (a.kind is .Date || b.kind is .Date)) })
@@ -210,6 +211,7 @@ fn bind_span_operation(op: str, a: Bound, b: Bound) -> Option<Bound> fails { Sql
             return .Some(Bound { what: if kind is .Local { call_of("\0plain", [what]) } else { what }, kind, nullable: nulls })
         }
         if !is_span(a.kind) || !is_span(b.kind) { fail no }
+        // INTERVALs of months and of days have no common type, and that is what `no` says.
         let kind = wider(a.kind, b.kind) catch { SqlError { .. } => fail no }
         return .Some(Bound { what: call_of("\0span$op", [a.what.clone(), b.what.clone()]), kind, nullable: nulls })
     }
@@ -221,6 +223,7 @@ fn bind_span_operation(op: str, a: Bound, b: Bound) -> Option<Bound> fails { Sql
         return .Some(Bound { what: call_of("\0span$op", [span.what.clone(), by]), kind, nullable: nulls || span.kind is .Calendar })
     }
     if a.kind is .Calendar || b.kind is .Calendar { fail unsupported("$op of an INTERVAL") }
+    // The same here.
     let _ = wider(a.kind, b.kind) catch { SqlError { .. } => fail no }
     .None
 }
@@ -242,7 +245,7 @@ fn bind_span_call(name: str, args: Vec<Expr>, s: Scope) -> Option<Bound> fails {
                 if i >= n { list.push(.Literal { value: .Whole(0), kind: .Int }); continue }
                 let want: Type = if i == most - 1 && most != 2 { .Decimal { precision: 18, scale: 6 } } else { .Int }
                 if !(b[i].kind.is_number() || b[i].kind is .Null) { fail unsupported("$name of ${sql_name(b[i].kind)}") }
-                list.push(if b[i].kind == want || b[i].kind is .Null { b[i].what.clone() } else { casting(b[i].what, b[i].kind, want, false)? })
+                list.push(if b[i].kind == want || b[i].kind is .Null { b[i].what.clone() } else { casting(b[i].what.clone(), b[i].kind, want, false)? })
             }
             let kind: Type = match name { "make_dt_interval" => .Span { from: 2, to: 5 }, "make_ym_interval" => .Span { from: 0, to: 1 }, _ => .Calendar }
             if name == "try_make_interval" { return .Some(Bound { what: call_of("\0try", [call_of("make_interval", list)]), kind, nullable: true }) }

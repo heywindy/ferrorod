@@ -1,0 +1,204 @@
+/// `DataFrame.inputFiles`: the files that a plan reads. Spark asks its smaller plan, so files that a filter or a limit can do without are not
+/// among them. Which ones these are depends on what Spark knows of each file, and is refused where it can matter.
+namespace ferrorod
+
+/// `sources`: with `places`, and what is told are the names of `source_read`. `whole`: nothing above can do without some of the rows. `places`: what is asked for is where somebody looks for files, and not which are there.
+struct Search { places: bool = false, sources: bool = false, whole: bool = true, names: Vec<str> = [], own: Vec<str> = [], deep: u64 = 0 }
+
+priv fn may_leave_out(what: str) -> SqlError { unsupported("inputFiles of $what, where only Spark knows which files it leaves out") }
+
+priv fn Search.under(s: Search, whole: bool) -> Search { Search { places: s.places, sources: s.sources, whole: s.whole && whole, names: s.names.clone(), own: s.own.clone(), deep: s.deep + 1 } }
+
+/// Files in folders for each value, or of Delta, may be left out. Of others Spark tells all.
+priv fn Search.may(s: Search, files: Vec<str>) fails { SqlError } {
+    if s.whole { return }
+    for f in files { let parts = f.split("/"); for p in parts[0..parts.len() - 1] { if p.contains("=") { fail may_leave_out("a part of a partitioned table") } } }
+}
+
+/// `Some(true)`: it lets every row pass. `Some(false)`: none.
+priv fn certain(e: Expr) -> Option<bool> { if e is .Literal { value: .Bool(b), .. } { .Some(b) } else { .None } }
+
+priv fn certain_asked(e: spark.connect.Expression) -> Option<bool> {
+    match e.expr_type {
+        .Some(.ExpressionString(x)) => match x.expression.trim().lower() { "true" => .Some(true), "false" => .Some(false), _ => .None },
+        .Some(.Literal(l)) => if l.literal_type is .Some(.Boolean(b)) { .Some(b) } else { .None },
+        _ => .None,
+    }
+}
+
+fn Service.input_files(s: Service, r: spark.connect.Relation) -> Vec<str> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out: Vec<str> = []
+    s.files_below(r, Search {}, mut out)?
+    out
+}
+
+priv fn add_new(mut out: Vec<str>, files: Vec<str>) { for f in files { if !out.contains(f) { out.push(f.clone()) } } }
+
+fn Service.files_below(s: Service, r: spark.connect.Relation, at: Search, mut out: Vec<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    // What is kept in memory is read from there.
+    if s.held.len() > 0 && !at.places { if s.held.find(known_by(r)) is .Some(_) { return } }
+    let .Some(kind) = r.rel_type else { if at.places { fail unsupported("a part of a plan that is only named") }; return }
+    match kind {
+        .LocalRelation(_) | .CachedLocalRelation(_) | .Range(_) | .CachedRemoteRelation(_) => return,
+        .Read(x) => match x.read_type {
+            .Some(.DataSource(f)) => { s.files_of_source(f, at, mut out)?; return },
+            .Some(.NamedTable(n)) => {
+                for o in n.options { let _ = o; fail unsupported("inputFiles of a table with options") }
+                s.files_of_name(std.text.join(name_parts(n.unparsed_identifier)?, "\0"), at, mut out)?
+                return
+            },
+            _ => fail unsupported("inputFiles of such a source"),
+        },
+        .Extension(x) => {
+            let .Some(name) = table_of_delta(x, s.views)? else { fail unsupported("inputFiles of such a DataFrame") }
+            s.files_of_name(name, at, mut out)?
+            return
+        },
+        .Sql(q) => { s.files_of_text(q, at, mut out)?; return },
+        _ => {},
+    }
+    let sides = other_inputs(r)
+    if sides.len() > 0 { for side in sides { s.files_below(side, at, mut out)? }; return }
+    let .Some(input) = input_of(r) else { fail unsupported("inputFiles of such a DataFrame") }
+    let whole = match kind {
+        .Filter(x) => {
+            let sure: Option<bool> = { let x_in = x.view(); if x_in.condition is .Some(e) { certain_asked(e) } else { .None } }
+            if sure == .Some(false) && !at.places { return }
+            sure == .Some(true)
+        },
+        .Limit(x) => { if x.view().limit == 0 && !at.places { return }; false },
+        .Offset(_) | .Tail(_) => false,
+        .Aggregate(x) => x.view().grouping_expressions.len() > 0,
+        _ => true,
+    }
+    s.files_below(input, at.under(whole), mut out)?
+}
+
+/// `spark.read`, and the folder of a table.
+priv fn Service.files_of_source(s: Service, f: spark.connect.Read_DataSource, at: Search, mut out: Vec<str>) fails { SqlError } {
+    if at.sources { if (f.format ?? "parquet").lower() != "delta" { add_new(mut out, [std.text.to_hex(f.encode())]) }; return }
+    if at.places {
+        let paths = wanted_of(std.text.to_hex(f.encode()))?.paths
+        if paths.len() == 0 { fail unsupported("a source without a path") }
+        add_new(mut out, paths)
+        return
+    }
+    let files = if (f.format ?? "").lower() == "delta" {
+        if !at.whole { fail may_leave_out("a part of a table of Delta") }
+        let asks = false
+        for o in f.options { if o.key.lower() != "path" { asks = true } }
+        if asks { s.files_read_by(f)? } else {
+            let w = wanted_of(std.text.to_hex(f.encode()))?
+            if w.paths.len() != 1 { fail unsupported("inputFiles of several folders of Delta") }
+            s.files_of_folder(bare_path(w.paths[0])?)?
+        }
+    } else { s.files_read_by(f)? }
+    at.may(files)?
+    add_new(mut out, files)
+}
+
+priv fn Service.files_of_folder(s: Service, path: str) -> Vec<str> fails { SqlError } {
+    let .Some(i) = folder_at(s.views, path, false)? else { fail not_a_folder(path) }
+    let out: Vec<str> = []
+    for (piece, _) in files_told(s.views[i].said(PIECES) ?? "") { out.push("file:$path/$piece") }
+    out
+}
+
+/// The same for a table or a view that is there. `false`: it is a folder of Delta, which is `place`.
+priv fn Service.files_of_one_named(s: Service, v: View, place: Option<str>, at: Search, mut out: Vec<str>) -> bool needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if at.places {
+        if v.query != "" && !at.sources { fail unsupported("the files of a view in a database") }
+        if v.home != "" && place is .None && v.said(PLACE) is .None { return true }
+    } else if v.cached { return true }
+    if v.query != "" { s.files_of_query(parse(v.query, s.zone != "UTC", [], .None, Memory.of(s.views).zone.tongue())?, Search { places: at.places, sources: at.sources, whole: at.whole, deep: at.deep + 1 }, mut out)?; return true }
+    if v.home == "" {
+        if v.made.len() == 0 { fail unsupported("inputFiles of the view ${v.name}") }
+        let r = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("inputFiles of the view ${v.name}") }
+        // Of a view that stands in for an older one of its name only that one knows more.
+        if at.own.contains(v.name.lower()) { fail unsupported("inputFiles of a view that had the name of what it reads") }
+        let own = at.own.clone()
+        own.push(v.name.lower())
+        s.files_below(r, Search { places: at.places, sources: at.sources, whole: at.whole, own, deep: at.deep + 1 }, mut out)?
+        return true
+    }
+    if place is .None {
+        // A table that has files of its own there.
+        if v.said(PLACE) is .Some(path) { if placed(v, path) is .Named { name: own, .. } { s.files_of_wanted(own, at, mut out)?; return true } }
+        fail unsupported("inputFiles of a table without LOCATION, because it is in memory and has no files")
+    }
+    false
+}
+
+/// A table, a view or a folder.
+priv fn Service.files_of_name(s: Service, name: str, at: Search, mut out: Vec<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if at.names.contains(name.lower()) { return }
+    if at.deep > 50 { fail unsupported("inputFiles of a view that reads itself") }
+    let place: Option<str> = folder_of(s.views, name)
+    if place_of_view(s.views, name) is .Some(i) { if s.files_of_one_named(s.views[i], place, at, mut out)? { return } }
+    let .Some(path) = place else {
+        // `parquet.` and a path in quotes.
+        let parts = name.split("\0")
+        if parts.len() == 2 && ["json", "csv", "text", "parquet", "orc"].to_vec().contains(parts[0].lower()) {
+            s.files_of_source(spark.connect.Read_DataSource { format: .Some(parts[0].lower()), paths: [parts[1].clone()] }, at, mut out)?
+            return
+        }
+        fail not_found(name)
+    }
+    if at.places { out.push(path); return }
+    if !at.whole { fail may_leave_out("a part of a table of Delta") }
+    add_new(mut out, s.files_of_folder(path)?)
+}
+
+/// The same for a name that `file_source` gave.
+priv fn Service.files_of_wanted(s: Service, own: str, at: Search, mut out: Vec<str>) fails { SqlError } {
+    let id = own[NEEDS_FILE.len() + 1..own.len()].clone()
+    let bad = unsupported("inputFiles of such a table")
+    let data = std.text.from_hex(id) catch { std.Malformed { .. } => fail bad }
+    let f = spark.connect.Read_DataSource.decode(data.view_of(), DEEP) catch { proto.Error { .. } => fail bad }
+    s.files_of_source(f, at, mut out)?
+}
+
+priv fn Service.files_of_text(s: Service, q: spark.connect.SQL, at: Search, mut out: Vec<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = Memory.of(s.views)
+    s.files_of_query(parse(q.query, s.zone != "UTC", given_to(q, m.zone)?, .None, m.zone.tongue())?, at, mut out)?
+}
+
+priv fn Service.files_of_query(s: Service, q: Select, before: Search, mut out: Vec<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let at = before.under(q.limit is .None && q.skip == 0)
+    for w in q.with {
+        // What nobody names is not read.
+        if at.places || q.words.contains(w.name.lower()) { s.files_of_query(w.of, at, mut out)? }
+        at.names.push(w.name.lower())
+    }
+    s.files_of_one(q, at, mut out)?
+    for u in q.more { s.files_of_one(u.of, at, mut out)? }
+}
+
+priv fn Service.files_of_one(s: Service, q: Select, at: Search, mut out: Vec<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let sums = q.group.len() > 0
+    let asks: Vec<Expr> = []
+    for i in q.items { asks.push(i.what.clone()) }
+    for e in [q.filter.clone(), q.having.clone(), q.qualify.clone()] { if e is .Some(x) { asks.push(x.clone()) } }
+    for e in asks { if asks_inside(e) { fail unsupported("inputFiles of a query with another one in an expression") } }
+    let whole = q.having is .None
+    if !sums { for i in q.items { let names: Vec<str> = []; called_in(i.what, mut names); for n in names { if is_aggregate(n) { whole = false } } } }
+    if q.filter is .Some(f) { match certain(f) { .Some(true) => {}, .Some(false) => if !at.places { return }, .None => whole = false } }
+    s.files_of_from(q.source, at.under(whole), mut out)?
+}
+
+priv fn Service.files_of_from(s: Service, of: Source, at: Search, mut out: Vec<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    match of {
+        .Nothing | .Values { .. } | .Range { .. } => {},
+        .Named { name, .. } => if name.starts_with(NEEDS_FILE) { s.files_of_wanted(name, at, mut out)? } else { s.files_of_name(name, at, mut out)? },
+        .Query { of: inner, .. } => s.files_of_query(inner.view(), at, mut out)?,
+        .Lateral { of: inner, .. } | .Renamed { of: inner, .. } => s.files_of_from(inner.view(), at, mut out)?,
+        .Join { left, right, .. } => { s.files_of_from(left.view(), at, mut out)?; s.files_of_from(right.view(), at, mut out)? },
+        .Function { name, args, .. } if name == TRAVEL => {
+            let .Some(path) = folder_of(s.views, is_text(args[0]) ?? "") else { fail unsupported("inputFiles of an old version of a table without LOCATION") }
+            let .Literal { value: .Whole(n), .. } = args[2] else { fail unsupported("inputFiles of a table at a time") }
+            let option = spark.connect.Read_DataSource_OptionsEntry { key: "versionAsOf", value: "$n" }
+            s.files_of_source(spark.connect.Read_DataSource { format: .Some("delta"), paths: [path], options: [option] }, at, mut out)?
+        },
+        _ => fail unsupported("inputFiles of such a query"),
+    }
+}

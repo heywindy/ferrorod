@@ -1,0 +1,288 @@
+/// Aggregates over the frames of windows.
+///
+/// A frame is the rows from `lo` up to `hi` along the sorted rows, and from one row to the next neither of them goes back. So what most
+/// functions give can be kept up to date on the way, however wide the frames are. Every core takes whole partitions.
+namespace ferrorod
+
+/// The frame of each row, along the line. The rows are those from `from` on.
+priv struct Spans { from: u64, lo: Vec<u64>, hi: Vec<u64> }
+
+/// What the frames of some partitions give: the row where the value stands, or the value itself.
+priv enum Framed { Places(Vec<u64>), Counts(Vec<i64>), Values(Vec<Value>) }
+
+/// Less in the order of the window. NaN is the largest number, and comes first when the order goes down.
+priv fn is_less(x: f64, y: f64, down: bool) -> bool {
+    if x != x { return down && y == y }
+    if y != y { return !down }
+    x < y
+}
+
+/// Whether a row with `y` stands before the range of a row with `x`. NULL is near to NULL only. `earlier`: it stands before the row itself.
+priv fn is_below(x: Option<f64>, y: Option<f64>, earlier: bool, f: Frame, down: bool) -> bool {
+    let .Some(n) = f.from else { return false }
+    match x {
+        .None => earlier && !(y is .None),
+        .Some(a) => match y { .None => earlier, .Some(b) => is_less(b, a + n.to_f64(), down) },
+    }
+}
+
+/// Whether it stands behind the range.
+priv fn is_above(x: Option<f64>, y: Option<f64>, earlier: bool, f: Frame, down: bool) -> bool {
+    let .Some(n) = f.to else { return false }
+    match x {
+        .None => !earlier && !(y is .None),
+        .Some(a) => match y { .None => !earlier, .Some(b) => is_less(a + n.to_f64(), b, down) },
+    }
+}
+
+/// The frames of the partition from `from` to `to` by the distance of its keys, `own`.
+priv fn Spans.add_near(mut s: Spans, own: Vec<Option<f64>>, from: u64, f: Frame, down: bool) {
+    let size = own.len()
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 0..size {
+        while lo < size && is_below(own[i], own[lo], lo < i, f, down) { lo += 1 }
+        while hi < size && !is_above(own[i], own[hi], hi < i, f, down) { hi += 1 }
+        s.lo.push(from + if lo < hi { lo } else { hi })
+        s.hi.push(from + hi)
+    }
+}
+
+/// The frames of a partition by so many rows before and after.
+priv fn Spans.add_counted(mut s: Spans, from: u64, to: u64, f: Frame) {
+    for i in from..to {
+        let first = match f.from { .Some(n) => i.to_i64() + n, .None => from.to_i64() }
+        let end = match f.to { .Some(n) => i.to_i64() + n + 1, .None => to.to_i64() }
+        let hi = std.num.clamp(end, from.to_i64(), to.to_i64())
+        s.lo.push(std.num.clamp(first, from.to_i64(), hi).to_u64())
+        s.hi.push(hi.to_u64())
+    }
+}
+
+/// The frames of a partition up to each row and its equals.
+priv fn Spans.add_running(mut s: Spans, from: u64, to: u64, which: Vec<u64>, whole: bool) {
+    let i = from
+    while i < to {
+        let end = i + 1
+        while end < to && (whole || which[i] == which[end]) { end += 1 }
+        for _ in i..end { s.lo.push(from); s.hi.push(end) }
+        i = end
+    }
+}
+
+/// The frames of the rows from `from` to `end`, which are whole partitions.
+priv fn spans_of(w: Win, l: Lined, from: u64, end: u64, most: Option<i64>) -> Spans fails { SqlError } {
+    let s = Spans { from, lo: Vec.with_capacity(end - from), hi: Vec.with_capacity(end - from) }
+    let whole = l.keys.len() == l.groups || match w.frame { .Some(f) => f.from is .None && f.to is .None, .None => false }
+    let at = from
+    while at < end {
+        let to = part_end(l.whose, at)
+        match w.frame {
+            .Some(f) if f.rows => s.add_counted(at, to, f),
+            .Some(f) if !(f.from is .None && (f.to is .None || f.to == Option.Some(0i64))) => {
+                let down = l.keys[l.groups].down
+                s.add_near(measures(l, at, to, f, down, most)?, at, f, down)
+            },
+            _ => s.add_running(at, to, l.which, whole),
+        }
+        at = to
+    }
+    s
+}
+
+/// What is wrong with a frame that is measured by the keys, whatever the rows are.
+priv fn refuse_range(f: Frame, l: Lined) fails { SqlError } {
+    if l.keys.len() == l.groups { fail SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_WITHOUT_ORDER", message: "A range window frame cannot be used in an unordered window specification." } }
+    if l.keys.len() > l.groups + 1 { fail SqlError { class: "DATATYPE_MISMATCH.RANGE_FRAME_MULTI_ORDER", message: "A range window frame with value boundaries cannot be used in a window specification with multiple order by expressions." } }
+    if f.unit > 0 && f.unit < 20 { fail unsupported("a frame over a range of months") }
+}
+
+/// `first_value` and `last_value`: the row of the frame that they take. `skip`: not one with NULL.
+priv fn ends_taken(c: Col, places: Vec<u64>, s: Spans, last: bool, skip: bool) -> Vec<u64> {
+    let n = s.lo.len()
+    let out: Vec<u64> = Vec.with_capacity(n)
+    if !skip || !c.can_be_hole() {
+        for i in 0..n { out.push(if s.lo[i] == s.hi[i] { EMPTY } else { places[if last { s.hi[i] - 1 } else { s.lo[i] }] }) }
+        return out
+    }
+    // The next row with a value at or behind each row, or the last one at or before it.
+    let near: Vec<u64> = Vec.filled(n, EMPTY)
+    let known = EMPTY
+    for k in 0..n {
+        let i = if last { k } else { n - 1 - k }
+        if !c.is_hole(places[s.from + i]) { known = s.from + i }
+        near[i] = known
+    }
+    for i in 0..n {
+        if s.lo[i] == s.hi[i] { out.push(EMPTY); continue }
+        let k = near[(if last { s.hi[i] - 1 } else { s.lo[i] }) - s.from]
+        out.push(if k == EMPTY || k < s.lo[i] || k >= s.hi[i] { EMPTY } else { places[k] })
+    }
+    out
+}
+
+/// `nth_value`: the `nth` row of the frame, or the `nth` one with a value.
+priv fn nth_taken(c: Col, places: Vec<u64>, s: Spans, nth: u64, skip: bool) -> Vec<u64> {
+    let n = s.lo.len()
+    let out: Vec<u64> = Vec.with_capacity(n)
+    if !skip || !c.can_be_hole() {
+        for i in 0..n { let k = s.lo[i] + (nth - 1); out.push(if nth > n || k >= s.hi[i] { EMPTY } else { places[k] }) }
+        return out
+    }
+    // The rows with a value, and how many of them stand before each row.
+    let full: Vec<u64> = []
+    let before: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { before.push(full.len()); if !c.is_hole(places[s.from + i]) { full.push(s.from + i) } }
+    for i in 0..n {
+        if s.lo[i] == s.hi[i] || nth > n { out.push(EMPTY); continue }
+        let k = before[s.lo[i] - s.from] + (nth - 1)
+        out.push(if k >= full.len() || full[k] >= s.hi[i] { EMPTY } else { places[full[k]] })
+    }
+    out
+}
+
+/// Whether the cell `a` is better than the cell `b`: larger, or smaller for `min`.
+priv fn is_better(c: Col, a: u64, b: u64, up: bool) -> bool {
+    if c.cells is .Whole { of, .. } { return if up { of[a] > of[b] } else { of[a] < of[b] } }
+    let d = compare(c.at(a), c.at(b))
+    if up { d > 0 } else { d < 0 }
+}
+
+/// `min` and `max`: the row of the frame with the best value, the first one of equals.
+priv fn best_taken(c: Col, places: Vec<u64>, s: Spans, up: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(s.lo.len())
+    // Rows that can still be the best of a frame to come: each is worse than the one before it.
+    let line: Vec<u64> = []
+    let head: u64 = 0
+    let next = s.from
+    for i in 0..s.lo.len() {
+        if next < s.lo[i] { next = s.lo[i] }
+        while next < s.hi[i] {
+            if !c.is_hole(places[next]) {
+                while line.len() > head && is_better(c, places[next], places[line[line.len() - 1]], up) { line.truncate(line.len() - 1) }
+                line.push(next)
+            }
+            next += 1
+        }
+        while head < line.len() && line[head] < s.lo[i] { head += 1 }
+        out.push(if head < line.len() && line[head] < s.hi[i] { places[line[head]] } else { EMPTY })
+    }
+    out
+}
+
+/// How many rows of each frame count.
+priv fn many_in(c: Col, places: Vec<u64>, s: Spans, only_true: bool) -> Vec<i64> {
+    let up_to: Vec<i64> = Vec.with_capacity(s.lo.len() + 1)
+    let many: i64 = 0
+    up_to.push(0)
+    for i in 0..s.lo.len() {
+        let p = places[s.from + i]
+        if !c.is_hole(p) && (!only_true || c.at(p) == Value.Bool(true)) { many += 1 }
+        up_to.push(many)
+    }
+    let out: Vec<i64> = Vec.with_capacity(s.lo.len())
+    for i in 0..s.lo.len() { out.push(up_to[s.hi[i] - s.from] - up_to[s.lo[i] - s.from]) }
+    out
+}
+
+/// Sums and averages of whole numbers and decimals, as differences of running sums. None where these are not exact, or not such numbers.
+priv fn added(name: str, c: Col, places: Vec<u64>, s: Spans, how: Summed) -> Option<Vec<Value>> needs { std.tasks.Tasks } fails { SqlError } {
+    if !(name == "sum" || name == "avg" || name == "mean") { return .None }
+    let (of, scale): (Vec<i64>, i64) = match c.cells { .Whole { of, tag: .Whole } => (of.clone(), 0), .Whole { of, tag: .Units(k) } => (of.clone(), k + 0), _ => return .None }
+    // An average of whole numbers adds up DOUBLE, which is exact up to 2^53.
+    let most: i64 = if name != "sum" && how.kind is .Double { 9007199254740992 } else { 9223372036854775807 }
+    let sums: Vec<i64> = Vec.with_capacity(s.lo.len() + 1)
+    let many: Vec<i64> = Vec.with_capacity(s.lo.len() + 1)
+    let (sum, count): (i64, i64) = (0, 0)
+    sums.push(0)
+    many.push(0)
+    // Half of the room, so that the difference of two sums fits too.
+    for i in 0..s.lo.len() {
+        let p = places[s.from + i]
+        if !c.is_hole(p) { sum = sum.checked_add(of[p]) catch { std.Overflow => return .None }; count += 1; if sum > most / 2 || sum < -(most / 2) { return .None } }
+        sums.push(sum)
+        many.push(count)
+    }
+    let out: Vec<Value> = Vec.with_capacity(s.lo.len())
+    let t = Tally.new(how.old, how.loose)
+    t.scale = scale
+    for i in 0..s.lo.len() {
+        let (a, b) = (s.lo[i] - s.from, s.hi[i] - s.from)
+        t.count = many[b] - many[a]
+        t.whole = sums[b] - sums[a]
+        t.double = t.whole.to_f64()
+        out.push(Tally.result(t, name, how.kind)?)
+    }
+    .Some(out)
+}
+
+/// Any other aggregate. It goes on from the row before where the frames begin at the same row, and begins again where they do not.
+priv fn tallied(name: str, c: Col, places: Vec<u64>, s: Spans, how: Summed) -> Vec<Value> needs { std.tasks.Tasks } fails { SqlError } {
+    let out: Vec<Value> = Vec.with_capacity(s.lo.len())
+    let t = Tally.new(how.old, how.loose)
+    let (lo, hi) = (EMPTY, EMPTY)
+    for i in 0..s.lo.len() {
+        if s.lo[i] == lo && s.hi[i] == hi { let same = out[out.len() - 1].clone(); out.push(same); continue }
+        if s.lo[i] == s.hi[i] && name == "count_min_sketch" { fail unsupported("count_min_sketch of no rows") }
+        if s.lo[i] != lo { t = Tally.new(how.old, how.loose); lo = s.lo[i]; hi = lo }
+        while hi < s.hi[i] { Tally.add(mut t, name, c.at(places[hi]))?; hi += 1 }
+        out.push(Tally.result(t, name, how.kind)?)
+    }
+    out
+}
+
+/// What an aggregate gives for each of these frames.
+priv fn framed(name: str, c: Col, places: Vec<u64>, s: Spans, how: Summed) -> Framed needs { std.tasks.Tasks } fails { SqlError } {
+    match name {
+        "first" | "first_value" | "any_value" => .Places(ends_taken(c, places, s, false, false)),
+        "last" | "last_value" => .Places(ends_taken(c, places, s, true, false)),
+        "min" | "max" => .Places(best_taken(c, places, s, name == "max")),
+        "nth_value" => .Places(nth_taken(c, places, s, how.nth, how.skip_null)),
+        "count" => .Counts(many_in(c, places, s, false)),
+        "count_if" => .Counts(many_in(c, places, s, true)),
+        _ => {
+            if name.ends_with("\0") { return .Places(ends_taken(c, places, s, name.starts_with("last"), true)) }
+            if added(name, c, places, s, how)? is .Some(v) { return .Values(v.clone()) }
+            .Values(tallied(name, c, places, s, how)?)
+        },
+    }
+}
+
+/// An aggregate over the frames of all rows, on all cores. Its values stand in the order of the rows, or in that of the window if they may.
+priv fn over_frames(w: Win, c: Col, l: Lined, how: Summed, most: Option<i64>) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let n = l.places.len()
+    if w.frame is .Some(f) { if !f.rows && !(f.from is .None && (f.to is .None || f.to == Option.Some(0i64))) && n > 0 { refuse_range(f, l)? } }
+    let shares: Vec<std.Result<Framed, SqlError>> = std.tasks.par_map(parts_of_line(l.whose), |p| {
+        try { .Ok(framed(w.name, c, l.places, spans_of(w, l, p.0, p.1, most)?, how)?) } catch { x => .Err(x) }
+    })
+    let all: Vec<Framed> = []
+    for x in move shares { match move x { .Ok(v) => all.push(v), .Err(e) => fail e } }
+    let there: Vec<u64> = []
+    if !l.stay { there = Vec.filled(n, 0); for k in 0..n { there[l.places[k]] = k } }
+    put_together(all, c, there, n)
+}
+
+/// What the partitions gave, one after the other. `there`: where each row stands along the line, when the values go back to the order of the rows.
+priv fn put_together(move all: Vec<Framed>, c: Col, there: Vec<u64>, n: u64) -> Col needs { std.tasks.Tasks } {
+    let taken: Vec<u64> = []
+    let counts: Vec<i64> = []
+    let values: Vec<Value> = []
+    for x in move all {
+        match move x {
+            .Places(v) => { if taken.len() == 0 { taken = v } else { taken.append_copy(v) } },
+            .Counts(v) => { if counts.len() == 0 { counts = v } else { counts.append_copy(v) } },
+            .Values(v) => { if values.len() == 0 { values = v } else { for k in move v { values.push(k) } } },
+        }
+    }
+    if taken.len() > 0 { return fetched(c, taken, there) }
+    let made: Col = if counts.len() > 0 { Col { cells: .Whole { of: counts, tag: .Whole }, holes: [] } } else { Col.of(values) }
+    if there.len() < n || n == 0 { made } else { made.pick(there) }
+}
+
+/// The cells at these places, and NULL where there is none.
+priv fn fetched(c: Col, taken: Vec<u64>, there: Vec<u64>) -> Col needs { std.tasks.Tasks } {
+    let known: Vec<bool> = Vec.with_capacity(taken.len())
+    let from: Vec<u64> = Vec.with_capacity(taken.len())
+    for k in 0..taken.len() { let p = taken[if there.len() == 0 { k } else { there[k] }]; known.push(p != EMPTY); from.push(if p == EMPTY { 0 } else { p }) }
+    c.pick_or_null(from, known)
+}

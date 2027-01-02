@@ -1,0 +1,35 @@
+/// In which order an operation asks for its operands. An operand that is not asked for cannot fail. The table is that of spec/Errors.lean, where
+/// it is proved that the order shows only when an operand fails; tests/asks.py compares the two. Only `eval` reads it: a way for whole columns
+/// works out everything, and leaves the work to `eval` as soon as anything fails.
+namespace ferrorod
+
+@derive(Eq, Copy)
+pub enum Asks {
+    /// From the left, up to the first NULL, which is the answer.
+    Stops,
+    /// All of them. A NULL is a value like others.
+    All,
+    /// All of them, and only then a NULL is the answer.
+    Every,
+    /// First the divisor. After NULL the other side is not asked for, nor after 0 where that gives NULL.
+    Divides,
+    /// From the left, up to the first that is not NULL, which is the answer.
+    First,
+    /// The first, and the second only if the first is NaN.
+    Nan,
+    /// The first is a number, and says which other one is the answer.
+    Named,
+}
+
+pub fn asks_of(name: str) -> Asks {
+    match name {
+        "/" | "%" | "div" | "pmod" | "\0/" | "\0%" | "\0pmod" => .Divides,
+        "<=>" | "array" | "struct" | "map" | "concat_ws" | "to_json" | "isnan" | "greatest" | "least" | "hash" | "xxhash64" | "format_string" |
+        "array_append" | "array_prepend" | "array_repeat" | "array_insert" | "mask" | "raise_error" | "\0assert" => .All,
+        "parse_url" => .Every,
+        "coalesce" => .First,
+        "nanvl" => .Nan,
+        "elt" => .Named,
+        _ => .Stops,
+    }
+}

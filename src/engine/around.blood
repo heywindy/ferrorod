@@ -1,0 +1,221 @@
+/// What a query inside of an expression reads of the row around it. A name is looked for in its own tables first, and only one that is not there is a column of that row: who takes every name
+/// for one reads too much, and then a window stays that Spark leaves out (`only_what_is_read` and `a_name_is_not_a_reading` in spec/Reads.lean).
+namespace ferrorod
+
+/// Stands for a query inside of an expression, where only what is read is asked for: its arguments are the names that mean the row around it.
+pub const READ_AROUND: str = "\0around"
+
+/// Columns are known by two words in small letters: of which table, and the name. `bodies`: the queries of WITH that are seen here.
+struct Names_around { views: Vec<View>, bodies: Vec<(str, Vec<(str, str)>)> = [], out: Vec<Expr> = [] }
+
+/// The query as it reads its source, with what its inner queries read of each row in their place. One of which nobody knows that stays, and then all may be read.
+fn read_of_queries(q: Select, views: Vec<View>) -> Select needs { std.tasks.Tasks, Python } {
+    let out = own_select(q)
+    for i in mut out.items { i.what = read_of_query(i.what, views) }
+    if out.filter is .Some(e) { out.filter = .Some(read_of_query(e, views)) }
+    if out.having is .Some(e) { out.having = .Some(read_of_query(e, views)) }
+    if out.qualify is .Some(e) { out.qualify = .Some(read_of_query(e, views)) }
+    for e in mut out.group { e = read_of_query(e, views) }
+    out
+}
+
+fn read_of_query(e: Expr, views: Vec<View>) -> Expr needs { std.tasks.Tasks, Python } { if asks(e) { changed(e, .Around(without_rows(views, false))) catch { SqlError { .. } => e.clone() } } else { e.clone() } }
+
+/// What stands for this query. `None`: what it reads is not known.
+fn names_around(q: Select, views: Vec<View>) -> Option<Expr> needs { std.tasks.Tasks, Python } {
+    let a = Names_around { views: copies_of_columns(views) }
+    if a.query(q, []) is .None { return names_missing(q, views) }
+    .Some(.Call { name: READ_AROUND, args: a.out, distinct: false })
+}
+
+/// The same for a query whose tables are only known once it is planned: a DataFrame, a function, a pivot. It is planned without rows and without a row around it. A name that is not found then is
+/// one that is read of that row, and it is there the next time. `None`: something else is wrong with it.
+priv fn names_missing(q: Select, views: Vec<View>) -> Option<Expr> needs { std.tasks.Tasks, Python } {
+    let around: Vec<Column> = []
+    loop {
+        let all: Vec<View> = []
+        for v in views { if v.name != OUTER { all.push(v.again()) } }
+        if around.len() > 0 { all.push(View { name: OUTER, table: Table.of(around.clone(), [around.map(|_| Value.Null)], .Sure), home: NEEDS_FILE }) }
+        let missing: Option<Column> = try { let _ = run(q, all, true)?; .None } catch { e => .Some(column_missing(e) ?? (return .None)) }
+        let .Some(c) = missing else { break }
+        if around.any(|x| x.of == c.of && x.name == c.name) { return .None }
+        around.push(c)
+    }
+    .Some(.Call { name: READ_AROUND, args: around.map(|c| Expr.Name { of: c.of.clone(), name: c.name.clone() }), distinct: false })
+}
+
+/// The name that an error says it did not find.
+priv fn column_missing(e: SqlError) -> Option<Column> {
+    if !e.class.starts_with("UNRESOLVED_COLUMN") { return .None }
+    let after = e.message.split(" with name `")
+    if after.len() < 2 { return .None }
+    let parts = after[1].split("` cannot be resolved")[0].split("`.`")
+    if parts.len() > 2 { return .None }
+    .Some(Column { of: if parts.len() == 2 { parts[0].clone() } else { "" }, name: parts[parts.len() - 1].clone(), kind: .Null, nullable: true })
+}
+
+/// Only the names of the columns are looked at.
+priv fn copies_of_columns(views: Vec<View>) -> Vec<View> { let out: Vec<View> = []; for v in views { if !v.name.starts_with("\0") { out.push(v.as_columns()) } }; out }
+
+/// Reads a query, and gives the columns that it has. `beside`: what it sees besides its own tables, as the left side of a LATERAL.
+priv fn Names_around.query(mut a: Names_around, q: Select, beside: Vec<(str, str)>) -> Option<Vec<(str, str)>> {
+    let many = a.bodies.len()
+    for w in q.with { let own = a.query(w.of, []) ?? (return .None); a.bodies.push((w.name.lower(), own)) }
+    let near = a.source(q.source) ?? (return .None)
+    let seen = near.clone()
+    for c in beside { seen.push(c.clone()) }
+    if q.filter is .Some(e) { a.expr(e, seen) ?? (return .None) }
+    // The name of an item goes before what is around, for the items after it and for what comes after all of them.
+    for i in q.items {
+        a.expr(i.what, seen) ?? (return .None)
+        if i.name is .Some(n) { seen.push(("", n.lower())) }
+    }
+    for e in q.group { a.expr(e, seen) ?? (return .None) }
+    if q.having is .Some(e) { a.expr(e, seen) ?? (return .None) }
+    if q.qualify is .Some(e) { a.expr(e, seen) ?? (return .None) }
+    for o in q.order { a.expr(o.by, seen) ?? (return .None) }
+    for u in q.more { a.query(u.of, beside) ?? (return .None) }
+    a.bodies.truncate(many)
+    shown_by(q.items, near)
+}
+
+/// The columns of a query by its items.
+priv fn shown_by(items: Vec<Item>, near: Vec<(str, str)>) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    for i in items {
+        if i.what is .Star(s) {
+            let (of, less) = star_of(s)
+            if less.len() > 0 { return .None }
+            for c in near { if of == "" || c.0 == of.lower() { out.push(c.clone()) } }
+            continue
+        }
+        for n in i.more { out.push(("", n.lower())) }
+        if i.name is .Some(n) { out.push(("", n.lower())); continue }
+        if i.what is .Name { of, name } { out.push((of.lower(), name.lower())) }
+    }
+    .Some(out)
+}
+
+priv fn known_as(alias: str, columns: Vec<(str, str)>) -> Vec<(str, str)> { if alias == SAME { columns.clone() } else { columns.map(|c| (alias.lower(), c.1.clone())) } }
+
+/// The columns of what a query reads. `None`: nobody says here which there are.
+priv fn Names_around.source(mut a: Names_around, s: Source) -> Option<Vec<(str, str)>> {
+    match s {
+        .Nothing => .Some([]),
+        .Given(t) => .Some(t.columns.map(|c| (c.of.lower(), c.name.lower()))),
+        .Named { name, alias } => {
+            let i = a.bodies.len()
+            while i > 0 { i -= 1; if a.bodies[i].0 == name.lower() { return .Some(known_as(alias, a.bodies[i].1)) } }
+            let at = place_of_view(a.views, name) ?? (return .None)
+            let v = a.views[at]
+            if v.waits || !(v.broken is .None) || v.table.columns.len() == 0 { return .None }
+            .Some(v.table.columns.map(|c| (alias.lower(), c.name.lower())))
+        },
+        .Query { of, alias } => .Some(known_as(alias, a.query(of.view(), []) ?? (return .None))),
+        .Values { rows, alias } => {
+            for r in rows { for e in r { a.expr(e, []) ?? (return .None) } }
+            let out: Vec<(str, str)> = []
+            if rows.len() > 0 { for i in 0..rows[0].len() { out.push((alias.lower(), "col${i + 1}")) } }
+            .Some(out)
+        },
+        .Range { args, alias } => { for e in args { a.expr(e, []) ?? (return .None) }; .Some([(alias.lower(), "id")]) },
+        .Renamed { of, names } => { let own = a.source(of.view()) ?? (return .None); let alias = if own.len() > 0 { own[0].0.clone() } else { "" }; .Some(names.map(|n| (alias.clone(), n.lower()))) },
+        .Join { left, right, kind, on, using } => {
+            if using.contains(NATURAL) { return .None }
+            let out = a.source(left.view()) ?? (return .None)
+            let both = out.clone()
+            for c in a.source(right.view()) ?? (return .None) { both.push(c.clone()) }
+            if on is .Some(e) { a.expr(e, both) ?? (return .None) }
+            .Some(if kind is .Semi | .Anti { out } else { both })
+        },
+        _ => .None,
+    }
+}
+
+/// Keeps the names in `e` that no column of `seen` has.
+priv fn Names_around.expr(mut a: Names_around, e: Expr, seen: Vec<(str, str)>) -> Option<()> {
+    match e {
+        .Name { of, name } => {
+            let (table, own) = (of.lower(), name.lower())
+            // `a.b` is also the field `b` of a column `a`.
+            if !seen.any(|c| if table == "" { c.1 == own } else { c.0 == table && c.1 == own || c.1 == table }) { a.out.push(e.clone()) }
+        },
+        .Attr { .. } => a.out.push(e.clone()),
+        .At(_) | .Ready { .. } => return .None,
+        .Star(_) | .Literal { .. } | .Known { .. } => {},
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => return a.expr(of.view(), seen),
+        .Binary { left, right, .. } => { a.expr(left.view(), seen) ?? (return .None); return a.expr(right.view(), seen) },
+        .Call { args, .. } => return a.exprs(args, seen),
+        .Case { whens, other, .. } => { for w in whens { a.expr(w.on, seen) ?? (return .None); a.expr(w.then, seen) ?? (return .None) }; return a.expr(other.view(), seen) },
+        .In { of, list } => { a.expr(of.view(), seen) ?? (return .None); return a.exprs(list, seen) },
+        .Window { args, partition, order, .. } => { a.exprs(args, seen) ?? (return .None); a.exprs(partition, seen) ?? (return .None); for o in order { a.expr(o.by, seen) ?? (return .None) } },
+        .Lambda { names, body } => { let all = seen.clone(); for n in names { all.push(("", n.lower())) }; return a.expr(body.view(), all) },
+        // What an inner query does not find is looked for here next.
+        .Query { of, .. } => {
+            let before = std.mem.replace(mut a.out, [])
+            a.query(of.view(), []) ?? (return .None)
+            let further = std.mem.replace(mut a.out, before)
+            return a.exprs(further, seen)
+        },
+    }
+    .Some(())
+}
+
+priv fn Names_around.exprs(mut a: Names_around, all: Vec<Expr>, seen: Vec<(str, str)>) -> Option<()> { for e in all { a.expr(e, seen) ?? (return .None) }; .Some(()) }
+
+fn read_around(e: Expr, views: Vec<View>) -> Option<Expr> needs { std.tasks.Tasks, Python } { if e is .Query { of, .. } { names_around(of.view().to_owned(), views) } else { .None } }
+
+/// What counts as read of one side of a join: a name that always stands behind the table of another side is none of its columns (`a_name_is_not_a_reading` in spec/Reads.lean). A name
+/// that stands behind no table has an empty one (`put_name`).
+fn Reads.of_side(r: Reads, side: Source, others: Vec<Source>) -> Reads {
+    let theirs: Vec<str> = []
+    for o in others { for t in called_of(o) ?? [] { theirs.push(t.clone()) } }
+    r.without_those_of(called_of(side), theirs)
+}
+
+/// `mine`: what the tables of this side are called, with an empty name where there may be others, which are no DataFrames. `None`: nobody says it. Of `theirs` only those count that are none of them.
+fn Reads.without_those_of(r: Reads, mine: Option<Vec<str>>, theirs: Vec<str>) -> Reads {
+    let out = r.again()
+    let .Some(own) = mine else { return out }
+    let .Some(read) = r.read_later() else { return out }
+    if r.vague { return out }
+    let all = Reads { names: read }
+    if !r.counted { for e in r.sift { all.add(e) } }
+    if all.all || all.queries { return out }
+    let names = all.names.clone()
+    let open = own.contains("")
+    // A name is written down each time that somebody says it, so this goes through them once (`told_in_one_pass` in spec/Reads.lean).
+    let (far, near): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for x in names {
+        let at = last_mark(x) ?? continue
+        let of = x[0..at]
+        let n = x[at + 1..x.len()].clone()
+        if of != "" && theirs.contains(of) && !own.contains(of) && (!open || of.starts_with("#")) { let _ = far.insert(n) } else { let _ = near.insert(n) }
+    }
+    if far.len() == 0 { return out }
+    let later = names.clone()
+    later.retain { n => !far.contains(n) || near.contains(n) }
+    if later.len() == names.len() { return out }
+    out.later = .Some(later)
+    out.counted = true
+    out
+}
+
+/// Where the last `\0` stands: behind it is the name, before it what the name stands behind.
+fn last_mark(x: str) -> Option<u64> {
+    let b = std.bytes.of_str(x)
+    let v = b.view_of()
+    let i = v.len()
+    while i > 0 { i -= 1; if v[i] == 0 { return .Some(i) } }
+    .None
+}
+
+/// What the tables of a source are called, in small letters. `None`: nobody says it here.
+priv fn called_of(s: Source) -> Option<Vec<str>> {
+    match s {
+        .Named { name, alias } => .Some([if alias == SAME { let parts = name.lower().split("."); parts[parts.len() - 1].clone() } else { alias.lower() }]),
+        .Query { alias, .. } | .Values { alias, .. } | .Range { alias, .. } => .Some([alias.lower()]),
+        .Join { left, right, .. } => { let out = called_of(left.view()) ?? (return .None); for t in called_of(right.view()) ?? (return .None) { out.push(t.clone()) }; .Some(out) },
+        _ => .None,
+    }
+}

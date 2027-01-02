@@ -1,0 +1,515 @@
+/// A query as the steps of `fixed.blood`: every name is the place of a column of the step below, and queries of WITH and views are taken apart where they are read.
+/// What is not understood here fails, and then the query counts as one of which nobody knows whether it is fixed.
+namespace ferrorod
+
+/// A name of WITH, or of a DataFrame that a text names. `upto`: how many of those before it can be seen in it.
+struct Named_law { name: str, of: Option<Select> = .None, frame: Option<spark.connect.Relation> = .None, upto: u64 = 0 }
+
+/// What can be seen from a query: names, and the columns of the rows around it, the outermost first.
+struct Seen_law { names: Vec<Named_law> = [], rows: Vec<Vec<Column>> = [] }
+fn Seen_law.again(s: Seen_law, upto: u64) -> Seen_law { Seen_law { names: s.names[0..upto].to_vec(), rows: s.rows.clone() } }
+
+/// `views`: with their rows. `dry`: without. `open`: the views that are taken apart now, as one may have the name of another one in it. `around`: the columns of rows around that were read, each with its depth.
+/// `pasts`: what a view sees by its number, as another one may have got a name since.
+/// `parts`: what a plan names instead of writing it twice, and `known`: the steps of those that were met.
+struct Unfold { law: Law = Law {}, views: Vec<View>, dry: Vec<View>, pasts: Vec<(u64, Vec<View>)> = [], zone: Zone, open: Vec<str> = [], around: Vec<(u64, u64)> = [], parts: Vec<(i64, spark.connect.Relation)> = [], known: Vec<(i64, u64)> = [] }
+
+fn no_law(what: str) -> SqlError { SqlError { class: "\0law", message: what.clone() } }
+
+fn Unfold.cols(u: Unfold, n: u64) -> Vec<Column> { u.law.steps[n].cols.clone() }
+fn Unfold.put(mut u: Unfold, move s: Law_step) -> u64 { u.law.add(s) }
+
+/// A query, with what stands around it.
+fn Unfold.select(mut u: Unfold, q: Select, seen: Seen_law) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let at = seen.again(seen.names.len())
+    for w in q.with { at.names.push(Named_law { name: w.name.clone(), of: .Some(w.of.clone()), upto: at.names.len() }) }
+    let n = if q.more.len() == 0 { u.one(q, at, q.order)? } else {
+        let first = own_select(q)
+        first.source = q.source.clone()
+        let out = u.one(first, at, [])?
+        for m in q.more { out = u.beside(out, u.select(m.of, at)?, m.how, m.all)? }
+        if q.order.len() > 0 { u.sorted(out, q.order, at)? } else { out }
+    }
+    if q.limit is .None && q.skip == 0 { return n }
+    u.put(Law_step { doing: .Cut, below: [n], cols: u.cols(n), skip: q.skip, most: if q.limit is .Some(k) { .Some(k + 0) } else { .Some(EVERY_ROW) } })
+}
+
+fn Unfold.beside(mut u: Unfold, a: u64, b: u64, how: Setting, all: bool) -> u64 fails { SqlError } {
+    let cols = u.cols(a)
+    let other = u.cols(b)
+    if cols.len() != other.len() { fail no_law("a set operation over other columns") }
+    for i in 0..cols.len() { cols[i].of = ""; if other[i].kind.is_float() { cols[i].kind = other[i].kind.clone() } }
+    if !(how is .Add) { return u.put(Law_step { doing: .Apart, below: [a, b], cols, how, all }) }
+    let n = u.put(Law_step { doing: .Add, below: [a, b], cols: cols.clone() })
+    if all { n } else { u.put(Law_step { doing: .Distinct, below: [n], cols }) }
+}
+
+/// ORDER BY behind a set operation: by its columns alone, and by expressions of them.
+priv fn Unfold.sorted(mut u: Unfold, n: u64, by: Vec<Order>, at: Seen_law) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let cols = u.cols(n)
+    let order: Vec<Order> = []
+    for o in all_by(by, cols.len()) { order.push(Order { by: if place_said(o.by) is .Some(i) { .At(i) } else { u.placed(o.by, n, at, [], true)? }, down: o.down, nulls_first: o.nulls_first }) }
+    u.put(Law_step { doing: .Sort, below: [n], cols, order })
+}
+
+/// `ORDER BY 2`.
+priv fn place_said(e: Expr) -> Option<u64> { if e is .Literal { value: .Whole(n), .. } { if n > 0 { return .Some(n.to_u64() - 1) } }; .None }
+
+/// `ORDER BY ALL` is by each column.
+priv fn all_by(by: Vec<Order>, width: u64) -> Vec<Order> {
+    if by.len() != 1 || by[0].by != Expr.Star("\0all") { return by.clone() }
+    in_places(width).map(|i| Order { by: .Literal { value: .Whole(i.to_i64() + 1), kind: .Int }, down: by[0].down, nulls_first: by[0].nulls_first })
+}
+
+/// An item with its places. `name`: what it is called.
+priv struct Placed_item { what: Expr, name: str, more: Vec<str>, of: str = "", id: u64 = 0 }
+
+/// One SELECT without what UNION adds.
+priv fn Unfold.one(mut u: Unfold, q: Select, at: Seen_law, by: Vec<Order>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let n = u.source(q.source, at)?
+    if q.filter is .Some(f) { let what = u.placed(f, n, at, [], false)?; n = u.put(Law_step { doing: .Filter, below: [n], cols: u.cols(n), what: [what] }) }
+    let items = u.items_placed(q.items, n, at)?
+    let names: Vec<(str, Expr)> = []
+    for i in items { if i.name != "" { names.push((i.name.clone(), i.what.clone())) } }
+    let order: Vec<Order> = []
+    for o in all_by(by, items.len()) {
+        let what: Expr = if place_said(o.by) is .Some(i) { if i >= items.len() { fail no_law("ORDER BY a place") }; items[i].what.clone() } else { u.placed(o.by, n, at, names, true)? }
+        order.push(Order { by: what, down: o.down, nulls_first: o.nulls_first })
+    }
+    let having: Option<Expr> = match q.having { .Some(h) => .Some(u.placed(h, n, at, names, false)?), .None => .None }
+    let qualify: Option<Expr> = match q.qualify { .Some(h) => .Some(u.placed(h, n, at, names, false)?), .None => .None }
+    let all = Above_rows { items, order, having, qualify }
+    if q.group.len() > 0 || all.any(|e| gathers(e)) { n = u.grouped(q, n, at, names, mut all)? }
+    if all.having is .Some(h) { n = u.put(Law_step { doing: .Filter, below: [n], cols: u.cols(n), what: [h.clone()] }) }
+    if all.any(|e| holds_window(e)) { n = u.windowed(n, mut all) }
+    if all.qualify is .Some(h) { n = u.put(Law_step { doing: .Filter, below: [n], cols: u.cols(n), what: [h.clone()] }) }
+    u.chosen(n, q.distinct, all)?
+}
+
+/// What stands above the rows of a query.
+priv struct Above_rows { items: Vec<Placed_item>, order: Vec<Order>, having: Option<Expr>, qualify: Option<Expr> }
+
+priv fn Above_rows.all(a: Above_rows) -> Vec<Expr> {
+    let out = a.items.map(|i| i.what.clone())
+    for o in a.order { out.push(o.by.clone()) }
+    if a.having is .Some(h) { out.push(h.clone()) }
+    if a.qualify is .Some(h) { out.push(h.clone()) }
+    out
+}
+priv fn Above_rows.any(a: Above_rows, is: fn(Expr) -> bool) -> bool { for e in a.all() { if is(e) { return true } }; false }
+
+/// The same with each of `from` in place of `to`.
+priv fn Above_rows.put(mut a: Above_rows, from: Vec<Expr>, to: Vec<Expr>) {
+    for i in mut a.items { i.what = put_for(i.what, from, to) }
+    for o in mut a.order { o.by = put_for(o.by, from, to) }
+    if a.having is .Some(h) { a.having = .Some(put_for(h, from, to)) }
+    if a.qualify is .Some(h) { a.qualify = .Some(put_for(h, from, to)) }
+}
+
+priv fn put_for(e: Expr, from: Vec<Expr>, to: Vec<Expr>) -> Expr {
+    for i in 0..from.len() { if from[i] == e { return to[i].clone() } }
+    with_inner(e, inner_of(e).map(|x| put_for(x, from, to)))
+}
+
+priv fn is_gathering(e: Expr) -> bool { if e is .Call { name, .. } { is_aggregate(name) || name == "\0filter" } else { false } }
+/// Whether an aggregate stands in it, also in a window.
+priv fn gathers(e: Expr) -> bool { is_gathering(e) || inner_of(e).any(|x| gathers(x)) }
+priv fn holds_window(e: Expr) -> bool { e is .Window { .. } || inner_of(e).any(|x| holds_window(x)) }
+
+priv fn aggregates_of(e: Expr, mut out: Vec<Expr>) { if is_gathering(e) { if !out.contains(e) { out.push(e.clone()) }; return }; for x in inner_of(e) { aggregates_of(x, mut out) } }
+priv fn windows_of(e: Expr, mut out: Vec<Expr>) { for x in inner_of(e) { windows_of(x, mut out) }; if e is .Window { .. } { if !out.contains(e) { out.push(e.clone()) } } }
+
+/// The items, with a star written out. An item may read those before it by their names.
+priv fn Unfold.items_placed(mut u: Unfold, items: Vec<Item>, n: u64, at: Seen_law) -> Vec<Placed_item> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let cols = u.cols(n)
+    let out: Vec<Placed_item> = []
+    let names: Vec<(str, Expr)> = []
+    for i in items {
+        if i.what is .Star(star) {
+            for k in starred(star, cols)? { out.push(Placed_item { what: .At(k), name: cols[k].name.clone(), more: [], of: cols[k].of.clone(), id: cols[k].id }) }
+            continue
+        }
+        let what = u.placed(i.what, n, at, names, false)?
+        let name: str = if i.name is .Some(own) { own.clone() } else { title(i.what, Scope.of(cols, false)) ?? "" }
+        names.push((name.clone(), what.clone()))
+        let (of, id) = if what is .At(k) && i.name is .None { (cols[k].of.clone(), cols[k].id) } else { ("", 0u64) }
+        out.push(Placed_item { what, name: name.clone(), more: i.more.clone(), of, id })
+    }
+    out
+}
+
+/// GROUP BY, or one row of all. What stands above reads the keys and the aggregates then.
+priv fn Unfold.grouped(mut u: Unfold, q: Select, n: u64, at: Seen_law, names: Vec<(str, Expr)>, mut all: Above_rows) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let keys: Vec<Expr> = []
+    if q.group.len() == 1 && q.group[0] == Expr.Star("\0all") { for i in all.items { if !gathers(i.what) { keys.push(i.what.clone()) } } } else {
+        for g in q.group {
+            let e: Expr = if place_said(g) is .Some(i) { if i >= all.items.len() { fail no_law("GROUP BY a place") }; all.items[i].what.clone() } else { u.placed(g, n, at, names, false)? }
+            keys.push(e)
+        }
+    }
+    let calls: Vec<Expr> = []
+    for e in all.all() { aggregates_of(e, mut calls) }
+    let below = u.cols(n)
+    let cols: Vec<Column> = []
+    let (from, to): (Vec<Expr>, Vec<Expr>) = ([], [])
+    for k in keys {
+        let c = if k is .At(i) { below[i].clone() } else { Column { of: "", name: "", kind: u.law.kind_below(k, n), nullable: true } }
+        from.push(k.clone())
+        to.push(.At(cols.len()))
+        cols.push(c)
+    }
+    for c in calls {
+        from.push(c.clone())
+        to.push(.At(cols.len()))
+        cols.push(Column { of: "", name: word_of(c, below), kind: u.kind_gathered(c, n), nullable: true })
+    }
+    let what = keys.clone()
+    what.append_cloned(calls)
+    let sets = q.sets.len() > 0
+    if sets {
+        for e in all.all() { sets_of_rows(e, cols.len(), mut from, mut to) }
+        cols.push(Column { of: "", name: "the set of GROUPING SETS", kind: .Long, nullable: false })
+    }
+    let width = cols.len()
+    // What no key is can only be read by an aggregate, and then it is gone from above.
+    let marked = from.clone()
+    all.put(marked, to.map(|e| if e is .At(i) { Expr.Attr { id: i + MARKED, name: "" } } else { e.clone() }))
+    for e in all.all() { if reads_any(e) { fail no_law("a column that is no key of the groups") } }
+    unmarked(mut all)
+    u.put(Law_step { doing: .Groups, below: [n], cols: cols[0..width].to_vec(), what, split: keys.len(), sets, lots: q.sets.clone() })
+}
+
+/// Places above this are of the step that is made now, while others are still of the one below.
+priv const MARKED: u64 = 1099511627776
+priv fn reads_any(e: Expr) -> bool { e is .At(_) || inner_of(e).any(|x| reads_any(x)) }
+priv fn without_marks(e: Expr) -> Expr { if e is .Attr { id, .. } { if id >= MARKED { return .At(id - MARKED) } }; with_inner(e, inner_of(e).map(|x| without_marks(x))) }
+priv fn unmarked(mut a: Above_rows) {
+    for i in mut a.items { i.what = without_marks(i.what) }
+    for o in mut a.order { o.by = without_marks(o.by) }
+    if a.having is .Some(h) { a.having = .Some(without_marks(h)) }
+    if a.qualify is .Some(h) { a.qualify = .Some(without_marks(h)) }
+}
+
+/// `grouping(k)` says of which set a row is.
+priv fn sets_of_rows(e: Expr, last: u64, mut from: Vec<Expr>, mut to: Vec<Expr>) {
+    if e is .Call { name: "grouping" | "grouping_id", .. } { from.push(e.clone()); to.push(.At(last)); return }
+    for x in inner_of(e) { sets_of_rows(x, last, mut from, mut to) }
+}
+
+priv fn Unfold.kind_gathered(u: Unfold, e: Expr, n: u64) -> Type {
+    let .Call { name, args, .. } = e else { return .Double }
+    if name == "\0filter" { return u.kind_gathered(args[0], n) }
+    if name == "count" || name == "count_if" { return .Long }
+    if args.len() == 0 { return .Double }
+    let kind = u.law.kind_below(args[0], n)
+    if name.starts_with("collect") || name == "array_agg" { return .List { of: Box.new(kind), nulls: false } }
+    type_of_aggregate(name, kind) catch { SqlError { .. } => .Double }
+}
+
+priv fn Unfold.windowed(mut u: Unfold, below: u64, mut all: Above_rows) -> u64 {
+    let n = below + 0
+    let wins: Vec<Expr> = []
+    for e in all.all() { windows_of(e, mut wins) }
+    // One of windows over others stands above these.
+    while wins.len() > 0 {
+        let here = wins.clone()
+        here.retain { w => !inner_of(w).any(|x| holds_window(x)) }
+        let cols = u.cols(n)
+        let to: Vec<Expr> = []
+        for w in here {
+            to.push(.At(cols.len()))
+            let kind: Type = if w is .Window { name, args, .. } { match name {
+                "row_number" | "rank" | "dense_rank" | "ntile" => .Int,
+                "percent_rank" | "cume_dist" => .Double,
+                "lag" | "lead" | "nth_value" => if args.len() > 0 { u.law.kind_below(args[0], n) } else { .Double },
+                _ => u.kind_gathered(.Call { name: name.clone(), args: args.clone(), distinct: false }, n),
+            } } else { .Double }
+            cols.push(Column { of: "", name: if w is .Window { name, .. } { name.split("\0")[0].clone() } else { "" }, kind, nullable: true })
+        }
+        n = u.put(Law_step { doing: .Windows, below: [n], cols, what: here.clone() })
+        wins.retain { w => !here.contains(w) }
+        for w in mut wins { w = put_for(w, here, to) }
+        all.put(here, to)
+    }
+    n
+}
+
+/// The items, DISTINCT and the order, which may read what is not chosen.
+priv fn Unfold.chosen(mut u: Unfold, below: u64, distinct: bool, all: Above_rows) -> u64 fails { SqlError } {
+    let n = below + 0
+    let items = all.items.map(|i| Placed_item { what: i.what.clone(), name: i.name.clone(), more: i.more.clone(), of: i.of.clone(), id: i.id })
+    for i in 0..items.len() { if items[i].what is .Call { name, .. } { if is_generator(name) { n = u.risen(n, items[i].what, items[i].more, false)?; return u.chosen_beside(n, distinct, all, i)? } } }
+    let what = items.map(|i| i.what.clone())
+    let cols: Vec<Column> = []
+    for i in items { cols.push(Column { of: i.of.clone(), name: i.name.clone(), kind: u.law.kind_below(i.what, n), nullable: true, id: i.id }) }
+    let width = cols.len()
+    let order: Vec<Order> = []
+    for o in all.order {
+        let at = what.len()
+        for i in 0..what.len() { if what[i] == o.by { at = i; break } }
+        if at == what.len() { what.push(o.by.clone()); cols.push(Column { of: "", name: word_of(o.by, u.cols(n)), kind: u.law.kind_below(o.by, n), nullable: true }) }
+        order.push(Order { by: .At(at), down: o.down, nulls_first: o.nulls_first })
+    }
+    n = u.put(Law_step { doing: .Make, below: [n], cols: cols.clone(), what })
+    if distinct { if cols.len() > width { fail no_law("ORDER BY of what DISTINCT does not have") }; n = u.put(Law_step { doing: .Distinct, below: [n], cols: cols.clone() }) }
+    if order.len() > 0 { n = u.put(Law_step { doing: .Sort, below: [n], cols: cols.clone(), order }) }
+    if cols.len() == width { return n }
+    u.put(Law_step { doing: .Make, below: [n], cols: cols[0..width].to_vec(), what: in_places(width).map(|i| Expr.At(i)) })
+}
+
+/// The same once the rows of item `k` have risen.
+priv fn Unfold.chosen_beside(mut u: Unfold, n: u64, distinct: bool, all: Above_rows, k: u64) -> u64 fails { SqlError } {
+    let (cols, split) = (u.cols(n), u.law.steps[n].split)
+    let items: Vec<Placed_item> = []
+    for i in 0..all.items.len() {
+        if i != k { items.push(Placed_item { what: all.items[i].what.clone(), name: all.items[i].name.clone(), more: all.items[i].more.clone(), of: all.items[i].of.clone(), id: all.items[i].id }); continue }
+        for c in cols.len() - split..cols.len() { items.push(Placed_item { what: .At(c), name: if split == 1 && all.items[i].name != "" && !all.items[i].name.contains("(") { all.items[i].name.clone() } else { cols[c].name.clone() }, more: [] }) }
+    }
+    let own = Above_rows { items, order: all.order.map(|o| Order { by: o.by.clone(), down: o.down, nulls_first: o.nulls_first }), having: .None, qualify: .None }
+    if split == 1 { own.put([all.items[k].what.clone()], [Expr.At(cols.len() - 1)]) }
+    u.chosen(n, distinct, own)?
+}
+
+/// Rows that a call makes of each row.
+priv fn Unfold.risen(mut u: Unfold, n: u64, call: Expr, names: Vec<str>, outer: bool) -> u64 fails { SqlError } {
+    let .Call { name, args, .. } = call else { fail no_law("a call that makes rows") }
+    let cols = u.cols(n)
+    let first = cols.len()
+    if args.len() == 0 { fail no_law("$name()") }
+    let kind = u.law.kind_below(args[0], n)
+    let place = name.starts_with("pos")
+    if place { cols.push(Column { of: "", name: "pos", kind: .Int, nullable: outer }) }
+    match name {
+        "explode" | "explode_outer" | "posexplode" | "posexplode_outer" => match kind {
+            .Map { key, value, .. } => { cols.push(Column { of: "", name: "key", kind: key.view().to_owned(), nullable: outer }); cols.push(Column { of: "", name: "value", kind: value.view().to_owned(), nullable: true }) },
+            .List { of, .. } => cols.push(Column { of: "", name: "col", kind: of.view().to_owned(), nullable: true }),
+            _ => cols.push(Column { of: "", name: "col", kind: .Double, nullable: true }),
+        },
+        "inline" | "inline_outer" => { let .List { of, .. } = kind else { fail no_law("$name()") }; let .Record(fields) = of.view().to_owned() else { fail no_law("$name()") }; for f in fields { cols.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: true }) } },
+        "json_tuple" => for i in 1..args.len() { cols.push(Column { of: "", name: "c${i - 1}", kind: .Text, nullable: true }) },
+        _ => fail no_law("$name()"),
+    }
+    let split = cols.len() - first
+    if names.len() == split { for i in 0..split { cols[first + i].name = names[i].clone() } }
+    u.put(Law_step { doing: .Rises, below: [n], cols, what: [call.clone()], split, all: outer })
+}
+
+/// An expression with the places of step `n`. `names`: what items before it are called. `first`: such a name counts before one of a column.
+fn Unfold.placed(mut u: Unfold, e: Expr, n: u64, at: Seen_law, names: Vec<(str, Expr)>, first: bool) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let here = Placing { n, cols: u.cols(n), at: at.again(at.names.len()), names: names.clone(), first }
+    u.place(e, here, [])?
+}
+
+priv struct Placing { n: u64, cols: Vec<Column>, at: Seen_law, names: Vec<(str, Expr)>, first: bool }
+
+/// `own`: what a lambda around it calls its own.
+priv fn Unfold.place(mut u: Unfold, e: Expr, h: Placing, own: Vec<str>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
+    match e {
+        .Name { of, name } => u.place_name(e, of, name, h, own)?,
+        .Attr { .. } => bound_only(e, Scope.of(h.cols, u.zone.old, u.zone.asks))?,
+        .Star(of) => if of == "" { e.clone() } else { fail no_law("a star in an expression") },
+        .Query { of, .. } => u.place_query(of.view(), 2, [], h)?,
+        .Call { name: "\0exists", args, .. } => if args[0] is .Query { of, .. } { u.place_query(of.view(), 0, [], h)? } else { fail no_law("EXISTS") },
+        .In { of, list } => {
+            if list.len() == 1 { if list[0] is .Query { of: q, .. } { return u.place_query(q.view(), 1, [u.place(of.view(), h, own)?], h)? } }
+            u.place_inner(e, h, own)?
+        },
+        .Lambda { names, .. } => { let all = own.clone(); all.append_cloned(names); u.place_inner(e, h, all)? },
+        .Window { partition, .. } => { for p in partition { if p is .Name { of: "\0over", .. } { fail no_law("a window with a name") } }; u.place_inner(e, h, own)? },
+        _ => u.place_inner(e, h, own)?,
+    }
+}
+
+priv fn Unfold.place_inner(mut u: Unfold, e: Expr, h: Placing, own: Vec<str>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out: Vec<Expr> = []
+    for x in inner_of(e) { out.push(u.place(x, h, own)?) }
+    with_inner(e, out)
+}
+
+priv fn Unfold.place_name(mut u: Unfold, e: Expr, of: str, name: str, h: Placing, own: Vec<str>) -> Expr fails { SqlError } {
+    if of.starts_with(LAMBDA) || own.any(|o| same_name(o, if of == "" { name } else { of })) { return e.clone() }
+    let item: Option<Expr> = .None
+    if of == "" { for x in h.names { if same_name(x.0, name) { item = .Some(x.1.clone()) } } }
+    if h.first && item is .Some(x) { return x.clone() }
+    let scope = Scope.of(h.cols, u.zone.old, u.zone.asks)
+    let why = try { return bound_only(e, scope)?; no_law("") } catch { x => x }
+    if item is .Some(x) { return x.clone() }
+    let k = h.at.rows.len()
+    while k > 0 {
+        k -= 1
+        let x = bound_only(e, Scope.of(h.at.rows[k], u.zone.old, u.zone.asks)) catch { SqlError { .. } => continue }
+        let read: Vec<u64> = []
+        columns_in(x, mut read)
+        for i in read { if !u.around.contains((k, i)) { u.around.push((k, i)) } }
+        return .Call { name: OF_ROW_AROUND, args: [.Literal { value: .Text("$k"), kind: .Text }, of_another_row(x)], distinct: false }
+    }
+    fail why
+}
+
+/// The same with columns that nobody takes for some of the row here.
+priv fn of_another_row(e: Expr) -> Expr { if e is .At(i) { .Attr { id: i + 0, name: OF_ROW_AROUND.clone() } } else { with_inner(e, inner_of(e).map(|x| of_another_row(x))) } }
+
+/// A query inside: its own steps, and what it reads of this row. `how`: see `ASKS_STEP`.
+priv fn Unfold.place_query(mut u: Unfold, q: Select, how: i64, more: Vec<Expr>, h: Placing) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let inside = h.at.again(h.at.names.len())
+    let depth = inside.rows.len()
+    inside.rows.push(h.cols.clone())
+    let k = u.select(q, inside)?
+    let args: Vec<Expr> = [.Literal { value: .Whole(k.to_i64()), kind: .Long }, .Literal { value: .Whole(how), kind: .Long }]
+    args.push(.Literal { value: .Text("$depth ${std.text.join(u.around.filter(|x| x.0 == depth).map(|x| "${x.1}"), ",")}"), kind: .Text })
+    args.append_cloned(more)
+    for (d, i) in u.around { if d == depth { args.push(.At(i)) } }
+    u.around.retain { x => x.0 != depth }
+    .Call { name: ASKS_STEP, args, distinct: false }
+}
+
+fn called_as(mut cols: Vec<Column>, alias: str) { if alias != SAME { for c in mut cols { c.of = alias.clone() } } }
+
+/// A table that nobody has to take apart.
+fn Unfold.rows_of(mut u: Unfold, cols: Vec<Column>, source: Option<Source> = .None) -> u64 { u.put(Law_step { doing: .Rows, cols: cols.clone(), source: if source is .Some(s) { .Some(s.clone()) } else { .None } }) }
+
+/// As a LIMIT that there is not.
+const EVERY_ROW: u64 = 9223372036854775807
+
+/// What FROM names.
+fn Unfold.source(mut u: Unfold, s: Source, at: Seen_law) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    match s {
+        .Nothing => u.rows_of([], .Some(s.clone())),
+        .Named { name, alias } => u.named(name, alias, at)?,
+        .Query { of, alias } => { let n = u.select(of.view(), at)?; u.loose(n, alias) },
+        .Values { .. } | .Range { .. } | .Function { .. } => { let t = load(s, u.dry, Reads.everything())?; u.rows_of(t.columns, .Some(s.clone())) },
+        .Renamed { of, names } => {
+            let n = u.source(of.view(), at)?
+            let cols = u.cols(n)
+            if cols.len() != names.len() { fail no_law("AS with other names than columns") }
+            for i in 0..names.len() { cols[i].name = names[i].clone() }
+            u.put(Law_step { doing: .Loose, below: [n], cols })
+        },
+        .Lateral { of, call, outer, alias, names } => {
+            let n = u.source(of.view(), at)?
+            let own = u.placed(call, n, at, [], false)?
+            let first = u.cols(n).len()
+            let out = u.risen(n, own, names, outer)?
+            for i in first..u.law.steps[out].cols.len() { u.law.steps[out].cols[i].of = alias.clone() }
+            out
+        },
+        .Join { left, right, kind, on, using } => u.joined(left.view(), right.view(), kind, on, using, at)?,
+        .Pivot { .. } => fail no_law("PIVOT"),
+        .Unpivot { .. } => fail no_law("UNPIVOT"),
+        .Each(_) => fail no_law("LATERAL"),
+        .Given(t) => u.rows_of(t.columns, .Some(s.clone())),
+    }
+}
+
+fn Unfold.loose(mut u: Unfold, n: u64, alias: str) -> u64 { let cols = u.cols(n); called_as(mut cols, alias); u.put(Law_step { doing: .Loose, below: [n], cols }) }
+
+/// The name of a step that is there already, for who makes a query over one.
+const STEP_NAME: str = "\0step "
+
+priv fn Unfold.named(mut u: Unfold, name: str, alias: str, at: Seen_law) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if name.starts_with(STEP_NAME) { return (std.num.parse_u64(name[STEP_NAME.len()..name.len()]) catch { std.Malformed { .. } | std.Overflow => fail no_law("a step") }) + 0 }
+    let parts = name.split("\0")
+    let called = if alias != "" { alias.clone() } else { parts[parts.len() - 1].clone() }
+    if parts.len() == 1 {
+        let k = at.names.len()
+        while k > 0 {
+            k -= 1
+            if at.names[k].name.lower() != name.lower() { continue }
+            let seen = Seen_law { names: at.names[0..at.names[k].upto].to_vec() }
+            if at.names[k].of is .Some(q) { return u.loose(u.select(q, seen)?, called) }
+            if at.names[k].frame is .Some(r) { return u.loose(u.relation(r, seen.names)?, called) }
+        }
+    }
+    let .Some(i) = place_of_view(u.views, name) else { fail no_law("the table $name") }
+    u.loose(u.view(i)?, called)
+}
+
+/// A view as what it was made from, and a table as it is.
+fn Unfold.view(mut u: Unfold, i: u64) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let v = u.views[i].again()
+    if v.made.len() == 0 && v.query == "" { return u.rows_of(v.table.columns, .Some(.Given(copy_of(v.table)))) }
+    let mark = "${v.home}\0${v.name}\0${v.id}"
+    if u.open.contains(mark) || u.open.len() > MOST_VIEWS { fail no_law("a view that reads one of its own name") }
+    u.open.push(mark)
+    let (parts, known) = (std.mem.replace(mut u.parts, []), std.mem.replace(mut u.known, []))
+    let (views, dry) = (u.views.clone(), u.dry.clone())
+    if v.made.len() > 0 { for past in u.pasts { if past.0 == v.id { u.views = past.1.clone(); u.dry = without_rows(past.1, false) } } }
+    let n = if v.made.len() > 0 {
+        let r = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => fail no_law("the plan of a view") }
+        // Kept rows are a table.
+        if r.rel_type is .Some(.CachedRemoteRelation(_)) { u.rows_of(v.table.columns, .Some(.Given(copy_of(v.table)))) } else { u.plan(r)? }
+    } else { u.select(parse(v.query, u.zone.steps.len() > 0, [], .None, u.zone.tongue())?, Seen_law {})? }
+    u.views = views
+    u.dry = dry
+    u.parts = parts
+    u.known = known
+    u.open.truncate(u.open.len() - 1)
+    n
+}
+
+/// Views in views, deeper than anybody reads them. A limit, so that a mistake here ends.
+priv const MOST_VIEWS: u64 = 100
+
+/// A join. USING makes one column of two, and keeps the other one for who names it with its table.
+fn Unfold.joined(mut u: Unfold, left: Source, right: Source, kind: Joining, on: Option<Expr>, using: Vec<str>, at: Seen_law) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let a = u.source(left, at)?
+    if right is .Each(x) { return u.joined_each(a, x.view(), kind, on, at)? }
+    let b = u.source(right, at)?
+    u.meet(a, b, kind, on, using, at)?
+}
+
+fn Unfold.meet(mut u: Unfold, a: u64, b: u64, kind: Joining, on: Option<Expr>, using: Vec<str>, at: Seen_law) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (l, r) = (u.cols(a), u.cols(b))
+    let (split, one) = (l.len(), kind is .Semi || kind is .Anti)
+    let both = l.clone()
+    both.append_cloned(r)
+    let what: Vec<Expr> = []
+    if on is .Some(e) {
+        // The condition sees both sides, also where the join gives only one.
+        what.push(u.placed(e, u.rows_of(both), at, [], false)?)
+    }
+    let keys: Vec<(u64, u64)> = []
+    let names = if using.len() == 1 && using[0] == NATURAL { shared_names(l, r) } else { using.clone() }
+    for n in names { let i = Scope.of(l, false).find("", n)?; let j = Scope.of(r, false).find("", n)?; keys.push((i + 0, j + 0)); what.push(.Binary { op: "=", left: Box.new(.At(i)), right: Box.new(.At(j + split)) }) }
+    let n = u.put(Law_step { doing: .Meet, below: [a, b], cols: if one { l.clone() } else { both.clone() }, what, kind })
+    if keys.len() == 0 { n } else { u.with_keys(n, both, keys, split, kind) }
+}
+
+priv fn shared_names(l: Vec<Column>, r: Vec<Column>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in l { if !c.of.starts_with(BEHIND) && r.any(|d| same_name(c.name, d.name) && !d.of.starts_with(BEHIND)) { out.push(c.name.clone()) } }
+    out
+}
+
+/// The columns of a join with USING: each key once, and the one that is not shown behind.
+priv fn Unfold.with_keys(mut u: Unfold, n: u64, both: Vec<Column>, keys: Vec<(u64, u64)>, split: u64, kind: Joining) -> u64 {
+    let (made, cols): (Vec<Expr>, Vec<Column>) = ([], [])
+    for (i, j) in keys {
+        let c = if kind is .Right { both[j + split].clone() } else { both[i].clone() }
+        if kind is .Full { c.of = "" }
+        made.push(match kind { .Right => .At(j + split), .Full => .Call { name: "coalesce", args: [.At(i), .At(j + split)], distinct: false }, _ => .At(i) })
+        cols.push(c)
+    }
+    let one = kind is .Semi || kind is .Anti
+    for i in 0..(if one { split } else { both.len() }) { if !keys.any(|k| k.0 == i || k.1 + split == i) { made.push(.At(i)); cols.push(both[i].clone()) } }
+    let hidden: Vec<u64> = []
+    if !one { for (i, j) in keys { if kind is .Right || kind is .Full { hidden.push(i) }; if !(kind is .Right) { hidden.push(j + split) } } }
+    for i in hidden { let c = both[i].clone(); if !c.of.starts_with(BEHIND) { c.of = "$BEHIND${c.of}" }; made.push(.At(i)); cols.push(c) }
+    u.put(Law_step { doing: .Make, below: [n], cols, what: made })
+}
+
+/// LATERAL: the right side is made again for each row.
+priv fn Unfold.joined_each(mut u: Unfold, a: u64, right: Source, kind: Joining, on: Option<Expr>, at: Seen_law) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let inside = at.again(at.names.len())
+    let depth = inside.rows.len()
+    let cols = u.cols(a)
+    inside.rows.push(cols.clone())
+    if right is .Function { .. } { fail no_law("LATERAL with a function") }
+    let b = u.source(right, inside)?
+    let what: Vec<Expr> = []
+    for (d, i) in u.around { if d == depth { what.push(.At(i)) } }
+    u.around.retain { x => x.0 != depth }
+    cols.append_cloned(u.cols(b))
+    if on is .Some(e) { what.push(u.placed(e, u.rows_of(cols), at, [], false)?) }
+    u.put(Law_step { doing: .Each, below: [a, b], cols, what, kind })
+}

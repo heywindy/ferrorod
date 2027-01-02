@@ -1,0 +1,202 @@
+/// `ferrorod run`: a program of the user with a file beside it that changes PySpark, and how the two end. See python/beside.py.
+///
+/// Ctrl-C and `kill -INT -group` reach the program too, `kill -INT pid` only this process, and the kernel does not say which it was. The
+/// program has to hear of each one time. So a witness stands in the same group, `ferrorod guard`: what it heard as well, the program
+/// heard. spec/Interrupt.lean has the order of events. The guard also ends the program and takes the folder away when somebody ends
+/// this process with a signal that nobody can take.
+namespace ferrorod
+
+/// The signals that are handed on, and their numbers.
+priv const SIGNALS: [(std.sys.Signal, i32); 3] = [(.Int, 2), (.Term, 15), (.Hup, 1)]
+
+/// In this time the kernel has told everybody in a group.
+priv const ROUND: i64 = 50
+
+/// For each of SIGNALS a bit.
+priv fn bit_of(s: std.sys.Signal) -> u8 { for i in 0..3 { if SIGNALS[i].0 == s { return (1u64 << i).to_u8() } }; 0 }
+
+/// All signals that have come and that nobody has looked at.
+priv fn all_waiting(w: std.sys.SignalWatcher) -> u8 needs { std.sys.Signals } {
+    let out: u8 = 0
+    loop { match std.sys.Signals.try_recv(w) ?? .None { .Some(s) => { out |= bit_of(s) }, .None => { return out } } }
+}
+
+/// Of the signals that this process heard those that the program has to be told of, and those that the guard heard and this process has
+/// yet to hear.
+fn to_hand_on(heard: u8, guard: u8) -> (u8, u8) { (heard & ~guard, guard & ~heard) }
+
+/// What the guard heard since it was asked before. If a signal ended it before it was ready, everybody in its group was told.
+priv fn ask_guard(mut guard: std.sys.IoChild, mut ready: bool, heard: u8) -> u8 {
+    guard.write_all(std.bytes.of_str("?").view_of()) catch { std.sys.IoError { .. } => { return if ready { 0 } else { heard } } }
+    let got = std.bytes.Bytes.new()
+    loop {
+        got.clear()
+        let n = guard.read_stdout_within(mut got, 2000000000) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { return if ready { 0 } else { heard } }
+        for b in got.view_of() { if b == 'r' { ready = true } else { return b & 7 } }
+    }
+}
+
+/// Starts the program and waits for its end, and hands on to it a signal that asks only this process to end.
+priv fn run_through(start: std.sys.Command, how: std.sys.SpawnOptions, mut guard: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    let own = std.sys.Process.pid().to_u64()
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let program = std.sync.Atomic.new(0u64)
+    let ended = std.sync.Atomic.new(false)
+    let end = scope {
+        let waits: std.tasks.Task<std.sys.Exit, std.sys.IoError> = fork {
+            // A signal of its own ends the wait below; it goes no further, as `ended` is looked at first.
+            defer { ended.store(true, .Release); std.sys.Process.kill(own, 1) ?? () }
+            let child = std.sys.spawn_io(start, how)?
+            program.store(child.pid().to_u64(), .Release)
+            child.wait()?
+        }
+        while program.load(.Acquire) == 0 && !ended.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+        let to = program.load(.Acquire)
+        guard.write_all(std.bytes.of_str("$to").view_of()) ?? ()
+        let ready = false
+        let early: u8 = 0
+        while !ended.load(.Acquire) {
+            let heard = match std.sys.Signals.wait(watcher, .None) ?? .None { .Some(s) => bit_of(s), .None => 0 }
+            if ended.load(.Acquire) { break }
+            std.sys.Clock.sleep(std.time.millis(ROUND))
+            heard |= all_waiting(watcher)
+            if ended.load(.Acquire) { break }
+            let (tell, later) = to_hand_on(heard, early | ask_guard(mut guard, mut ready, heard))
+            early = later
+            for i in 0..3 { if tell & bit_of(SIGNALS[i].0) != 0 { std.sys.Process.kill(to, SIGNALS[i].1) ?? () } }
+        }
+        waits.join()
+    }
+    std.sys.Signals.close(move watcher) ?? ()
+    end?
+}
+
+/// Ends a program whose `ferrorod run` is gone: it is asked first, and has ten seconds.
+priv fn end_orphan(program: u64) needs { std.sys.Clock, std.sys.Process } {
+    std.sys.Process.kill(program, 15) catch { std.os.Errno { .. } => { return } }
+    for _ in 0..200 {
+        std.sys.Clock.sleep(std.time.millis(50))
+        std.sys.Process.kill(program, 0) catch { std.os.Errno { .. } => { return } }
+    }
+    std.sys.Process.kill(program, 9) ?? ()
+}
+
+/// `ferrorod guard folder`. It reads the number of the program and then a `?` for each question. The end of its input is the end of the
+/// process that asks, which ends this one itself when all is well.
+fn guard_it(folder: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch { std.sys.IoError { .. } => { return 1 } }
+    std.sys.Stdio.write_out(std.bytes.of_str("r").view_of()) ?? ()
+    let program: u64 = 0
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut got) catch { std.sys.IoError { .. } => 0 }) > 0 {
+        for b in got.view_of() {
+            if b == '?' { std.sys.Stdio.write_out([64 | all_waiting(watcher)]) ?? () } else if b >= '0' && b <= '9' { program = program * 10 + (b - '0').to_u64() }
+        }
+        got.clear()
+    }
+    if program > 0 { end_orphan(program) }
+    std.sys.Fs.remove_tree(folder) ?? ()
+    std.sys.Signals.close(move watcher) ?? ()
+    0
+}
+
+/// Starts the guard and then the program: no other process may hold the pipe to the guard. Also gives what to say at the end.
+priv fn run_guarded(own: str, folder: str, start: std.sys.Command, how: std.sys.SpawnOptions) -> (std.sys.Exit, Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    let watch = std.sys.command(own)
+    watch.args = ["guard", folder.clone()]
+    let guard = std.sys.spawn_io(watch, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    defer { std.sys.IoChild.abort(move guard) }
+    let end = run_through(start, how, mut guard)?
+    // Before the guard is let go: it removes the folder as soon as its input ends.
+    let why: Vec<str> = []
+    if matched(folder) is .Some(w) { why.push(w) }
+    if end is .Code { code } { if nobody_came(folder, code) is .Some(w) { why.push(w) } }
+    (end, why)
+}
+
+/// What to say of assertions that passed only with FERROROD_MATCH_ROWS: how many, and each line of the program once. See python/beside.py.
+priv fn matched(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$folder/matched") catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let (count, places): (u64, Vec<str>) = (0, [])
+    for line in text.split("\n") {
+        if line == "" { continue }
+        count += 1
+        if !places.any(|p| p == line) { places.push(line.clone()) }
+    }
+    if count == 0 { return .None }
+    .Some("ferrorod: $count ${if count == 1 { "assertion" } else { "assertions" }} passed by FERROROD_MATCH_ROWS alone. Spark pairs the rows as text there, and fails:\n  ${std.text.join(places, "\n  ")}")
+}
+
+/// What to say when the program ended and had no session with ferrorod. Many have none and are right, so a program that reads what
+/// is laid beside it and ends well hears nothing. See `mark` in python/beside.py.
+priv fn nobody_came(folder: str, code: u8) -> Option<str> needs { std.sys.Fs } {
+    let seen = std.sys.Fs.exists("$folder/seen") ?? true
+    if (std.sys.Fs.exists("$folder/came") ?? true) || (seen && code == 0) { return .None }
+    let none = "ferrorod: no session with a master was made, so this ran without ferrorod."
+    if seen { return .Some(none) }
+    .Some("$none No Python has read PYTHONPATH, which is how ferrorod gets into a program: `python -I` and `python -E` do not read it, and tools that clean the environment take it away (for tox: pass_env = PYTHONPATH, FERROROD_*).")
+}
+
+/// Runs a program of the user, and gives the code that it ends with.
+fn run_beside(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    let match_rows = var("FERROROD_MATCH_ROWS", "")
+    if match_rows != "" && match_rows != "1" { std.sys.Stdio.eprintln("ferrorod: FERROROD_MATCH_ROWS must be 1, not $match_rows"); return 2 }
+    let mark = std.text.to_hex(std.sys.Random.bytes(8) catch { std.os.Errno { .. } => { std.sys.Stdio.eprintln("ferrorod: no random numbers"); return 1 } })
+    let folder = "${var("TMPDIR", "/tmp")}/ferrorod-$mark"
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ferrorod: where this program is cannot be found"); return 1 } }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/sitecustomize.py", std.bytes.of_str(BESIDE))?
+        std.sys.Fs.write("$folder/ferrorod_rows.py", std.bytes.of_str(WHY_ROWS_DIFFER))?
+    } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ferrorod: cannot write to $folder"); return 1 } }
+    defer { std.sys.Fs.remove_tree(folder) ?? () }
+    let paths = var("PYTHONPATH", "")
+    // `env` adds to what is there.
+    let start = std.sys.command("env")
+    start.args = ["FERROROD_PROGRAM=$own", "PYTHONPATH=$folder${if paths == "" { "" } else { ":$paths" }}"]
+    for a in args { start.args.push(a.clone()) }
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let (end, why) = try { run_guarded(own, folder, start, how)? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("ferrorod: ${kind.message()}"); return 1 } }
+    for w in why { std.sys.Stdio.eprintln(w) }
+    match end { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
+}
+
+/// The folders of servers begin with this, and the number of the process follows.
+priv const REST: str = "ferrorod-rest-"
+
+/// The folder where tables of this server rest: nobody else may open it. Empty when there can be none, and then tables stay in memory.
+/// Who asks for no limit of memory has the room for them.
+fn folder_of_rest(room: u64) -> str needs { std.os.Libc, std.sys.Env, std.sys.Random } {
+    if room == 0 { return "" }
+    let mark = std.text.to_hex(std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return "" })
+    let folder = "${var("TMPDIR", "/tmp")}/$REST${std.os.current_pid()}-$mark"
+    std.os.mkdir(folder, 448) catch { std.os.Errno { .. } => return "" }
+    folder
+}
+
+/// Removes what servers left behind that were ended together with their guard. Only what belongs to this user can go.
+priv fn remove_old_rests(place: str) needs { std.sys.Fs, std.sys.Process } {
+    for e in std.sys.Fs.list(place) catch { std.sys.IoError { .. } => return } {
+        if !e.name.starts_with(REST) { continue }
+        let parts = e.name.split("-")
+        let owner = std.num.parse_u64(parts[2]) ?? 0
+        if owner == 0 { continue }
+        // Only "no such process" says that it is gone.
+        let gone = try { std.sys.Process.kill(owner, 0)?; false } catch { std.os.Errno { code } => code == 3 }
+        if gone { std.sys.Fs.remove_tree("$place/${e.name}") ?? () }
+    }
+}
+
+/// The guard of that folder. It holds a pipe that ends with this process, however that ends, and then removes the folder.
+fn guard_rest(folder: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if folder == "" { return }
+    let parts = folder.split("/$REST")
+    remove_old_rests(parts[0])
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return }
+    let watch = std.sys.command(own)
+    watch.args = ["guard", folder.clone()]
+    let guard = std.sys.spawn_io(watch, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) catch { std.sys.IoError { .. } => return }
+    while true { std.sys.Clock.sleep(std.time.seconds(3600)) }
+    std.sys.IoChild.abort(move guard)
+}

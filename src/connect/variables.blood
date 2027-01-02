@@ -16,7 +16,7 @@ priv fn variable_name(whole: str) -> str fails { SqlError } {
 priv fn no_variable(whole: str) -> SqlError { SqlError { class: "UNRESOLVED_VARIABLE", message: "Cannot resolve variable `${whole.replace("\0", "`.`")}` on search path `SYSTEM`.`SESSION`." } }
 
 /// DECLARE [OR REPLACE] [VARIABLE] name [type] [DEFAULT value]
-fn Parser.declare(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+fn Parser.declare(mut p: Parser) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
     let replace = p.word("OR")
     if replace { p.need_word("REPLACE")? }
     // `DECLARE var = 1` makes a variable of that name.
@@ -31,7 +31,7 @@ fn Parser.declare(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { 
 }
 
 /// What follows SET VARIABLE: `a = 1, b = DEFAULT` or `(a, b) = (query)`.
-fn Parser.set_variables(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+fn Parser.set_variables(mut p: Parser) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
     let names: Vec<str> = []
     if p.sign("(") {
         loop { names.push(p.whole_name()?); if !p.sign(",") { break } }
@@ -60,7 +60,7 @@ fn Parser.set_variables(mut p: Parser) -> Statement needs { std.tasks.Tasks } fa
 priv fn nothing_chosen() -> Select { Select { with: [], distinct: false, items: [], source: .Nothing, filter: .None, group: [], having: .None, qualify: .None, more: [], order: [], limit: .None } }
 
 /// EXECUTE IMMEDIATE text [INTO a, b] [USING x [AS name], …]
-fn Parser.execute_text(mut p: Parser) -> Statement needs { std.tasks.Tasks } fails { SqlError } {
+fn Parser.execute_text(mut p: Parser) -> Statement needs { std.tasks.Tasks, Python } fails { SqlError } {
     p.need_word("IMMEDIATE")?
     let text: Expr = if p.peek() is .Text(_) { p.expr()? } else { .Name { of: "", name: p.whole_name()? } }
     let into: Vec<str> = []
@@ -118,7 +118,7 @@ pub fn Service.lay_variables(mut s: Service) {
         columns.push(Column { of: VARIABLES, name: v.name.clone(), kind: v.kind.clone(), nullable: v.value is .Null })
         row.push(v.value.clone())
     }
-    s.views.push(View { name: OUTER, table: Table.of(columns, [row], false), home: NEEDS_FILE })
+    s.views.push(View { name: OUTER, table: Table.of(columns, [row], .Sure), home: NEEDS_FILE })
 }
 
 /// After a change: what was worked out with the old values does not hold any more.
@@ -133,12 +133,12 @@ priv fn Service.fit_variable(s: Service, v: Value, from: Type, to: Type, usual: 
     let m = Memory.of(s.views)
     // A variable takes values as a table does, but for its default.
     if !usual { m.zone.old = false }
-    let b = bind(.Cast { of: Box.new(.Known { value: v.clone(), kind: from.clone(), nullable: true }), to: to.clone(), lenient: false }, Scope.of([], m.zone.old))?
+    let b = bind(.Cast { of: Box.new(.Known { value: v.clone(), kind: from.clone(), nullable: true }), to: to.clone(), lenient: false }, Scope.of([], m.zone.old, m.zone.asks))?
     eval(b.what, [], mut m)?
 }
 
 /// What DEFAULT says, with its type.
-priv fn Service.usual_value(s: Service, usual: Option<Expr>) -> (Value, Type) needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Service.usual_value(s: Service, usual: Option<Expr>) -> (Value, Type) needs { std.tasks.Tasks, Python } fails { SqlError } {
     let .Some(e) = usual else { return (.Null, .Null) }
     let q = nothing_chosen()
     q.items.push(Item { what: e.clone(), name: .Some("usual") })
@@ -146,7 +146,7 @@ priv fn Service.usual_value(s: Service, usual: Option<Expr>) -> (Value, Type) ne
     (t.cols[0].at(0), t.columns[0].kind.clone())
 }
 
-fn Service.declare(mut s: Service, whole: str, replace: bool, kind: Option<Type>, usual: Option<Expr>) needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.declare(mut s: Service, whole: str, replace: bool, kind: Option<Type>, usual: Option<Expr>) needs { std.tasks.Tasks, Python } fails { SqlError } {
     let name = variable_name(whole)?
     if usual is .Some(e) {
         let asks: Vec<Expr> = []
@@ -195,7 +195,7 @@ priv fn Service.assign(mut s: Service, to: Vec<u64>, t: Table) fails { SqlError 
     s.variables_changed()
 }
 
-fn Service.set_variables(mut s: Service, names: Vec<str>, of: Select, usual: Vec<u64>) needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.set_variables(mut s: Service, names: Vec<str>, of: Select, usual: Vec<u64>) needs { std.tasks.Tasks, Python } fails { SqlError } {
     let to = s.targets(names)?
     if usual.len() == 0 {
         let t = run(of, s.views) catch { e => fail if e.class.starts_with("UNRESOLVED_COLUMN") && e.message.upper().contains("`DEFAULT`") { unsupported("DEFAULT in a query") } else { e } }
@@ -217,7 +217,7 @@ priv fn Service.argument(s: Service, e: Expr, at: u64) -> Expr fails { SqlError 
     }
 }
 
-fn Service.execute_text(mut s: Service, text: Expr, into: Vec<str>, using: Vec<Item>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn Service.execute_text(mut s: Service, text: Expr, into: Vec<str>, using: Vec<Item>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let sql = ""
     match text {
         .Literal { value: .Text(t), .. } => sql = t.clone(),
@@ -251,12 +251,12 @@ fn Service.execute_text(mut s: Service, text: Expr, into: Vec<str>, using: Vec<I
     }
     let to = s.targets(into)?
     let there = s.zone != "UTC"
-    if statement_of(sql, there, given, Memory.of(s.views).delta, outer_of([], s.views))? is .Some(what) {
+    if statement_of(sql, there, given, Memory.of(s.views).delta, outer_of([], s.views), Memory.of(s.views).zone.tongue())? is .Some(what) {
         if into.len() > 0 { fail SqlError { class: "INVALID_STATEMENT_FOR_EXECUTE_INTO", message: "The INTO clause of EXECUTE IMMEDIATE is only valid for queries but the given statement is not a query." } }
         if given.len() > 0 && (what is .MakeView { .. } || what is .KeepView { .. } || what is .ChangeView { .. }) { fail unsupported("a view with parameters") }
         return s.obey(what)?
     }
-    let q = parse(sql, there, given, outer_of([], s.views))?
+    let q = parse(sql, there, given, outer_of([], s.views), Memory.of(s.views).zone.tongue())?
     // An argument brings its name along.
     if by_name { for i in mut q.items { if i.name is .None {
         let found: Vec<str> = []
@@ -267,5 +267,5 @@ fn Service.execute_text(mut s: Service, text: Expr, into: Vec<str>, using: Vec<I
     let t = run(q, s.views)?
     if into.len() == 0 { return t }
     s.assign(to, t)?
-    Table.of([], [], false)
+    Table.of([], [], .Sure)
 }

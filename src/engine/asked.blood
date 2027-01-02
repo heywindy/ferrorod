@@ -1,0 +1,69 @@
+/// Where tables are read, joined and written, and a setting decides what comes of it. See src/functions/settings.blood.
+namespace ferrorod
+
+/// A value inside of this type is a day or a moment.
+priv fn holds_time(kind: Type) -> bool {
+    match kind {
+        .Date | .Moment | .Local => true,
+        .List { of, .. } => holds_time(of.view()),
+        .Map { key, value, .. } => holds_time(key.view()) || holds_time(value.view()),
+        .Record(fields) => fields.any(|f| holds_time(f.kind)),
+        _ => false,
+    }
+}
+
+priv fn holds_moment(kind: Type) -> bool {
+    match kind {
+        .Moment => true,
+        .List { of, .. } => holds_moment(of.view()),
+        .Map { key, value, .. } => holds_moment(key.view()) || holds_moment(value.view()),
+        .Record(fields) => fields.any(|f| holds_moment(f.kind)),
+        _ => false,
+    }
+}
+
+/// The first day of the calendar of today, and the moment from which on every zone counts in whole minutes, in microseconds.
+priv const NEW_CALENDAR: i64 = -141427
+priv const NEW_CLOCKS: i64 = -2208988800000000
+
+/// Whether there are days or moments that the calendars of old and of today write in two ways. What is in files or inside of lists is not looked at.
+priv fn has_old_days(t: Table) -> bool {
+    for i in 0..t.columns.len() {
+        let kind = t.columns[i].kind
+        if !holds_time(kind) { continue }
+        if !(t.far is .None) || !(kind is .Date || kind is .Moment || kind is .Local) { return true }
+        for k in 0..t.count { match t.cols[i].at(k) { .Date(d) => if d < NEW_CALENDAR { return true }, .Moment(m) => if m < NEW_CLOCKS { return true }, _ => () } }
+    }
+    false
+}
+
+/// Asks for what decides how many files rows become and how days are kept in them.
+fn ask_for_rows(t: Table, asks: Vec<Ask>) fails { SqlError } {
+    if asks.len() == 0 { return }
+    asked_over(t.count, asks, .RowsInFile)?
+    // Only this type of a moment holds less than it had.
+    if value_asked(asks, .MomentsWritten) is .Some("TIMESTAMP_MILLIS") { for c in t.columns { if holds_moment(c.kind) { asked(asks, .MomentsWritten)? } } }
+    if asks.any(|a| a.use_ == Use.OldDaysWritten) { if has_old_days(t) { asked(asks, .OldDaysWritten)? } }
+}
+
+/// The same for files of Parquet that others can look into.
+fn ask_for_parquet(t: Table, asks: Vec<Ask>, codec: bool) fails { SqlError } {
+    if asks.len() == 0 { return }
+    ask_for_rows(t, asks)?
+    if codec { asked(asks, .Codec)? }
+    for c in t.columns {
+        if holds_moment(c.kind) { asked(asks, .MomentsWritten)? }
+        if c.kind is .Decimal { .. } || c.kind is .List { .. } || c.kind is .Map { .. } || c.kind is .Record(_) { asked(asks, .NestedWritten)? }
+    }
+}
+
+/// Asks for what decides what a file of Parquet says, when nobody gave the types of its columns. `own`: somebody did.
+fn ask_for_read(t: Table, asks: Vec<Ask>, own: bool) fails { SqlError } {
+    if asks.len() == 0 { return }
+    for c in t.columns {
+        if own { break }
+        if c.kind is .Binary { asked(asks, .Bytes)? }
+        if holds_time(c.kind) && !(c.kind is .Date) { asked(asks, .Moments)? }
+    }
+    if asks.any(|a| a.use_ == Use.OldDaysRead) { if has_old_days(t) { asked(asks, .OldDaysRead)? } }
+}

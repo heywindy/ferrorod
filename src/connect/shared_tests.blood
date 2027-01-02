@@ -1,0 +1,77 @@
+namespace ferrorod
+
+priv fn made_step(id: u64, deed: spark.connect.Relation_RelType) -> spark.connect.Relation { spark.connect.Relation { common: .Some(spark.connect.RelationCommon { plan_id: .Some(id.to_i64()) }), rel_type: .Some(deed.clone()) } }
+
+/// Only the number of a step.
+priv fn step_number(id: u64) -> spark.connect.Relation { spark.connect.Relation { common: .Some(spark.connect.RelationCommon { plan_id: .Some(id.to_i64()) }) } }
+
+priv fn in_box(r: spark.connect.Relation) -> Option<std.Box<spark.connect.Relation>> { .Some(std.Box.new(r.clone())) }
+
+/// The bytes of a plan that ends with this step. The functions look for steps inside of a message.
+priv fn ending_with(r: spark.connect.Relation) -> Vec<u8> { spark.connect.Relation { rel_type: .Some(.Limit(std.Box.new(spark.connect.Limit { input: in_box(r), limit: 1 }))) }.encode() }
+
+/// A plan of `n` steps in which each is made from any of those before, as a client writes it: every step in full wherever it stands.
+priv fn some_plan(n: u64, mut t: std.Tape) -> spark.connect.Relation {
+    let all: Vec<spark.connect.Relation> = [made_step(1, if t.pick(2) == 0 { .Range(spark.connect.Range { end: 3, step: 1 }) } else { .CachedRemoteRelation(spark.connect.CachedRemoteRelation { relation_id: "one" }) })]
+    for i in 1..n {
+        let a = all[if t.pick(3) > 0 { i - 1 } else { t.pick(i) }].clone()
+        let b = all[t.pick(i)].clone()
+        all.push(match t.pick(4) {
+            0 => made_step(i + 1, .Limit(std.Box.new(spark.connect.Limit { input: in_box(a), limit: i.to_i32() }))),
+            1 => made_step(i + 1, .Join(std.Box.new(spark.connect.Join { left: in_box(a), right: in_box(b), using_columns: ["id"] }))),
+            2 => made_step(i + 1, .WithRelations(std.Box.new(spark.connect.WithRelations { root: in_box(a), references: [b.clone(), b] }))),
+            _ => made_step(i + 1, .SetOp(std.Box.new(spark.connect.SetOperation { left_input: in_box(a), right_input: in_box(b) }))),
+        })
+    }
+    all[n - 1].clone()
+}
+
+test "a plan with each part once is the same plan" (seed: u64, mut t: std.Tape) {
+    let whole = ending_with(some_plan(2 + t.pick(9), mut t))
+    let kept: Map<u64, Vec<u8>> = Map.new()
+    let missing: Vec<u64> = []
+    let once = parts_once(whole.view_of(), RELATION, mut kept, mut missing)?
+    assert once.len() <= whole.len()
+    assert missing.len() == 0
+    assert written_out(once.view_of(), RELATION)? == whole
+}
+
+test "a plan with each part once needs as many rounds of the analyzer" (seed: u64, mut t: std.Tape) { provide { std.tasks.PoolTasks, NoPython } {
+    let whole = ending_with(some_plan(2 + t.pick(9), mut t))
+    let kept: Map<u64, Vec<u8>> = Map.new()
+    let missing: Vec<u64> = []
+    let once = parts_once(whole.view_of(), RELATION, mut kept, mut missing)?
+    let s = Service.new(false)
+    let (low, high) = s.rounds_needed(spark.connect.Relation.decode(whole.view_of(), DEEP)?)?
+    let (least, most) = s.rounds_needed(spark.connect.Relation.decode(once.view_of(), DEEP)?)?
+    assert low == least && high == most
+} }
+
+test "a program can name what it has sent before" {
+    let first = made_step(1, .Range(spark.connect.Range { end: 3, step: 1 }))
+    let marked = first.clone()
+    marked.common = .Some(spark.connect.RelationCommon { plan_id: .Some(1), source_info: "ferrorod keep" })
+    let kept: Map<u64, Vec<u8>> = Map.new()
+    assert keep_parts(ending_with(marked).view_of(), RELATION, mut kept)? == []
+    let missing: Vec<u64> = []
+    let named = made_step(2, .Join(std.Box.new(spark.connect.Join { left: in_box(step_number(1)), right: in_box(step_number(1)) }))).encode()
+    let once = parts_once(named.view_of(), RELATION, mut kept, mut missing)?
+    assert missing == []
+    assert written_out(once.view_of(), RELATION)? == made_step(2, .Join(std.Box.new(spark.connect.Join { left: in_box(first.clone()), right: in_box(first) }))).encode()
+    let _ = kept.remove(1)
+    let _ = parts_once(named.view_of(), RELATION, mut kept, mut missing)?
+    assert missing.len() > 0
+}
+
+test "forty steps that use the one before twice are forty parts" {
+    let kept: Map<u64, Vec<u8>> = Map.new()
+    kept.insert(1, made_step(1, .Range(spark.connect.Range { end: 3, step: 1 })).encode())
+    for i in 2..41 { kept.insert(i, made_step(i, .Join(std.Box.new(spark.connect.Join { left: in_box(step_number(i - 1)), right: in_box(step_number(i - 1)) }))).encode()) }
+    let missing: Vec<u64> = []
+    let once = parts_once(ending_with(step_number(40)).view_of(), RELATION, mut kept, mut missing)?
+    assert once.len() < 2000
+    // Written out it would be larger than any computer, and that is refused before it is tried.
+    let failed = false
+    let _ = written_out(once.view_of(), RELATION) catch { Broken { .. } => { failed = true; let none: Vec<u8> = []; none } }
+    assert failed
+}

@@ -1,0 +1,378 @@
+/// Sums and counts of GROUP BY: one description of each, and one place that runs it. spec/Groups.lean proves that the answer is Spark's, and the
+/// names of theorems here are from there. tests/referee.py asks the model, Spark and this code the same questions.
+///
+/// An aggregate starts with a state for each group (`State.of`), takes rows (`take`), puts two states together (`join`) and says what it found
+/// (`done`). The rows lie in partitions: each of them starts anew, and their states are joined in the order of the partitions. That is what Spark
+/// does, so it is right for every aggregate (`one_way`), and a table with one row goes the same way as one with a billion (`size_is_never_seen`).
+namespace ferrorod
+
+/// What is kept for a group. Only where `join` is associative may the rows be cut anywhere else than between partitions.
+@derive(Eq)
+enum Adds {
+    /// How many values there are (`count_side_by_side`).
+    Count,
+    /// DOUBLE and FLOAT. The order shows in the last digits, so this is never cut.
+    Doubles,
+    /// BIGINT without ANSI: what has no room goes around (`wraps_side_by_side`).
+    Around,
+    /// BIGINT as the sum of what is above zero and of what is below. While both have room, no order of the rows could overflow (`sure_side_by_side`).
+    Apart,
+    /// BIGINT row by row, for when they do not: whether it overflows then shows where the partitions are (`overflow_sees_partitions`).
+    InTurn,
+    /// DECIMAL in 64 bits, as the sums of the upper and of the lower half. Spark has room for 2^31 such values, so nothing is ever lost (`sent_side_by_side`).
+    Halves(i64),
+    /// Other DECIMAL. What is not below `most` is lost: looked at after each row, or only when a partition sends its state (`looking_shows`).
+    /// `alone`: one partition sends its state too.
+    Large { most: std.bigint.BigInt, each: bool, alone: bool },
+}
+
+/// May pieces of a partition be put together?
+fn Adds.is_associative(how: Adds) -> bool { match how { .Doubles | .InTurn | .Large { .. } => false, _ => true } }
+
+/// The state of every group. `seen`: how many values each has. `met`: the groups that have any; a join looks at no other (`absent_shows_nowhere`).
+/// `lost`: what had no room, which nothing that follows brings back (`forgetting_is_final`).
+struct State { seen: Vec<i64>, met: Vec<u64> = [], doubles: Vec<f64> = [], longs: Vec<i64> = [], more: Vec<i64> = [], large: Vec<std.bigint.BigInt> = [], lost: Vec<bool> = [] }
+
+/// Rows that lie behind each other. `of`: the group of each, or nothing when there is one. `names`: what these groups are called in all, if not the same.
+struct Stretch { col: view Col, of: [u64], names: [u64] }
+
+priv fn Stretch.group(p: Stretch, i: u64) -> u64 { if p.of.len() == 0 { 0 } else if p.names.len() == 0 { p.of[i] } else { p.names[p.of[i]] } }
+
+fn State.of(how: Adds, count: u64) -> State {
+    let s = State { seen: Vec.filled(count, 0) }
+    match how {
+        .Count => (),
+        .Doubles => { s.doubles = Vec.filled(count, 0.0) },
+        .Around => { s.longs = Vec.filled(count, 0) },
+        .InTurn => { s.longs = Vec.filled(count, 0); s.lost = Vec.filled(count, false) },
+        .Apart => { s.longs = Vec.filled(count, 0); s.more = Vec.filled(count, 0); s.lost = Vec.filled(count, false) },
+        .Halves(_) => { s.longs = Vec.filled(count, 0); s.more = Vec.filled(count, 0) },
+        .Large { .. } => { s.large = Vec.filled(count, std.bigint.BigInt.zero()); s.lost = Vec.filled(count, false) },
+    }
+    s
+}
+
+/// Adds `x` and notes when there is no room.
+priv fn State.put_long(mut s: State, g: u64, x: i64) { let r = s.longs[g].wrapping_add(x); if ((s.longs[g] ^ r) & (x ^ r)) < 0 { s.lost[g] = true } else if !s.lost[g] { s.longs[g] = r } }
+priv fn State.put_large(mut s: State, g: u64, x: std.bigint.BigInt, most: Option<view std.bigint.BigInt>) {
+    if s.lost[g] { return }
+    let r = s.large[g].add(x)
+    if most is .Some(m) { if !r.abs().sub(m).is_neg() { s.lost[g] = true } }
+    s.large[g] = r
+}
+
+/// The rows from `a` up to `b` of a piece.
+fn State.take(mut s: State, how: Adds, p: Stretch, a: u64, b: u64) needs { std.tasks.Tasks } {
+    let c = p.col
+    // These have another form inside, and get the usual one a few rows at a time.
+    if c.cells is .Same { .. } || c.cells is .Any(_) && !(how is .Large { .. }) && !(how is .Count) {
+        let from = a
+        while from < b {
+            let to = if b - from > PIECE { from + PIECE } else { b }
+            let flat = flat_cells(c, from, to)
+            s.take_flat(how, Stretch { col: flat, of: if p.of.len() == 0 { p.of } else { p.of[from..to] }, names: p.names }, 0, to - from)
+            from = to
+        }
+        return
+    }
+    s.take_flat(how, p, a, b)
+}
+
+priv fn flat_cells(c: Col, a: u64, b: u64) -> Col needs { std.tasks.Tasks } {
+    match c.cells {
+        .Same { of, each } => { let x = each.view().pick(wide_places(of[a..b])); if c.holes.len() > 0 { x.holes = c.holes[a..b].to_vec() }; x },
+        .Any(v) => Col.of(v[a..b].to_vec()),
+        _ => c.cut(a, b),
+    }
+}
+
+priv fn State.take_flat(mut s: State, how: Adds, p: Stretch, a: u64, b: u64) {
+    if a >= b { return }
+    let c = p.col
+    s.count_rows(p, a, b)
+    match how {
+        .Count => (),
+        .Doubles => match c.cells { .Double(v) => s.add_doubles(p, v, a, b), .Whole { of: v, .. } => for i in a..b { if !c.is_hole(i) { s.doubles[p.group(i)] += v[i].to_f64() } }, _ => () },
+        .Large { most, each, .. } => for i in a..b { if !c.is_hole(i) { s.put_large(p.group(i), big_parts(c.at(i)).0, if each { .Some(most) } else { .None }) } },
+        _ => if c.cells is .Whole { of: v, .. } { s.add_longs(how, p, v, a, b) },
+    }
+}
+
+priv fn State.add_longs(mut s: State, how: Adds, p: Stretch, v: [i64], a: u64, b: u64) {
+    let open = p.col.can_be_hole()
+    match how {
+        .Apart => s.add_apart(p, v, a, b),
+        .Halves(_) => s.add_halves(p, v, a, b),
+        .Around => for i in a..b { if !(open && p.col.is_hole(i)) { let g = p.group(i); s.longs[g] = s.longs[g].wrapping_add(v[i]) } },
+        _ => for i in a..b { if !(open && p.col.is_hole(i)) { s.put_long(p.group(i), v[i]) } },
+    }
+}
+
+/// One group without NULL needs no look at each row.
+priv fn Stretch.is_plain(p: Stretch) -> bool { p.of.len() == 0 && !p.col.can_be_hole() }
+
+priv fn State.count_rows(mut s: State, p: Stretch, a: u64, b: u64) {
+    if p.is_plain() { if s.seen[0] == 0 { s.met.push(0) }; s.seen[0] += (b - a).to_i64(); return }
+    let open = p.col.can_be_hole()
+    for i in a..b { if open && p.col.is_hole(i) { continue }; let g = p.group(i); if s.seen[g] == 0 { s.met.push(g) }; s.seen[g] += 1 }
+}
+
+priv fn State.add_doubles(mut s: State, p: Stretch, v: [f64], a: u64, b: u64) {
+    if p.is_plain() { let sum = s.doubles[0]; for x in v[a..b] { sum += x }; s.doubles[0] = sum; return }
+    let open = p.col.can_be_hole()
+    for i in a..b { if !(open && p.col.is_hole(i)) { s.doubles[p.group(i)] += v[i] } }
+}
+
+/// Each of the two goes one way only, so what has no room changes its sign. That is noted at once: it could come back.
+priv fn State.add_apart(mut s: State, p: Stretch, v: [i64], a: u64, b: u64) {
+    if p.is_plain() {
+        let (up, down, lost) = (s.longs[0], s.more[0], s.lost[0])
+        for x in v[a..b] { if x > 0 { up = up.wrapping_add(x); lost = lost || up < 0 } else { down = down.wrapping_add(x); lost = lost || down > 0 } }
+        s.longs[0] = up
+        s.more[0] = down
+        s.lost[0] = lost
+        return
+    }
+    let open = p.col.can_be_hole()
+    for i in a..b {
+        if open && p.col.is_hole(i) { continue }
+        let g = p.group(i)
+        if v[i] > 0 { let r = s.longs[g].wrapping_add(v[i]); s.longs[g] = r; if r < 0 { s.lost[g] = true } } else { let r = s.more[g].wrapping_add(v[i]); s.more[g] = r; if r > 0 { s.lost[g] = true } }
+    }
+}
+
+priv fn State.add_halves(mut s: State, p: Stretch, v: [i64], a: u64, b: u64) {
+    if p.is_plain() {
+        let (high, low) = (s.longs[0], s.more[0])
+        for x in v[a..b] { high += x >> 32; low += x & 4294967295 }
+        s.longs[0] = high
+        s.more[0] = low
+        return
+    }
+    let open = p.col.can_be_hole()
+    for i in a..b { if !(open && p.col.is_hole(i)) { let g = p.group(i); s.longs[g] += v[i] >> 32; s.more[g] += v[i] & 4294967295 } }
+}
+
+/// The state of rows that come behind those of `s`. `names`: what its groups are called here, if not the same.
+fn State.join(mut s: State, how: Adds, t: State, names: [u64]) {
+    for k in t.met {
+        let g = if names.len() == 0 { k + 0 } else { names[k] }
+        if s.seen[g] == 0 { s.met.push(g) }
+        s.seen[g] += t.seen[k]
+        match how {
+            .Count => (),
+            .Doubles => { s.doubles[g] += t.doubles[k] },
+            .Around => { s.longs[g] = s.longs[g].wrapping_add(t.longs[k]) },
+            .InTurn => { s.lost[g] = s.lost[g] || t.lost[k]; s.put_long(g, t.longs[k]) },
+            .Apart => {
+                let (up, down) = (s.longs[g].wrapping_add(t.longs[k]), s.more[g].wrapping_add(t.more[k]))
+                s.longs[g] = up
+                s.more[g] = down
+                s.lost[g] = s.lost[g] || t.lost[k] || up < 0 || down > 0
+            },
+            .Halves(_) => { s.longs[g] += t.longs[k]; s.more[g] += t.more[k] },
+            // What arrives was looked at when it was sent, and the sum with it only if every sum is (`whenSent`).
+            .Large { most, each, .. } => { s.lost[g] = s.lost[g] || t.lost[k] || !t.large[k].abs().sub(most).is_neg(); s.put_large(g, t.large[k], if each { .Some(most) } else { .None }) },
+        }
+    }
+}
+
+/// Ready for the next partition.
+priv fn State.clear(mut s: State) {
+    for g in s.met {
+        s.seen[g] = 0
+        if s.doubles.len() > 0 { s.doubles[g] = 0.0 }
+        if s.longs.len() > 0 { s.longs[g] = 0 }
+        if s.more.len() > 0 { s.more[g] = 0 }
+        if s.large.len() > 0 { s.large[g] = std.bigint.BigInt.zero() }
+        if s.lost.len() > 0 { s.lost[g] = false }
+    }
+    s.met = []
+}
+
+/// The rows from `a` up to `b` of all pieces. The state goes on from one to the next, so where they are cut does not show (`any_cut`).
+priv fn State.take_all(mut s: State, how: Adds, pieces: Vec<Stretch>, a: u64, b: u64) needs { std.tasks.Tasks } {
+    let start: u64 = 0
+    for p in pieces {
+        let end = start + p.col.len()
+        let (from, to) = (if start > a { start } else { a }, if end < b { end } else { b })
+        if from < to { s.take(how, p, from - start, to - start) }
+        start = end
+    }
+}
+
+/// The one place where rows become states. `parts`: how many rows each partition has.
+priv fn states_of(how: Adds, pieces: Vec<Stretch>, parts: Vec<u64>, count: u64) -> State needs { std.tasks.Tasks } {
+    let many = count >= beyond(MANY_SUMS)
+    let sizes: Vec<u64> = []
+    if how.is_associative() {
+        let n: u64 = 0
+        for p in parts { n += p }
+        let piece = if many { n } else { lot(PIECE, n) }
+        while n > piece { sizes.push(piece); n -= piece }
+        sizes.push(n)
+    } else { sizes = parts.clone() }
+    let all = State.of(how, count)
+    if sizes.len() <= 1 && !(how is .Large { alone: true, .. }) { all.take_all(how, pieces, 0, if sizes.len() == 0 { 0 } else { sizes[0] }); return all }
+    let jobs: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for size in sizes { jobs.push((from, from + size)); from += size }
+    // With many groups the states of a partition cost more than its rows, so there is only one set of them at a time.
+    if many {
+        let one = State.of(how, count)
+        for (a, b) in jobs { one.take_all(how, pieces, a, b); all.join(how, one, []); one.clear() }
+        return all
+    }
+    for one in std.tasks.par_map(jobs, |j| { let s = State.of(how, count); s.take_all(how, pieces, j.0, j.1); s }) { all.join(how, one, []) }
+    all
+}
+
+/// What is asked of a column: the function and the type of what it gives. `old`: without ANSI. `each`, `alone`: see `Adds.Large`.
+struct Goal { name: str, kind: Type, old: bool = false, each: bool = false, alone: bool = false }
+
+priv fn is_mean(name: str) -> bool { name == "avg" || name == "mean" || name == "try_avg" }
+/// What this file knows.
+priv fn is_sum(name: str) -> bool { name == "count" || name == "sum" || name == "try_sum" || is_mean(name) }
+
+/// What is tried first. `None`: another way has to do it.
+fn Goal.first(w: Goal, c: Col) -> Option<Adds> {
+    if w.name == "count" { return .Some(.Count) }
+    if !is_sum(w.name) { return .None }
+    let long: Adds = if w.old && w.name == "sum" { .Around } else { .Apart }
+    if w.kind is .Decimal { precision, .. } {
+        return match c.cells {
+            .Whole { tag: .Units(scale), .. } if c.len() < 2147483648 => .Some(.Halves(scale)),
+            .Any(_) if !is_mean(w.name) => .Some(.Large { most: big_power(precision), each: w.each, alone: w.alone }),
+            _ => .None,
+        }
+    }
+    if !(w.kind is .Double || w.kind is .Long) { return .None }
+    match c.cells {
+        .Double(_) => .Some(.Doubles),
+        .Whole { tag: .Whole, .. } => .Some(long),
+        .Same { each, .. } => match each.view().cells { .Double(_) => .Some(.Doubles), .Whole { tag: .Whole, .. } | .Short { tag: .Whole, .. } => .Some(long), _ => .None },
+        .Any(v) => {
+            let (wholes, doubles) = (false, false)
+            for x in v { match x { .Null => (), .Whole(_) => { wholes = true }, .Double(_) => { doubles = true }, _ => return .None } }
+            if wholes && doubles { .None } else { .Some(if wholes || w.kind is .Long { long } else { .Doubles }) }
+        },
+        _ => .None,
+    }
+}
+
+/// What the groups have found. `None`: the order of the rows decides, and this way does not know it.
+fn State.done(move s: State, how: Adds, w: Goal) -> Option<Col> {
+    let own = s
+    let count = own.seen.len()
+    if own.lost.contains(true) && how is .Apart { return .None }
+    let holes: Vec<bool> = []
+    if own.met.len() < count { for n in own.seen { holes.push(n == 0) } }
+    match how {
+        .Count => .Some(Col { cells: .Whole { of: own.seen, tag: .Whole }, holes: [] }),
+        .Doubles => {
+            if is_mean(w.name) { for g in own.met { own.doubles[g] = own.doubles[g] / own.seen[g].to_f64() } }
+            .Some(Col { cells: .Double(own.doubles), holes })
+        },
+        .Apart if is_mean(w.name) => {
+            let out: Vec<f64> = Vec.filled(count, 0.0)
+            for g in own.met {
+                // Beyond this a DOUBLE would have been rounded on the way.
+                if own.longs[g] > 9007199254740992 || own.more[g] < -9007199254740992 { return .None }
+                out[g] = (own.longs[g] + own.more[g]).to_f64() / own.seen[g].to_f64()
+            }
+            .Some(Col { cells: .Double(out), holes })
+        },
+        .Apart => { for g in 0..count { own.longs[g] += own.more[g] }; .Some(Col { cells: .Whole { of: own.longs, tag: .Whole }, holes }) },
+        .Around | .InTurn => { let c = Col { cells: .Whole { of: own.longs, tag: .Whole }, holes }; c.leave_out(own.lost, w, "+"); .Some(c) },
+        .Halves(scale) => {
+            let sums = halves_put_together(own.longs, own.more, scale, holes)
+            if is_mean(w.name) { units_mean(sums, own.seen, w.kind) } else { .Some(sums) }
+        },
+        .Large { .. } => .Some(own.large_done(w)),
+    }
+}
+
+/// The last look at each sum: at what it became since it was sent.
+priv fn State.large_done(s: State, w: Goal) -> Col {
+    let .Decimal { precision, scale } = w.kind else { return Col.of([]) }
+    let out: Vec<Value> = Vec.with_capacity(s.seen.len())
+    let wrong: Vec<Wrong> = []
+    for g in 0..s.seen.len() {
+        if s.seen[g] == 0 || s.lost[g] { out.push(.Null); continue }
+        out.push(fitted_value(decimal_of(s.large[g], scale), precision, scale) catch { e => { if !w.old && w.name != "try_sum" { wrong.push(Wrong { row: g, class: e.class.clone(), message: e.message.clone() }) }; .Null } })
+    }
+    let c = Col { cells: .Any(out), holes: [], wrong }
+    c.leave_out(s.lost, w, "sum")
+    c
+}
+
+/// What is lost is an error of its own row, or NULL for who asked for that. Only who reads the column sees the error.
+priv fn Col.leave_out(mut c: Col, lost: Vec<bool>, w: Goal, op: str) {
+    if !lost.contains(true) { return }
+    if !(c.cells is .Any(_)) { if c.holes.len() == 0 { c.holes = lost.clone() } else { for g in 0..lost.len() { c.holes[g] = c.holes[g] || lost[g] } } }
+    if w.old || w.name == "try_sum" { return }
+    let e = if op == "+" { overflow_of(op, .Long) } else { SqlError { class: "ARITHMETIC_OVERFLOW", message: "[ARITHMETIC_OVERFLOW] Overflow in sum of decimals. Use 'try_sum' to tolerate overflow and return NULL instead." } }
+    for g in 0..lost.len() { if lost[g] { c.wrong.push(Wrong { row: g, class: e.class.clone(), message: e.message.clone() }) } }
+    c.wrong.sort_by(|a, b| if a.row < b.row { .Less } else if a.row > b.row { .Greater } else { .Equal })
+}
+
+/// Sums, counts and means of every group. `turns`: where the partitions are, if it is not as `rows` says. `None`: nothing here knows such a column.
+/// The second: whether the order of the rows shows in it.
+priv fn summed(w: Goal, pieces: Vec<Stretch>, count: u64, rows: Table, m: Memory, turns: Option<view Turns> = .None) -> Option<(Col, bool)> needs { std.tasks.Tasks } fails { SqlError } {
+    let n: u64 = 0
+    for p in pieces { n += p.col.len() }
+    let .Some(how) = w.first(pieces[0].col) else { return .None }
+    for p in pieces { if p.col.len() > 0 && !(if w.first(p.col) is .Some(x) { x == how } else { false }) { return .None } }
+    let free = how.is_associative()
+    let first = if free { states_of(how, pieces, [n], count) } else { states_by(how, pieces, turns, count, rows, n, m)? }
+    match move first.done(how, w) { .Some(c) => return .Some((c, !free)), .None => () }
+    if how is .Halves(_) { return .None }
+    let exact: Adds = if is_mean(w.name) { .Doubles } else { .InTurn }
+    let .Some(c) = states_by(exact, pieces, turns, count, rows, n, m)?.done(exact, w) else { return .None }
+    .Some((c, true))
+}
+
+priv fn states_by(how: Adds, pieces: Vec<Stretch>, turns: Option<view Turns>, count: u64, rows: Table, n: u64, m: Memory) -> State needs { std.tasks.Tasks } fails { SqlError } {
+    if turns is .Some(t) { states_in_turns(how, pieces[0], t, count) } else { states_of(how, pieces, sizes_of(rows, n, m)?, count) }
+}
+
+/// The same for rows that the tasks take in another order.
+priv fn states_in_turns(how: Adds, lies: Stretch, t: Turns, count: u64) -> State needs { std.tasks.Tasks } {
+    let all = State.of(how, count)
+    let c = lies.col.pick(t.line.rows)
+    let starts: Vec<u64> = [0]
+    for s in t.sizes { starts.push(starts[starts.len() - 1] + s) }
+    let from: u64 = 0
+    while from < t.sizes.len() {
+        let g = lies.group(t.line.rows[starts[from]])
+        let to = from + 1
+        while to < t.sizes.len() && t.deep[to] & NEW_GROUP == 0 { to += 1 }
+        let own = in_turns(t.deep[from..to], |k| {
+            let s = State.of(how, 1)
+            if k != NOTHING { s.take(how, Stretch { col: c, of: lies.of[0..0], names: lies.of[0..0] }, starts[from + k], starts[from + k + 1]) }
+            s
+        }, |move a, b| { a.join(how, b, []); a })
+        all.join(how, own, [g])
+        from = to
+    }
+    all
+}
+
+/// Whether every state beside it has a fixed width. Then Spark keeps them in one table of hashes, and there it looks at a DECIMAL after every row.
+fn all_fixed(calls: Vec<Expr>, kinds: Vec<Type>) -> bool {
+    for i in 0..calls.len() {
+        let .Call { name, .. } = calls[i] else { continue }
+        if is_collecting(name) || name.starts_with("bitmap_") { return false }
+        for x in ["min", "max", "first", "last", "any_value"] { if name == x || name.starts_with("${x}_") || name.starts_with("${x}\0") { if !has_fixed_width(kinds[i], name.ends_with("_by")) { return false } } }
+    }
+    true
+}
+
+/// `fields`: of each field.
+fn has_fixed_width(kind: Type, fields: bool) -> bool {
+    match kind {
+        .Record(f) if fields => { for x in f { if !has_fixed_width(x.kind, false) { return false } }; true },
+        .Text | .Binary | .List { .. } | .Map { .. } | .Record(_) | .Variant => false,
+        _ => true,
+    }
+}

@@ -1,0 +1,328 @@
+/// Aggregates of GROUP BY, once it is known which group each row is in.
+///
+/// The rows of a group are put in a line, one group after the other, and every core takes a piece of that line with whole groups. It
+/// reads for them only what the aggregate asks for, and has one group in its hands at a time. So what is in memory beside the table and the
+/// answer is a few pieces, however many groups there are. An error, or what these ways do not know, gives up: `group_rows` then goes row by row.
+namespace ferrorod
+
+/// The rows, group after group and in their own order inside of each. `ends`: where each group ends.
+struct Queue { rows: Vec<u64>, ends: Vec<u64> }
+
+/// `of`: the group of each row in `rows`, or of every row when that is empty.
+priv fn queue_of(of: Vec<u64>, rows: Vec<u64>, count: u64) -> Queue {
+    let all = rows.len() == 0
+    let ends: Vec<u64> = Vec.filled(count, 0)
+    if all { for g in of { ends[g] += 1 } } else { for r in rows { ends[of[r]] += 1 } }
+    let sum: u64 = 0
+    // First where each group begins; it moves on with every row.
+    for g in 0..count { let many = ends[g]; ends[g] = sum; sum += many }
+    let out: Vec<u64> = Vec.filled(sum, 0)
+    if all { for r in 0..of.len() { let g = of[r]; out[ends[g]] = r; ends[g] += 1 } } else { for r in rows { let g = of[r]; out[ends[g]] = r; ends[g] += 1 } }
+    Queue { rows: out, ends }
+}
+
+/// What a piece of the groups gives. `open`: the groups, counted in the piece, of which the value is not sure.
+priv struct Fold { col: Col, open: Vec<u64> }
+
+/// Groups from `from` up to `to`.
+priv fn pieces_of_groups(q: Queue) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let piece = lot(PIECE, q.rows.len())
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < q.ends.len() {
+        let begin = begin_of(q.ends, from)
+        let to = from + 1
+        while to < q.ends.len() && q.ends[to] - begin <= piece { to += 1 }
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// The row whose value `max_by` or `min_by` takes for each group, or `EMPTY`. `queue`: the rows, with groups that end at `to`; the group
+/// before the first of them ends at `begin`. The second list: the groups in which several rows are the best and have other values.
+priv fn best_rows_of(up: bool, value: Col, by: Col, queue: [u64], begin: u64, to: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let out: Vec<u64> = Vec.with_capacity(to.len())
+    let open: Vec<u64> = []
+    let from = begin
+    for g in 0..to.len() {
+        let best = EMPTY
+        let unsure = false
+        for k in from..to[g] {
+            let r = queue[k]
+            if by.is_hole(r) { continue }
+            if best == EMPTY { best = r; continue }
+            let c: i64 = match by.cells { .Whole { of, .. } => if of[r] == of[best] { 0 } else if of[r] > of[best] { 1 } else { -1 }, _ => compare(by.at(r), by.at(best)) }
+            // Of several that are the best Spark takes the last one.
+            if c == 0 { if !value.is_same_in(r, best) { unsure = true } } else if (c > 0) != up { continue } else { unsure = false }
+            best = r
+        }
+        if unsure { open.push(g) }
+        out.push(best)
+        from = to[g]
+    }
+    (out, open)
+}
+
+/// The values in these rows, and NULL for `EMPTY`.
+priv fn values_in(c: Col, rows: Vec<u64>) -> Col needs { std.tasks.Tasks } {
+    if !rows.contains(EMPTY) { return c.pick(rows) }
+    let there: Vec<bool> = Vec.with_capacity(rows.len())
+    let places: Vec<u64> = Vec.with_capacity(rows.len())
+    for r in rows { there.push(r != EMPTY); places.push(if r == EMPTY { 0 } else { r }) }
+    c.pick_or_null(places, there)
+}
+
+priv fn best_by(up: bool, fields: Vec<Col>, to: Vec<u64>) -> Fold needs { std.tasks.Tasks } {
+    let (rows, open) = best_rows_of(up, fields[0], fields[1], in_places(fields[0].len()), 0, to)
+    Fold { col: values_in(fields[0], rows), open }
+}
+
+/// The columns that `max_by(value, order)` reads as they are, or twice the one of `first` and `last`.
+priv fn value_and_order(f: Folding) -> Option<(u64, u64)> {
+    if is_first(f.name) || is_last(f.name) { return if f.reads is .At(k) { .Some((k, k)) } else { .None } }
+    if f.name != "max_by" && f.name != "min_by" { return .None }
+    let .Call { args, .. } = f.reads else { return .None }
+    let read: Vec<u64> = []
+    for a in args { if a is .At(k) { read.push(k) } else if !(a is .Literal { .. }) { return .None } }
+    if read.len() == 2 && (args.len() == 2 || args.len() == 4) { .Some((read[0], read[1])) } else { .None }
+}
+
+/// An aggregate that gives the value of one of the rows. Which row that is, is found first; its value is all that is ever copied.
+priv fn value_of_a_row(name: str, value: Col, by: Col, q: Queue) -> Fold needs { std.tasks.Tasks } {
+    let n = q.ends.len()
+    if is_first(name) || is_last(name) {
+        let rows: Vec<u64> = Vec.with_capacity(n)
+        for g in 0..n { rows.push(q.rows[if is_last(name) { q.ends[g] - 1 } else { begin_of(q.ends, g) }]) }
+        return Fold { col: value.pick(rows), open: [] }
+    }
+    let jobs = pieces_of_groups(q)
+    let found: Vec<(Vec<u64>, Vec<u64>)> = std.tasks.par_map_dynamic(jobs, 1, |job| best_rows_of(name == "max_by", value, by, q.rows, begin_of(q.ends, job.0), q.ends[job.0..job.1]))
+    let rows: Vec<u64> = Vec.with_capacity(n)
+    let open: Vec<u64> = []
+    for k in 0..found.len() {
+        for g in found[k].1 { open.push(jobs[k].0 + g) }
+        rows.append_copy(found[k].0)
+    }
+    Fold { col: values_in(value, rows), open }
+}
+
+priv fn is_first(name: str) -> bool { name == "first" || name == "first_value" || name == "any_value" }
+priv fn is_last(name: str) -> bool { name == "last" || name == "last_value" }
+
+/// The sets of groups. Of a larger one the order is still open: its values stand as they came.
+priv fn sets_of_groups(c: Col, to: Vec<u64>, kind: Type) -> Fold needs { std.tasks.Tasks } fails { SqlError } {
+    let hashes: Vec<u64> = Vec.filled(c.len(), 0)
+    c.hash_into(mut hashes)
+    let places: Vec<u64> = Vec.with_capacity(c.len())
+    let ends: Vec<u64> = Vec.with_capacity(to.len())
+    let open: Vec<u64> = []
+    let room: Vec<u8> = []
+    let from: u64 = 0
+    let (hashed, sure) = (beyond(HASHED), SURE_SET)
+    for g in 0..to.len() {
+        let begin = places.len()
+        let seen: Map<u64, u64> = Map.new()
+        for r in from..to[g] { if !c.is_hole(r) { add_once(c, r, hashes, begin, hashed, mut places, mut seen) } }
+        if places.len() - begin > sure { open.push(g) } else { put_in_hash_order(c, 16, kind, begin, mut places, mut room)? }
+        ends.push(places.len())
+        from = to[g]
+    }
+    Fold { col: Col { cells: .Lists { ends, items: Box.new(c.pick(places)) }, holes: [] }, open }
+}
+
+/// The same of what was seen row by row, for any aggregate.
+priv fn fold_of(name: str, all: Vec<Tally>, kind: Type) -> Fold needs { std.tasks.Tasks } fails { SqlError } {
+    let (values, open): (Vec<Value>, Vec<u64>) = (Vec.with_capacity(all.len()), [])
+    if name != "collect_set" {
+        for t in all { if t.any && (name == "max_by" || name == "min_by") { open.push(values.len()) }; values.push(Tally.result(t, name, kind)?) }
+        return Fold { col: Col.of(values), open }
+    }
+    let item: Type = if kind is .List { of, .. } { of.view().to_owned() } else { kind.clone() }
+    let ends: Vec<u64> = []
+    for t in all {
+        let large = t.list.len() > SURE_SET
+        if large { open.push(ends.len()) }
+        values.append_move(if large { t.list.clone() } else { as_hashed(t.list, 16, item)? })
+        ends.push(values.len())
+    }
+    Fold { col: Col { cells: .Lists { ends, items: Box.new(Col.of(values)) }, holes: [] }, open }
+}
+
+/// One aggregate over groups that stand behind each other in `c`. `homes`: in which of the stretches `parts` each row is, where sums show it.
+priv fn fold(name: str, c: Col, to: Vec<u64>, homes: Vec<u64>, parts: Turns, s: Summed) -> Fold needs { std.tasks.Tasks } fails { SqlError } {
+    let item: Type = if s.kind is .List { of, .. } { of.view().to_owned() } else { s.kind.clone() }
+    let last = is_last(name)
+    if last || is_first(name) {
+        let places: Vec<u64> = Vec.with_capacity(to.len())
+        for g in 0..to.len() { places.push(if last { to[g] - 1 } else { begin_of(to, g) }) }
+        return Fold { col: c.pick(places), open: [] }
+    }
+    if name == "max_by" || name == "min_by" { if c.holes.len() == 0 { if c.cells is .Records { fields, .. } { return best_by(name == "max_by", fields, to) } } }
+    if name == "collect_set" { return sets_of_groups(c, to, item)? }
+    if name == "collect_list" && c.is_flat() { return Fold { col: gathered_in(c, to, false, item)?, open: [] } }
+    let out: Vec<Value> = Vec.with_capacity(to.len())
+    let open: Vec<u64> = []
+    let from: u64 = 0
+    for end in to {
+        let t = Tally.new(s.old)
+        for r in from..end { if homes.len() > 0 { Tally.turn(mut t, name, homes[r], parts.begins(homes[r])) }; Tally.add(mut t, name, c.at(r))? }
+        if t.any && (name == "max_by" || name == "min_by") { open.push(out.len()) }
+        out.push(Tally.result(t, name, s.kind)?)
+        from = end
+    }
+    Fold { col: Col.of(out), open }
+}
+
+/// What is folded: aggregate `at` of `g`, over the rows in `q`. `parts`: in which stretches they are, where that shows.
+priv struct Folding { name: str, reads: Expr, how: Summed, parts: Turns }
+
+/// The aggregate for every group, and the groups of which it is not sure. `None`: it has to be done row by row.
+priv fn folded_groups(f: Folding, q: Queue, cols: Vec<Col>, m: Memory) -> Option<Fold> needs { std.tasks.Tasks } {
+    // These begin with more than nothing.
+    if f.name == "mode" || is_sketch(f.name) { return .None }
+    let used: Vec<u64> = []
+    columns_in(f.reads, mut used)
+    used.retain { u => u < cols.len() }
+    for u in used { if cols[u].wrong.len() > 0 { return .None }; if f.name == "collect_set" && !cols[u].is_flat() { return .None } }
+    if value_and_order(f) is .Some((value, by)) { if value < cols.len() && by < cols.len() { return .Some(value_of_a_row(f.name, cols[value], cols[by], q)) } }
+    let jobs: Vec<((u64, u64), Memory)> = []
+    for p in pieces_of_groups(q) { jobs.push((p, m.twin())) }
+    let stops: Vec<u64> = []
+    let sum: u64 = 0
+    for p in f.parts.sizes { sum += p; stops.push(sum) }
+    let shares: Vec<Option<Fold>> = std.tasks.par_map_dynamic(jobs, 1, |job| {
+        let (first, end) = job.0
+        let own = job.1.twin()
+        let begin = begin_of(q.ends, first)
+        let rows = q.rows[begin..q.ends[end - 1]]
+        let to: Vec<u64> = Vec.with_capacity(end - first)
+        for e in q.ends[first..end] { to.push(e - begin) }
+        let homes: Vec<u64> = []
+        // The stretches of tasks are counted along the line, and partitions as the rows lie.
+        if stops.len() > 0 { for i in 0..rows.len() { homes.push(place_among(stops, if f.parts.deep.len() > 0 { begin + i } else { rows[i] })) } }
+        try {
+            let c = column(f.reads, rows_for(cols, used, rows), rows.len(), mut own)?
+            if c.wrong.len() > 0 || f.name == "collect_set" && !c.is_flat() { return .None }
+            .Some(fold(f.name, c, to, homes, f.parts, f.how)?)
+        } catch { SqlError { .. } => .None }
+    })
+    let made: Vec<Col> = Vec.with_capacity(shares.len())
+    let open: Vec<u64> = []
+    let k: u64 = 0
+    for s in move shares {
+        let .Some(own) = move s else { return .None }
+        for g in own.open { open.push(jobs[k].0.0 + g) }
+        made.push(own.col)
+        k += 1
+    }
+    .Some(Fold { col: joined(made), open })
+}
+
+/// The first of these rising numbers that is larger than `x`.
+priv fn place_among(stops: Vec<u64>, x: u64) -> u64 {
+    let low: u64 = 0
+    let high = stops.len()
+    while low < high { let mid = (low + high) / 2; if stops[mid] > x { high = mid } else { low = mid + 1 } }
+    low
+}
+
+/// The larger sets in the order of Spark's table where its size is known. The others are wrong for whoever reads their order.
+priv fn settle_sets(move f: Fold, sizes: Vec<Vec<u64>>, kind: Type, what: str) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let own = f
+    if own.open.len() == 0 { return own.col }
+    let wrong: Vec<Wrong> = []
+    let item: Type = if kind is .List { of, .. } { of.view().to_owned() } else { kind.clone() }
+    let .Lists { ends, items } = own.col.cells else { fail unsupported(OPEN_ORDER) }
+    let places = in_places(items.view().len())
+    let room: Vec<u8> = []
+    let moved = false
+    let e = unsupported(what)
+    for g in own.open {
+        let sure = sizes.len() > 0
+        for s in sizes { if s[g] != sizes[0][g] { sure = false } }
+        if !sure { wrong.push(Wrong { row: g, class: e.class.clone(), message: e.message.clone() }); continue }
+        let some: Vec<u64> = places[begin_of(ends, g)..ends[g]].to_vec()
+        put_in_hash_order(items.view(), sizes[0][g], item, 0, mut some, mut room)?
+        for k in 0..some.len() { places[begin_of(ends, g) + k] = some[k] }
+        moved = true
+    }
+    let out = if moved { Col { cells: .Lists { ends: ends.clone(), items: Box.new(items.view().pick(places)) }, holes: [] } } else { own.col }
+    out.wrong = wrong
+    out
+}
+
+/// The same with DISTINCT: over the first row of each value in each group.
+priv fn distinct_in_pieces(g: Grouping, i: u64, cols: Vec<Col>, n: u64, of: Vec<u64>, count: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    let .Call { name, .. } = g.calls[i] else { return .None }
+    let reads = g.reads[i]
+    let how = Summed { kind: g.columns[g.keys.len() + i].kind.clone(), old: m.zone.old, loose: false }
+    let c = try { column(reads, cols, n, mut m)? } catch { SqlError { .. } => return .None }
+    // The first row of each value in each group.
+    let numbers: Vec<i64> = Vec.with_capacity(n)
+    for x in of { numbers.push(x.to_i64()) }
+    let first = groups_of([Col { cells: .Whole { of: numbers, tag: .Whole }, holes: [] }, c.clone()], n).first
+    let own: Vec<u64> = Vec.with_capacity(first.len())
+    for r in first { own.push(of[r]) }
+    if totals(name, c.pick(first), own, count, how.kind) is .Some(t) { return .Some(t.clone()) }
+    let .Some(f) = folded_groups(Folding { name: name.clone(), reads: reads.clone(), how, parts: Turns { sizes: [] } }, queue_of(of, first, count), cols, m) else { return .None }
+    return if f.open.len() == 0 { .Some(f.col) } else { .None }
+}
+
+/// What `f` is not sure of, by what else is known of the rows. `c`: what a set reads.
+priv fn sure_of(g: Grouping, i: u64, move f: Fold, c: Col, of: Vec<u64>, count: u64, m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let .Call { name, .. } = g.calls[i] else { return f.col }
+    if name == "collect_set" { return settle_sets(f, table_sizes(g, c, of, count, m)?, g.columns[g.keys.len() + i].kind, "${named_call(g.calls[i], g.scope)}: $OPEN_ORDER")? }
+    if name != "max_by" && name != "min_by" { return f.col }
+    let place = g.place_of(i)
+    if place is .Some(p) { if g.look.passes(p, false) { return sure_of(g.passed(), i, f, c, of, count, m)? } }
+    // The groups with several best rows may be those that nobody reads.
+    let there: Vec<bool> = Vec.filled(count, true)
+    let asked = if g.why is .Open(r) && g.is_asked() { " (${r.said()})" } else { "" }
+    let e = unsupported("${named_call(if asked == "" { g.calls[i].clone() } else { without_values(g.calls[i]) }, g.scope)} where several rows are the best, with different values, and their order is open$asked")
+    e = g.look.placed_if(e, place, false, 0, 0)
+    let wrong: Vec<Wrong> = []
+    for x in f.open { if !g.is_open_best(name, x) { continue }; there[x] = false; wrong.push(Wrong { row: x, class: e.class.clone(), message: e.message.clone() }) }
+    if wrong.len() == 0 { return f.col }
+    let out = f.col.pick_or_null(in_places(count), there)
+    out.wrong = wrong
+    out
+}
+
+/// These hold all that they read of a group in one value, which nothing can put aside.
+priv fn holds_all(name: str) -> bool { name.starts_with("collect_") || name == "array_agg" || name == "string_agg" || name == "listagg" }
+
+/// The bytes of the columns that `reads` names.
+priv fn held_of(reads: Expr, cols: Vec<Col>) -> u64 {
+    let used: Vec<u64> = []
+    columns_in(reads, mut used)
+    let size: u64 = 0
+    for u in used { if u < cols.len() { size += cols[u].held() } }
+    size
+}
+
+/// Aggregate `i` of a large table. `None`: row by row, which also finds the error that comes first.
+priv fn aggregate_in_pieces(g: Grouping, i: u64, cols: Vec<Col>, n: u64, of: Vec<u64>, q: Queue, count: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } fails { SqlError } {
+    let .Call { name, distinct, .. } = g.calls[i] else { return .None }
+    let reads = g.reads[i]
+    let kind = g.columns[g.keys.len() + i].kind.clone()
+    let how = Summed { kind: kind.clone(), old: m.zone.old, loose: false }
+    if holds_all(name) { m.need("$name in GROUP BY", held_of(reads, cols))? }
+    if reads_wrong(reads, cols) { return .None }
+    if distinct { return distinct_in_pieces(g, i, cols, n, of, count, mut m) }
+    if is_sum(name) { return .None }
+    let parts = if kind is .Double || name.starts_with("regr") { g.stretches(n, m)? } else { Turns { sizes: [] } }
+    if !(sought_flag(name) is .None) {
+        if reads is .At(k) { if k < cols.len() { if totals_by_row(name, cols[k], of, count) is .Some(t) { return .Some(t.clone()) } } } else {
+            let c = try { column(reads, cols, n, mut m)? } catch { SqlError { .. } => return .None }
+            if totals_by_row(name, c, of, count) is .Some(t) { return .Some(t.clone()) }
+        }
+    }
+    let .Some(f) = folded_groups(Folding { name: name.clone(), reads: reads.clone(), how, parts }, q, cols, m) else { return .None }
+    let made = if f.open.len() == 0 { f.col } else {
+        let c: Col = if name == "collect_set" { column(reads, cols, n, mut m)? } else { Col.of([]) }
+        sure_of(g, i, f, c, of, count, m)?
+    }
+    let out = if g.may_show(i, made.len()) { g.left_open(i, made, column(reads, cols, n, mut m)?, of) } else { made }
+    if !(m.look.seed is .None) && out.wrong.any(|w| is_open_order(w.message)) { .None } else { .Some(out) }
+}

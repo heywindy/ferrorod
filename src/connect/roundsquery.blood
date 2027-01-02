@@ -1,0 +1,307 @@
+/// The rounds of the analyzer for queries of SQL: see rounds.blood.
+namespace ferrorod
+
+/// An item of a SELECT, once it is known. `star`: it stands for all columns, or those of one table, and is no expression.
+struct Timed_item { of: Timed, name: str, star: Option<str> = .None }
+
+priv fn found_columns(list: Vec<Column>) -> Vec<Known_column> { let out: Vec<Known_column> = []; for c in list { out.push(Known_column { of: c.of.clone(), name: c.name.clone(), kind: .Some(c.kind.clone()) }) }; out }
+
+/// A table or a view by its name. A temporary view is there when its turn comes, and a saved table needs another rule after it.
+fn Rounds.table_named(mut r: Rounds, name: str, v: Vec<View>) -> Timed_plan {
+    let i = r.queries.len()
+    while i > 0 { i -= 1; if same_name(r.queries[i].0, name) {
+        let q = r.queries[i].1.under(name)
+        if i < r.withs.outside {
+            r.withs.needed = r.withs.needed.with(q.done.then(WITH_QUERIES))
+            r.withs.read = true
+            return Timed_plan { columns: known_again(q.columns), open: q.open }
+        }
+        q.done = q.done.then(WITH_QUERIES)
+        q.last = q.last.with(q.done)
+        return q
+    } }
+    if name.starts_with(NEEDS_FILE) { return match place_of_view(v, name) { .Some(i) => Timed_plan { columns: found_columns(v[i].table.columns) }, .None => Timed_plan { open: true } } }
+    let there = START.then(RELATIONS)
+    // DataFrames that a text names, the last ones first.
+    let g = r.given.len()
+    if !r.looked.contains(name.lower()) { r.looked.push(name.lower()) }
+    while g > 0 { g -= 1; if same_name(r.given[g].0, name) {
+        r.found = true
+        r.leaves.push(Read_there { name: "\0given\0${name.lower()}", at: there, sure: true })
+        let out = Timed_plan { done: there, last: there, columns: known_again(r.given[g].1.columns), open: r.given[g].1.open }
+        for c in mut out.columns { c.of = name.clone() }
+        return out
+    } }
+    let .Some(k) = place_of_view(v, name) else { return Timed_plan { done: there.vague(1), last: there.vague(1), open: true } }
+    let parts = name.split("\0")
+    let out = Timed_plan { done: there, last: there, columns: found_columns(v[k].table.columns) }
+    r.leaves.push(Read_there { name: "${v[k].home}\0${v[k].name.lower()}", at: there, sure: v[k].home == "" && !v[k].text })
+    // What a text reads is found again each time that it is read.
+    if v[k].text { for n in v[k].names { r.leaves.push(Read_there { name: "\0${n}", at: there, sure: false }) } }
+    if v[k].home != "" && v[k].query == "" {
+        // The rule that looks up what the table is made of is one of the last. Delta has rules of its own.
+        let high = START.high + A_ROUND - 1
+        out.done = Turn { low: if v[k].versions.len() == 0 { high } else { there.low }, high }
+        out.last = out.done
+        // Its columns get their numbers with that.
+        r.leaves.push(Read_there { name: "\0saved\0${v[k].home}\0${v[k].name.lower()}", at: out.done, sure: v[k].versions.len() == 0 })
+    }
+    for c in mut out.columns { c.of = parts[parts.len() - 1].clone() }
+    out
+}
+
+/// What FROM says.
+fn Rounds.source(mut r: Rounds, from: Source, outer: Vec<Known_column>, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    match from {
+        .Nothing => Timed_plan {},
+        .Named { name, alias } => r.table_named(name, v).under(alias),
+        .Given(t) => Timed_plan { columns: found_columns(t.columns) },
+        .Query { of, alias } => r.query(of.view(), outer, v)?.under(alias),
+        .Values { .. } => { let late = Turn { low: START.low, high: START.low + 42 }; Timed_plan { done: late, last: Turn { low: 0, high: late.high }, open: true } },
+        .Range { alias, .. } => { let t = START.then(FUNCTIONS); Timed_plan { done: t, last: t, columns: [Known_column { of: alias.clone(), name: "id", kind: .Some(.Long) }] } },
+        .Function { args, .. } => {
+            let t = timed_all(r.all_of(args, Place_in_plan { at: START.then(REFERENCES), columns: known_again(outer), open: true }, v)?)
+            let done = t.done.then(FUNCTIONS)
+            Timed_plan { done: done.vague(1), last: t.last.with(done).vague(1), open: true }
+        },
+        .Lateral { of, call, alias, names, .. } => {
+            let below = r.source(of.view(), outer, v)?
+            let call = r.expr(call, below.inside().seeing(outer), v)?
+            let done = below.done.with(call.done).then(GENERATED)
+            let out = below.copied()
+            out.done = done
+            out.last = below.last.with(call.last).with(done)
+            for n in names { out.columns.push(Known_column { of: alias.clone(), name: n.clone(), kind: if names.len() == 1 { call.kind.clone() } else { .None } }) }
+            if names.len() == 0 { out.open = true }
+            out
+        },
+        .Renamed { of, names } => {
+            let out = r.source(of.view(), outer, v)?
+            // The names of VALUES are a part of it, unless it stands in brackets.
+            let own = of.view() is .Values { .. }
+            out.done = if own { out.done.or(out.done.then(RENAMES)) } else { out.done.then(RENAMES) }
+            out.last = out.last.with(out.done)
+            if out.columns.len() == names.len() { for i in 0..names.len() { out.columns[i].name = names[i].clone() } } else { out.columns = []; out.open = true }
+            out
+        },
+        .Each(of) => { let out = r.source(of.view(), outer, v)?; out.done = out.done.vague(2); out.last = out.last.vague(2); out.columns = []; out.open = true; out },
+        .Pivot { of, .. } | .Unpivot { of, .. } => { let out = r.source(of.view(), outer, v)?; out.done = out.done.vague(4); out.last = out.last.vague(4); out.columns = []; out.open = true; out },
+        .Join { left, right, on, using, kind } => {
+            let a = r.source(left.view(), outer, v)?
+            let b = r.source(right.view(), outer, v)?
+            let both = timed_beside(a, b)
+            if using.len() > 0 { return joined_using(both, a, b, using, kind) }
+            if on is .Some(e) { let c = r.expr(e, both.inside().seeing(outer), v)?; both.done = both.done.with(c.done); both.last = both.last.with(c.last) }
+            if kind is .Semi || kind is .Anti { both.columns = known_again(a.columns); both.open = a.open }
+            both
+        },
+    }
+}
+
+fn Place_in_plan.seeing(move s: Place_in_plan, outer: Vec<Known_column>) -> Place_in_plan { s.outer = known_again(outer); s }
+
+/// Two inputs under one step.
+fn timed_beside(a: Timed_plan, b: Timed_plan) -> Timed_plan {
+    let columns = known_again(a.columns)
+    for c in b.columns { columns.push(Known_column { of: c.of.clone(), name: c.name.clone(), kind: c.kind.clone() }) }
+    Timed_plan { done: a.done.with(b.done), last: a.last.with(b.last), columns, open: a.open || b.open }
+}
+
+/// USING and NATURAL: a rule of its own puts a step with the common columns above the join.
+fn joined_using(move both: Timed_plan, a: Timed_plan, b: Timed_plan, using: Vec<str>, kind: Joining) -> Timed_plan {
+    both.done = both.done.then(USING_JOINS)
+    both.last = both.last.with(both.done)
+    let keys: Vec<str> = []
+    if using[0] == NATURAL { for x in a.columns { for y in b.columns { if same_name(x.name, y.name) { keys.push(x.name.clone()) } } } } else { for u in using { keys.push(u.clone()) } }
+    let columns: Vec<Known_column> = []
+    for k in keys { for c in both.columns { if same_name(c.name, k) { columns.push(Known_column { of: "", name: c.name.clone(), kind: c.kind.clone() }); break } } }
+    for i in 0..both.columns.len() {
+        if (kind is .Semi || kind is .Anti) && i >= a.columns.len() { break }
+        let key = false
+        for k in keys { if same_name(k, both.columns[i].name) { key = true } }
+        if !key { columns.push(Known_column { of: both.columns[i].of.clone(), name: both.columns[i].name.clone(), kind: both.columns[i].kind.clone() }) }
+    }
+    both.columns = columns
+    both
+}
+
+/// A filter or another step that keeps the columns and only reads them.
+fn stepped(move p: Timed_plan, by: Vec<Timed>) -> Timed_plan {
+    let t = timed_all(by)
+    p.done = p.done.with(t.done)
+    p.last = p.last.with(t.last)
+    p
+}
+
+/// The place of the expressions beside a star: the star is written out first, and everything beside it has to wait for the next round.
+fn Timed_plan.beside_star(p: Timed_plan, any: bool) -> Place_in_plan {
+    let s = p.inside()
+    if any { s.at = s.at.then(REFERENCES, false) }
+    s
+}
+
+/// The columns that items make.
+fn columns_timed(items: Vec<Timed_item>, p: Timed_plan) -> (Vec<Known_column>, bool) {
+    let out: Vec<Known_column> = []
+    let open = false
+    for i in items {
+        let .Some(star) = i.star else { out.push(Known_column { of: "", name: i.name.clone(), kind: i.of.kind.clone() }); continue }
+        let (of, less) = star_of(star)
+        open = open || p.open
+        for c in p.columns { if (of == "" || same_name(c.of, of)) && !is_excepted(less, c.name) { out.push(Known_column { of: "", name: c.name.clone(), kind: c.kind.clone() }) } }
+    }
+    (out, open)
+}
+priv fn is_excepted(less: Vec<str>, name: str) -> bool { for l in less { let parts = l.split("\u{1}"); if same_name(parts[parts.len() - 1], name) { return true } }; false }
+
+/// A SELECT without groups, or `select`, `withColumn` and the like.
+fn projected_from(p: Timed_plan, items: Vec<Timed_item>) -> Timed_plan {
+    let all: Vec<Timed> = []
+    let stars = Turn {}
+    for i in items {
+        let one = i.of.copied()
+        // A rule moves it below the step, whatever the other items wait for.
+        if one.makes { one.done = one.done.with(p.done).then(GENERATORS); one.last = one.last.with(one.done) }
+        all.push(one)
+        if !(i.star is .None) { stars = p.done.then(REFERENCES) }
+    }
+    let t = timed_all(all)
+    let (columns, open) = columns_timed(items, p)
+    let done = p.done.with(t.done).with(stars)
+    if t.windows { done = done.then(WINDOWS_APART, false); if t.sums { done = done.vague(2) } } else if t.sums { done = done.then(ALL_IN_ONE) }
+    if t.lateral > 0 {
+        // A rule makes two steps of the SELECT once every item is resolved. What stands above does not wait for that.
+        // Of items that read each other it moves one in each round.
+        let moved = done.then(ALIAS_BESIDE, false)
+        for _ in 1..t.lateral { moved = moved.then(ALIAS_BESIDE, false) }
+        t.last = t.last.with(moved)
+        if t.windows || t.sums || t.makes { done = done.vague(3); t.last = t.last.vague(3) }
+    }
+    Timed_plan { done, last: p.last.with(t.last).with(stars).with(if t.windows || t.sums { done } else { Turn {} }), columns, open }
+}
+
+/// An item that has no name gets one from a rule, once it is resolved.
+fn Timed.titled(t: Timed) -> Timed {
+    let out = t.copied()
+    if !t.named { out.done = t.done.then(NAMES); out.last = t.last.with(out.done) }
+    out
+}
+
+fn Rounds.items(mut r: Rounds, items: Vec<Item>, given: Place_in_plan, v: Vec<View>) -> Vec<Timed_item> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out: Vec<Timed_item> = []
+    let s = given.copied()
+    for i in items {
+        if i.what is .Star(star) { out.push(Timed_item { of: Timed {}, name: "", star: .Some(star.clone()) }); continue }
+        let t = r.expr(i.what, s, v)?
+        let name = i.name.clone() ?? (if i.what is .Name { name, .. } { name.clone() } else { "\0" })
+        if !(i.name is .None) { s.after_item(name, t) }
+        out.push(Timed_item { of: if i.name is .None { t.titled() } else { t.copied() }, name })
+        for m in i.more { out.push(Timed_item { of: Timed {}, name: m.clone() }) }
+    }
+    out
+}
+
+/// GROUP BY. Numbers, and names of items, stand for items only once those are resolved.
+priv fn Rounds.grouped(mut r: Rounds, p: Timed_plan, q: Select, s: Place_in_plan, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let items = r.items(q.items, s, v)?
+    let all: Vec<Timed> = []
+    for i in items { all.push(i.of.copied()) }
+    let made = timed_all(all)
+    let done = p.done.with(made.done)
+    let last = p.last.with(made.last)
+    let after = done
+    for g in q.group {
+        if g is .Literal { value: .Whole(_), .. } { done = done.with(after.then(ORDINALS)); last = last.with(done); continue }
+        let by_item = g is .Star(_)
+        if g is .Name { of: "", name } { if !s.has(name) { for i in q.items { if i.name is .Some(n) { if same_name(n, name) { by_item = true } } } } }
+        if by_item { done = done.with(after.then(REFERENCES)); last = last.with(done); continue }
+        let t = r.expr(g, p.inside(), v)?
+        done = done.with(t.done)
+        last = last.with(t.last)
+    }
+    if q.sets.len() > 0 { done = done.then(GROUPINGS, false); last = last.with(done) }
+    if made.lateral > 0 { done = done.vague(3); last = last.vague(3) }
+    if made.windows { done = done.then(WINDOWS_APART, false); last = last.with(done) }
+    let (columns, open) = columns_timed(items, p)
+    Timed_plan { done, last, columns, open }
+}
+
+/// A SELECT without what is done to all of a UNION.
+priv fn Rounds.select(mut r: Rounds, q: Select, outer: Vec<Known_column>, v: Vec<View>) -> (Timed_plan, Timed_plan) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let p = r.source(q.source, outer, v)?
+    if q.filter is .Some(e) { let c = r.expr(e, p.inside().seeing(outer), v)?; p = stepped(p, [c]) }
+    let star = false
+    for i in q.items { if i.what is .Star(_) { star = true } }
+    let s = p.beside_star(star).seeing(outer)
+    let out = if q.group.len() > 0 || q.sets.len() > 0 { r.grouped(p, q, s, v)? } else { projected_from(p, r.items(q.items, s, v)?) }
+    // VALUES alone has no star for Spark, and our parser puts one there.
+    if q.source is .Values { .. } && q.items.len() == 1 && q.items[0].what == .Star("") && q.items[0].name is .None { out.done = p.done.or(out.done); out.last = p.last.or(out.last) }
+    if q.having is .Some(e) {
+        let place = timed_beside(out, p).inside().seeing(outer)
+        place.at = out.done.then(REFERENCES)
+        let c = r.expr(e, place, v)?
+        out.done = out.done.with(c.done).then(AFTER_GROUPS)
+        out.last = out.last.with(c.last).with(out.done)
+    }
+    if !(q.qualify is .None) { out.done = out.done.vague(4); out.last = out.last.vague(4) }
+    (out, p)
+}
+
+/// UNION and the like: the columns are cast where their types differ.
+fn set_over(a: Timed_plan, b: Timed_plan) -> Timed_plan {
+    let done = a.done.with(b.done)
+    let last = a.last.with(b.last)
+    let need: Need = if a.open || b.open || a.columns.len() != b.columns.len() { .Perhaps } else { .No }
+    let columns = known_again(a.columns)
+    if need == .No { for i in 0..columns.len() {
+        let (kind, n) = all_met([a.columns[i].kind.clone(), b.columns[i].kind.clone()])
+        columns[i].kind = kind
+        columns[i].of = ""
+        if n == .Yes { need = .Yes } else if n == .Perhaps && need == .No { need = .Perhaps }
+    } } else { for c in mut columns { c.kind = .None } }
+    let wider = done.then(SETS_WIDER)
+    let changed = last.with(wider)
+    Timed_plan { done: match need { .Yes => wider, .Perhaps => done.or(wider), .No => done }, last: match need { .Yes => changed, .Perhaps => last.or(changed), .No => last }, columns, open: a.open || b.open }
+}
+
+/// ORDER BY. What the SELECT does not give is looked for below it.
+priv fn Rounds.ordered(mut r: Rounds, out: Timed_plan, below: Timed_plan, q: Select, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let place = timed_beside(out, below).inside()
+    place.at = out.done.then(REFERENCES)
+    let grouped = q.group.len() > 0
+    let by: Vec<Timed> = []
+    for o in q.order {
+        if o.by is .Literal { value: .Whole(_), .. } { let t = out.done.then(ORDINALS); by.push(Timed { done: t, last: t }); continue }
+        if o.by is .Star(_) { let t = out.done.then(REFERENCES); by.push(Timed { done: t, last: t.vague(1) }); continue }
+        let t = r.expr(o.by, place, v)?
+        let hidden = if o.by is .Name { name, .. } { !out.inside().has(name) } else { false }
+        // Then it is put below the sort afterwards, which counts as resolved before that.
+        if t.sums || (grouped && hidden) { t.last = t.last.with(t.done.then(AFTER_GROUPS)) }
+        if t.windows { t.done = t.done.vague(2); t.last = t.last.vague(2) }
+        by.push(t)
+    }
+    stepped(out.copied(), by)
+}
+
+/// A whole query.
+fn Rounds.query(mut r: Rounds, q: Select, outer: Vec<Known_column>, v: Vec<View>) -> Timed_plan needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let before = r.queries.len()
+    let ends = Turn {}
+    let inside = r.withs.inside
+    if q.with.len() > 0 { r.withs.inside = true }
+    for w in q.with {
+        let t = r.query(w.of, [], v)?
+        ends = ends.with(t.last)
+        r.withs.ready = r.withs.ready.with(t.done)
+        r.queries.push((w.name.clone(), t))
+    }
+    let (out, below) = r.select(q, outer, v)?
+    for u in q.more { let b = r.query(u.of, outer, v)?; out = set_over(out, b); below = Timed_plan {} }
+    if q.order.len() > 0 { out = r.ordered(out, below, q, v)? }
+    r.queries.truncate(before)
+    out.last = out.last.with(ends)
+    r.withs.inside = inside
+    // What stands above has to wait for all of them, also for those that nothing reads.
+    if q.with.len() > 0 && !inside { let all = out.done.with(r.withs.ready); out.done = if r.withs.many { out.done.or(all) } else { all } }
+    out
+}

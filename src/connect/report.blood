@@ -1,0 +1,346 @@
+/// The report of answers that show an order for which the engine has no rule: FERROROD_TIES and FERROROD_TIES_FAIL, see docs/ties.md.
+///
+/// A query that was answered is looked at once more, and then what nobody has a rule for refuses. What was found is passed over in the next look (src/engine/places.blood). So the report needs no analysis of its own: what a function makes the
+/// same for every order is not told, in whichever step it stands, and what is open by a rule was refused anyway.
+/// Looking changes nothing: it has the session as it was before the query, of which only what the query reads is copied, puts nothing away, and gets each result of a Python function from what was answered.
+/// Where one is missing the query is told as not checked. While neither setting is on nothing of this runs.
+namespace ferrorod
+
+/// What the client of `ferrorod run` adds to its name: where the program asked, before `GONE`.
+priv const ASKED_AT: str = " ferrorod-at:"
+
+/// Rows that the program gets as they come, with nothing in the query that reads their order.
+const ALL_ROWS: str = "the order of all rows"
+const ROWS: str = "rows"
+/// Sums of DOUBLE, of which only the last digits are open.
+const BITS: str = "bits"
+/// What is counted for a place that is passed over as it is known begins with this.
+priv const KNOWN_ONE: str = "known "
+priv const NOT_CHECKED: str = "not checked"
+
+/// What FERROROD_TIES_FAIL says: nothing, or what is refused. `1` is every place where the query itself reads an order; `rows` and `bits` are refused only by name. `None`: no such word.
+pub fn fails_asked(said: str) -> Option<str> {
+    let out: Vec<str> = []
+    for w in said.split(",") {
+        let word = w.trim()
+        if word == "" || word == "0" { continue }
+        if is_word(word, "ROWS") { out.push(ROWS.clone()) } else if is_word(word, "BITS") { out.push(BITS.clone()) } else if word != "1" && !is_word(word, "TRUE") { return .None }
+        if !out.contains("1") { out.push("1") }
+    }
+    .Some(std.text.join(out, ","))
+}
+
+/// A place that somebody looked at and wrote down in the file of FERROROD_TIES_KNOWN: a line of the report with a reason.
+pub struct Known_place { name: str, tie: bool, column: str, rule: str, reason: str }
+
+/// The places in such a file. What is wrong with it is told with the line.
+pub fn known_places(text: str) -> std.Result<Vec<Known_place>, str> {
+    let out: Vec<Known_place> = []
+    let n: u64 = 0
+    for l in text.split("\n") {
+        n += 1
+        if l.trim() == "" { continue }
+        let v = std.json.Value.parse(l) catch { std.json.Bad { .. } => return .Err("line $n is no JSON") }
+        for key in ["name", "rule", "reason"] { if (text_in(v, key) ?? "").trim() == "" { return .Err("line $n has no $key") } }
+        out.push(Known_place { name: (text_in(v, "name") ?? ""), tie: (text_in(v, "level") ?? "") == "tie", column: (text_in(v, "column") ?? ""), rule: (text_in(v, "rule") ?? ""), reason: (text_in(v, "reason") ?? "") })
+    }
+    .Ok(out)
+}
+
+/// Whether somebody looked at this place: the same view, expression and rule, which are in its name, in the same column. Who looked at rows that agree did not see them differ.
+priv fn Known_place.is_of(k: Known_place, e: SqlError) -> bool {
+    let (message, place) = spot_in(e.message)
+    let .Some(p) = place else { return false }
+    let (column, _, rule) = parts_told(message)
+    k.name == p.name && k.column == column && k.rule == "$NO_RULE$rule" && (p.tie || !k.tie)
+}
+
+/// What the looks at an answer found. `known`: the names of places that somebody looked at before. `missed`: a result was not there, so nothing more can be said. `luck`: what the question leaves open (src/connect/luck.blood).
+struct Second_look { told: Vec<SqlError> = [], known: Vec<str> = [], missed: bool = false, luck: Vec<Luck> = [] }
+
+/// A view as it was worked out for the report, with its marks. `passed`: the places that were passed over there.
+pub struct Marked_view { view: View, passed: Vec<str> }
+
+/// More places of one query are not looked for.
+priv const MOST_PLACES: u64 = 50
+
+fn Session.wants_ties(s: Session) -> bool { s.place.ties != "" || s.place.ties_fail != "" }
+
+/// Whether an answer with such a place is refused. Rows that agree are not. All rows in any order are another matter, as most programs sort them, and so are last digits.
+priv fn Session.refuses(s: Session, e: SqlError) -> bool {
+    let fails = s.place.ties_fail
+    if spot_in(e.message).1 is .Some(p) { if p.tie { return false }; if p.bits { return fails.contains(BITS) } }
+    fails.contains(if e.message.contains(ALL_ROWS) { ROWS } else { "1" })
+}
+
+/// Looks at it, and refuses it where that is wanted. A command has done nothing then.
+fn Session.look_or_refuse(mut s: Session, req: spark.connect.ExecutePlanRequest, move before: Service, rows: Vec<Vec<Value>>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    let told = s.engine.told_then(before)
+    s.looked = s.look(req, before, rows)
+    for e in s.looked.told {
+        if !s.refuses(e) { continue }
+        if !(effect_of(req) is .None) { s.engine.as_before(move before, told) }
+        let (message, place) = spot_in(e.message)
+        fail SqlError { class: e.class.clone(), message: if place is .Some(p) { "$message. ${if p.bits { "Only the last digits depend on it" } else { "See docs/ties.md" }}; the name of this place is ${p.name}" } else { message } }
+    }
+}
+
+/// Looks at a query that was just answered, once for each place where an order shows: one that was found is passed over, and then the next is found.
+/// `asked`: the engine as it was before. `rows`: what it was told of the world.
+priv fn Session.look(mut s: Session, req: spark.connect.ExecutePlanRequest, asked: Service, rows: Vec<Vec<Value>>) -> Second_look needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let out = Second_look {}
+    let passed: Vec<str> = []
+    for _ in 0..MOST_PLACES {
+        let (told, missed) = s.look_once(req, asked.clone(), rows, passed)
+        out.missed = missed
+        let .Some(e) = told else { break }
+        let .Some(p) = spot_in(e.message).1 else { out.told.push(e.clone()); break }
+        let known = s.place.known.any(|k| k.is_of(e))
+        if known { if !out.known.contains(p.name) { out.known.push(p.name.clone()) } } else { out.told.push(e.clone()) }
+        // Who only refuses needs no other place.
+        if s.place.ties == "" && !known && s.refuses(e) { break }
+        passed.push(if p.tie { "~${p.name}" } else { p.name.clone() })
+        // With so many, the rest was not looked at.
+        if passed.len() == MOST_PLACES { out.missed = true }
+    }
+    // A place is told once, by what is worse.
+    let worse: Vec<str> = []
+    for e in out.told { if spot_in(e.message).1 is .Some(p) { if !p.tie { worse.push(p.name.clone()) } } }
+    out.told.retain { e => if spot_in(e.message).1 is .Some(p) { !(p.tie && worse.contains(p.name)) } else { true } }
+    out
+}
+
+/// One look, which passes over these places.
+priv fn Session.look_once(mut s: Session, req: spark.connect.ExecutePlanRequest, move asked: Service, rows: Vec<Vec<Value>>, passed: Vec<str>) -> (Option<SqlError>, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    for l in asked.looked { if l.passed == passed { asked.last = .Some(l.known.clone()) } }
+    let lease = s.engine.lend(mut asked, passed)
+    let kept = std.mem.replace(mut s.engine, move asked)
+    let (there, read) = (s.listed.there.len(), s.listed.asked.clone())
+    s.listed.lent = true
+    std.sync.Shared.with_mutex(s.python) { mut own => own.looking = true; own.missed = false }
+    let told = rows.clone()
+    told.retain { r => text_of(r[0]) != "seed" }
+    told.push(world_row("ties", "", 0, []))
+    if s.place.ties != "" { told.push(world_row("tied", "", 0, [])) }
+    for p in passed { told.push(world_row("passed", p, 0, [])) }
+    let why: Option<SqlError> = try { s.look_through(req, kept.views, told)?; .None } catch { e => .Some(e) }
+    let missed = std.sync.Shared.with_mutex(s.python) { mut own => own.looking = false; own.missed }
+    s.listed.lent = false
+    s.listed.there.truncate(there)
+    s.listed.asked = read
+    kept.take_back(mut s.engine, move lease)
+    s.engine = move kept
+    let found: Option<SqlError> = if why is .Some(e) && e.message.contains(NO_RULE) { .Some(e.clone()) } else { .None }
+    // What refused for another reason says nothing of the order.
+    let unknown = found is .None && (missed || !(why is .None))
+    (found, unknown)
+}
+
+/// `all`: how the view `v` was worked out in the looks before. This is the one with no mark of a place that is passed over now, and where nothing else was passed over. One that cannot be read where there is no such. `None`: it has no marks.
+fn marks_then(all: Vec<Marked_view>, v: View, passed: Vec<str>) -> Option<View> {
+    let any = false
+    for k in all {
+        if k.view.table.count != v.table.count || k.view.table.columns != v.table.columns { continue }
+        any = true
+        if k.passed.all(|p| passed.contains(p)) && !marks_in(k.view).any(|p| passed.contains(p)) { return .Some(k.view.again()) }
+    }
+    if !any { return .None }
+    let out = v.again()
+    out.wrong = .Some((unsupported("").class.clone(), NOT_CHECKED.clone()))
+    .Some(out)
+}
+
+/// The same with `v` as a look had it that passed over these places. One without marks is kept beside others: the next query reads it that passes over the same.
+fn with_marks(all: Vec<Marked_view>, v: View, passed: Vec<str>) -> Vec<Marked_view> {
+    if !v.is_marked() && passed.len() == 0 { return [] }
+    let out = all.clone()
+    if !v.is_marked() && all.len() == 0 { return out }
+    if v.wrong is .Some(w) { if w.1 == NOT_CHECKED { return out } }
+    out.retain { k => k.passed != passed }
+    out.push(Marked_view { view: v.again(), passed: passed.clone() })
+    out
+}
+
+/// The names of the places whose marks it has, as they are passed over.
+priv fn marks_in(v: View) -> Vec<str> {
+    let (out, last): (Vec<str>, str) = ([], "")
+    let all: Vec<str> = []
+    if v.wrong is .Some(w) { all.push(w.1.clone()) }
+    for c in v.table.cols { for w in c.wrong { if w.message != last { last = w.message.clone(); all.push(last.clone()) } } }
+    for m in all { if spot_in(m).1 is .Some(p) { let name = if p.tie { "~${p.name}" } else { p.name.clone() }; if !out.contains(name) { out.push(name) } } }
+    out
+}
+
+/// An answer as the look had it that passed over these places.
+struct Looked { known: Known, passed: Vec<str> }
+
+/// The last answer as the report had it, if that is the one which would be given again.
+fn Service.as_looked(s: Service) -> Vec<Looked> {
+    let .Some(k) = s.last else { return [] }
+    let out: Vec<Looked> = []
+    for l in s.looked { if k.of == l.known.of && k.rows == l.known.rows { out.push(l.clone()) } }
+    out
+}
+
+/// `laid`: the views after the answer, among them the files that were read for it.
+priv fn Session.look_through(mut s: Session, req: spark.connect.ExecutePlanRequest, laid: Vec<View>, rows: Vec<Vec<Value>>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    let told = rows.clone()
+    s.engine.learn_world(told)
+    loop {
+        let _ = provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), false) } { s.engine.execute(req)? } catch { e => {
+            if e.class == NEEDS_CHORE || !e.class.starts_with("\0") { if e.class == NEEDS_CHORE { return }; fail e }
+            if e.class == NEEDS_FILE { if file_laid(laid, e.message) is .Some(t) { s.engine.lay(e.message, copy_of(t)); continue } }
+            s.provide(exact_first(e, s.engine.views), mut told, false, root_wanted(e, req))?
+            continue
+        } }
+        told_when_kept(s.engine.writing)?
+        return
+    }
+}
+
+priv fn file_laid(laid: Vec<View>, name: str) -> Option<Table> { for v in laid { if v.home == NEEDS_FILE && v.name == "$NEEDS_FILE\0$name" { return .Some(copy_of(v.table)) } }; .None }
+
+/// Whether a look found a place while it was worked out.
+fn View.is_marked(v: View) -> bool { has_mark(v.table) || (if v.wrong is .Some(w) { w.1.contains(NO_RULE) } else { false }) }
+
+priv fn has_mark(t: Table) -> bool { t.stands.has_no_rule() || t.cols.any(|c| c.wrong.any(|w| w.message.contains(NO_RULE))) }
+
+/// Refuses what only the report asks for, where a command puts it away.
+fn told_when_kept(x: Option<Writing>) fails { SqlError } {
+    let .Some(Writing { table: t, .. }) = x else { return }
+    for i in 0..t.cols.len() { for w in t.cols[i].wrong { if w.message.contains(NO_RULE) { let c = t.cols[i].clone(); c.wrong = [w.at(w.row)]; c.sound_as(if i < t.columns.len() { t.columns[i].name } else { "" })? } } }
+}
+
+/// The rows of an answer go to the program: for the report nobody may know their order, and FERROROD_SHUFFLE takes another one.
+fn Watch.give_out(l: Watch, told: bool, mut t: Table) needs { std.tasks.Tasks } fails { SqlError } {
+    if told { told_when_seen(t, l)? }
+    l.shuffle(mut t)
+}
+
+/// Refuses rows that go to the program in an order for which there is no rule. Where all are the same nobody sees it.
+fn told_when_seen(t: Table, l: Watch) fails { SqlError } {
+    let .Open(r) = t.stands else { return }
+    // Nobody is refused all rows because their order is open, so here a rule is told too.
+    let gap: Gap = if r is .NoRule(g) { g.clone() } else { .Ordered(r.said()) }
+    let name = l.name("$ALL_ROWS ${names_told(t.columns)}", t.stands)
+    if l.passes(name, false) { return }
+    for c in t.cols { for i in 1..t.count { if c.at(i) != c.at(0) { fail l.placed(unsupported("$ALL_ROWS, $NO_RULE${gap.said()}"), name, false, 1, t.count) } } }
+}
+
+/// Writes the lines for an answer.
+fn Session.tell_look(mut s: Session, l: Second_look, client: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for e in l.told { s.tell_ties(e, client) }
+    s.tell_luck(l.luck, l.told.len() == 0 && !l.missed, client)
+    for name in l.known {
+        // Once is enough for who asks which of them are still there.
+        if s.place.ties != "" && s.place.ties != "-" && !s.marked.any(|m| m.0 == "$KNOWN_ONE$name") { add_line(s.place.ties, as_json([("level", "known"), ("name", name.clone())])) }
+        s.marked = counted_with(s.marked, [("$KNOWN_ONE$name", 1)])
+    }
+    if l.told.len() > 0 { s.marked = counted_with(s.marked, [("", 1)]) }
+    if !l.missed { return }
+    s.marked = counted_with(s.marked, [(NOT_CHECKED.clone(), 1)])
+    let at = asked_at(client)
+    if s.place.ties == "-" { std.sys.Stdio.eprintln("ferrorod: $NOT_CHECKED${if at == "" { "" } else { " ($at)" }}") } else if s.place.ties != "" { add_line(s.place.ties, as_json([("level", NOT_CHECKED), ("test", test_of(client)), ("line", at)])) }
+}
+
+priv fn Session.tell_ties(mut s: Session, e: SqlError, client: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let (message, place) = spot_in(e.message)
+    let (column, call, rule) = parts_told(message)
+    let p = place ?? Told_place { name: "", tie: false, groups: 0, most: 0, view: "" }
+    let (kind, level) = (if p.bits { BITS.clone() } else { kind_told(call) }, if p.tie { "tie" } else { "open" })
+    s.marked = counted_with(s.marked, [(if p.tie { "tie" } else { kind.clone() }, 1)])
+    let at = asked_at(client)
+    if s.place.ties == "-" {
+        let size = if p.groups == 0 { "" } else { ", ${p.groups} ${if p.groups == 1 { "group" } else { "groups" }}, the largest of ${p.most}" }
+        std.sys.Stdio.eprintln("ferrorod: ${if p.tie { "rows that agree" } else if p.bits { "open last digits" } else { "open order" }}${if column == "" { "" } else { " in `$column`" }}${if p.view == "" { "" } else { " of ${p.view}" }}: $call: $NO_RULE$rule$size [${p.name}]${if at == "" { "" } else { " ($at)" }}")
+    } else if s.place.ties != "" {
+        let line = as_json([("level", level), ("name", p.name), ("kind", kind), ("view", p.view), ("column", column), ("expression", call), ("rule", "$NO_RULE$rule"), ("test", test_of(client)), ("line", at)])
+        add_line(s.place.ties, if p.groups == 0 { line } else { "${line[0..line.len() - 1]},\"groups\":${p.groups},\"largest\":${p.most}}" })
+    }
+}
+
+/// The function that reads the order, `limit`, or `rows`.
+priv fn kind_told(call: str) -> str {
+    if call == ALL_ROWS { return ROWS.clone() }
+    lower_text(std.bytes.of_str(call.split("(")[0].trim()).view_of())
+}
+
+/// How often each kind was told, of both together. Without a kind: the queries.
+fn counted_with(a: Vec<(str, u64)>, b: Vec<(str, u64)>) -> Vec<(str, u64)> {
+    let out = a.clone()
+    for (kind, n) in b {
+        let there = false
+        for o in mut out { if o.0 == kind { o.1 += n; there = true } }
+        if !there { out.push((kind.clone(), n + 0)) }
+    }
+    out
+}
+
+/// The last line: how many queries were told, of which kinds, and what became of the known places.
+fn tell_end(to: str, kinds: Vec<(str, u64)>, known: Vec<Known_place>) needs { std.sys.Fs, std.sys.Stdio } {
+    let (n, places, over): (u64, u64, u64) = (0, 0, 0)
+    let (said, pairs, left): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for k in known { if !kinds.any(|m| m.0 == "$KNOWN_ONE${k.name}") && !left.contains(k.name) { left.push(k.name.clone()) } }
+    for (kind, k) in kinds {
+        if kind == "" { n = k + 0; continue }
+        if kind.starts_with(KNOWN_ONE) { over += k; continue }
+        if kind != NOT_CHECKED { places += k }
+        said.push("$k $kind")
+        pairs.push("\"$kind\":$k")
+    }
+    if to != "" && to != "-" {
+        let more = if known.len() == 0 { "" } else { ",\"known\":$over,\"met_no_query\":[${std.text.join(left.map({ x => "\"$x\"" }), ",")}]" }
+        add_line(to, "{\"level\":\"end\",\"queries\":$n,\"places\":$places,\"kinds\":{${std.text.join(pairs, ",")}}$more}")
+        return
+    }
+    if to == "-" { std.sys.Stdio.eprintln("ferrorod: $n ${if n == 1 { "query" } else { "queries" }} showed an order for which there is no rule yet, in $places ${if places == 1 { "place" } else { "places" }}${if said.len() == 0 { "" } else { ": ${std.text.join(said, ", ")}" }}") }
+    if known.len() > 0 { std.sys.Stdio.eprintln("ferrorod: known places were passed over $over ${if over == 1 { "time" } else { "times" }}${if left.len() == 0 { "" } else { ", and these met no query: ${std.text.join(left, ", ")}" }}") }
+}
+
+/// At once, so that lines of several processes in one file stay whole.
+priv fn add_line(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer { std.sys.Fs.close(fd) ?? () }
+        std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n").view_of())?
+    } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("ferrorod: cannot write FERROROD_TIES=$path: ${kind.message()}") }
+}
+
+/// The column, the window or aggregate, and what has no rule, from the words of the refusal.
+priv fn parts_told(message: str) -> (str, str, str) {
+    let all = message.split(NO_RULE)
+    let before = all[0].split("cannot do this yet: ")
+    let call = before[before.len() - 1].clone()
+    let column = ""
+    if call.starts_with("column `") {
+        let end = call.find("`: ") catch { std.NotFound => 0 }
+        if end > 8 { column = call[8..end].clone(); call = call[end + 3..].clone() }
+    }
+    // Of a window the sentence goes on.
+    for s in [" where rows have equal keys", " of 0.0 and -0.0 where", " where the order of the rows is open", " where it is open which row", " of rows without an order", " where several rows are the best", " where the rows with equal keys differ"] { call = call.split(s)[0].clone() }
+    call = call.trim()
+    while call.ends_with(",") || call.ends_with(" (") { call = call[0..call.len() - 1].trim() }
+    let rule = if all.len() > 1 { all[1].clone() } else { "" }
+    for s in [": $OPEN_ORDER", "). One column more", "), and there is no recording", ", and there is no recording"] { rule = rule.split(s)[0].clone() }
+    if rule.ends_with(")") && !rule.contains("(") { rule = rule[0..rule.len() - 1].clone() }
+    (column, shortened(call, 200), rule)
+}
+
+priv fn asked_at(client: str) -> str {
+    let at = client.split(ASKED_AT)
+    if at.len() < 2 { "" } else { at[1].split(" ferrorod-")[0].clone() }
+}
+
+/// The test that runs, as pytest calls it.
+priv fn test_of(client: str) -> str {
+    let at = client.split(" ferrorod-test:")
+    if at.len() < 2 { "" } else { at[1].split(" ferrorod-")[0].clone() }
+}
+
+test "a refusal is told in parts" {
+    let whole = unsupported("column `p`: collect_list(v) OVER (PARTITION BY k), ${NO_RULE}this: $OPEN_ORDER").message
+    assert parts_told(whole) == ("p", "collect_list(v) OVER (PARTITION BY k)", "this")
+    assert parts_told(unsupported("column `n`: row_number() OVER (ORDER BY k) where rows have equal keys and nobody knows in which order Spark has them (${NO_RULE}that). One column more").message) == ("n", "row_number() OVER (ORDER BY k)", "that")
+    assert parts_told(unsupported("LIMIT where the order of the rows is open (${NO_RULE}that)").message) == ("", "LIMIT", "that")
+    assert asked_at("x ferrorod-at:tests/a b.py:12 ferrorod-gone:1,2") == "tests/a b.py:12"
+}

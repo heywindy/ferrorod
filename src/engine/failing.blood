@@ -1,0 +1,299 @@
+/// Errors that hang on luck (spec/Fixed.lean, Errors). SQL does not say in which order conditions are asked, or whether a side of a join is worked out of which the other side has no rows. So where an expression
+/// fails for a row that something else sends away, one order gives an error and another one rows: that is open. Only rows that are there count.
+///
+/// A condition may be asked of the rows before every filter and join below it that it can be asked without. What SELECT makes is made after its own WHERE, but a filter, a join or a LIMIT above may come first.
+namespace ferrorod
+
+/// Conditions over both sides of a join are asked of every pair, up to so many. A limit.
+priv const MOST_PAIRS: u64 = 1000000
+
+/// The same without queries inside, for who only wants to know its type.
+fn Law.plain_inside(p: Law, e: Expr) -> Expr {
+    if e is .Call { name, args, .. } {
+        if name == ASKS_STEP { if args[0] is .Literal { value: .Whole(k), .. } && args[1] is .Literal { value: .Whole(how), .. } {
+            let cols = p.steps[k.to_u64()].cols.clone()
+            return .Known { value: .Null, kind: if how == 2 && cols.len() > 0 { cols[0].kind.clone() } else { .Bool }, nullable: true }
+        } }
+        if name == OF_ROW_AROUND || name == "\0value" { return .Known { value: .Null, kind: .Null, nullable: true } }
+    }
+    with_inner(e, inner_of(e).map(|x| p.plain_inside(x)))
+}
+
+/// Whether an expression over these columns can fail for some value. An implicit cast is one that can.
+fn Law.can_fail(p: Law, e: Expr, cols: Vec<Column>) -> bool {
+    let plain = p.plain_inside(e)
+    let b = bind(plain, Scope.of(cols, false)) catch { SqlError { .. } => return may_fail(plain) }
+    fails_for_some(b.what, cols)
+}
+
+priv fn fails_for_some(e: Expr, cols: Vec<Column>) -> bool {
+    if e is .Cast { of, to, lenient } {
+        if fails_for_some(of.view(), cols) { return true }
+        let from: Type = match of.view() { .At(i) => cols[i].kind.clone(), .Literal { kind, .. } | .Known { kind, .. } => kind.clone(), _ => .Text }
+        return !(lenient || to.is_float() && !(from is .Text) || to is .Text || from is .Int && to is .Long || from is .Null)
+    }
+    if e is .Call { name, args, .. } { match name { "\0value" | "count" | "max" | "min" | "first" | "collect_list" | "collect_set" | "concat" | "concat_ws" | "coalesce" | "size" | "sort_array" | "array" | "row_number" | "rank" | "monotonically_increasing_id" | "spark_partition_id" | "uuid" => return args.any(|x| fails_for_some(x, cols)), _ => {} } }
+    if !may_fail(e) { return false }
+    if e is .Case { .. } { return inner_of(e).any(|x| fails_for_some(x, cols)) }
+    if e is .IsNull { .. } | .In { .. } | .Unary { op: "NOT", .. } | .Binary { op: "AND" | "OR" | "=" | "<=>" | "<>" | "!=" | "<" | ">" | "<=" | ">=", .. } { return inner_of(e).any(|x| fails_for_some(x, cols)) }
+    true
+}
+
+/// Whether anything in the plan can fail, so that it is worth a look.
+fn Law.may_fail_somewhere(p: Law) -> bool { for i in 0..p.steps.len() { if p.may_fail_at(i) { return true } }; false }
+fn Law.may_fail_below(p: Law, n: u64) -> bool { p.may_fail_at(n) || p.steps[n].below.any(|b| p.may_fail_below(b)) }
+
+priv fn Law.may_fail_at(p: Law, n: u64) -> bool {
+    let s = p.steps[n].clone()
+    {
+        let cols: Vec<Column> = []
+        for b in s.below { cols.append_cloned(p.steps[b].cols) }
+        for e in s.what { for x in parts_to_ask(s.doing, e) { if p.can_fail(x, cols) { return true } } }
+        for o in s.order { if p.can_fail(o.by, cols) { return true } }
+    }
+    false
+}
+
+/// What is worked out for a row: of an aggregate and of a window what it takes.
+priv fn parts_to_ask(doing: Rule_of, e: Expr) -> Vec<Expr> {
+    match doing {
+        .Windows => inner_of(e),
+        .Groups => if e is .Call { name, .. } { if is_aggregate(name) || name == "\0filter" { let out: Vec<Expr> = []; for x in inner_of(e) { if x is .Star(_) { continue }; out.append_cloned(parts_to_ask(doing, x)) }; out } else { [e.clone()] } } else { [e.clone()] },
+        .Rises => inner_of(e),
+        .Filter | .Meet => { let out: Vec<Expr> = []; parts_in(e, mut out); out },
+        _ => [e.clone()],
+    }
+}
+
+/// Whether an expression fails for a row of step `n`, if that can be found out.
+fn Law.fails_in(mut p: Law, n: u64, e: Expr) -> Option<bool> needs { std.tasks.Tasks, Python } {
+    let .Some(t) = p.table_of(n) else { return .None }
+    p.fails_for(t, e, p.steps[n].cols.clone())
+}
+
+/// The same for what stands for `outer` there. Its columns are called as they are above, where they are only passed on.
+priv fn Law.fails_below(mut p: Law, n: u64, e: Expr, outer: Expr, cols: Vec<Column>) -> Option<bool> needs { std.tasks.Tasks, Python } {
+    let .Some(t) = p.table_of(n) else { return .None }
+    let own = p.steps[n].cols.clone()
+    called_above(outer, e, cols, mut own)
+    p.fails_for(t, e, own)
+}
+
+priv fn called_above(outer: Expr, e: Expr, cols: Vec<Column>, mut own: Vec<Column>) {
+    if outer is .At(i) { if e is .At(j) { if i < cols.len() && j < own.len() { own[j].name = cols[i].name.clone() } }; return }
+    let (a, b) = (inner_of(outer), inner_of(e))
+    if a.len() == b.len() { for k in 0..a.len() { called_above(a[k], b[k], cols, mut own) } }
+}
+
+/// `cols`: how the columns of `t` are called.
+fn Law.fails_for(mut p: Law, t: Table, e: Expr, cols: Vec<Column>) -> Option<bool> needs { std.tasks.Tasks, Python } {
+    p.other = ""
+    // What is drawn opens the query anyway.
+    if t.count == 0 || is_by_chance(e) { return .Some(false) }
+    try {
+        let own = p.settled(e, t)?
+        let f = p.fails_over(copy_of(t), own)
+        if f == Option.Some(true) { p.other = p.row_that_fails(t, e, own, cols) ?? "" }
+        f
+    } catch { SqlError { .. } => .None }
+}
+
+priv fn Law.fails_over(mut p: Law, move t: Table, own: Expr) -> Option<bool> needs { std.tasks.Tasks, Python } {
+    try { let _ = run(query([Item { what: own.clone(), name: .Some("_0") }], t), p.views_seen())?; .Some(false) } catch { x => if is_of_a_row(x) { p.failed = x.class.clone(); .Some(true) } else { .None } }
+}
+
+/// The first row for which it fails, in the columns that it reads: half of the rows are asked each time.
+priv fn Law.row_that_fails(mut p: Law, t: Table, e: Expr, own: Expr, cols: Vec<Column>) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if !(t.far is .None) { return "" }
+    let (from, to): (u64, u64) = (0, t.count)
+    while to - from > 1 {
+        let mid = from + (to - from) / 2
+        if p.fails_over(t.pick(in_places(mid)[from..mid], .Sure), own) == Option.Some(true) { to = mid } else { from = mid }
+    }
+    let read = columns_read_by(e, t.columns.len())
+    let which = in_places(read.len())
+    which.retain { i => read[i] }
+    if which.len() == 0 { return "" }
+    let here = p.written(t, from, which)?
+    "it fails for the row with ${std.text.join(in_places(which.len()).map(|k| "${cols[which[k]].name} = ${here[k]}"), " and ")}"
+}
+
+/// Where a condition over step `n` may be asked at the earliest, and whether rows are sent away after that.
+fn Law.widest(p: Law, n: u64, e: Expr, moved: bool) -> Vec<(u64, Expr, bool)> {
+    let s = p.steps[n].clone()
+    if is_by_chance(e) { return [(n, e.clone(), moved)] }
+    let read = columns_read_by(e, s.cols.len())
+    match s.doing {
+        .Loose | .Sort | .Distinct => p.widest(s.below[0], e, moved),
+        .Filter => p.widest(s.below[0], e, true),
+        .Make => { let own = in_their_place(e, s.what); if is_by_chance(own) { [(n, e.clone(), moved)] } else { p.widest(s.below[0], own, moved) } },
+        .Groups => {
+            for i in s.split..s.cols.len() { if read[i] { return [(n, e.clone(), moved)] } }
+            if s.sets { [(n, e.clone(), moved)] } else { p.widest(s.below[0], in_their_place(e, s.what), moved) }
+        },
+        .Windows => {
+            // Only what is asked of whole parts may come first.
+            for w in s.what { if w is .Window { partition, .. } { if !are_in(read, plain_in(partition, s.cols.len())) { return [(n, e.clone(), moved)] } } }
+            p.widest(s.below[0], e, moved)
+        },
+        .Rises => { for i in s.cols.len() - s.split..s.cols.len() { if read[i] { return [(n, e.clone(), moved)] } }; p.widest(s.below[0], e, true) },
+        .Add => { let out = p.widest(s.below[0], e, moved); for x in p.widest(s.below[1], e, moved) { out.push((x.0, x.1.clone(), x.2)) }; out },
+        .Meet => {
+            let split = p.steps[s.below[0]].cols.len()
+            let (left, right) = (any_in(read, 0, split), any_in(read, split, read.len()))
+            if !right { p.widest(s.below[0], e, true) } else if !left { p.widest(s.below[1], of_right_side(e, split), true) } else { [(n, e.clone(), moved)] }
+        },
+        _ => [(n, e.clone(), moved)],
+    }
+}
+
+priv fn any_in(of: Vec<bool>, from: u64, to: u64) -> bool { for i in from..to { if i < of.len() && of[i] { return true } }; false }
+/// The same for who has no left side before it.
+priv fn of_right_side(e: Expr, split: u64) -> Expr { if e is .At(i) { .At(if i >= split { i - split } else { i + 0 }) } else { with_inner(e, inner_of(e).map(|x| of_right_side(x, split))) } }
+fn in_their_place(e: Expr, what: Vec<Expr>) -> Expr { if e is .At(i) { what[i].clone() } else { with_inner(e, inner_of(e).map(|x| in_their_place(x, what))) } }
+
+fn Law.tell_failing(mut p: Law, e: Expr, cols: Vec<Column>, fails: Option<bool>, moved: bool, by: str) {
+    if fails is .None {
+        let l = Luck { kind: NO_LAW.clone(), by: "whether ${word_of(e, cols)} fails for any row was not found out", close: "" }
+        // Asked of every row it opens nothing, unless something else fails: then nobody knows which is met first.
+        if moved { p.find(l) } else { p.sure.push(("", l)) }
+        return
+    }
+    if fails != Option.Some(true) { return }
+    let l = Luck { kind: OR_ERROR.clone(), by: "${word_of(e, cols)} $by", close: "a CASE around it, or try_cast() and its like, so that it fails for no row", other: p.other.clone() }
+    if moved { p.find(l) } else { p.sure.push((p.failed.clone(), l)) }
+}
+
+/// Where several things fail in every order, which of them is met first is luck, if that shows.
+fn Law.tell_which_error(mut p: Law) { let all = p.sure.clone(); if all.any(|x| x.0 != all[0].0) { for x in all { p.find(x.1.clone()) } } }
+
+/// Notes each expression below step `n` that gives an error or not by luck. `want`: what is read of its columns. `kept`: every row of it is asked for.
+fn Law.errors(mut p: Law, n: u64, want: Vec<u64>, kept: bool, mut done: Vec<(u64, Vec<u64>, bool)>) needs { std.tasks.Tasks, Python } {
+    for d in done { if d.0 == n && d.1 == want && d.2 == kept { return } }
+    done.push((n, want.clone(), kept))
+    let s = p.steps[n].clone()
+    if s.below.len() == 0 { return }
+    let cols: Vec<Column> = []
+    for b in s.below { cols.append_cloned(p.steps[b].cols) }
+    for e in s.what { p.errors_inside(e, if s.below.len() == 1 { .Some(s.below[0] + 0) } else { .None }, mut done) }
+    let parts: Vec<Expr> = []
+    for e in s.what { parts.append_cloned(parts_to_ask(s.doing, e)) }
+    p.errors_here(s, want, kept, parts, cols)
+    let own = read_below_step(s, want, cols.len())
+    let all = kept && !(s.doing is .Filter) && !(s.doing is .Meet) && !(s.doing is .Each) && !(s.doing is .Cut) && !(s.doing is .Apart)
+    if s.doing is .Add || s.doing is .Apart { for b in s.below { p.errors(b, own[0..p.steps[b].cols.len()].to_vec(), all, mut done) }; return }
+    let from = 0
+    for b in s.below { let to = from + p.steps[b].cols.len(); p.errors(b, own[from..to].to_vec(), all, mut done); from = to }
+}
+
+/// Those of one step.
+priv fn Law.errors_here(mut p: Law, s: Law_step, want: Vec<u64>, kept: bool, parts: Vec<Expr>, cols: Vec<Column>) needs { std.tasks.Tasks, Python } {
+    let risky = parts.filter(|e| p.can_fail(e, cols))
+    match s.doing {
+        .Filter => for e in risky { if kept && p.fails_anyway(s, e, parts, want, cols) { continue }; for w in p.widest(s.below[0], e, parts.len() > 1 || !kept) { let f = p.fails_below(w.0, w.1, e, cols); p.tell_failing(e, cols, f, w.2, "in a condition") } },
+        .Meet => for e in risky { if kept && p.fails_anyway(s, e, parts, want, cols) { continue }; p.errors_of_join(s, e, cols) },
+        .Sort => for o in s.order { if p.can_fail(o.by, cols) { let f = p.fails_in(s.below[0], o.by); p.tell_failing(o.by, cols, f, !kept, "in ORDER BY") } },
+        .Make => for i in 0..s.what.len() { if p.can_fail(s.what[i], cols) { let f = p.fails_in(s.below[0], s.what[i]); p.tell_failing(s.what[i], cols, f, !kept || want[i] == 0, "in a column") } },
+        .Groups | .Windows | .Rises => for e in risky { let f = p.fails_in(s.below[0], e); p.tell_failing(e, cols, f, !kept || any_unread(want), "in a column") },
+        .Each => for e in risky { p.tell_failing(e, cols, .None, true, "") },
+        _ => {},
+    }
+}
+
+/// Whether a condition of step `s`, of which every row is asked for, fails for a row that all its other conditions let pass: then it fails in every order (`fails_in_every_order`).
+/// A join that only brings what nobody reads may be left out, and a semi join may have found its row before.
+priv fn Law.fails_anyway(mut p: Law, s: Law_step, e: Expr, parts: Vec<Expr>, want: Vec<u64>, cols: Vec<Column>) -> bool needs { std.tasks.Tasks, Python } {
+    let split = p.steps[s.below[0]].cols.len()
+    if s.doing is .Meet { match s.kind {
+        .Semi | .Anti => return false,
+        .Left => if !want[split..want.len()].any(|w| w > 0) { return false },
+        .Right => if !want[0..split].any(|w| w > 0) { return false },
+        _ => {},
+    } }
+    let others = parts.clone()
+    others.retain { x => x != e }
+    if s.what.any(|x| is_by_chance(x) || p.plain_inside(x) != x) { return false }
+    let on: Option<Expr> = .None
+    for x in others { on = if on is .Some(y) { .Some(.Binary { op: "AND", left: Box.new(y.clone()), right: Box.new(x.clone()) }) } else { .Some(x.clone()) } }
+    try {
+        let x = p.under_it(s.below[0])?
+        let t = if s.doing is .Meet {
+            let y = p.under_it(s.below[1])?
+            if x.count > 0 && y.count > MOST_PAIRS / x.count { return false }
+            joined_by_place(x, y, .Inner, on, cols.len(), p.views_seen())?
+        } else { let q = query(every_column(cols.len()), x); q.filter = on; run(q, p.views_seen())? }
+        if p.fails_for(t, e, cols) != Option.Some(true) { return false }
+        p.sure.push((p.failed.clone(), Luck { kind: OR_ERROR.clone(), by: "${word_of(e, cols)}, beside something else that fails or may fail", close: "", other: p.other.clone() }))
+        true
+    } catch { SqlError { .. } => false }
+}
+
+/// What is read of all columns below a step.
+priv fn read_below_step(s: Law_step, want: Vec<u64>, width: u64) -> Vec<u64> {
+    let own: Vec<u64> = Vec.filled(width, 0)
+    match s.doing {
+        .Loose | .Sort | .Cut | .Filter | .First | .Add => for i in 0..want.len() { own[i] = want[i] + 0 },
+        .Windows | .Rises => for i in 0..width { own[i] = want[i] + 0 },
+        .Meet | .Each => for i in 0..want.len() { own[i] = want[i] + 0 },
+        .Distinct | .Apart => for i in 0..own.len() { own[i] = WHOLE },
+        _ => {},
+    }
+    for i in 0..s.what.len() { if s.doing is .Make && want[i] == 0 { continue }; notes_read(s.what[i], WHOLE, mut own) }
+    for o in s.order { notes_read(o.by, WHOLE, mut own) }
+    own
+}
+
+priv fn any_unread(want: Vec<u64>) -> bool { want.any(|w| w == 0) }
+
+/// The same below the queries in an expression over step `below`. One that reads the row around it is asked for each of the rows before the filters there.
+fn Law.errors_inside(mut p: Law, e: Expr, below: Option<u64>, mut done: Vec<(u64, Vec<u64>, bool)>) needs { std.tasks.Tasks, Python } {
+    for x in inner_of(e) { p.errors_inside(x, below, mut done) }
+    let .Call { name, args, .. } = e else { return }
+    if name != ASKS_STEP { return }
+    let .Literal { value: .Whole(k), .. } = args[0] else { return }
+    let .Literal { value: .Text(said), .. } = args[2] else { return }
+    let first: u64 = if args[1] is .Literal { value: .Whole(1), .. } { 4 } else { 3 }
+    let want: Vec<u64> = Vec.filled(p.steps[k.to_u64()].cols.len(), WHOLE)
+    if args.len() == first || !p.may_fail_below(k.to_u64()) { p.errors(k.to_u64(), want, false, mut done); return }
+    let .Some(b) = below else { p.errors(k.to_u64(), want, false, mut done); return }
+    let rows = try { let t = p.under_it(p.before_filters(b))?; p.rows_around(args, first, t)?.1 } catch { SqlError { .. } => { p.errors(k.to_u64(), want, false, mut done); return } }
+    let words = said.split(" ")
+    let places = words[1].split(",")
+    let before = p.seen.around.clone()
+    for r in 0..rows.count {
+        let here = before.clone()
+        for c in 0..places.len() { here.push(("${words[0]}:${places[c]}", .Known { value: rows.cols[c].at(r), kind: rows.columns[c].kind.clone(), nullable: true })) }
+        p.seen.around = here
+        let own: Vec<(u64, Vec<u64>, bool)> = []
+        p.errors(k.to_u64(), want, false, mut own)
+    }
+    p.seen.around = before
+}
+
+/// A part of a condition of a join. What it says of one side may be asked of that side alone, and a comparison of two sides works out each of them by itself.
+fn Law.errors_of_join(mut p: Law, s: Law_step, e: Expr, cols: Vec<Column>) needs { std.tasks.Tasks, Python } {
+    let split = p.steps[s.below[0]].cols.len()
+    let read = columns_read_by(e, cols.len())
+    let (left, right) = (any_in(read, 0, split), any_in(read, split, cols.len()))
+    if !left || !right {
+        let (below, own) = if right { (s.below[1], of_right_side(e, split)) } else { (s.below[0], e.clone()) }
+        for w in p.widest(below, own, true) { let f = p.fails_below(w.0, w.1, e, cols); p.tell_failing(e, cols, f, true, "in the condition of a join") }
+        return
+    }
+    let bound_one = bind(p.plain_inside(e), Scope.of(cols, false)) catch { SqlError { .. } => { p.tell_failing(e, cols, .None, true, ""); return } }
+    if bound_one.what is .Binary { op: "=" | "<=>" | "<>" | "!=" | "<" | ">" | "<=" | ">=", left: l, right: r } {
+        let (x, y) = (columns_read_by(l.view(), cols.len()), columns_read_by(r.view(), cols.len()))
+        if !(any_in(x, 0, split) && any_in(x, split, cols.len())) && !(any_in(y, 0, split) && any_in(y, split, cols.len())) {
+            for one in [l.view().to_owned(), r.view().to_owned()] { if fails_for_some(one, cols) { p.errors_of_join(s, one, cols) } }
+            return
+        }
+    }
+    let (a, b) = (p.before_filters(s.below[0]), p.before_filters(s.below[1]))
+    let f: Option<bool> = try {
+        let (x, y) = (p.under_it(a)?, p.under_it(b)?)
+        if x.count > 0 && y.count > MOST_PAIRS / x.count { .None } else { p.fails_for(joined_by_place(x, y, .Inner, .None, cols.len(), p.views_seen())?, e, cols) }
+    } catch { SqlError { .. } => .None }
+    p.tell_failing(e, cols, f, true, "in the condition of a join")
+}
+
+fn Law.before_filters(p: Law, n: u64) -> u64 { let s = p.steps[n].clone(); if s.doing is .Filter || s.doing is .Loose || s.doing is .Sort { p.before_filters(s.below[0]) } else { n + 0 } }

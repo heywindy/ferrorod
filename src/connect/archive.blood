@@ -1,0 +1,770 @@
+/// Where the views, tables and functions of a session are while no request reads them. A session may hold thousands, and what a question costs
+/// must depend on what it reads and not on what there is (spec/Holds.lean). So a request takes out what its text can reach, by name and by
+/// number, and works with these alone: they are `Service.views`. Nothing is copied. At its end everything goes back, and what nobody can name
+/// any more is let go.
+namespace ferrorod
+
+/// `at`: those that are here. `marks`: by what each of them is found, also of those that are out now. `by`: who has a mark. `names`: the
+/// names, to find them in a text. `out`: who is taken out. `maybe`: numbers of views that may not be needed any more.
+/// `asked_of`: in a program with a master of its own, the views that each DataFrame means which names some. `askers`: the same from the other side.
+/// `moved`: so often all texts had to be read again. `seen`: how often that was when a text went back.
+/// `older`: the versions of each table of Delta but the last one. `stamps`: what all marks of a view are made from, as one number.
+/// `homes`: the database that the program was in when it made such a DataFrame. `left`: it has been in another one since it began.
+/// `gone`: numbers that no view has any more. `told`: for the report, the views with an order without a rule in them, as each look had them.
+/// `lent`: this is the run for the report, which changes nothing here. It takes copies out, and nothing comes back but `told`. `passed`: the places that it passes over.
+/// `watched`: the report will look at this question afterwards, so what it takes out is also in `was` and `was_older` until it is done.
+/// `taken`: how many views and old versions all requests together have taken out. What a question costs can be read from it, on any computer.
+struct Archive {
+    at: Map<u64, View> = Map.new(),
+    marks: Map<u64, Vec<str>> = Map.new(),
+    by: Map<str, Set<u64>> = Map.new(),
+    names: Names = Names {},
+    out: Set<u64> = Set.new(),
+    next: u64 = 0,
+    maybe: Vec<u64> = [],
+    asked_of: Map<i64, Vec<u64>> = Map.new(),
+    askers: Map<u64, Set<i64>> = Map.new(),
+    moved: u64 = 0,
+    seen: Map<u64, u64> = Map.new(),
+    older: Map<u64, Vec<Version>> = Map.new(),
+    stamps: Map<u64, u64> = Map.new(),
+    taken: u64 = 0,
+    /// How many bytes those had that were taken out.
+    weight: u64 = 0,
+    homes: Map<i64, str> = Map.new(),
+    pins: Pins = Pins {},
+    left: bool = false,
+    gone: Vec<u64> = [],
+    /// Files of this session in which no view has cells any more.
+    freed: Vec<str> = [],
+    told: Map<u64, Vec<Marked_view>> = Map.new(),
+    lent: bool = false,
+    passed: Vec<str> = [],
+    watched: bool = false,
+    was: Map<u64, View> = Map.new(),
+    was_older: Map<u64, Vec<Version>> = Map.new(),
+}
+
+// ---- names in a text ----
+
+/// The names as a tree of letters, so that a text is read once for all of them. `next`: from a knot with a letter to the next one. `through`: how
+/// many names go through a knot. `ends`: how many end there. `first`: how many begin with a letter. `free`: knots that nobody uses.
+struct Names { next: Map<u64, u64> = Map.new(), through: Vec<u64> = [0], ends: Vec<u64> = [0], first: Vec<u64> = Vec.filled(256, 0), free: Vec<u64> = [] }
+
+/// A name as `lower_text` writes it: whatever is no letter of ASCII is a space there.
+fn as_in_text(name: str) -> str { lower_text(std.bytes.of_str(name.lower()).view_of()) }
+
+/// Whether nobody can look for a name in the text of a question: it has quotes, which are written twice there, or another length in small letters.
+priv fn is_odd(name: str) -> bool { name.contains("`") || (!name.is_ascii() && (name.lower().len() != name.len() || name.upper().len() != name.len())) }
+
+fn Names.add(mut n: Names, name: str) {
+    if name.len() == 0 { return }
+    n.first[name.byte(0).to_u64()] += 1
+    let knot: u64 = 0
+    for i in 0..name.len() {
+        let way = knot * 256 + name.byte(i).to_u64()
+        let next: u64 = if n.next.get_view(way) is .Some(k) { k + 0 } else { n.new_knot(way) }
+        knot = next
+        n.through[knot] += 1
+    }
+    n.ends[knot] += 1
+}
+
+priv fn Names.new_knot(mut n: Names, way: u64) -> u64 {
+    let k: u64 = if n.free.len() > 0 { let last = n.free[n.free.len() - 1] + 0; n.free.truncate(n.free.len() - 1); last } else { n.through.push(0); n.ends.push(0); n.through.len() - 1 }
+    n.next.insert(way, k + 0)
+    k
+}
+
+fn Names.take(mut n: Names, name: str) {
+    if name.len() == 0 { return }
+    n.first[name.byte(0).to_u64()] -= 1
+    let knot: u64 = 0
+    for i in 0..name.len() {
+        let way = knot * 256 + name.byte(i).to_u64()
+        let .Some(k) = n.next.get_view(way) else { return }
+        let next = k + 0
+        n.through[next] -= 1
+        if n.through[next] == 0 { let _ = n.next.remove(way); n.free.push(next + 0) }
+        knot = next
+    }
+    n.ends[knot] -= 1
+}
+
+/// Those that stand in this text, which `lower_text` made. `within`: also inside of a word.
+fn Names.stand_in(n: Names, text: str, within: bool = false) -> Vec<str> {
+    let found: Set<str> = Set.new()
+    for from in 0..text.len() {
+        if n.first[text.byte(from).to_u64()] == 0 || !(within || may_begin(text, from)) { continue }
+        let knot: u64 = 0
+        let at = from
+        while at < text.len() {
+            let .Some(k) = n.next.get_view(knot * 256 + text.byte(at).to_u64()) else { break }
+            knot = k + 0
+            at += 1
+            if n.ends[knot] > 0 && (within || may_end(text, at)) { let _ = found.insert(text[from..at].clone()) }
+        }
+    }
+    found.items()
+}
+
+/// Whether a name can begin here. In a query it does not begin within a word. But a request is a message, where a string stands behind the number of
+/// its letters, and that may look like one letter more: then what is before that is none. A longer number has a byte beyond ASCII there, which is none either.
+priv fn may_begin(text: str, at: u64) -> bool {
+    !is_word_byte(text.byte(at)) || at == 0 || !is_word_byte(text.byte(at - 1)) || at == 1 || !is_word_byte(text.byte(at - 2))
+}
+
+/// Whether a name can end here. Behind a string there may be the next field of a message: from the sixth to the fifteenth, the sign of a field
+/// with a number or with a string looks like one of these letters.
+priv fn may_end(text: str, at: u64) -> bool {
+    if at == text.len() || !is_word_byte(text.byte(at)) || !is_word_byte(text.byte(at - 1)) { return true }
+    let c = text.byte(at)
+    c == '0' || c == '2' || c == '8' || c == 'b' || c == 'h' || c == 'j' || c == 'p' || c == 'r' || c == 'x' || c == 'z'
+}
+
+/// The words of a text, each once.
+fn words_in(text: str) -> Vec<str> {
+    let found: Set<str> = Set.new()
+    let from: u64 = 0
+    for at in 0..text.len() + 1 {
+        if at < text.len() && is_word_byte(text.byte(at)) { continue }
+        if at > from { let _ = found.insert(text[from..at].clone()) }
+        from = at + 1
+    }
+    found.items()
+}
+
+// ---- marks ----
+
+const TEXTS: str = "!text"
+const ODD: str = "!odd"
+const PLACED: str = "!placed"
+const OF_FILES: str = "!files"
+const CACHED: str = "!cached"
+const MADE: str = "!made"
+
+/// The name of a function stands behind `FUNCTION`, which begins with the character of zero itself.
+fn name_asked(v: View) -> str { if v.home == FUNCTION { last_name(v.name[FUNCTION.len()..v.name.len()].clone()) } else { last_name(v.name) } }
+
+/// Whether a plan may look for files. When in doubt, it does.
+priv fn may_read_files(made: Vec<u8>) -> bool {
+    let text = lower_text(made.view_of())
+    for w in ["/", "parquet", "csv", "json", "orc", "text", "avro", "xml", "binaryfile", "delta"] { if text.contains(w) { return true } }
+    // A source without a format: the field 2 of a relation, and in it the field 2 again.
+    for i in 0..made.len() { if made[i] == 18 && i + 4 < made.len() && (made[i + 2] == 18 || made[i + 3] == 18) { return true } }
+    false
+}
+
+/// By what a view is found: its name, its number, its home, what it reads, and what it needs.
+priv fn marks_for(v: View) -> Vec<str> {
+    let m: Set<str> = Set.new()
+    let _ = m.insert("h${v.home}")
+    if v.is_kept_function() { let whole = v.name[FUNCTION.len()..v.name.len()].clone(); let _ = m.insert("f${whole.split("\0")[0]}") }
+    if v.id > 0 { let _ = m.insert("#${v.id}") }
+    if v.home != PAST && v.home != HIDDEN_VIEW {
+        let name = name_asked(v)
+        let _ = m.insert("n${as_in_text(name)}")
+        if is_odd(name) { let _ = m.insert(ODD.clone()) }
+    }
+    for n in v.names { let _ = m.insert("d$n") }
+    for n in v.reads { let _ = m.insert("r$n") }
+    // Another setting lets each view be worked out again, as Spark does it each time (`Service.read_with_these`). Until then it is enough to know how the others were made.
+    let needs = if v.needs_others() { "s" } else { "k" }
+    for n in v.sees { let _ = m.insert("$needs$n") }
+    for n in v.olds { let _ = m.insert("$needs$n") }
+    if v.text { let _ = m.insert(TEXTS.clone()); for w in words_in(lower_text(v.made.view_of())) { let _ = m.insert("w$w") } }
+    if v.query != "" { for w in words_in(as_in_text(v.query)) { let _ = m.insert("w$w") } }
+    if v.may_wait_again() { let _ = m.insert(MADE.clone()) }
+    if v.cached { let _ = m.insert(CACHED.clone()) }
+    if !(v.said(PLACE) is .None) { let _ = m.insert(PLACED.clone()) }
+    if v.query == "" && v.made.len() > 0 && may_read_files(v.made) { let _ = m.insert(OF_FILES.clone()) }
+    for f in v.rests_in() { let _ = m.insert("p$f") }
+    m.items()
+}
+
+/// All that `marks_for` looks at.
+priv fn stamp_of(v: View) -> u64 {
+    let h = std.Hash.hash(v.name)
+    mix(mut h, std.Hash.hash(v.home))
+    mix(mut h, v.id)
+    mix(mut h, if v.text { 1 } else { 0 } + if v.cached { 2 } else { 0 } + if v.waits { 4 } else { 0 } + if v.table.is_at_rest() { 8 } else { 0 } + if v.idle { 16 } else { 0 })
+    mix(mut h, std.Hash.hash(v.query))
+    mix(mut h, std.Hash.hash(v.made))
+    for list in [v.names.view_of(), v.reads.view_of()] { mix(mut h, list.len); for n in list { mix(mut h, std.Hash.hash(n)) } }
+    for list in [v.sees.view_of(), v.olds.view_of()] { mix(mut h, list.len); for n in list { mix(mut h, n) } }
+    if v.said(PLACE) is .Some(p) { mix(mut h, std.Hash.hash(p)) }
+    for f in v.rests_in() { mix(mut h, std.Hash.hash(f)) }
+    h
+}
+
+priv fn mix(mut h: u64, x: u64) { h = h.wrapping_mul(1099511628211).wrapping_add(x) }
+
+/// Who has this mark, the oldest first, also those that are out.
+fn Archive.with_mark(a: Archive, mark: str) -> Vec<u64> {
+    let .Some(all) = a.by.get_view(mark) else { return [] }
+    let out = all.items()
+    out.sort_by(|x, y| { if x < y { .Less } else if x == y { .Equal } else { .Greater } })
+    out
+}
+
+fn Archive.has_mark(a: Archive, mark: str) -> bool { match a.by.get_view(mark) { .Some(all) => all.len() > 0, .None => false } }
+
+/// So many there are, those that are out too.
+fn Archive.len(a: Archive) -> u64 { a.marks.len() }
+
+priv fn Archive.mark(mut a: Archive, key: u64, move marks: Vec<str>) {
+    for m in marks {
+        if m.starts_with("n") { a.names.add(m[1..m.len()].clone()) }
+        let _ = a.by.update_or_insert(m.clone(), || set_of_one(key), |mut all| { let _ = all.insert(key + 0) })
+    }
+    a.marks.insert(key, marks)
+}
+
+/// It is not found any more. What it needed may not be needed by anybody now.
+priv fn Archive.unmark(mut a: Archive, key: u64) {
+    let marks = match move a.marks.remove(key) { .Some(x) => x, .None => return }
+    for m in marks {
+        if m.starts_with("n") { a.names.take(m[1..m.len()].clone()) }
+        let left: u64 = 1
+        let _ = a.by.modify(m, |mut all| { let _ = all.remove(key); left = all.len() })
+        if left > 0 { continue }
+        let _ = a.by.remove(m)
+        if m.starts_with("p") { a.freed.push(m[1..m.len()].clone()) }
+        if m.starts_with("#") { a.gone.push(std.num.parse_u64(m[1..m.len()].clone()) ?? 0) }
+        if m.starts_with("s") || m.starts_with("k") { a.maybe.push(std.num.parse_u64(m[1..m.len()].clone()) ?? 0) }
+    }
+}
+
+/// A view goes back. Most come back as they went, and then nothing has to be noted.
+priv fn Archive.put(mut a: Archive, move v: View) {
+    if (v.home == PAST || v.home == HIDDEN_VIEW) && v.id > 0 { a.maybe.push(v.id + 0) }
+    if v.text { a.seen.insert(v.key + 0, a.moved + 0) }
+    if v.versions.len() > 1 { a.put_aside(mut v) }
+    a.put_marked(v)
+}
+
+priv fn Archive.put_marked(mut a: Archive, move v: View) {
+    let key = v.key + 0
+    let stamp = stamp_of(v)
+    let same = if a.stamps.get_view(key) is .Some(old) { old == stamp } else { false }
+    if !same { a.unmark(key); a.mark(key, marks_for(v)); a.stamps.insert(key + 0, stamp) }
+    a.at.insert(key, v)
+}
+
+/// Only the last version of a table goes with it.
+priv fn Archive.put_aside(mut a: Archive, mut v: View) {
+    let all = std.mem.replace(mut v.versions, [])
+    let last = all.pop() ?? (return)
+    v.versions.push(last)
+    let known = match move a.older.remove(v.key) { .Some(known) => known, .None => [] }
+    known.truncate(v.older)
+    known.append_move(all)
+    v.older = known.len()
+    a.older.insert(v.key + 0, known)
+}
+
+/// Lets go of one that is here or was taken out.
+priv fn Archive.drop(mut a: Archive, key: u64) {
+    let _ = a.at.remove(key)
+    let _ = a.seen.remove(key)
+    let _ = a.older.remove(key)
+    let _ = a.stamps.remove(key)
+    let _ = a.told.remove(key)
+    a.unmark(key)
+    if a.askers.remove(key) is .Some(ids) { for id in ids.items() { let _ = a.asked_of.modify(id, |mut keys| { keys.retain { k => k != key } }) } }
+}
+
+/// What is hidden or past is there only for those who need it.
+priv fn Archive.sweep(mut a: Archive) {
+    while a.maybe.len() > 0 {
+        let id = a.maybe[a.maybe.len() - 1] + 0
+        a.maybe.truncate(a.maybe.len() - 1)
+        if a.has_mark("s$id") { continue }
+        for k in a.with_mark("#$id") {
+            let goes = match a.at.get_view(k) { .Some(v) => v.home == HIDDEN_VIEW || (v.home == PAST && !a.is_meant(k)), .None => false }
+            if goes { if a.has_mark("k$id") { a.lay_idle(k) } else { a.drop(k) } }
+        }
+    }
+}
+
+/// Nobody needs its rows now.
+priv fn Archive.lay_idle(mut a: Archive, key: u64) {
+    let v = match move a.at.remove(key) { .Some(x) => x, .None => return }
+    if v.made.len() > 0 && !v.idle { v.wait_again(); v.idle = true }
+    a.put_marked(v)
+}
+
+/// Whether a DataFrame that the program still has means this view.
+priv fn Archive.is_meant(a: Archive, key: u64) -> bool { match a.askers.get_view(key) { .Some(ids) => ids.len() > 0, .None => false } }
+
+// ---- taking out and putting back ----
+
+/// A view, table or function that the session has from now on.
+fn Service.add(mut s: Service, move v: View) {
+    s.rest.next += 1
+    v.key = s.rest.next + 0
+    s.views.push(v)
+}
+
+/// What a request can reach from a view that it reads: the texts below it. `deep`: also those of views whose rows are there already.
+priv fn View.texts_below(v: View, deep: bool) -> Vec<str> {
+    if v.home == FUNCTION { let text = if v.table.count > 0 { sql_body(v) } else { "" }; return if text == "" { [] } else { [text] } }
+    if v.query != "" { return [as_in_text(v.query)] }
+    if v.opens(deep) { [lower_text(v.made.view_of())] } else { [] }
+}
+
+/// Whether its plan is worked out for this request, so that it needs what it was made from.
+fn View.opens(v: View, deep: bool) -> bool { v.made.len() > 0 && v.query == "" && (deep || v.waits || v.stale || v.through || v.lost) }
+
+/// Takes this one out of the archive, or gives a copy of it, with the marks of the report.
+priv fn Archive.brought(mut a: Archive, key: u64) -> Option<View> {
+    if !a.lent {
+        if a.watched { if a.at.get_view(key) is .Some(x) { a.was.insert(key + 0, x.again()) } }
+        return move a.at.remove(key)
+    }
+    if a.out.contains(key) { return .None }
+    let v = if a.was.get_view(key) is .Some(x) { x.again() } else { if a.at.get_view(key) is .Some(x) { x.again() } else { return .None } }
+    a.with_told(mut v)
+    .Some(v)
+}
+
+/// With the marks that the report found in it before.
+fn Archive.with_told(a: Archive, mut v: View) { if a.told.get_view(v.key) is .Some(all) { if marks_then(all, v, a.passed) is .Some(x) { v.table = copy_of(x.table); v.wrong = x.wrong.clone() } } }
+
+/// Takes these out, and all that they need. In the order in which they came to the session, as one may hide another.
+priv fn Service.take_out(mut s: Service, keys: Vec<u64>, deep: bool, mut texts: Vec<str>) {
+    let todo = keys.clone()
+    let at: u64 = 0
+    while at < todo.len() {
+        let key = todo[at] + 0
+        at += 1
+        let v = match s.rest.brought(key) { .Some(x) => x, .None => continue }
+        let _ = s.rest.out.insert(key + 0)
+        s.rest.taken += 1
+        s.rest.weight += v.table.held() + v.made.len()
+        v.idle = false
+        if !v.home.starts_with("\0") || v.home == FUNCTION { v.here = v.is_in(s.here) }
+        if v.text && v.home == "" && (s.rest.seen.get(key) ?? 0) < s.rest.moved { v.stale = true }
+        for t in v.texts_below(deep) { texts.push(t.clone()) }
+        if v.opens(deep) {
+            for n in v.sees { for k in s.rest.with_mark("#$n") { todo.push(k + 0) } }
+            for n in v.olds { for k in s.rest.with_mark("#$n") { todo.push(k + 0) } }
+        }
+        s.fresh.push(v)
+    }
+}
+
+/// Those that were taken out stand behind the others, the oldest first.
+priv fn Service.line_up(mut s: Service) {
+    let fresh = std.mem.replace(mut s.fresh, [])
+    fresh.sort_by(|a, b| { if a.key < b.key { .Less } else if a.key == b.key { .Equal } else { .Greater } })
+    s.views.append_move(fresh)
+}
+
+/// Takes out all that a plan with this text, which `lower_text` made, may read. When in doubt, it does.
+/// `deep`: also what is below views that have their rows, for who asks how they were made. `asked`: it is the request, and no text below it.
+fn Service.lay_text(mut s: Service, text: str, deep: bool = false, asked: bool = false) {
+    if s.rest.at.len() == 0 { return }
+    if is_built(text) { s.lay_all(); return }
+    let texts: Vec<str> = [text.clone()]
+    s.take_out(s.rest.with_mark(ODD), deep, mut texts)
+    let done: Set<str> = Set.new()
+    let at: u64 = 0
+    while at < texts.len() {
+        for n in s.rest.names.stand_in(texts[at]) { if done.insert(n.clone()) { s.take_out(s.rest.with_mark("n$n"), deep, mut texts) } }
+        at += 1
+        // The names in a view may be put together too.
+        if at < texts.len() && is_built(texts[at]) { s.line_up(); s.lay_all(); return }
+    }
+    s.line_up()
+    // A command that reads a view again must not fail for what is missing. What the request itself asks for is brought when it turns out.
+    let first: u64 = if asked { 1 } else { 0 }
+    for i in first..texts.len() { if tells_old(texts[i]) { s.lay_histories(); return } }
+}
+
+/// Whether a text may ask for an old version of a table, or for all that was done to it. Whoever asks in another way is helped by `NEEDS_HISTORY`.
+priv fn tells_old(text: str) -> bool {
+    for w in ["@", "asof", "history", "restore", "optimize"] { if text.contains(w) { return true } }
+    (text.contains("version") || text.contains("timestamp")) && text.contains("of") && words_in(text).contains("of")
+}
+
+/// Brings the old versions of all tables that are out.
+fn Service.lay_histories(mut s: Service) { for v in mut s.views { s.rest.taken += v.bring_back(mut s.rest) } }
+
+/// Gives how many versions these are.
+priv fn View.bring_back(mut v: View, mut a: Archive) -> u64 {
+    if v.older == 0 { return 0 }
+    let copy: Vec<Version> = []
+    if a.lent || a.watched {
+        if a.older.get_view(v.key) is .Some(x) { for y in x { copy.push(y.again()) } } else if a.was_older.get_view(v.key) is .Some(x) { for y in x { copy.push(y.again()) } }
+        if copy.len() == 0 { return 0 }
+    }
+    let found = if a.lent { move copy } else {
+        if a.watched { a.was_older.insert(v.key + 0, copy) }
+        match move a.older.remove(v.key) { .Some(x) => x, .None => return 0 }
+    }
+    let many = found.len()
+    let all = move found
+    all.append_move(std.mem.replace(mut v.versions, []))
+    v.versions = all
+    v.older = 0
+    many
+}
+
+/// The same, for who found out late that they are needed. False when they are not here.
+pub fn Service.bring_history(mut s: Service, key: str) -> bool {
+    for v in mut s.views { if "${v.key}" == key { s.rest.taken += v.bring_back(mut s.rest); return v.older == 0 } }
+    false
+}
+
+/// Takes out everybody. For who lists all of them, or changes all.
+fn Service.lay_all(mut s: Service) {
+    if s.rest.at.len() == 0 { return }
+    let texts: Vec<str> = []
+    s.take_out(s.rest.at.keys(), false, mut texts)
+    s.line_up()
+}
+
+/// Takes out those with this mark, and what they need.
+fn Service.lay_marked(mut s: Service, mark: str) {
+    if !s.rest.has_mark(mark) { return }
+    let texts: Vec<str> = []
+    s.take_out(s.rest.with_mark(mark), false, mut texts)
+    s.line_up()
+    for t in texts { s.lay_text(t) }
+}
+
+/// Takes out whoever has this name.
+fn Service.lay_named(mut s: Service, name: str) { if is_odd(name) { s.lay_marked(ODD) }; s.lay_marked("n${as_in_text(last_name(name))}") }
+
+/// Takes out what this view was made from.
+fn Service.lay_below(mut s: Service, i: u64) {
+    let texts: Vec<str> = []
+    let v = s.views[i].as_columns()
+    for n in v.sees { s.take_out(s.rest.with_mark("#$n"), false, mut texts) }
+    for n in v.olds { s.take_out(s.rest.with_mark("#$n"), false, mut texts) }
+    s.line_up()
+    if v.made.len() > 0 { s.lay_text(lower_text(v.made.view_of())) }
+    for t in texts { s.lay_text(t) }
+}
+
+/// The same for all that are out, and for what comes out by that.
+fn Service.lay_whole_views(mut s: Service) {
+    let at: u64 = 0
+    while at < s.views.len() { if s.views[at].opens(true) { s.lay_below(at) }; at += 1 }
+}
+
+/// Takes out the views that are texts and read this name, also through others.
+fn Service.lay_readers(mut s: Service, name: str) {
+    let out = readers_in(s.views, false)
+    let met: Set<str> = Set.new()
+    let names: Vec<str> = [name.lower()]
+    let keys: Vec<u64> = []
+    let at: u64 = 0
+    while at < names.len() {
+        let one = names[at].clone()
+        at += 1
+        if !met.insert(one.clone()) { continue }
+        if out.get_view(one) is .Some(all) { for n in all { names.push(n.clone()) } }
+        for k in s.rest.with_mark("d$one") { if s.rest.at.get_view(k) is .Some(v) { keys.push(k + 0); names.push(v.name.lower()) } }
+    }
+    if keys.len() == 0 { return }
+    let texts: Vec<str> = []
+    s.take_out(keys, false, mut texts)
+    s.line_up()
+    for t in texts { s.lay_text(t) }
+}
+
+/// Who reads a name, among these views.
+priv fn readers_in(views: Vec<View>, live: bool) -> Map<str, Vec<str>> {
+    let by: Map<str, Vec<str>> = Map.new()
+    for v in views { if !live || (v.home == "" && v.text) { for n in v.names { by.push_entry(n.clone(), v.name.lower()) } } }
+    by
+}
+
+/// These names, and those of the views that read them, also through others, in small letters. `live`: only through texts that have a name now.
+fn above(first: Vec<str>, views: Vec<View>, live: bool) -> Vec<str> {
+    let by = readers_in(views, live)
+    let met: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for n in first { if met.insert(n.clone()) { names.push(n.clone()) } }
+    let at: u64 = 0
+    while at < names.len() {
+        if by.get_view(names[at]) is .Some(all) { for n in all { if met.insert(n.clone()) { names.push(n.clone()) } } }
+        at += 1
+    }
+    names
+}
+
+/// Takes out the views that read this table, or files at this place.
+fn Service.lay_hanging(mut s: Service, name: str) {
+    if name.contains("`") { s.lay_all(); return }
+    s.lay_marked("r*")
+    if name.contains("/") { s.lay_marked("r/"); s.lay_marked(OF_FILES); return }
+    s.lay_marked("r$name")
+    // A text may say the name of a view in a database, and that one the name of the table.
+    let names: Vec<str> = [name.lower()]
+    let at: u64 = 0
+    while at < names.len() {
+        let words = words_in(as_in_text(names[at]))
+        s.lay_marked("r${names[at]}")
+        if words.len() == 0 { s.lay_marked(TEXTS) } else { s.lay_marked("w${words[0]}") }
+        for v in s.views { if v.query != "" && mentions(as_in_text(v.query), names[at]) { let own = v.name.lower(); if !names.contains(own) { names.push(own) } } }
+        at += 1
+    }
+}
+
+/// Whether somebody who may be worked out again was made from the view with this number.
+fn Service.is_needed(s: Service, id: u64) -> bool {
+    for w in s.views { if w.id != id && (w.sees.contains(id) || w.olds.contains(id)) { return true } }
+    for m in ["s$id", "k$id"] { for k in s.rest.with_mark(m) { if s.rest.at.contains(k) { return true } } }
+    false
+}
+
+/// The request is done, and everything goes back.
+fn Service.put_back(mut s: Service) {
+    let all = std.mem.replace(mut s.views, [])
+    if s.rest.lent { s.keep_told(all); return }
+    if s.rest.watched { s.rest.watched = false; s.rest.was = Map.new(); s.rest.was_older = Map.new() }
+    for v in move all { if v.key == 0 { s.views.push(v) } else { let _ = s.rest.out.remove(v.key); s.rest.put(v) } }
+    // Who does not come back is gone.
+    if s.rest.out.len() > 0 { for k in s.rest.out.items() { s.rest.drop(k) }; s.rest.out = Set.new() }
+    s.rest.sweep()
+}
+
+/// The run for the report is done. What it made is gone, and only the marks stay.
+priv fn Service.keep_told(mut s: Service, all: Vec<View>) {
+    for v in all {
+        if v.key == 0 { s.views.push(v.again()); continue }
+        if !v.is_marked() && !s.rest.out.contains(v.key) { continue }
+        let now = with_marks(s.rest.told.get(v.key) ?? [], v, s.rest.passed)
+        if now.len() == 0 { let _ = s.rest.told.remove(v.key) } else { s.rest.told.insert(v.key + 0, now) }
+    }
+    s.rest.out = Set.new()
+}
+
+/// For the report: this session as it is before a question, to be lent to later. It has what was taken out for the question, and from now on a copy is kept
+/// of each that is taken out and may be changed. So only what the question reads is copied.
+fn Service.watch(mut s: Service) -> Service {
+    let known = s.as_looked()
+    let (rest, held, last, steps) = (std.mem.replace(mut s.rest, Archive {}), std.mem.replace(mut s.held, Keeping {}), std.mem.replace(mut s.last, .None), std.mem.replace(mut s.steps, Steps {}))
+    let (doubts, trees, looked) = (std.mem.replace(mut s.doubts, Doubts {}), std.mem.replace(mut s.trees, []), std.mem.replace(mut s.looked, []))
+    let out = s.clone()
+    s.last = last
+    s.steps = steps
+    s.rest = rest
+    s.held = held
+    s.doubts = doubts
+    s.trees = trees
+    s.looked = looked
+    out.last = .None
+    out.looked = known
+    out.rest.next = s.rest.next + 0
+    out.rest.left = s.rest.left
+    out.rest.moved = s.rest.moved + 0
+    s.rest.watched = true
+    out
+}
+
+/// What a session has for itself while another one has its archive.
+struct Lease { out: Set<u64>, next: u64, left: bool, moved: u64 }
+
+/// The run for the report reads what this one holds, and this one gets it back with `take_back` as it was. A view that the run makes gets the key that it has here.
+/// `passed`: the places that this run passes over.
+fn Service.lend(mut s: Service, mut to: Service, passed: Vec<str>) -> Lease {
+    let (next, left, moved) = (to.rest.next + 0, to.rest.left, to.rest.moved + 0)
+    let lease = Lease { out: std.mem.replace(mut s.rest.out, Set.new()), next: s.rest.next + 0, left: s.rest.left, moved: s.rest.moved + 0 }
+    to.rest = std.mem.replace(mut s.rest, Archive {})
+    to.held = std.mem.replace(mut s.held, Keeping {})
+    to.doubts = std.mem.replace(mut s.doubts, Doubts {})
+    to.trees = std.mem.replace(mut s.trees, [])
+    to.rest.next = next
+    to.rest.left = left
+    to.rest.moved = moved
+    to.rest.lent = true
+    to.rest.passed = passed.clone()
+    to.held.lent = true
+    to.ties = true
+    for v in mut to.views { if v.key > 0 { let _ = to.rest.out.insert(v.key + 0); to.rest.with_told(mut v) } }
+    lease
+}
+
+fn Service.take_back(mut s: Service, mut from: Service, move lease: Lease) {
+    from.views.retain { v => v.home != NEEDS_FILE }
+    from.put_back()
+    let last = std.mem.replace(mut from.last, .None)
+    if move last is .Some(k) {
+        s.looked.retain { l => l.known.of == k.of && l.known.rows == k.rows && l.passed != from.rest.passed }
+        s.looked.push(Looked { known: k, passed: from.rest.passed.clone() })
+    }
+    s.rest = std.mem.replace(mut from.rest, Archive {})
+    s.held = std.mem.replace(mut from.held, Keeping {})
+    s.doubts = std.mem.replace(mut from.doubts, Doubts {})
+    s.trees = std.mem.replace(mut from.trees, [])
+    s.rest.lent = false
+    s.rest.passed = []
+    s.held.lent = false
+    s.rest.next = lease.next
+    s.rest.left = lease.left
+    s.rest.moved = lease.moved
+    s.rest.out = lease.out
+}
+
+/// The marks of all that is out, as they are before the report looks.
+fn Service.told_then(s: Service, before: Service) -> Vec<(u64, Option<Vec<Marked_view>>)> {
+    let keys = s.rest.was.keys()
+    for v in before.views { if v.key > 0 { keys.push(v.key + 0) } }
+    let out: Vec<(u64, Option<Vec<Marked_view>>)> = []
+    for k in keys { if s.rest.told.contains(k) { out.push((k + 0, .Some(s.rest.told.get(k) ?? []))) } else { out.push((k + 0, .None)) } }
+    out
+}
+
+/// The command was refused: everything that it read is as it was before it.
+fn Service.as_before(mut s: Service, move before: Service, told: Vec<(u64, Option<Vec<Marked_view>>)>) {
+    let (next, left, moved) = (before.rest.next + 0, before.rest.left, before.rest.moved + 0)
+    before.rest = std.mem.replace(mut s.rest, Archive {})
+    before.held = std.mem.replace(mut s.held, Keeping {})
+    before.doubts = std.mem.replace(mut s.doubts, Doubts {})
+    before.trees = std.mem.replace(mut s.trees, [])
+    before.last = .None
+    s = move before
+    s.rest.next = next
+    s.rest.left = left
+    s.rest.moved = moved
+    for k in s.rest.was.keys() { match move s.rest.was.remove(k) { .Some(v) => s.views.push(v), .None => () } }
+    for k in s.rest.was_older.keys() { match move s.rest.was_older.remove(k) { .Some(all) => s.rest.older.insert(k + 0, all), .None => () } }
+    s.rest.out = Set.new()
+    for v in s.views { if v.key > 0 { let _ = s.rest.out.insert(v.key + 0) } }
+    for (k, t) in told { match t { .Some(x) => s.rest.told.insert(k + 0, x.clone()), .None => { let _ = s.rest.told.remove(k) } } }
+    s.fresh = []
+    s.line_up()
+}
+
+/// The numbers that no view has any more.
+fn Service.views_gone(mut s: Service) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in std.mem.replace(mut s.rest.gone, []) { if n > 0 && !s.rest.has_mark("#$n") { out.push(n + 0) } }
+    out
+}
+
+/// The numbers of those that this view was made from, or that its text names.
+fn Service.below(s: Service, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in s.views {
+        if v.id != id { continue }
+        for n in v.sees { out.push(n + 0) }
+        for n in v.olds { out.push(n + 0) }
+        if v.text { for n in s.seen_by(lower_text(v.made.view_of())) { if n != id { out.push(n) } } }
+    }
+    out
+}
+
+/// The numbers of the views that a plan with this text means. `of`: the view that it made, if that is not made again by its names.
+fn Service.meant_in(s: Service, text: str, of: Option<View>) -> Vec<u64> {
+    if of is .Some(v) { if !v.text { let out = v.sees.clone(); for n in v.olds { out.push(n + 0) }; return out } }
+    s.seen_by(text)
+}
+
+/// Takes out all views that can be reached from this text, also those below one that has its rows.
+fn Service.lay_seen(mut s: Service, text: str) {
+    s.lay_text(text)
+    let done: Set<u64> = Set.new()
+    let todo = s.seen_by(text)
+    let at: u64 = 0
+    while at < todo.len() {
+        let id = todo[at] + 0
+        at += 1
+        if !done.insert(id + 0) { continue }
+        for i in 0..s.views.len() { if s.views[i].id == id && s.views[i].made.len() > 0 { s.lay_below(i) } }
+        for n in s.below(id) { todo.push(n) }
+    }
+}
+
+// ---- what DataFrames mean ----
+
+/// Notes which views and tables a DataFrame means that names some: those of these names that are there when it is made.
+/// `opened`: the names by which it opens them, if they are known.
+fn Service.remember(mut s: Service, r: spark.connect.Relation, opened: Option<Vec<str>>) {
+    if s.rest.lent || s.by_name || !names_some(r) { return }
+    let .Some(id) = plan_number(r) else { return }
+    if s.rest.asked_of.contains(id) { return }
+    let text = lower_text(r.encode().view_of())
+    let keys: Vec<u64> = []
+    for v in s.views {
+        if v.key == 0 || v.home.starts_with("\0") || !may_open(opened, v.name) || !mentions(text, v.name.lower()) { continue }
+        if v.home == "" || !s.views.any(|w| w.home == "" && same_name(w.name, v.name)) { keys.push(v.key + 0) }
+    }
+    for k in keys { let _ = s.rest.askers.update_or_insert(k + 0, || set_of_one(id), |mut ids| { let _ = ids.insert(id + 0) }) }
+    s.rest.asked_of.insert(id + 0, keys)
+    s.rest.homes.insert(id + 0, s.here.clone())
+}
+
+/// Whoever meant the one view means the other from now on. Gives the numbers of these DataFrames.
+fn Service.meant_by_others(mut s: Service, old: u64, new: u64) -> Vec<i64> {
+    if s.rest.lent { return match s.rest.askers.get_view(old) { .Some(x) => x.items(), .None => [] } }
+    let ids = match move s.rest.askers.remove(old) { .Some(x) => x, .None => return [] }
+    for id in ids.items() { let _ = s.rest.asked_of.modify(id, |mut keys| { for k in mut keys { if k == old { k = new + 0 } } }) }
+    let all = ids.items()
+    if all.len() > 0 { s.rest.askers.insert(new + 0, ids) }
+    all
+}
+
+/// A view gets a name that only a table had. The DataFrames that meant the table go on with it.
+fn Service.keep_hidden_table(mut s: Service, name: str) {
+    let ids: Set<i64> = Set.new()
+    for v in s.views { if v.home != "" && !v.home.starts_with("\0") && same_name(v.name, name) { if s.rest.askers.get_view(v.key) is .Some(all) { for id in all.items() { let _ = ids.insert(id) } } } }
+    if ids.len() == 0 { return }
+    s.born += 1
+    s.add(View { name: name.clone(), table: Table.of([], [], .Sure), home: PAST, was: NO_VIEW, id: s.born, asked: ids.items() })
+    if s.rest.lent { return }
+    let key = s.rest.next + 0
+    for id in ids.items() { s.rest.asked_of.push_entry(id + 0, key + 0) }
+    s.rest.askers.insert(key, ids)
+}
+
+/// The program has none of these DataFrames any more.
+fn Service.nobody_asks(mut s: Service, gone: Vec<i64>) {
+    for id in gone {
+        let _ = s.rest.homes.remove(id)
+        let keys = match move s.rest.asked_of.remove(id) { .Some(x) => x, .None => continue }
+        for k in keys {
+            let left: u64 = 1
+            let _ = s.rest.askers.modify(k, |mut ids| { let _ = ids.remove(id); left = ids.len() })
+            if left > 0 { continue }
+            let _ = s.rest.askers.remove(k)
+            if s.rest.at.get_view(k) is .Some(v) { if v.home == PAST { s.rest.maybe.push(v.id + 0) } }
+        }
+    }
+}
+
+/// What may be the numbers of the DataFrames in a plan: each is the field 2 of a message. What only looks like one does no harm: the plan is asked for its numbers later.
+fn numbers_like(plan: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..plan.len {
+        if plan[i] != 16 { continue }
+        let at = i + 1
+        let id = varint(plan, mut at) catch { Broken { .. } => continue }
+        if id <= 9223372036854775807 { out.push(id.to_i64()) }
+    }
+    out
+}
+
+/// Takes out the views as they were when the DataFrames in this plan were made, if they are other ones now.
+fn Service.lay_past(mut s: Service, plan: [u8]) {
+    if !s.rest.has_mark("h$PAST") && !s.rest.left { return }
+    let elsewhere: Map<str, Vec<i64>> = Map.new()
+    let found: Set<u64> = Set.new()
+    for id in numbers_like(plan) {
+        let .Some(keys) = s.rest.asked_of.get_view(id) else { continue }
+        for k in keys { let _ = found.insert(k + 0) }
+        if s.rest.homes.get_cloned(id) is .Some(home) { if home != s.here { elsewhere.push_entry(home.clone(), id + 0) } }
+    }
+    s.views.retain { v => v.name != MADE_IN }
+    for (home, ids) in elsewhere.entries() { s.views.push(View { name: MADE_IN, table: Table.of([], [], .Sure), home: NEEDS_FILE, base: home.clone(), asked: ids.clone() }) }
+    let texts: Vec<str> = []
+    s.take_out(found.items(), false, mut texts)
+    s.line_up()
+    for t in texts { s.lay_text(t) }
+}
+
+priv fn set_of_one<T: Hash + Eq + Clone>(x: T) -> Set<T> { let out: Set<T> = Set.new(); let _ = out.insert(x.clone()); out }

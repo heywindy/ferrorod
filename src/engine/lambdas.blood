@@ -12,12 +12,7 @@ priv enum Weave {
     Lift,
 }
 
-/// Lists up to this length whose items are written down are gone through item by item, and not row by row.
-priv const WRITTEN: u64 = 64
-/// So many items are looked at together.
-priv const TOGETHER: u64 = 65536
-
-priv fn is_lambda_call(name: str) -> bool { name == "transform" || name == "filter" || name == "exists" || name == "forall" }
+fn is_lambda_call(name: str) -> bool { name == "transform" || name == "filter" || name == "exists" || name == "forall" }
 
 priv fn has_lambda(e: Expr) -> bool {
     match e {
@@ -40,6 +35,8 @@ fn needs_no_row(e: Expr) -> bool {
         .Binary { left, right, .. } => needs_no_row(left.view()) && needs_no_row(right.view()),
         .Call { name, args, .. } => {
             if is_chance(name) || name == PYTHON || name == "uuid" || name == "shuffle" || name == "monotonically_increasing_id" || name == "spark_partition_id" { return false }
+            // It stands for an operand, which it reads from the row.
+            if name == "\0slot" { return false }
             for a in args { if !needs_no_row(a) { return false } }
             true
         },
@@ -85,6 +82,7 @@ priv fn Loom.woven(mut l: Loom, e: Expr, w: Weave, mut m: Memory) -> Expr needs 
             if e is .Lambda { .. } { l.failed = true }
             if l.failed { return e.clone() }
             if e is .Call { name, args, .. } { if is_lambda_call(name) && args.len() == 2 { if args[1] is .Lambda { names, body } {
+                // It stays as it is and is worked out row by row, where an error counts only if the row is asked for.
                 let c: Option<Lists> = try { over_column(name, args[0], names.len(), body.view(), l.cols, l.n, mut m)? } catch { SqlError { .. } => .None }
                 match c { .Some(x) => { l.extra.push(Lists { col: x.col.clone(), of: x.of.clone() }); return .At(l.cols.len() + l.extra.len() - 1) }, .None => { l.failed = true; return e.clone() } }
             } } }
@@ -149,33 +147,48 @@ priv fn is_true(c: Col, i: u64) -> bool { if c.is_hole(i) { return false }; matc
 /// What `exists` and `forall` make of the answers for the items `from` to `to`, which `at` finds.
 priv struct Verdict { ends: bool, unknown: bool = false, over: bool = false }
 
-priv fn Verdict.sees(mut v: Verdict, c: Col, i: u64) {
+fn Verdict.sees(mut v: Verdict, c: Col, i: u64) {
     if v.over { return }
     if c.is_hole(i) { v.unknown = true } else if is_true(c, i) == v.ends { v.over = true }
 }
-priv fn Verdict.value(v: Verdict) -> Value { if v.over { .Bool(v.ends) } else if v.unknown { .Null } else { .Bool(!v.ends) } }
+fn Verdict.value(v: Verdict) -> Value { if v.over { .Bool(v.ends) } else if v.unknown { .Null } else { .Bool(!v.ends) } }
 
-/// What a lambda makes of the lists of all rows.
-priv fn over_column(name: str, list: Expr, names: u64, body: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Lists> needs { std.tasks.Tasks } fails { SqlError } {
+/// The items of a list that is written down.
+priv fn items_written(list: Expr) -> Vec<Expr> {
     let items: Vec<Expr> = []
     match list {
         .Call { name: "array", args, .. } => for a in args { items.push(a.clone()) },
         .Ready { what, .. } => if what.view() is .Literal { value: .List(all), .. } { for v in all { items.push(ready_value(v)) } },
         _ => (),
     }
-    let written = items.len() > 0 && items.len() <= WRITTEN && !has_lambda(body) && !has_lambda(list)
+    items
+}
+
+/// The same for lists that are columns already.
+priv fn over_nested(name: str, names: u64, body: Expr, cols: Vec<Col>, n: u64, lists: Col, mut m: Memory) -> Option<Lists> needs { std.tasks.Tasks } fails { SqlError } {
+    if lists.cells is .Lists { ends, items } { return .Some(over_places(name, names, body, cols, n, lists, [], ends, items.view(), mut m)?) }
+    if lists.cells is .Same { of, each } { if each.view().cells is .Lists { ends, items } { return .Some(over_places(name, names, body, cols, n, lists, of, ends, items.view(), mut m)?) } }
+    .None
+}
+
+/// What a lambda makes of the lists of all rows.
+priv fn over_column(name: str, list: Expr, names: u64, body: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Lists> needs { std.tasks.Tasks } fails { SqlError } {
+    let items = items_written(list)
+    let written = items.len() > 0 && items.len() <= near(WRITTEN) && !has_lambda(body) && !has_lambda(list)
     if written { return .Some(over_written(name, items, body, cols, n, mut m)?) }
     let lists = column(list, cols, n, mut m)?
+    if over_nested(name, names, body, cols, n, lists, mut m)? is .Some(x) { return .Some(x) }
     let used: Vec<u64> = []
     columns_in(body, mut used)
     let out: Vec<Value> = Vec.with_capacity(n)
+    let together = batch(TOGETHER)
     let row: u64 = 0
     while row < n {
         let from: Vec<u64> = []
         let values: Vec<Value> = []
         let numbers: Vec<i64> = []
         let sizes: Vec<Option<u64>> = []
-        while row + sizes.len() < n && values.len() < TOGETHER {
+        while row + sizes.len() < n && values.len() < together {
             let r = row + sizes.len()
             if lists.at(r) is .List(all) {
                 for i in 0..all.len() { from.push(r); values.push(all[i].clone()); numbers.push(i.to_i64()) }

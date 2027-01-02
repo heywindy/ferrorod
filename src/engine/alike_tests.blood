@@ -1,0 +1,26 @@
+namespace ferrorod
+
+priv fn like_slowly(text: [u8], t: u64, pattern: [u8], p: u64) -> bool {
+    if p == pattern.len { return t == text.len }
+    let c = pattern[p]
+    if c == '%' { for i in t..text.len + 1 { if like_slowly(text, i, pattern, p + 1) { return true } }; return false }
+    if t == text.len { return false }
+    if c == '_' { return like_slowly(text, letter_after(text, t), pattern, p + 1) }
+    let at = if c == '\\' && p + 1 < pattern.len { p + 1 } else { p }
+    text[t] == pattern[at] && like_slowly(text, t + 1, pattern, at + 1)
+}
+
+test "LIKE by column is that of one value, and does not explode" { provide { std.tasks.PoolTasks } {
+    let texts = ["", "a", "abc", "aXbXc", "googlegoogle", "goo", "gle", "ééa", "é", "a%b", "a_b", "a\\b", "aab", "abab", "%", "日本語", "google"]
+    let patterns = ["", "%", "a", "a%", "%a", "%b%", "a%b", "%google%", "goo%gle", "%a%b%", "_", "__a", "%é%", "a\\%b", "a\\_b", "a\\\\b", "%_b", "日_語", "%%", "a%%b", "ab%ab", "%oo%oo%", "google", "%b"]
+    let b = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    for t in texts { b.push_str(t); ends.push(b.len()) }
+    let c = Col { cells: .Text { bytes: b.into_vec(), ends }, holes: [] }
+    for p in patterns {
+        let .Some(got) = like_column(c, p, texts.len()) else { assert false; return }
+        let .Flag(v) = got.cells else { assert false; return }
+        for i in 0..texts.len() { assert ("${texts[i]} LIKE $p", v[i], like(std.bytes.of_str(texts[i]), std.bytes.of_str(p))) == ("${texts[i]} LIKE $p", like_slowly(std.bytes.of_str(texts[i]), 0, std.bytes.of_str(p), 0), v[i]) }
+    }
+    assert !like(std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), std.bytes.of_str("%a%a%a%a%a%a%a%a%a%a%a%a%a%b"))
+} }

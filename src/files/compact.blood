@@ -1,0 +1,217 @@
+/// OPTIMIZE and RESTORE of a folder of Delta: other files with the same rows, or the files of an older version again.
+///
+/// The engine says which files are meant, and leaves the rest to who may touch the disk.
+namespace ferrorod
+
+/// `files`: those that OPTIMIZE may put together. `order`: the columns of ZORDER BY. `words`: what the history says about it.
+pub enum Chore {
+    Compact { path: str, version: u64, files: Vec<str>, order: Vec<str>, words: Vec<(str, Option<str>)> },
+    Restore { path: str, version: u64, to: u64, words: Vec<(str, Option<str>)> },
+}
+
+/// Files of this size are large enough. Delta says so when nobody told it another one.
+priv const LARGE: u64 = 1073741824
+
+/// The files of a table, in one line of text for each: its path, and then the values of its partitions.
+priv const NEXT_FILE: str = "\u{1}"
+priv const NEXT_VALUE: str = "\u{2}"
+
+/// What a folder's table says about its files, for `files_told`.
+priv fn files_in_words(log: Log) -> str fails { SqlError } {
+    let out: Vec<str> = []
+    for p in log.pieces {
+        let one = [p.path.clone()].to_vec()
+        for b in log.by { one.push(match json_field(p.parts, log.in_files(b))? { .Text(t) => "=$t", _ => "" }) }
+        out.push(std.text.join(one, NEXT_VALUE))
+    }
+    std.text.join(out, NEXT_FILE)
+}
+
+/// The path of each file, and its values.
+fn files_told(said: str) -> Vec<(str, Vec<Value>)> {
+    let out: Vec<(str, Vec<Value>)> = []
+    if said == "" { return out }
+    for one in said.split(NEXT_FILE) {
+        let parts = one.split(NEXT_VALUE)
+        let values: Vec<Value> = []
+        for v in parts[1..parts.len()] { values.push(if v == "" { .Null } else { .Text(v[1..v.len()].clone()) }) }
+        out.push((parts[0].clone(), values))
+    }
+    out
+}
+
+/// How many files there are, and the smallest, the largest and all of them in bytes.
+priv fn sizes_told(sizes: Vec<u64>) -> Value {
+    if sizes.len() == 0 { return .Record([.Null, .Null, .Double(0.0), .Whole(0), .Whole(0)]) }
+    let (low, high) = (sizes[0], sizes[0])
+    let all = all_of_them(sizes)
+    for n in sizes { if n < low { low = n }; if n > high { high = n } }
+    .Record([.Whole(low.to_i64()), .Whole(high.to_i64()), .Double(all.to_f64() / sizes.len().to_f64()), .Whole(sizes.len().to_i64()), .Whole(all.to_i64())])
+}
+
+priv fn all_of_them(sizes: Vec<u64>) -> u64 { let all: u64 = 0; for n in sizes { all += n }; all }
+
+priv fn number_and_size(sizes: Vec<u64>) -> Value { .Record([.Whole(sizes.len().to_i64()), .Whole(all_of_them(sizes).to_i64())]) }
+
+const METRICS: str = "struct<numFilesAdded:bigint,numFilesRemoved:bigint,filesAdded:struct<min:bigint,max:bigint,avg:double,totalFiles:bigint,totalSize:bigint>,filesRemoved:struct<min:bigint,max:bigint,avg:double,totalFiles:bigint,totalSize:bigint>,partitionsOptimized:bigint,zOrderStats:struct<strategyName:string,inputCubeFiles:struct<num:bigint,size:bigint>,inputOtherFiles:struct<num:bigint,size:bigint>,inputNumCubes:bigint,mergedFiles:struct<num:bigint,size:bigint>,numOutputCubes:bigint,mergedNumCubes:bigint>,clusteringStats:struct<inputZCubeFiles:struct<numFiles:bigint,size:bigint>,inputOtherFiles:struct<numFiles:bigint,size:bigint>,inputNumZCubes:bigint,mergedFiles:struct<numFiles:bigint,size:bigint>,numOutputZCubes:bigint>,numBins:bigint,numBatches:bigint,totalConsideredFiles:bigint,totalFilesSkipped:bigint,preserveInsertionOrder:boolean,numFilesSkippedToReduceWriteAmplification:bigint,numBytesSkippedToReduceWriteAmplification:bigint,startTimeMs:bigint,endTimeMs:bigint,totalClusterParallelism:bigint,totalScheduledTasks:bigint,autoCompactParallelismStats:struct<maxClusterActiveParallelism:bigint,minClusterActiveParallelism:bigint,maxSessionActiveParallelism:bigint,minSessionActiveParallelism:bigint>,deletionVectorStats:struct<numDeletionVectorsRemoved:bigint,numDeletionVectorRowsRemoved:bigint>,numTableColumns:bigint,numTableColumnsWithStats:bigint>"
+
+fn answer_of_optimize(place: str, metrics: Value) -> Table fails { SqlError } {
+    Table.of([Column { of: "", name: "path", kind: .Text, nullable: true }, Column { of: "", name: "metrics", kind: parse_kind(METRICS)?, nullable: true }], [[.Text(place.clone()), metrics.clone()]], .Sure)
+}
+
+/// The numbers of RESTORE in its order. `None`: there are no files that could be counted.
+fn answer_of_restore(numbers: Option<Vec<u64>>) -> Table {
+    let columns: Vec<Column> = []
+    let row: Vec<Value> = []
+    for name in ["table_size_after_restore", "num_of_files_after_restore", "num_removed_files", "num_restored_files", "removed_files_size", "restored_files_size"] {
+        row.push(match numbers { .Some(n) => .Whole(n[columns.len()].to_i64()), .None => .Null })
+        columns.push(Column { of: "", name: name.clone(), kind: .Long, nullable: true })
+    }
+    Table.of(columns, [row], .Sure)
+}
+
+/// How many columns there are, with the fields of structs instead of these.
+priv fn leaves(t: Type) -> u64 { match t { .Record(fields) => { let n: u64 = 0; for f in fields { n += leaves(f.kind) }; n }, _ => 1 } }
+
+fn leaves_of(columns: Vec<Column>) -> u64 { let n: u64 = 0; for c in columns { n += leaves(c.kind) }; n }
+
+/// Of so many columns Delta keeps the smallest and largest value of each file.
+const INDEXED: u64 = 32
+
+/// The same rows, with those that are alike in these columns next to each other.
+priv fn in_order_of(t: Table, order: Vec<str>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let places: Vec<u64> = []
+    for name in order { for i in 0..t.columns.len() { if same_name(t.columns[i].name, name) { places.push(i) } } }
+    if places.len() != order.len() { fail unsupported("ZORDER BY a field of a struct") }
+    let keys: Vec<Key> = []
+    for _ in places { keys.push(Key { down: false, nulls_first: true }) }
+    let of: Vec<Vec<Value>> = []
+    for r in 0..t.count { let one: Vec<Value> = []; for i in places { one.push(t.cols[i].at(r)) }; of.push(one) }
+    t.pick(sorted(of, keys), .Sure)
+}
+
+priv fn gone_in_log(p: LogFile, now: i64, changes: bool) -> str {
+    "{\"remove\":{\"path\":${quoted(p.path)},\"deletionTimestamp\":$now,\"dataChange\":$changes,\"extendedFileMetadata\":true,\"partitionValues\":${p.parts},\"size\":${p.size}}}"
+}
+
+/// A log that is still the one that the command was made for.
+priv fn log_at(path: str, version: u64) -> Log needs { std.sys.Fs } fails { SqlError } {
+    let .Some(log) = read_log(path, .None)? else { fail no_log("a log that is gone") }
+    if log.last != version.to_i64() { fail unsupported("a folder of Delta that another program changed at the same time") }
+    log
+}
+
+/// The numbers that the history keeps of the new files.
+priv fn counts_of_files(added: Vec<u64>, removed: Vec<u64>) -> Vec<(str, u64)> {
+    let s = added.clone()
+    s.sort()
+    let n = s.len()
+    [("numRemovedFiles", removed.len()), ("numRemovedBytes", all_of_them(removed)), ("p25FileSize", s[n / 4]), ("numDeletionVectorsRemoved", 0), ("minFileSize", s[0]),
+        ("p75FileSize", s[n * 3 / 4]), ("p50FileSize", s[n / 2]), ("numAddedBytes", all_of_them(s)), ("numAddedFiles", n), ("maxFileSize", s[n - 1])]
+}
+
+/// The files that go into one: all of a partition, unless there is only one and nobody wants its rows in order.
+priv fn bins_of(log: Log, files: Vec<str>, order: bool) -> Vec<Vec<LogFile>> {
+    let chosen: Set<str> = Set.new()
+    for f in files { let _ = chosen.insert(f.clone()) }
+    let names: Vec<str> = []
+    let bins: Vec<Vec<LogFile>> = []
+    for p in log.pieces {
+        if !chosen.contains(p.path) || (!order && p.size >= LARGE) { continue }
+        let at: Option<u64> = .None
+        for i in 0..names.len() { if names[i] == p.parts { at = .Some(i) } }
+        if at is .None { at = .Some(names.len()); names.push(p.parts.clone()); bins.push([]) }
+        if at is .Some(i) { bins[i].push(LogFile { path: p.path.clone(), parts: p.parts.clone(), size: p.size }) }
+    }
+    bins.retain { b => b.len() > 1 || order }
+    bins
+}
+
+priv fn compact(path: str, version: u64, files: Vec<str>, order: Vec<str>, words: Vec<(str, Option<str>)>, cores: u64) -> Table needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
+    let log = log_at(path, version)?
+    let started = std.sys.Clock.wall().ns.div_floor(1000000)
+    let now = time_after(log, started)
+    let bins = bins_of(log, files, order.len() > 0)
+    let lines: Vec<str> = []
+    let made: Vec<LogFile> = []
+    let data: Vec<(str, Vec<u8>)> = []
+    let old: Vec<u64> = []
+    for b in bins {
+        for p in b { lines.push(gone_in_log(p, now, false)); old.push(p.size + 0) }
+        let rows = rows_in(path, log, b, Known_files { doubts: Doubts {}, m: Memory.new() })?
+        for f in files_for(if order.len() > 0 { in_order_of(rows, order)? } else { rows }, log.by, log.own, now, mut lines, mut made, false)? { data.push((f.0.clone(), f.1.clone())) }
+    }
+    let new: Vec<u64> = []
+    for p in made { new.push(p.size + 0) }
+    if bins.len() > 0 {
+        let first = deed_line(Doing { name: "OPTIMIZE", words: words.clone(), counts: counts_of_files(new, old), blind: .Some(false) }, now, version + 1, [])?
+        write_out(path, data, "$first\n${std.text.join(lines, "\n")}", version + 1)?
+    }
+    let columns = leaves_of(log.columns)
+    let none = number_and_size([])
+    let ordered: Value = if order.len() > 0 { .Record([.Text("all"), none, number_and_size(old), .Whole(0), number_and_size(old), .Whole(bins.len().to_i64()), .Null]) } else { .Null }
+    answer_of_optimize("file:$path", .Record([
+        .Whole(new.len().to_i64()), .Whole(old.len().to_i64()), sizes_told(new), sizes_told(old), .Whole(bins.len().to_i64()), ordered, .Null, .Whole(bins.len().to_i64()), .Whole(1),
+        .Whole(files.len().to_i64()), .Whole((files.len() - old.len()).to_i64()), .Bool(false), .Whole(0), .Whole(0), .Whole(started), .Whole(0), .Whole(cores.to_i64()), .Whole(0), .Null, .Null,
+        .Whole(columns.to_i64()), .Whole((if columns < INDEXED { columns } else { INDEXED }).to_i64()),
+    ]))?
+}
+
+/// Delta never goes back in time.
+priv fn time_after(log: Log, now: i64) -> i64 {
+    let before = if log.deeds.len() > 0 { log.deeds[log.deeds.len() - 1].0.div_floor(1000) } else { 0 }
+    if now > before { now } else { before + 1 }
+}
+
+/// Those of `a` that are not among `b`.
+priv fn without_files(a: Vec<LogFile>, b: Vec<LogFile>) -> Vec<LogFile> {
+    let there: Set<str> = Set.new()
+    for p in b { let _ = there.insert(p.path.clone()) }
+    let out: Vec<LogFile> = []
+    for p in a { if !there.contains(p.path) { out.push(LogFile { path: p.path.clone(), parts: p.parts.clone(), size: p.size }) } }
+    out
+}
+
+priv fn size_of_all(files: Vec<LogFile>) -> u64 { let n: u64 = 0; for p in files { n += p.size }; n }
+
+priv fn restore(path: str, version: u64, to: u64, words: Vec<(str, Option<str>)>) -> Table needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
+    let log = log_at(path, version)?
+    let .Some(old) = read_log(path, .Some(to.to_i64()))? else { fail no_log("a log that is gone") }
+    let now = time_after(log, std.sys.Clock.wall().ns.div_floor(1000000))
+    let back = without_files(old.pieces, log.pieces)
+    let gone = without_files(log.pieces, old.pieces)
+    let missing: Vec<str> = []
+    for p in back { if !on_disk("$path/${p.path}") { missing.push(p.path.clone()) } }
+    if missing.len() > 0 { fail SqlError { class: ILLEGAL, message: "Not all files from version $to are available in file system.\n Missed files (top 100 files): ${std.text.join(missing, ",")}.\n Please use more recent version or timestamp for restoring.\n To disable check update option spark.sql.files.ignoreMissingFiles" } }
+    let lines: Vec<str> = []
+    if old.said_before().0 != log.said_before().0 { lines.push(old.said_before().0.clone()) }
+    for p in back { lines.push("{\"add\":{\"path\":${quoted(p.path)},\"partitionValues\":${p.parts},\"size\":${p.size},\"modificationTime\":$now,\"dataChange\":true}}") }
+    for p in gone { lines.push(gone_in_log(p, now, true)) }
+    let numbers = [size_of_all(old.pieces), old.pieces.len(), gone.len(), back.len(), size_of_all(gone), size_of_all(back)].to_vec()
+    let counts = [("numRestoredFiles", numbers[3]), ("removedFilesSize", numbers[4]), ("numRemovedFiles", numbers[2]), ("restoredFilesSize", numbers[5]), ("numOfFilesAfterRestore", numbers[1]), ("tableSizeAfterRestore", numbers[0])].to_vec()
+    let first = deed_line(Doing { name: "RESTORE", words: words.clone(), counts, blind: .Some(false) }, now, version + 1, [])?
+    write_out(path, [], "$first\n${std.text.join(lines, "\n")}", version + 1)?
+    answer_of_restore(.Some(numbers))
+}
+
+/// Does it, and gives what the command answers.
+fn do_chore(c: Chore, cores: u64) -> Table needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
+    match c {
+        .Compact { path, version, files, order, words } => compact(path, version, files, order, words, cores)?,
+        .Restore { path, version, to, words } => restore(path, version, to, words)?,
+    }
+}
+
+fn Chore.place(c: Chore) -> str { match c { .Compact { path, .. } | .Restore { path, .. } => path.clone() } }
+
+test "files keep their values in the words about them" {
+    let all = files_told("a${NEXT_VALUE}=x${NEXT_VALUE}${NEXT_FILE}b${NEXT_VALUE}=${NEXT_VALUE}=2")
+    assert all.len() == 2 && all[0].0 == "a" && all[0].1 == [Value.Text("x"), Value.Null] && all[1].1 == [Value.Text(""), Value.Text("2")]
+    assert files_told("").len() == 0
+}
+
+test "the numbers of files are those of Delta" {
+    assert sizes_told([720, 724]) == Value.Record([.Whole(720), .Whole(724), .Double(722.0), .Whole(2), .Whole(1444)])
+    let c = counts_of_files([463, 1807, 1160], [5])
+    assert c[2].1 == 463 && c[6].1 == 1160 && c[5].1 == 1807
+}

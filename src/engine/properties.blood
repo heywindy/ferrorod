@@ -1,0 +1,162 @@
+/// The properties of characters in a regular expression of Java, `\p{…}`, as PCRE writes them.
+/// All of them were compared with Java 17 over every character. Java knows the characters of Unicode 13, and PCRE those that came later too.
+namespace ferrorod
+
+/// The scripts that both know under one name. PCRE means with `\p{Han}` also what is written together with Han, such as `、`, and Java does not.
+priv const SCRIPTS: [str; 40] = [
+    "Latin", "Greek", "Cyrillic", "Armenian", "Hebrew", "Arabic", "Syriac", "Thaana", "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Sinhala", "Thai", "Lao", "Tibetan", "Myanmar", "Georgian", "Hangul", "Ethiopic", "Cherokee", "Ogham", "Runic", "Khmer", "Mongolian", "Hiragana", "Katakana", "Bopomofo", "Han", "Yi", "Braille", "Common", "Inherited", "Coptic", "Gothic"
+]
+
+/// The short names of the scripts that somebody writes.
+priv const SHORT: [(str, str); 9] = [("hani", "Han"), ("hira", "Hiragana"), ("kana", "Katakana"), ("hang", "Hangul"), ("latn", "Latin"), ("grek", "Greek"), ("cyrl", "Cyrillic"), ("arab", "Arabic"), ("hebr", "Hebrew")]
+
+/// The blocks, without the spaces in their names.
+priv const BLOCKS: [(str, str); 56] = [
+    ("basiclatin", "\\x{0}-\\x{7F}"),
+    ("latin-1supplement", "\\x{80}-\\x{FF}"),
+    ("latinextended-a", "\\x{100}-\\x{17F}"),
+    ("latinextended-b", "\\x{180}-\\x{24F}"),
+    ("ipaextensions", "\\x{250}-\\x{2AF}"),
+    ("combiningdiacriticalmarks", "\\x{300}-\\x{36F}"),
+    ("greek", "\\x{370}-\\x{3FF}"),
+    ("greekandcoptic", "\\x{370}-\\x{3FF}"),
+    ("cyrillic", "\\x{400}-\\x{4FF}"),
+    ("hebrew", "\\x{590}-\\x{5FF}"),
+    ("arabic", "\\x{600}-\\x{6FF}"),
+    ("devanagari", "\\x{900}-\\x{97F}"),
+    ("thai", "\\x{E00}-\\x{E7F}"),
+    ("hanguljamo", "\\x{1100}-\\x{11FF}"),
+    ("generalpunctuation", "\\x{2000}-\\x{206F}"),
+    ("superscriptsandsubscripts", "\\x{2070}-\\x{209F}"),
+    ("currencysymbols", "\\x{20A0}-\\x{20CF}"),
+    ("letterlikesymbols", "\\x{2100}-\\x{214F}"),
+    ("numberforms", "\\x{2150}-\\x{218F}"),
+    ("arrows", "\\x{2190}-\\x{21FF}"),
+    ("mathematicaloperators", "\\x{2200}-\\x{22FF}"),
+    ("miscellaneoustechnical", "\\x{2300}-\\x{23FF}"),
+    ("enclosedalphanumerics", "\\x{2460}-\\x{24FF}"),
+    ("boxdrawing", "\\x{2500}-\\x{257F}"),
+    ("blockelements", "\\x{2580}-\\x{259F}"),
+    ("geometricshapes", "\\x{25A0}-\\x{25FF}"),
+    ("miscellaneoussymbols", "\\x{2600}-\\x{26FF}"),
+    ("dingbats", "\\x{2700}-\\x{27BF}"),
+    ("cjkradicalssupplement", "\\x{2E80}-\\x{2EFF}"),
+    ("kangxiradicals", "\\x{2F00}-\\x{2FDF}"),
+    ("cjksymbolsandpunctuation", "\\x{3000}-\\x{303F}"),
+    ("hiragana", "\\x{3040}-\\x{309F}"),
+    ("katakana", "\\x{30A0}-\\x{30FF}"),
+    ("bopomofo", "\\x{3100}-\\x{312F}"),
+    ("hangulcompatibilityjamo", "\\x{3130}-\\x{318F}"),
+    ("kanbun", "\\x{3190}-\\x{319F}"),
+    ("katakanaphoneticextensions", "\\x{31F0}-\\x{31FF}"),
+    ("enclosedcjklettersandmonths", "\\x{3200}-\\x{32FF}"),
+    ("cjkcompatibility", "\\x{3300}-\\x{33FF}"),
+    ("cjkunifiedideographsextensiona", "\\x{3400}-\\x{4DBF}"),
+    ("cjkunifiedideographs", "\\x{4E00}-\\x{9FFF}"),
+    ("hangulsyllables", "\\x{AC00}-\\x{D7AF}"),
+    ("privateusearea", "\\x{E000}-\\x{F8FF}"),
+    ("cjkcompatibilityideographs", "\\x{F900}-\\x{FAFF}"),
+    ("variationselectors", "\\x{FE00}-\\x{FE0F}"),
+    ("cjkcompatibilityforms", "\\x{FE30}-\\x{FE4F}"),
+    ("smallformvariants", "\\x{FE50}-\\x{FE6F}"),
+    ("halfwidthandfullwidthforms", "\\x{FF00}-\\x{FFEF}"),
+    ("specials", "\\x{FFF0}-\\x{FFFF}"),
+    ("emoticons", "\\x{1F600}-\\x{1F64F}"),
+    ("miscellaneoussymbolsandpictographs", "\\x{1F300}-\\x{1F5FF}"),
+    ("transportandmapsymbols", "\\x{1F680}-\\x{1F6FF}"),
+    ("supplementalsymbolsandpictographs", "\\x{1F900}-\\x{1F9FF}"),
+    ("cjkunifiedideographsextensionb", "\\x{20000}-\\x{2A6DF}"),
+    ("latinextendedadditional", "\\x{1E00}-\\x{1EFF}"),
+    ("cjk_unified_ideographs", "\\x{4E00}-\\x{9FFF}"),
+]
+
+priv fn category_of(name: str) -> Option<str> {
+    match name {
+        "C" | "Cc" | "Cf" | "Cn" | "Co" | "Cs" | "L" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo" | "M" | "Mn" | "Mc" | "Me" | "N" | "Nd" | "Nl" | "No" |
+        "P" | "Pc" | "Pd" | "Ps" | "Pe" | "Pi" | "Pf" | "Po" | "S" | "Sm" | "Sc" | "Sk" | "So" | "Z" | "Zs" | "Zl" | "Zp" => .Some("\\p{$name}"),
+        "LC" => .Some("\\p{Lu}\\p{Ll}\\p{Lt}"),
+        "LD" => .Some("\\p{L}\\p{Nd}"),
+        "L1" => .Some("\\x00-\\xFF"),
+        "all" => .Some("\\x00-\\x{10FFFF}"),
+        _ => .None,
+    }
+}
+
+/// `\p{Is…}` and `\p{java…}`, in lower case.
+priv fn trait_of(name: str) -> Option<str> {
+    match name {
+        "alphabetic" => .Some("\\p{Alphabetic}"),
+        "ideographic" => .Some("\\p{Ideographic}"),
+        "lowercase" => .Some("\\p{Lowercase}"),
+        "uppercase" => .Some("\\p{Uppercase}"),
+        "titlecase" => .Some("\\p{Lt}"),
+        "letter" => .Some("\\p{L}"),
+        "digit" => .Some("\\p{Nd}"),
+        "control" => .Some("\\p{Cc}"),
+        "punctuation" => .Some("\\p{P}"),
+        "white_space" | "whitespace" => .Some("\\x09-\\x0D \\x{85}\\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}"),
+        "join_control" | "joincontrol" => .Some("\\x{200C}\\x{200D}"),
+        _ => .None,
+    }
+}
+
+priv fn script_of(name: str) -> Option<str> {
+    let low = name.lower()
+    for (short, long) in SHORT { if short == low { return .Some("\\p{sc:$long}") } }
+    for s in SCRIPTS { if s.lower() == low { return .Some("\\p{sc:$s}") } }
+    .None
+}
+
+priv fn block_of(name: str) -> Option<str> {
+    let low = name.replace(" ", "").lower()
+    for (n, range) in BLOCKS { if n == low { return .Some(range.clone()) } }
+    .None
+}
+
+/// What a property of Java stands for, as a part of a class in PCRE.
+fn property_of(name: str) -> Option<str> {
+    if category_of(name) is .Some(x) { return .Some(x) }
+    let parts = name.split("=")
+    if parts.len() == 2 {
+        let of = parts[1]
+        return match parts[0].lower() { "gc" | "general_category" => category_of(of), "sc" | "script" => script_of(of), "blk" | "block" => block_of(of), _ => .None }
+    }
+    if name.starts_with("Is") {
+        let of = name[2..name.len()]
+        for x in [trait_of(of.lower()), category_of(of), script_of(of)] { if !(x is .None) { return x.clone() } }
+        return .None
+    }
+    if name.starts_with("In") { return block_of(name[2..name.len()]) }
+    match name {
+        "Lower" => .Some("a-z"),
+        "Upper" => .Some("A-Z"),
+        "Alpha" => .Some("a-zA-Z"),
+        "Digit" => .Some("0-9"),
+        "Alnum" => .Some("a-zA-Z0-9"),
+        "XDigit" => .Some("0-9a-fA-F"),
+        "Punct" => .Some("!-\\/:-@\\[-`{-~"),
+        "Graph" => .Some("!-~"),
+        "Print" => .Some(" -~"),
+        "Cntrl" => .Some("\\x00-\\x1F\\x7F"),
+        "ASCII" => .Some("\\x00-\\x7F"),
+        "Space" => .Some("\\x09-\\x0D "),
+        "Blank" => .Some("\\x09 "),
+        "javaLowerCase" => trait_of("lowercase"),
+        "javaUpperCase" => trait_of("uppercase"),
+        "javaTitleCase" => trait_of("titlecase"),
+        "javaAlphabetic" => trait_of("alphabetic"),
+        "javaIdeographic" => trait_of("ideographic"),
+        "javaLetter" => .Some("\\p{L}"),
+        "javaDigit" => .Some("\\p{Nd}"),
+        "javaLetterOrDigit" => .Some("\\p{L}\\p{Nd}"),
+        "javaSpaceChar" => .Some("\\p{Z}"),
+        "javaISOControl" => .Some("\\p{Cc}"),
+        "javaWhitespace" => .Some("\\x09-\\x0D\\x1C- \\x{1680}\\x{2000}-\\x{2006}\\x{2008}-\\x{200A}\\x{2028}\\x{2029}\\x{205F}\\x{3000}"),
+        _ => .None,
+    }
+}
+
+/// Whether Java has no such property for sure: it is none of those with a beginning that opens a longer list.
+fn is_no_property(name: str) -> bool {
+    !(name.starts_with("Is") || name.starts_with("In") || name.starts_with("java") || name.contains("=")) && property_of(name) is .None
+}
