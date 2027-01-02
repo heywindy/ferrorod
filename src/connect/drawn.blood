@@ -1,0 +1,296 @@
+/// The plan of a DataFrame as text: what each step does, in the words of Spark, and the columns that go through it.
+///
+/// Nothing here is thought up for the text. The planner draws a step when it works it out, from the query that it runs and from what the
+/// steps after it ask of it. So a column that is not in the smaller text is one that nobody works out. What a step costs, how rows
+/// are joined and in which order the parts of a condition are asked is not told: a program that needs that needs Spark.
+namespace ferrorod
+
+/// One step. `columns`: what it gives.
+struct Drawn { line: str, columns: Vec<Column>, below: Vec<Drawn> = [] }
+
+/// `.Whole`: every step as it was written. `.Less`: only what is worked out.
+@derive(Eq, Copy)
+enum Draws { No, Whole, Less }
+
+/// Stands for the plan of a temporary view, with its number: only the session knows which other views that one sees.
+const VIEW_PLAN: str = "\0view "
+
+fn not_drawn(what: str) -> SqlError { unsupported("the plan of $what as text") }
+
+/// `name#7`, and an L behind the number of a BIGINT.
+fn drawn_column(c: Column) -> str { "${c.name}#${c.id}${if c.kind is .Long { "L" } else { "" }}" }
+fn drawn_columns(columns: Vec<Column>) -> str { let out: Vec<str> = []; for c in columns { if !c.of.starts_with(BEHIND) { out.push(drawn_column(c)) } }; "[${std.text.join(out, ", ")}]" }
+
+/// The same expression with the numbers of its columns. `None`: this is no column.
+fn drawn_name(e: Expr, known: Vec<Column>) -> Option<Expr> {
+    let at: Option<u64> = match e {
+        .Name { of, name } if !of.starts_with("\0") => try { .Some(Scope.of(known, false).find(of, name)?) } catch { SqlError { .. } => .None },
+        .Attr { id, .. } => { let found: Option<u64> = .None; for i in 0..known.len() { if known[i].id == id { found = .Some(i); break } }; found },
+        .At(i) => if i < known.len() { .Some(i) } else { .None },
+        _ => .None,
+    }
+    if at is .Some(i) { return .Some(.Name { of: "", name: drawn_column(known[i]) }) }
+    // A field of a struct: the column has the number.
+    if e is .Name { of, name } { if of != "" && !of.starts_with("\0") { for c in known { if same_name(c.name, of) && c.kind is .Record(_) { return .Some(.Name { of: "", name: "${drawn_column(c)}.$name" }) } } } }
+    .None
+}
+
+/// An expression as Spark names it. Where there is no such name nobody has to guess what it is.
+fn drawn_expr(e: Expr, known: Vec<Column>) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    shown(changed(e, .Numbered(known.clone()))?, Scope.of([], false)) catch { SqlError { .. } => "expression" }
+}
+
+fn over(line: str, columns: Vec<Column>, move below: Drawn) -> Drawn { Drawn { line: line.clone(), columns: columns.clone(), below: [below] } }
+
+fn order_told(sorting: Vec<Order>, known: Vec<Column>, gives: Vec<Column>) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out: Vec<str> = []
+    for o in sorting {
+        let what = if o.by is .Literal { value: .Whole(n), .. } { if n > 0 && n.to_u64() <= gives.len() { drawn_column(gives[n.to_u64() - 1]) } else { drawn_expr(o.by, known)? } } else { drawn_expr(o.by, known)? }
+        out.push("$what ${if o.down { "DESC" } else { "ASC" }} NULLS ${if o.nulls_first { "FIRST" } else { "LAST" }}")
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// What a query makes of each column that it gives.
+priv enum Made {
+    /// A column that is there already.
+    Passed,
+    Plain,
+    Window,
+    Rows,
+}
+
+priv fn made_of(e: Expr) -> Made {
+    if has_sought(e, .Windows) { return .Window }
+    if e is .Call { name, .. } { if is_generator(name) { return .Rows } }
+    .Plain
+}
+
+/// Where a column that a query gives is from: the item, and what makes it. `None`: a star passes it on.
+priv struct Giver { item: Option<u64> = .None, what: Expr = Expr.Star("") }
+
+/// Said of every column that a query gives. One item can give several: a star, the fields of a struct, and a function that makes rows.
+priv fn givers(q: Select, known: Vec<Column>, gives: Vec<Column>) -> Vec<Giver> fails { SqlError } {
+    let out: Vec<Giver> = []
+    let (makes, after): (Option<u64>, u64) = (.None, 0)
+    for k in 0..q.items.len() {
+        let what = q.items[k].what.clone()
+        match what {
+            .Star(of) => {
+                let (table, less) = star_of(of)
+                let there = false
+                for c in known { there = there || c.is_of(table) }
+                if there { for _ in starred(of, known)? { out.push(Giver {}) }; continue }
+                for name in fields_of(table, less, known)? { out.push(Giver { item: .Some(k), what: .Name { of: table.clone(), name: name.clone() } }) }
+            },
+            .Call { name, args, .. } if name == PUT => {
+                let .Literal { value: .Text(put), .. } = args[0] else { fail not_drawn("such a column") }
+                for c in known { if !c.of.starts_with(BEHIND) { out.push(if same_name(c.name, put) { Giver { item: .Some(k), what: args[1].clone() } } else { Giver {} }) } }
+            },
+            // How many it gives is known once the others are.
+            .Call { name, .. } if is_generator(name) => { makes = .Some(k); after = out.len() },
+            _ => out.push(Giver { item: .Some(k), what }),
+        }
+    }
+    if makes is .Some(k) { out = with_made(out, after, gives.len(), Giver { item: .Some(k + 0), what: q.items[k].what.clone() }) }
+    if out.len() != gives.len() { fail not_drawn("a query whose columns cannot be told apart") }
+    out
+}
+
+/// As many columns of `maker` from the place `at` on as are missing.
+priv fn with_made(out: Vec<Giver>, at: u64, count: u64, maker: Giver) -> Vec<Giver> {
+    let all: Vec<Giver> = []
+    for i in 0..at { all.push(out[i].copied()) }
+    for _ in out.len()..count { all.push(maker.copied()) }
+    for i in at..out.len() { all.push(out[i].copied()) }
+    all
+}
+
+priv fn Giver.copied(g: Giver) -> Giver { Giver { item: g.item, what: g.what.clone() } }
+
+/// The fields that `s.*` stands for.
+priv fn fields_of(name: str, less: Vec<str>, known: Vec<Column>) -> Vec<str> fails { SqlError } {
+    if less.len() > 0 { fail not_drawn("* EXCEPT over the fields of a struct") }
+    let out: Vec<str> = []
+    for c in known { if same_name(c.name, name) { if c.kind is .Record(fields) { for f in fields { out.push(f.name.clone()) }; return out } } }
+    fail not_drawn("such a star")
+}
+
+/// `explode(xs#1), false, [x#3]`, as Spark writes it: the second says whether a row without items stays.
+priv fn maker_drawn(e: Expr, gives: Vec<Column>, known: Vec<Column>) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Call { name, args, distinct } = e else { return drawn_expr(e, known)? }
+    let stays = name.ends_with("_outer")
+    let plain: Expr = .Call { name: if stays { name[0..name.len() - 6].clone() } else { name.clone() }, args: args.clone(), distinct }
+    "${drawn_expr(plain, known)?}, $stays, ${drawn_columns(gives)}"
+}
+
+fn is_unasked(asked: Option<Reads>, name: str) -> bool { if asked is .Some(r) { !r.has(name) } else { false } }
+
+priv fn has_number(known: Vec<Column>, id: u64) -> bool { for c in known { if c.id == id { return true } }; false }
+
+/// Whether the engine does not work out this column, because nobody reads it. `from`: the item that makes it.
+priv fn is_left_out(c: Column, from: Option<u64>, idle: Vec<bool>, known: Vec<Column>, asked: Option<Reads>) -> bool {
+    let .Some(k) = from else { return is_unasked(asked, c.name) }
+    k < idle.len() && idle[k] || has_number(known, c.id) && is_unasked(asked, c.name)
+}
+
+/// The columns that a query chooses, over `input`.
+priv fn chosen_drawn(q: Select, sorting: Vec<Order>, known: Vec<Column>, gives: Vec<Column>, asked: Option<Reads>, draws: Draws, move input: Drawn) -> Drawn needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let idle = idle_items(q, sorting, true, asked)
+    let grouped = q.group.len() > 0 || !(q.having is .None)
+    for i in q.items { if aggregates_in(i.what) { grouped = true } }
+    let (left, texts, windows): (Vec<Column>, Vec<str>, Vec<str>) = ([], [], [])
+    let (made, whose) = (false, givers(q, known, gives)?)
+    let rows_from: Vec<Column> = []
+    let maker: Option<Expr> = .None
+    for g in 0..gives.len() {
+        if gives[g].of.starts_with(BEHIND) { continue }
+        let own = drawn_column(gives[g])
+        let kind: Made = .Passed
+        if draws == Draws.Less && is_left_out(gives[g], whose[g].item, idle, known, asked) { continue }
+        if whose[g].item is .Some(k) {
+            let passed = has_number(known, gives[g].id)
+            if !passed || grouped { kind = made_of(whose[g].what) }
+            if !passed { own = "${if kind is .Rows { "" } else { drawn_expr(whose[g].what, known)? }} AS $own" }
+        }
+        left.push(gives[g].clone())
+        match kind {
+            .Passed => texts.push(own),
+            .Plain => { made = true; texts.push(own) },
+            .Window => { windows.push(own); texts.push(drawn_column(gives[g])) },
+            .Rows => { maker = .Some(whose[g].what.clone()); rows_from.push(gives[g].clone()); texts.push(drawn_column(gives[g])) },
+        }
+    }
+    let n = input
+    if grouped {
+        let keys: Vec<str> = []
+        for e in q.group { keys.push(drawn_expr(key_meant(e, q), known)?) }
+        n = over("Aggregate [${std.text.join(keys, ", ")}], [${std.text.join(texts, ", ")}]", left, n)
+        if windows.len() == 0 { return n }
+    }
+    if maker is .Some(e) { n = over("Generate ${maker_drawn(e, rows_from, known)?}", left, n) }
+    if windows.len() > 0 { n = over("Window [${std.text.join(windows, ", ")}]", left, n) }
+    // A step that changes nothing is not worked out either.
+    if draws == Draws.Less && !made && same_numbers(left, n.columns) { return n }
+    over("Project [${std.text.join(texts, ", ")}]", left, n)
+}
+
+/// `GROUP BY 1`, or by the name of an item.
+priv fn key_meant(e: Expr, q: Select) -> Expr {
+    if e is .Literal { value: .Whole(n), .. } { if n > 0 && n.to_u64() <= q.items.len() { return q.items[n.to_u64() - 1].what.clone() } }
+    if e is .Name { of: "", name } { for i in q.items { if i.name is .Some(own) { if same_name(own, name) { return i.what.clone() } } } }
+    e.clone()
+}
+
+priv fn same_numbers(a: Vec<Column>, b: Vec<Column>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id { return false } }
+    true
+}
+
+/// What `run_one` does with a table of the columns `known`.
+fn query_drawn(q: Select, sorting: Vec<Order>, known: Vec<Column>, gives: Vec<Column>, asked: Option<Reads>, draws: Draws, move input: Drawn) -> Drawn needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if q.sets.len() > 0 { fail not_drawn("rollup, cube and grouping sets") }
+    let n = input
+    if q.filter is .Some(f) { let same = n.columns.clone(); n = over("Filter ${drawn_expr(f, known)?}", same, n) }
+    if !(q.items.len() == 1 && q.items[0].what == Expr.Star("") && q.group.len() == 0) { n = chosen_drawn(q, sorting, known, gives, asked, draws, n)? }
+    let all = gives.clone()
+    for c in known { let there = false; for g in gives { if g.id == c.id || same_name(g.name, c.name) { there = true } }; if !there { all.push(c.clone()) } }
+    let same = n.columns.clone()
+    if q.having is .Some(h) { if h != ALWAYS { n = over("Filter ${drawn_expr(h, all)?}", same, n) } }
+    if q.qualify is .Some(e) { n = over("Filter ${drawn_expr(e, all)?}", same, n) }
+    if q.distinct { n = over("Distinct", same, n) }
+    if sorting.len() > 0 { n = over("Sort ${order_told(sorting, all, gives)?}, true", same, n) }
+    n
+}
+
+fn limited(n: str, move below: Drawn) -> Drawn { let same = below.columns.clone(); over("GlobalLimit $n", same, over("LocalLimit $n", same, below)) }
+
+/// The lines of a plan, with the signs that Spark puts before them.
+fn drawn_text(d: Drawn) -> str {
+    let lines: Vec<str> = []
+    put_lines(d, "", "", mut lines)
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+priv fn put_lines(d: Drawn, first: str, rest: str, mut lines: Vec<str>) {
+    lines.push("$first${d.line}")
+    for i in 0..d.below.len() {
+        if i + 1 < d.below.len() { put_lines(d.below[i], "$rest:- ", "$rest:  ", mut lines) } else { put_lines(d.below[i], "$rest+- ", "$rest   ", mut lines) }
+    }
+}
+
+/// The name of a kind of join, as Spark has it.
+fn join_told(kind: Joining) -> str { match kind { .Inner => "Inner", .Left => "LeftOuter", .Right => "RightOuter", .Full => "FullOuter", .Semi => "LeftSemi", .Anti => "LeftAnti" } }
+
+/// A join of two sides. The columns that USING names are the same on both.
+fn join_drawn(kind: Joining, on: Option<Expr>, using: Vec<str>, move a: Drawn, move b: Drawn, left: Vec<Column>, right: Vec<Column>) -> Drawn needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let known = left.clone()
+    for c in right { known.push(c.clone()) }
+    let asks: Vec<str> = []
+    if on is .Some(e) { asks.push(drawn_expr(e, known)?) }
+    for n in using { if n != NATURAL {
+        let l = Scope.of(left, false).find("", n)?
+        let r = Scope.of(right, false).find("", n)?
+        asks.push("(${drawn_column(left[l])} = ${drawn_column(right[r])})")
+    } }
+    let text = if asks.len() == 0 { "" } else if asks.len() == 1 { ", ${asks[0]}" } else { ", (${std.text.join(asks, " AND ")})" }
+    let gives = a.columns.clone()
+    if !(kind is .Semi || kind is .Anti) { for c in b.columns { gives.push(c.clone()) } }
+    Drawn { line: "Join ${join_told(kind)}$text", columns: gives, below: [a, b] }
+}
+
+/// The same plan with the numbers of these columns for those that it gives: what goes through a view keeps its number.
+priv fn Drawn.numbered_as(d: Drawn, columns: Vec<Column>) -> Drawn {
+    let put: Vec<(str, str)> = []
+    if d.columns.len() != columns.len() { return d.copied() }
+    for i in 0..columns.len() { if d.columns[i].id != columns[i].id { put.push((drawn_column(d.columns[i]), drawn_column(columns[i]))) } }
+    d.renumbered(put)
+}
+
+priv fn Drawn.copied(d: Drawn) -> Drawn { let none: Vec<(str, str)> = []; d.renumbered(none) }
+
+priv fn Drawn.renumbered(d: Drawn, put: Vec<(str, str)>) -> Drawn {
+    let line = d.line.clone()
+    for (from, to) in put { line = other_number(line, from, to) }
+    let below: Vec<Drawn> = []
+    for x in d.below { below.push(x.renumbered(put)) }
+    Drawn { line, columns: d.columns.clone(), below }
+}
+
+/// `a#1` is not in `a#12`, nor in `ba#1`.
+priv fn other_number(line: str, from: str, to: str) -> str {
+    let parts = line.split(from)
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let (before, after) = (std.bytes.of_str(out), std.bytes.of_str(parts[i]))
+        let inside = before.len() > 0 && is_of_name(before[before.len() - 1]) || after.len() > 0 && after[0] >= '0' && after[0] <= '9'
+        out = "$out${if inside { from } else { to }}${parts[i]}"
+    }
+    out
+}
+
+priv fn is_of_name(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128 }
+
+/// The plan with those of its temporary views in their places. A view is worked out as a whole, and its rows are kept.
+priv fn Service.with_view_plans(s: Service, d: Drawn, draws: Draws, mut next: u64) -> Drawn needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if d.line.starts_with(VIEW_PLAN) {
+        for v in s.views { if "$VIEW_PLAN${v.id}" == d.line {
+            if v.made.len() == 0 { fail not_drawn("the view ${v.name}") }
+            let r = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => fail not_drawn("the view ${v.name}") }
+            return s.with_view_plans(plan_drawn(r, without_rows(s.views_of(v), false), draws, mut next)?, draws, mut next)?.numbered_as(d.columns)
+        } }
+        fail not_drawn("a view that is gone")
+    }
+    let below: Vec<Drawn> = []
+    for x in d.below { below.push(s.with_view_plans(x, draws, mut next)?) }
+    Drawn { line: d.line.clone(), columns: d.columns.clone(), below }
+}
+
+/// What `queryExecution()` tells of a DataFrame.
+fn Service.plan_text(s: Service, r: spark.connect.Relation, draws: Draws) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let next: u64 = 1
+    let d = plan_drawn(r, without_rows(s.views, false), draws, mut next)?
+    drawn_text(s.with_view_plans(d, draws, mut next)?)
+}

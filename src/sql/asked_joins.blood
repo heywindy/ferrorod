@@ -1,0 +1,185 @@
+/// Queries inside of a query that Spark works out as joins. `k IN (SELECT ...)` and `EXISTS (...)` in WHERE keep the rows of a LEFT SEMI join, NOT EXISTS those of a LEFT ANTI
+/// one, and a value that uses the row around it comes with a LEFT one over groups. So the rows stand and lie afterwards as such a join leaves them. This only differs from how
+/// they came where Spark takes the table inside for large, and only then is there anything to do here.
+namespace ferrorod
+
+/// The table inside, and what a row around it has to meet. Its columns come after those around.
+priv struct Asked_side { near: Table, on: Expr, kind: Joining }
+
+/// Whether Spark may take it for too large to be sent to every task.
+fn may_be_large(t: Table) -> bool { !(t.bytes.high > 0.0 && t.bytes.high <= SENT) }
+
+/// A test without the note that it stands in the text as it is.
+priv fn bare_test(e: Expr) -> Expr { if e is .Call { name, args, .. } { if name == FOUND && args.len() == 1 { return args[0].clone() } }; e.clone() }
+
+/// The query of a test or a value, and by which join Spark asks it. `None`: by none that we follow.
+priv fn query_asked(e: Expr) -> Option<(Select, Joining)> {
+    match bare_test(e) {
+        .In { list, .. } => if list.len() == 1 && list[0] is .Query { of, .. } { .Some((of.view().to_owned(), .Semi)) } else { .None },
+        .Call { name: "\0exists", args, .. } => if args[0] is .Query { of, .. } { .Some((of.view().to_owned(), .Semi)) } else { .None },
+        .Unary { op: "NOT", of } => if of.view() is .Call { name: "\0exists", .. } { if query_asked(of.view()) is .Some(x) { .Some((x.0.clone(), .Anti)) } else { .None } } else { .None },
+        _ => .None,
+    }
+}
+
+/// The rows of `of`, and what it names of itself and of the row around. The first columns of `both` are those around.
+priv fn loaded_inside(of: Select, asked: bool, t: Table, views: Vec<View>) -> (Table, Change) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let named = own_select(of)
+    if asked { let items: Vec<Item> = []; for i in of.items { if !(i.what is .Star(_)) { items.push(i.clone()) } }; named.items = items }
+    let near = load(of.source, nearest(views), Reads.of(named, [], true))?
+    if near.behind.len() > 0 { fail unsupported("hidden keys") }
+    let place: Change = .Placed { near: near.columns.clone(), far: t.columns.clone(), middle: t.columns.len() }
+    (near, place)
+}
+
+/// The join of a test in WHERE. `None`: Spark sends the table inside, or asks it once for all rows.
+priv fn side_of_test(e: Expr, of: Select, kind: Joining, t: Table, views: Vec<View>) -> Option<Asked_side> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let middle = t.columns.len()
+    if bare_test(e) is .In { of: what, .. } {
+        let near = load(.Query { of: Box.new(of.clone()), alias: "" }, nearest(views), Reads.everything())?
+        if !may_be_large(near) { return .None }
+        if near.columns.len() != 1 { fail unsupported("several columns") }
+        let own = changed(what.view(), .Placed { near: [], far: t.columns.clone(), middle })?
+        let m = Memory.of(views)
+        if bind(own, Scope.of(t.columns, m.zone.old, m.zone.asks))?.kind != near.columns[0].kind { fail unsupported("two types") }
+        return .Some(Asked_side { near, on: binary("=", own, .At(middle)), kind })
+    }
+    let (near, place) = loaded_inside(of, true, t, views)?
+    if !may_be_large(near) { return .None }
+    if !is_simple(of) { fail unsupported("this query") }
+    let parts: Vec<Expr> = []
+    parts_in(changed(of.filter ?? (return .None), place)?, mut parts)
+    let (on, inside): (Option<Expr>, Option<Expr>) = (.None, .None)
+    let used: Vec<u64> = []
+    for p in parts { if reads_of(p, middle).0 { on = .Some(both_of(on, p)); columns_in(p, mut used) } else { inside = .Some(both_of(inside, inward(p, middle))) } }
+    let .Some(meets) = on else { return .None }
+    // Only the columns that the join needs are there.
+    let one = own_select(of)
+    one.filter = inside
+    one.items = []
+    for i in middle..middle + near.columns.len() {
+        if !used.contains(i) { continue }
+        meets = changed(meets, .Put { what: .At(i), by: .At(middle + one.items.len()) })?
+        one.items.push(Item { what: .At(i - middle), name: .Some("\0key${one.items.len()}") })
+    }
+    one.source = .Given(near)
+    .Some(Asked_side { near: run(one, nearest(views))?, on: meets, kind })
+}
+
+/// The join of a value that is worked out of all rows with one key.
+priv fn side_of_value(of: Select, t: Table, views: Vec<View>) -> Option<Asked_side> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let middle = t.columns.len()
+    let (near, place) = loaded_inside(of, false, t, views)?
+    if !may_be_large(near) { return .None }
+    if !is_simple(of) || of.items.len() != 1 || !aggregates_in(of.items[0].what) { fail unsupported("this query") }
+    let parts: Vec<Expr> = []
+    parts_in(changed(of.filter ?? (return .None), place)?, mut parts)
+    let one = own_select(of)
+    one.filter = .None
+    one.items = []
+    let on: Option<Expr> = .None
+    for p in parts {
+        if !reads_of(p, middle).0 { one.filter = .Some(both_of(one.filter, inward(p, middle))); continue }
+        let .Binary { op: "=", left, right } = p else { fail unsupported("this condition") }
+        let turned = reads_of(left.view(), middle).0
+        let (own, far) = if turned { (right.view().to_owned(), left.view().to_owned()) } else { (left.view().to_owned(), right.view().to_owned()) }
+        if reads_of(own, middle).0 || reads_of(far, middle).1 { fail unsupported("this condition") }
+        on = .Some(both_of(on, binary("=", far, .At(middle + one.items.len()))))
+        one.group.push(inward(own, middle))
+        one.items.push(Item { what: inward(own, middle), name: .Some("\0key${one.items.len()}") })
+    }
+    let .Some(meets) = on else { return .None }
+    one.items.push(Item { what: of.items[0].what.clone(), name: .Some("\0value") })
+    one.source = .Given(near)
+    .Some(Asked_side { near: run(one, nearest(views))?, on: meets, kind: .Left })
+}
+
+/// The first `n` columns of a join.
+priv fn only_first(t: Table, n: u64) -> Table {
+    let (each, places): (Vec<Shown>, Vec<Expr>) = ([], [])
+    for i in 0..n { each.push(Shown { what: .At(i), on: [i], own: false, same: true }); places.push(.At(i)) }
+    Table { columns: t.columns[0..n].to_vec(), cols: t.cols[0..n].to_vec(), count: t.count, stands: t.stands.clone(), parts: parts_shown(t.parts, each), bytes: t.bytes.made_of(places, t.columns.len()), behind: t.behind.clone(), behind_cols: t.behind_cols.clone(), inside: t.inside.clone().shown(places) }
+}
+
+/// The same rows when nobody knows how Spark joined them: only one partition is still one.
+priv fn left_unknown(t: Table, m: Memory) -> Table {
+    let out = t.clone()
+    out.stands = t.stands.and(m.unknown(.Apart))
+    let sizes: Option<Vec<u64>> = laid_out_in(t, m) catch { SqlError { .. } => .None }
+    if (sizes ?? []).len() != 1 { out.parts = .Unknown }
+    out
+}
+
+/// Whether a query of `e` may be a join with a large table that we do not follow.
+priv fn asks_large(e: Expr, views: Vec<View>) -> bool needs { std.tasks.Tasks, Python } {
+    let all: Vec<Expr> = []
+    queries_in(e, mut all)
+    for x in all {
+        let (of, value): (Select, bool) = match x {
+            .Query { of, .. } => (of.view().to_owned(), true),
+            .Call { args, .. } => if args[0] is .Query { of, .. } { (of.view().to_owned(), false) } else { continue },
+            .In { list, .. } => if list[0] is .Query { of, .. } { (of.view().to_owned(), false) } else { continue },
+            _ => continue,
+        }
+        // A query that does not use the row around it is asked once, but for IN.
+        let alone = !(x is .In { .. }) && (try { let _ = run(of, without_rows(nearest(views), false))?; true } catch { SqlError { .. } => false })
+        if alone { continue }
+        // The plan of a DataFrame uses the row around it itself, and so cannot be looked at alone. Then nobody knows it.
+        if try { may_be_large(load(of.source, nearest(views), Reads.everything())?) } catch { SqlError { .. } => true } { return true }
+    }
+    false
+}
+
+/// The rows that the tests of WHERE leave when one of them is a join with a large table, and what is left to ask. `None`: none is.
+fn joined_by_tests(q: Select, input: Table, views: Vec<View>, mut m: Memory) -> Option<(Table, Select)> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(f) = q.filter else { return .None }
+    if input.is_at_rest() || input.count == 0 || input.stands.is_open() { return .None }
+    let (parts, asking): (Vec<Expr>, Vec<Expr>) = ([], [])
+    parts_in(f, mut parts)
+    for p in parts { if asks(p) { asking.push(p.clone()) } else if !may_wait(p) { return .None } }
+    let sides: Vec<Option<Asked_side>> = []
+    for p in asking {
+        let .Some((of, kind)) = query_asked(p) else { sides.push(.None); continue }
+        sides.push(try { side_of_test(p, of, kind, input, views)? } catch { SqlError { .. } => .None })
+    }
+    if !sides.any(|s| s is .Some(_)) { return .None }
+    let t = input.clone()
+    if plain_first(q, input, mut m)? is .Some(x) { t = x.0.clone() }
+    let rest: Option<Expr> = .None
+    for i in 0..asking.len() {
+        let .Some(s) = sides[i] else { rest = .Some(both_of(rest, asking[i])); continue }
+        t = join(t, s.near, s.kind, .Some(s.on.clone()), [], Reads { all: true, asked: true }, mut m)?
+    }
+    let less = own_select(q)
+    less.filter = rest
+    .Some((t, less))
+}
+
+/// The rows as the joins leave them by which Spark finds the values that use the row around them. `asked`: what is read of them.
+fn stood_for_values(q: Select, input: Table, views: Vec<View>, asked: Option<Reads>, mut m: Memory) -> Table needs { std.tasks.Tasks, Python } {
+    if input.is_at_rest() || input.count == 0 || input.stands.is_open() { return input.clone() }
+    if q.filter is .Some(f) { return if asks_large(f, views) { left_unknown(input, m) } else { input.clone() } }
+    let t = input.clone()
+    for i in q.items {
+        if i.what is .Star(_) { continue }
+        // Spark works out no value that nobody reads.
+        if asked is .Some(a) { if i.name is .Some(n) { if !a.all && !a.queries && !a.names.contains(n.lower()) { continue } } }
+        let all: Vec<Expr> = []
+        queries_in(i.what, mut all)
+        for e in all { if stood_for_one(e, t, views, mut m) is .Some(x) { t = only_first(x, input.columns.len()) } else if asks_large(e, views) { t = left_unknown(t, m) } }
+    }
+    t
+}
+
+/// The same for one of these values. `None`: that is no join for which we know it.
+priv fn stood_for_one(e: Expr, t: Table, views: Vec<View>, mut m: Memory) -> Option<Table> needs { std.tasks.Tasks, Python } {
+    let .Query { of, .. } = e else { return .None }
+    let side: Option<Asked_side> = try { side_of_value(of.view().to_owned(), t, views)? } catch { SqlError { .. } => .None }
+    let .Some(s) = side else { return .None }
+    let met: Option<Table> = try { .Some(join(t, s.near, .Left, .Some(s.on.clone()), [], Reads { all: true, asked: true }, mut m)?) } catch { SqlError { .. } => .None }
+    if met is .Some(x) { if x.count == t.count { return .Some(x.clone()) } }
+    .None
+}
+
+/// A query whose conditions ask other queries, as joins with these, and what is left to ask.
+fn joined_first(q: Select, t: Table, views: Vec<View>, mut m: Memory) -> Option<(Table, Select)> needs { std.tasks.Tasks, Python } { try { joined_by_tests(q, t, views, mut m)? } catch { SqlError { .. } => .None } }

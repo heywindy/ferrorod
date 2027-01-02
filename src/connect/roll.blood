@@ -1,0 +1,53 @@
+/// The views, tables and functions that the commands of a session made, as its requests tell it. They are looked up by name, and by what stands in
+/// a text, so that a question costs the same however many there are (spec/Holds.lean).
+namespace ferrorod
+
+/// `at`: by name. `names`: those that can stand in a text. `wide`: names with letters that a text in small letters does not show; they count as
+/// said in every text. `functions`: names of functions, and `foreign` those that the engine may not know.
+struct Roll { at: Map<str, Vec<Named>> = Map.new(), names: Names = Names {}, wide: Set<str> = Set.new(), functions: Set<str> = Set.new(), foreign: Set<str> = Set.new() }
+
+fn Roll.len(r: Roll) -> u64 { r.at.len() }
+
+/// The names that this text, which `lower_text` made, may say.
+fn Roll.said_in(r: Roll, text: str) -> Vec<str> {
+    let out = r.names.stand_in(text, true)
+    for n in r.wide.items() { out.push(n.clone()) }
+    out
+}
+
+/// Puts one in the place of the one of its name and kind.
+fn Roll.put(mut r: Roll, move one: Named) {
+    let name = one.name.clone()
+    let all = match move r.at.remove(name) { .Some(all) => all, .None => [] }
+    if all.len() == 0 { if any_wide(name) { let _ = r.wide.insert(name.clone()) } else if as_in_text(name) == name { r.names.add(name) } }
+    if one.kind is .Function { let _ = r.functions.insert(name.clone()); if one.own { let _ = r.foreign.remove(name) } else { let _ = r.foreign.insert(name.clone()) } }
+    all.retain { n => n.kind != one.kind }
+    all.push(one)
+    r.at.insert(name, all)
+}
+
+fn Roll.drop(mut r: Roll, name: str, kind: Kind) {
+    let all = match move r.at.remove(name) { .Some(x) => x, .None => return }
+    all.retain { n => n.kind != kind }
+    if kind is .Function { let _ = r.functions.remove(name); let _ = r.foreign.remove(name) }
+    if all.len() > 0 { r.at.insert(name.clone(), all); return }
+    if any_wide(name) { let _ = r.wide.remove(name) } else if as_in_text(name) == name { r.names.take(name) }
+}
+
+fn Roll.has(r: Roll, name: str, kind: Kind) -> bool {
+    if r.at.get_view(name) is .Some(all) { for n in all { if n.kind == kind { return true } } }
+    false
+}
+
+/// What made them last is something else now. False when there is none of this name.
+fn Roll.change(mut r: Roll, name: str, digest: str) -> bool { r.at.modify(name, |mut all| { for n in mut all { n.digest = digest.clone() } }) }
+
+/// All of these names, a temporary view before the table that it hides.
+fn Roll.of(r: Roll, names: Vec<str>) -> Vec<Named> {
+    let out: Vec<Named> = []
+    for name in names { if r.at.get_view(name) is .Some(all) { for n in all { out.push(n.clone()) } } }
+    out.sort_by(|a, b| { if a.name < b.name || (a.name == b.name && a.kind is .Temporary) { .Less } else if a.name == b.name && a.kind == b.kind { .Equal } else { .Greater } })
+    out
+}
+
+priv fn any_wide(s: str) -> bool { for i in 0..s.len() { if s.byte(i) >= 127 { return true } }; false }

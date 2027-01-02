@@ -128,73 +128,173 @@ priv fn squeezed(s: str) -> str fails { SqlError } {
             if s[from..at].contains("\\/") || s[from..at].contains("\\u") { fail unsupported("these escapes in JSON") }
         } else {
             at += 1
-            while at < s.len() && (is_digit(s.byte(at)) || is_letter(s.byte(at)) || s.byte(at) == '.' || s.byte(at) == '-' || s.byte(at) == '+') { at += 1 }
+            while (is_digit(c) || is_letter(c) || c == '-') && at < s.len() && (is_digit(s.byte(at)) || is_letter(s.byte(at)) || s.byte(at) == '.' || s.byte(at) == '-' || s.byte(at) == '+') { at += 1 }
             let word = s[from..at].clone()
-            if is_digit(c) || c == '-' { if word.contains("e") || word.contains("E") || word.contains(".") && java_double(std.num.parse_f64(word) ?? 0.0) != word { fail unsupported("this number in JSON") } }
+            if is_digit(c) || c == '-' { out.push(number_again(word)?); continue }
         }
         out.push(s[from..at])
     }
     out
 }
 
+/// A number as Spark writes it again: one with a point or an exponent goes through a DOUBLE.
+priv fn number_again(word: str) -> str fails { SqlError } {
+    if !word.contains(".") && !word.contains("e") && !word.contains("E") { return word.clone() }
+    let x = java_double(std.num.parse_f64(word) ?? (fail unsupported("this number in JSON")))
+    if x.contains("Infinity") { "\"$x\"" } else { x }
+}
+
 pub fn json_at(text: str, path: str) -> Value fails { SqlError } {
-    if !path.starts_with("$") { return .Null }
-    let whole: u64 = 0
-    if !skip(text, mut whole) { return .Null }
-    let at: u64 = 0
-    blank(text, mut at)
-    let p: u64 = 1
-    while p < path.len() {
-        let key: Option<str> = .None
-        let index: i64 = 0
-        if path.byte(p) == '.' {
-            let from = p + 1
-            p = from
-            while p < path.len() && path.byte(p) != '.' && path.byte(p) != '[' { p += 1 }
-            if p == from { return .Null }
-            if path[from..p].contains("*") { fail unsupported("* in a JSON path") }
-            key = .Some(path[from..p].clone())
-        } else if path.byte(p) == '[' {
-            let from = p + 1
-            while p < path.len() && path.byte(p) != ']' { p += 1 }
-            if p == path.len() { return .Null }
-            let inner = path[from..p].clone()
-            p += 1
-            if inner.contains("*") { fail unsupported("* in a JSON path") }
-            if inner.starts_with("'") && inner.ends_with("'") && inner.len() > 2 { key = .Some(inner[1..inner.len() - 1].clone()) }
-            else { index = std.num.parse_i64(inner) catch { std.Malformed { .. } | std.Overflow => return .Null }; if index < 0 { return .Null } }
-        } else { return .Null }
-        let list = key is .None
-        if at >= text.len() || text.byte(at) != (if list { '[' } else { '{' }) { return .Null }
-        at += 1
-        let n: i64 = 0
-        let hit = false
-        loop {
-            blank(text, mut at)
-            if at >= text.len() || text.byte(at) == '}' || text.byte(at) == ']' { break }
-            if key is .Some(k) {
+    let star = path.find("[*]") ?? path.len()
+    if star < path.len() { return all_at(text, path[0..star].clone(), path[star + 3..path.len()].clone())? }
+    let .Some(v) = raw_at(text, path)? else { return .Null }
+    if v == "null" { return .Null }
+    if v.starts_with("\"") || v.starts_with("'") { return .Text(plain_text(v)?) }
+    .Text(squeezed(v)?)
+}
+
+/// What `path[*]rest` finds: a list of it all, or the thing itself when there is only one.
+priv fn all_at(text: str, path: str, rest: str) -> Value fails { SqlError } {
+    if rest.contains("[") || rest.contains("*") || path.contains("[") || path == "$" { fail unsupported("* in a JSON path") }
+    let .Some(list) = raw_at(text, path)? else { return .Null }
+    if !list.starts_with("[") { return .Null }
+    let found: Vec<str> = []
+    let at: u64 = 1
+    loop {
+        blank(list, mut at)
+        if at >= list.len() || list.byte(at) == ']' { break }
+        let from = at
+        let _ = skip(list, mut at)
+        if raw_at(list[from..at].clone(), "$$$rest")? is .Some(v) {
+            if v == "null" && rest != "" { fail unsupported("a null behind * in a JSON path") }
+            found.push(squeezed(v)?)
+        }
+        blank(list, mut at)
+        if at < list.len() && list.byte(at) == ',' { at += 1 }
+    }
+    if found.len() == 0 { .Null } else if found.len() == 1 { .Text(found[0].clone()) } else { .Text("[${std.text.join(found, ",")}]") }
+}
+
+/// A step of a path: into an object by a name, or into a list by a place.
+priv enum JsonStep { Name(str), Place(i64) }
+
+/// The next step of a path. `None`: Spark takes this for no path.
+priv fn next_step(path: str, mut p: u64) -> Option<JsonStep> fails { SqlError } {
+    let named = path.byte(p) == '.'
+    if !named && path.byte(p) != '[' { return .None }
+    let from = p + 1
+    p = from
+    while p < path.len() && !(if named { path.byte(p) == '.' || path.byte(p) == '[' } else { path.byte(p) == ']' }) { p += 1 }
+    let inner = path[from..p].clone()
+    if named && inner == "" || !named && p == path.len() { return .None }
+    if inner.contains("*") { fail unsupported("* in a JSON path") }
+    if named { return .Some(.Name(inner)) }
+    p += 1
+    if inner.starts_with("'") && inner.ends_with("'") && inner.len() > 2 { return .Some(.Name(inner[1..inner.len() - 1].clone())) }
+    let place = std.num.parse_i64(inner) catch { std.Malformed { .. } | std.Overflow => return .None }
+    if place < 0 { .None } else { .Some(.Place(place)) }
+}
+
+/// Goes from the object or list at `at` to what the step leads to. False when there is no such thing.
+priv fn step_into(text: str, mut at: u64, step: JsonStep) -> bool fails { SqlError } {
+    if at >= text.len() || text.byte(at) != (if step is .Place(_) { '[' } else { '{' }) { return false }
+    at += 1
+    let n: i64 = 0
+    loop {
+        blank(text, mut at)
+        if at >= text.len() || text.byte(at) == '}' || text.byte(at) == ']' { return false }
+        let hit = match step {
+            .Name(name) => {
                 let from = at
                 let _ = skip(text, mut at)
                 let own = plain_text(text[from..at].clone())?
                 blank(text, mut at)
                 at += 1
-                hit = own == k
-            } else { hit = n == index }
-            blank(text, mut at)
-            if hit { break }
-            let _ = skip(text, mut at)
-            blank(text, mut at)
-            if at < text.len() && text.byte(at) == ',' { at += 1 }
-            n += 1
+                own == name
+            },
+            .Place(place) => n == place,
         }
-        if !hit { return .Null }
+        blank(text, mut at)
+        if hit { return true }
+        let _ = skip(text, mut at)
+        blank(text, mut at)
+        if at < text.len() && text.byte(at) == ',' { at += 1 }
+        n += 1
+    }
+}
+
+/// The text of the value at the path, as it stands there.
+priv fn raw_at(text: str, path: str) -> Option<str> fails { SqlError } {
+    if !path.starts_with("$") { return .None }
+    let whole: u64 = 0
+    if !skip(text, mut whole) { return .None }
+    let at: u64 = 0
+    blank(text, mut at)
+    let p: u64 = 1
+    while p < path.len() {
+        let .Some(step) = next_step(path, mut p)? else { return .None }
+        // What is in there depends on which item it is.
+        if text[at..text.len()].starts_with("\"$OPEN_ITEM\"") { fail unsupported(OPEN_ORDER) }
+        if !step_into(text, mut at, step)? { return .None }
     }
     let from = at
     let _ = skip(text, mut at)
-    let v = text[from..at].clone()
+    .Some(text[from..at].clone())
+}
+
+/// The values that the steps of `colon_path` lead to from this one, each with the name that it has where it stands. A `*` makes a list of all behind it.
+priv fn found_behind(text: str, name: str, steps: Vec<str>) -> Vec<(str, str)> fails { SqlError } {
+    if steps.len() == 0 { return [(name.clone(), text.clone())] }
+    let (how, want) = (steps[0].byte(0), steps[0][1..steps[0].len()].clone())
+    let rest = steps[1..steps.len()].to_vec()
+    let out: Vec<(str, str)> = []
+    let in_list = how == 'p' || how == '*'
+    let at: u64 = 0
+    blank(text, mut at)
+    if at >= text.len() || text.byte(at) != (if in_list { '[' } else { '{' }) { return out }
+    at += 1
+    let n: u64 = 0
+    let all: Vec<str> = []
+    loop {
+        blank(text, mut at)
+        if at >= text.len() || text.byte(at) == '}' || text.byte(at) == ']' { break }
+        let own = ""
+        if !in_list {
+            let from = at
+            let _ = skip(text, mut at)
+            own = plain_text(text[from..at].clone())?
+            blank(text, mut at)
+            at += 1
+            blank(text, mut at)
+        }
+        let from = at
+        let _ = skip(text, mut at)
+        let hit = match how { 'i' => same_name(own, want), 's' => own == want, 'p' => "$n" == want, _ => true }
+        if hit { for (called, v) in found_behind(text[from..at].clone(), own, rest)? { if how == '*' { all.push(squeezed(v)?) } else { out.push((called.clone(), v.clone())) } } }
+        blank(text, mut at)
+        if at < text.len() && text.byte(at) == ',' { at += 1 }
+        n += 1
+    }
+    if how == '*' { out.push((name.clone(), "[${std.text.join(all, ",")}]")) }
+    out
+}
+
+/// `j:a.b` of a text. `path`: see `colon_path`.
+fn json_by_colon(text: str, path: str) -> Value fails { SqlError } {
+    let whole: u64 = 0
+    if !skip(text, mut whole) { return .Null }
+    blank(text, mut whole)
+    if whole < text.len() { return .Null }
+    let steps = path.split("\u{1}")
+    let found = found_behind(text, "", steps)?
+    if found.len() == 0 { return .Null }
+    if found.len() > 1 {
+        let (names, shown) = (Vec.from_fn(found.len(), { i => found[i].0.clone() }), Vec.from_fn(steps.len(), { i => steps[i][1..steps[i].len()].clone() }))
+        fail SqlError { class: "MULTIPLE_MATCHING_FIELDS_FOR_PATH", message: "Found multiple fields ([${std.text.join(names, ", ")}]) for the path $$.${std.text.join(shown, ".")}. Quote the field name in brackets, such as ['${names[0]}'], to match it case sensitively." }
+    }
+    let v = found[0].1.trim().clone()
     if v == "null" { return .Null }
-    if v.starts_with("\"") || v.starts_with("'") { return .Text(plain_text(v)?) }
-    .Text(squeezed(v)?)
+    .Text(if v.starts_with("\"") { plain_text(v)? } else { squeezed(v)? })
 }
 
 /// How many items a JSON list has.
@@ -224,5 +324,7 @@ test "paths into JSON" {
     assert json_at(t, "$.b.e")? == Value.Null
     assert json_at(t, "$.b.c[2]")? == Value.Null
     assert json_at("{\"a\": }", "$.a")? == Value.Null
+    assert json_at("{\"a\": [12345678.90, -0.00]}", "$.a")? == Value.Text("[1.23456789E7,-0.0]")
+    assert json_at("{\"a\": [\"q\"]}", "$.a[*]")? == Value.Text("\"q\"")
     assert json_length("['a', 'b']") == Value.Whole(2)
 }

@@ -1,0 +1,100 @@
+/// A plan without the numbers that a client gives to its steps, made from its bytes: what is kept is known by these. The bytes are gone through once, however many steps there are.
+///
+/// The numbers stay beside a plan, where queries in expressions name the plans that they mean by them (`WITH_RELATIONS`, `LATERAL_JOIN`). Each of those plans is then one of its own.
+namespace ferrorod
+
+/// `ends`: the steps that read no other one, each by the sum of its bytes. `beside`: where the plans stand that are beside this one.
+priv struct Bare { from: u64 = 0, to: u64 = 0, edits: Vec<Edit> = [], ends: Vec<u64> = [], beside: Vec<(u64, u64)> = [] }
+
+/// A step from `from` to `to`. Tells by how many bytes it grows.
+priv fn Bare.step(mut b: Bare, data: [u8], from: u64, to: u64) -> i64 fails { Broken } {
+    let more: i64 = 0
+    let (at, rest, reads) = (from, from, false)
+    while at < to {
+        let start = at
+        let tag = varint(data, mut at)?
+        let end = end_within(data, tag, at, to)?
+        if tag == 10 {
+            b.edits.push(Edit { from: start, to: end, by: [] })
+            more -= (end - start).to_i64()
+            if start == from { rest = end }
+        } else if part_of(RELATION, tag >> 3) is .Inside(kind) { if tag & 7 == 2 && holds_plan(kind) {
+            let head = at
+            let _ = varint(data, mut at)?
+            let slot = b.edits.len()
+            b.edits.push(Edit { from: head, to: at, by: [] })
+            let by = b.sides(data, at, end, kind, mut reads)?
+            more += b.sized(slot, head, at, end, by)
+        } }
+        at = end
+    }
+    if !reads { b.ends.push(sum_of(data[rest..to])) }
+    more
+}
+
+/// What a step says, with the steps that it reads.
+priv fn Bare.sides(mut b: Bare, data: [u8], from: u64, to: u64, kind: u64, mut reads: bool) -> i64 fails { Broken } {
+    let more: i64 = 0
+    let at = from
+    while at < to {
+        let tag = varint(data, mut at)?
+        let end = end_within(data, tag, at, to)?
+        if tag & 7 == 2 { if part_of(kind, tag >> 3) is .Inside(child) { if child == RELATION {
+            reads = true
+            let head = at
+            let _ = varint(data, mut at)?
+            if kind == WITH_RELATIONS || kind == LATERAL_JOIN { b.beside.push((at, end)) } else {
+                let slot = b.edits.len()
+                b.edits.push(Edit { from: head, to: at, by: [] })
+                let by = b.step(data, at, end)?
+                more += b.sized(slot, head, at, end, by)
+            }
+        } } }
+        at = end
+    }
+    more
+}
+
+/// How long a message is stands before it, from `head` to `at`, and is known once its parts are. Tells by how many bytes both grow.
+priv fn Bare.sized(mut b: Bare, slot: u64, head: u64, at: u64, end: u64, by: i64) -> i64 {
+    if b.edits.len() == slot + 1 { b.edits.truncate(slot); return 0 }
+    let size = std.bytes.Bytes.new()
+    put_varint(mut size, ((end - at).to_i64() + by).to_u64())
+    b.edits[slot].by = size.into_vec()
+    by + b.edits[slot].by.len().to_i64() - (at - head).to_i64()
+}
+
+/// The plan alone. Bytes that are no plan stay as they are.
+fn without_numbers(made: Vec<u8>) -> Vec<u8> {
+    let b = Bare {}
+    try { let _ = b.step(made.view_of(), 0, made.len())?; edited(made.view_of(), 0, made.len(), b.edits)? } catch { Broken { .. } => made.clone() }
+}
+
+/// The plan, and each one beside it. `Keeping.in_plan` finds every step of them in these bytes.
+fn plans_apart(made: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for b in all_bare(made.view_of()) { out.push(edited(made.view_of(), b.from, b.to, b.edits) catch { Broken { .. } => continue }) }
+    out
+}
+
+/// The steps of all of them that read no other one.
+fn ends_of_plan(made: Vec<u8>) -> Vec<u64> {
+    let out: Set<u64> = Set.new()
+    for b in all_bare(made.view_of()) { for x in b.ends { let _ = out.insert(x + 0) } }
+    out.items()
+}
+
+priv fn all_bare(data: [u8]) -> Vec<Bare> {
+    let out: Vec<Bare> = []
+    let todo: Vec<(u64, u64)> = [(0, data.len + 0)]
+    let at: u64 = 0
+    while at < todo.len() {
+        let (from, to) = todo[at]
+        at += 1
+        let b = Bare { from, to }
+        let _ = b.step(data, from, to) catch { Broken { .. } => continue }
+        todo.append_copy(b.beside)
+        out.push(b)
+    }
+    out
+}

@@ -2,16 +2,35 @@
 namespace ferrorod
 
 /// Where recordings are, and where a real Spark listens, if there is one.
-pub struct Place { pub book: str, pub host: str, pub port: u16, pub engine: bool, pub python: str = "python3", pub classic: bool = false, pub cores: u64 = 0 }
+pub struct Place { pub book: str, pub host: str, pub port: u16, pub engine: bool, pub python: str = "python3", pub classic: bool = false, pub cores: u64 = 0, pub room: u64 = 0, pub owner: str = "", pub zone: str = "UTC", pub house: str = "file:/spark-warehouse", pub bricks: bool = false, pub catalogs: Vec<str> = [],
+    /// FERROROD_TIES and FERROROD_TIES_FAIL.
+    pub ties: str = "", pub ties_fail: str = "", pub luck: Vec<str> = [], pub known: Vec<Known_place> = [], pub seed: Option<i64> = .None,
+    /// Where tables rest that need no memory. Empty: nowhere.
+    pub rest: str = "", pub rest_from: u64 = REST_FROM }
+
+priv const TIME_ZONE: str = "spark.sql.session.timeZone"
+/// With `connect`, a program without a server of its own gets Spark Connect from PySpark, and here the meaning that names have there.
+priv const API_MODE: str = "spark.api.mode"
+
+/// The settings that a session begins with: where tables are, and the time zone if it is not UTC.
+priv fn first_settings(p: Place) -> Vec<(str, str)> {
+    let out = [("spark.sql.warehouse.dir", p.house.clone())]
+    if p.zone != "UTC" { out.push((TIME_ZONE, p.zone.clone())) }
+    out
+}
 
 pub struct Session {
     pub id: str,
     priv place: Place,
     pub engine: Service,
-    priv named: Vec<Named>,
+    priv named: Roll,
+    /// How many questions for a schema went which way: see `ASKED_HOW`.
+    priv asked_how: Vec<(str, u64)> = [],
     /// The digest of all other commands so far, such as CREATE TABLE.
     priv world: str,
     priv confs: Vec<(str, str)>,
+    /// The time zone that was read last.
+    priv zone_read: Option<Zone> = .None,
     /// What the engine had to ask for and what stays as it is: the time zones, and how many cores there are.
     priv known: Vec<Vec<Value>> = [],
     /// Off once a setting changes what queries mean.
@@ -21,16 +40,28 @@ pub struct Session {
     priv told: u64,
     priv spark: Option<grpc.Channel>,
     priv errors: Map<str, Vec<u8>>,
+    /// The parts of plans that the program only names from now on, by their numbers. See `src/connect/shared.blood`.
+    priv parts: Map<u64, Vec<u8>> = Map.new(),
+    /// Whether there is a recording or a real Spark. Without one nobody asks for the key of a question.
+    priv recorded: Option<bool> = .None,
+    /// The files that DataFrames, views and tables found.
+    priv listed: Listings = Listings {},
     priv replies: u64,
+    /// The warning about rounds of the analyzer was given.
+    priv doubted: bool = false,
+    /// How many answers the report of open orders told.
+    pub marked: Vec<(str, u64)> = [],
+    /// What the report found in the question that is answered now.
+    looked: Second_look = Second_look {},
     /// The connection to the process that runs the Python functions.
-    priv python: Option<i32>,
+    priv python: std.sync.Shared<std.sync.Mutex<Snakepit>>,
 }
 
 pub fn Session.new(place: Place, id: str) -> Session {
     Session {
         id: id.clone(),
-        place: Place { book: place.book.clone(), host: place.host.clone(), port: place.port, engine: place.engine, python: place.python.clone(), classic: place.classic, cores: place.cores },
-        engine: Service.new(place.classic), named: [], world: "", confs: [], trusted: place.engine, log: [], told: 0, spark: .None, errors: Map.new(), replies: 0, python: .None,
+        place: Place { book: place.book.clone(), host: place.host.clone(), port: place.port, engine: place.engine, python: place.python.clone(), classic: place.classic, cores: place.cores, room: place.room, owner: place.owner.clone(), zone: place.zone.clone(), house: place.house.clone(), bricks: place.bricks, catalogs: place.catalogs.clone(), ties: place.ties.clone(), ties_fail: place.ties_fail.clone(), luck: place.luck.clone(), known: place.known.clone(), seed: place.seed, rest: place.rest.clone() },
+        engine: Service.new(place.classic), named: Roll {}, world: "", confs: first_settings(place), trusted: place.engine, log: [], told: 0, spark: .None, errors: Map.new(), replies: 0, python: std.sync.Shared.new_mutex<Snakepit>(Snakepit { raw: .None, folder: place.rest.clone(), from: place.rest_from, mark: std.text.to_hex(std.hash.blake3(std.bytes.of_str(id).view_of())[0..8].to_vec()) }),
     }
 }
 
@@ -38,12 +69,14 @@ pub fn Session.new(place: Place, id: str) -> Session {
 priv const SERVER: str = "00000000-0000-4000-8000-000000000001"
 priv const SERVICE: str = "/spark.connect.SparkConnectService/"
 
-priv fn refused(e: SqlError) -> grpc.Status {
-    let class = match e.class.split(".")[0] {
-        "PARSE_SYNTAX_ERROR" | "INVALID_TYPED_LITERAL" | "UNCLOSED_BRACKETED_COMMENT" | "MERGE_WITHOUT_WHEN" | "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION" => "org.apache.spark.sql.catalyst.parser.ParseException",
+/// The class of Java that Spark throws for an error.
+fn thrown_for(e: SqlError) -> str {
+    if e.class.ends_with(IN_TEXT) { return "org.apache.spark.sql.AnalysisException" }
+    match e.class.split(".")[0] {
+        "PARSE_EMPTY_STATEMENT" | "UNSUPPORTED_DATATYPE" | "INVALID_NUMERIC_LITERAL_RANGE" | "PARSE_SYNTAX_ERROR" | "INVALID_STATEMENT_OR_CLAUSE" | "INVALID_TYPED_LITERAL" | "UNCLOSED_BRACKETED_COMMENT" | "MERGE_WITHOUT_WHEN" | "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION" | "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION" => "org.apache.spark.sql.catalyst.parser.ParseException",
         "DIVIDE_BY_ZERO" | "ARITHMETIC_OVERFLOW" | "CAST_OVERFLOW" | "CAST_OVERFLOW_IN_TABLE_INSERT" | "NUMERIC_VALUE_OUT_OF_RANGE" | "REMAINDER_BY_ZERO" | "BINARY_ARITHMETIC_OVERFLOW" | "DATETIME_OVERFLOW" => "java.lang.ArithmeticException",
         "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => "java.lang.ArrayIndexOutOfBoundsException",
-        "STRUCT_ARRAY_LENGTH_MISMATCH" | "INVALID_UTF8_STRING" | "INVALID_EMPTY_LOCATION" => "java.lang.IllegalArgumentException",
+        "STRUCT_ARRAY_LENGTH_MISMATCH" | "DELTA_ZORDERING_ON_PARTITION_COLUMN" | "DELTA_ZORDERING_COLUMN_DOES_NOT_EXIST" | "DELTA_DUPLICATE_DATA_SKIPPING_COLUMNS" | "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE" | "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_PARTITIONED_COLUMN" | "INVALID_UTF8_STRING" | "INVALID_EMPTY_LOCATION" => "java.lang.IllegalArgumentException",
         "INVALID_TIMEZONE" | "DATETIME_FIELD_OUT_OF_BOUNDS" | "CANNOT_PARSE_TIMESTAMP" => "java.time.DateTimeException",
         "CAST_INVALID_INPUT" if e.message.contains("to \"DATE\"") || e.message.contains("to \"TIMESTAMP\"") || e.message.contains("to \"TIMESTAMP_NTZ\"") => "java.time.DateTimeException",
         "CAST_INVALID_INPUT" if e.message.contains("to \"BOOLEAN\"") => "org.apache.spark.SparkRuntimeException",
@@ -55,17 +88,17 @@ priv fn refused(e: SqlError) -> grpc.Status {
         "SCALAR_SUBQUERY_TOO_MANY_ROWS" if e.message.starts_with("[") => "org.apache.spark.SparkRuntimeException",
         "SCALAR_SUBQUERY_TOO_MANY_ROWS" => "org.apache.spark.SparkException",
         "INVALID_VARIANT_CAST" | "INVALID_VARIANT_GET_PATH" | "USER_RAISED_EXCEPTION" | "INVALID_INDEX_OF_ZERO" | "DUPLICATED_MAP_KEY" | "NULL_MAP_KEY" | "_LEGACY_ERROR_TEMP_2128" | "COLLECTION_SIZE_LIMIT_EXCEEDED" => "org.apache.spark.SparkRuntimeException",
-        "CATALOG_NOT_FOUND" | "FAILED_READ_FILE" | "MALFORMED_RECORD_IN_PARSING" => "org.apache.spark.SparkException",
+        "CATALOG_NOT_FOUND" | "FAILED_READ_FILE" | "TASK_WRITE_FAILED" | "MALFORMED_RECORD_IN_PARSING" => "org.apache.spark.SparkException",
         "UNSUPPORTED_FEATURE" if e.class.len() > 19 => "org.apache.spark.sql.AnalysisException",
         "UNSUPPORTED_FEATURE" => "java.lang.UnsupportedOperationException",
         "\0python" => "org.apache.spark.api.python.PythonException",
-        "_LEGACY_ERROR_TEMP_2096" | "DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE" => "java.lang.UnsupportedOperationException",
+        "_LEGACY_ERROR_TEMP_2096" | "DELTA_OPTIMIZE_FULL_NOT_SUPPORTED" | "DELTA_CANNOT_MODIFY_APPEND_ONLY" | "DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE" => "java.lang.UnsupportedOperationException",
         "DELTA_CAST_OVERFLOW_IN_TABLE_WRITE" => "java.lang.ArithmeticException",
-        "DELTA_NOT_NULL_CONSTRAINT_VIOLATED" => "org.apache.spark.sql.delta.schema.DeltaInvariantViolationException",
+        "DELTA_NOT_NULL_CONSTRAINT_VIOLATED" | "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES" => "org.apache.spark.sql.delta.schema.DeltaInvariantViolationException",
         "_LEGACY_ERROR_TEMP_2242" => "java.lang.UnsupportedOperationException",
         "\0number" => "java.lang.NumberFormatException",
-        "\0sequence" => "java.lang.IllegalArgumentException",
-        "\0xml" => "java.lang.RuntimeException",
+        "\0sequence" | "\0illegal" => "java.lang.IllegalArgumentException",
+        "\0xml" | "\0rounds" => "java.lang.RuntimeException",
         "\0plan" => "org.apache.spark.sql.connect.common.InvalidPlanInput",
         "INVALID_FORMAT" if e.class.ends_with("MISMATCH_INPUT") => "java.lang.IllegalArgumentException",
         "INVALID_INTERVAL_FORMAT" if !e.class.ends_with("NOTICE") => "org.apache.spark.sql.catalyst.parser.ParseException",
@@ -83,6 +116,12 @@ priv fn refused(e: SqlError) -> grpc.Status {
         "INVALID_PARAMETER_VALUE" => "java.lang.RuntimeException",
         _ => "org.apache.spark.sql.AnalysisException",
     }
+}
+
+priv fn refused(given: SqlError) -> grpc.Status {
+    let class = thrown_for(given)
+    let e = SqlError { class: given.class.replace(IN_TEXT, ""), message: given.message.clone() }
+    if e.message.contains(IN_CATALOG) || e.message.contains(TEMPORARY) { return refused(SqlError { class: given.class.clone(), message: with_catalogs(e.message) }) }
     // Old errors with a number do not show it.
     let old = e.class.starts_with("_LEGACY_ERROR_TEMP_") && !e.class.contains("DELTA")
     let told = told_with_class(e.class, e.message)
@@ -109,81 +148,96 @@ priv fn refused(e: SqlError) -> grpc.Status {
     grpc.Status { code: .Internal, message: text, details_bin: .Some(status.into_vec()) }
 }
 
+/// What a request asks, whoever asks it. `text`: its letters in lower case, as `lower_text` makes them. All parts of it look there.
+priv struct Question { request: Vec<u8>, kind: u64, bytes: Vec<u8>, text: str }
+
+priv fn question_of(request: [u8], kind: u64) -> Question fails { Broken } {
+    let bytes = same_in_every_run(request, kind)?.into_vec()
+    let text = lower_text(bytes.view_of())
+    Question { request: request.to_vec(), kind, bytes, text }
+}
+
 /// The names that matter for a question: those it contains, and those that their definitions contain.
-priv fn Session.matters(s: Session, text: str, all: bool) -> Vec<str> {
-    let out: Vec<str> = []
-    let sieve = Sieve.of(text)
-    for n in s.named { if all || sieve.mentions(text, n.name) { out.push(n.name.clone()) } }
+priv fn Session.matters(s: Session, q: Question, all: bool) -> Vec<str> {
+    let out = if all { s.named.at.keys() } else { s.named.said_in(q.text) }
+    let met: Set<str> = Set.new()
+    for n in out { let _ = met.insert(n.clone()) }
     let at: u64 = 0
     while at < out.len() {
-        let more: Vec<str> = []
-        for n in s.named { if n.name == out[at] { for u in n.uses { if !out.contains(u) { more.push(u.clone()) } } } }
-        for m in more { if !out.contains(m) { out.push(m.clone()) } }
+        for n in s.named.of([out[at].clone()]) { for u in n.uses { if met.insert(u.clone()) { out.push(u.clone()) } } }
         at += 1
     }
     out
 }
 
+fn Session.is_recorded(mut s: Session) -> bool needs { std.sys.Fs } {
+    if s.recorded is .None { s.recorded = .Some(s.place.port > 0 || (std.sys.Fs.exists(s.place.book) ?? true)) }
+    s.recorded != .Some(false)
+}
+
 /// Everything that decides the answer: the question, the settings, what it names, and commands that may have changed anything.
-priv fn Session.key(s: Session, path: str, question: [u8], all: bool, but: str) -> str {
+priv fn Session.key(mut s: Session, path: str, q: Question, all: bool, but: str) -> str needs { std.sys.Fs } fails { Broken } {
+    if !s.is_recorded() { return "" }
     let parts: Vec<Vec<u8>> = [std.bytes.of_str("2$path"), std.bytes.of_str(s.world)]
     for (k, v) in s.confs { parts.push(std.bytes.of_str("$k=$v")) }
-    let text = lower_text(question)
-    let names = s.matters(text, all || text.contains("show ") || text.contains("information_schema") || text.contains("system."))
-    for n in s.named { if n.name != but && names.contains(n.name) { parts.push(std.bytes.of_str("${n.name} ${if n.kind is .Temporary { "temporary" } else { "" }}=${n.digest}")) } }
-    parts.push(question.to_vec())
+    let text = q.text.clone()
+    let names = s.matters(q, all || text.contains("show ") || text.contains("information_schema") || text.contains("system."))
+    for n in s.named.of(names) { if n.name != but { parts.push(std.bytes.of_str("${n.name} ${if n.kind is .Temporary { "temporary" } else { "" }}=${n.digest}")) } }
+    // The key is that of the request as a client of Spark sends it.
+    parts.push(same_in_every_run(written_out(q.request.view_of(), q.kind)?.view_of(), q.kind)?.into_vec())
     digest(parts)
 }
 
 /// Remembers what a request did, once it succeeded.
-priv fn Session.learn(mut s: Session, effect: Effect, key: str, question: [u8], own: bool) {
+priv fn Session.learn(mut s: Session, effect: Effect, key: str, q: Question, own: bool) {
     match effect {
         .None => (),
         .Makes { name, kind, .. } => {
-            let uses: Vec<str> = []
-            let text = lower_text(question)
-            let sieve = Sieve.of(text)
-            for n in s.named { if n.name != name && sieve.mentions(text, n.name) { uses.push(n.name.clone()) } }
-            s.named.retain { n => n.name != name || n.kind != kind }
-            s.named.push(Named { name: name.clone(), kind: kind.clone(), digest: key.clone(), uses, own })
-            s.named.sort_by(|a, b| { if a.name < b.name || (a.name == b.name && a.kind is .Temporary) { .Less } else if a.name == b.name && a.kind == b.kind { .Equal } else { .Greater } })
+            let uses = s.named.said_in(q.text)
+            uses.retain { n => n != name }
+            s.named.put(Named { name: name.clone(), kind: kind.clone(), digest: key.clone(), uses, own })
         },
         .Changes(name) => {
             // The key contains what the name meant before, so this is a chain of all changes.
-            let found = false
-            for n in mut s.named { if n.name == name { n.digest = key.clone(); found = true } }
-            if !found { s.learn(.Makes { name: name.clone(), kind: .Kept, fresh: false }, key, question, own) }
+            if !s.named.change(name, key) { s.learn(.Makes { name: name.clone(), kind: .Kept, fresh: false }, key, q, own) }
         },
         .Drops { name, kind } => {
             let gone: Kind = kind.clone()
             if kind is .Temporary {
-                gone = .Kept
-                for n in s.named { if n.name == name && n.kind is .Temporary { gone = .Temporary } }
+                gone = if s.named.has(name, .Temporary) { .Temporary } else { .Kept }
             }
-            s.named.retain { n => n.name != name || n.kind != gone }
+            s.named.drop(name, gone)
         },
         .World => {
             s.world = digest([std.bytes.of_str(s.world), std.bytes.of_str(key)])
             if own { return }
             // The command may have changed any view or setting, and only the real Spark knows how.
+            let by_name = s.engine.by_name
             s.engine = Service.blank(s.place.classic)
-            let text = lower_text(question)
-            if text.contains("set ") || text.contains("function") || text.contains("reset") { s.trusted = false }
+            s.engine.by_name = by_name
+            if q.text.contains("set ") || q.text.contains("function") || q.text.contains("reset") { s.trusted = false }
         },
     }
 }
 
-/// The engine does not know the functions of the user, and they may have the name of one that it knows.
-priv fn Session.may_use_engine(s: Session, question: [u8]) -> bool {
+/// Whether the engine may answer at all. Once a setting that it does not know is taken back, it answers again.
+priv fn Session.is_plain(s: Session) -> bool {
     if !s.trusted { return false }
-    // Once such a setting is taken back, the engine answers again.
     for (k, v) in s.confs { if !is_harmless(k, v) { return false } }
-    let any = false
-    for n in s.named { any = any || n.kind is .Function }
-    if !any { return true }
-    let text = lower_text(question)
-    let sieve = Sieve.of(text)
-    for n in s.named { if n.kind is .Function && sieve.mentions(text, n.name) && !s.engine.has_function(n.name) && !(n.own && !s.engine.strange) { return false } }
+    true
+}
+
+/// The functions of the user that the engine does not know. They may have the name of one that it knows.
+priv fn Session.unknown_functions(s: Session) -> Vec<str> {
+    let out = if s.engine.strange { s.named.functions.items() } else { s.named.foreign.items() }
+    out.retain { n => !s.engine.has_function(n) }
+    out
+}
+
+/// Whether the engine may answer this question.
+priv fn Session.may_use_engine(s: Session, q: Question) -> bool {
+    if !s.is_plain() { return false }
+    for name in s.unknown_functions() { if mentions(q.text, name) { return false } }
     true
 }
 
@@ -205,7 +259,7 @@ priv fn error_id(status: grpc.Status) -> Option<str> {
 
 priv fn ask(mut channel: grpc.Channel, path: str, request: [u8]) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status } {
     let payloads: Vec<Vec<u8>> = []
-    let bytes = cut(request, private_fields(path))
+    let bytes = cut(as_sent(path, request)?.view_of(), private_fields(path))
     let call = channel.server_stream("$SERVICE$path", bytes.view_of(), grpc.CallOptions.default().with_timeout_ms(600000))?
     let failed: Option<grpc.Status> = .None
     try { while channel.recv(call)? is .Some(p) { payloads.push(p) } } catch { e => { failed = .Some(e) } }
@@ -232,6 +286,15 @@ priv fn Session.call_spark(mut s: Session, path: str, request: [u8]) -> Answer n
     }
 }
 
+/// Notes what a real Spark has to be told before it can answer. Without one there is nobody to tell.
+priv fn Session.note(mut s: Session, path: str, request: [u8]) { if s.place.port > 0 { s.log.push((path.clone(), request.to_vec())) } }
+
+/// A request as a client of Spark sends it.
+priv fn as_sent(path: str, request: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let kind = match path { "ExecutePlan" => EXECUTE, "AnalyzePlan" => ANALYZE, _ => return request.to_vec() }
+    written_out(request, kind) catch { Broken { what } => fail grpc.Status.internal("ferrorod cannot read this request: $what") }
+}
+
 /// Connects to the real Spark, if there is one, and tells it what it has missed.
 priv fn Session.reach_spark(mut s: Session, request: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status } {
     if s.place.port == 0 { return false }
@@ -241,7 +304,7 @@ priv fn Session.reach_spark(mut s: Session, request: [u8]) -> bool needs { std.s
         let old = std.mem.replace(mut s.spark, move fresh)
         if move old is .Some(c) { c.close() }
         // Every Spark gets the same rules, however it was started.
-        let pairs: Vec<spark.connect.KeyValue> = [spark.connect.KeyValue { key: "spark.sql.ansi.enabled", value: .Some("true") }, spark.connect.KeyValue { key: "spark.sql.session.timeZone", value: .Some("UTC") }]
+        let pairs: Vec<spark.connect.KeyValue> = [spark.connect.KeyValue { key: "spark.sql.ansi.enabled", value: .Some("true") }, spark.connect.KeyValue { key: TIME_ZONE, value: .Some(s.place.zone.clone()) }]
         let rules = std.bytes.Bytes.new()
         rules.push_bytes(spark.connect.ConfigRequest { operation: .Some(spark.connect.ConfigRequest_Operation { op_type: .Some(.Set(spark.connect.ConfigRequest_Set { pairs })) }) }.encode().view_of())
         put_bytes(mut rules, 1, inside(request, 1) catch { Broken { .. } => request[0..0] })
@@ -261,11 +324,12 @@ priv fn Session.reach_spark(mut s: Session, request: [u8]) -> bool needs { std.s
 
 /// A recording, or else a real Spark, whose answer becomes a recording. `None` when there is neither.
 priv fn Session.look_up(mut s: Session, path: str, request: [u8], key: str, changes: bool) -> Option<Answer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    if key == "" { return .None }
     let file = "${s.place.book}/$key"
     let old: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(file)?) } catch { std.sys.IoError { .. } => .None }
     if old is .Some(data) {
         let a = unpack(data.view_of()) catch { Broken { what } => fail grpc.Status.internal("the recording $file is damaged: $what") }
-        if changes && a.is_good() { s.log.push((path.clone(), request.to_vec())) }
+        if changes && a.is_good() { s.note(path, request) }
         return .Some(a)
     }
     if !s.reach_spark(request)? { return .None }
@@ -276,7 +340,7 @@ priv fn Session.look_up(mut s: Session, path: str, request: [u8], key: str, chan
         for i in 0..a.payloads.len() { a.payloads[i] = cut(a.payloads[i].view_of(), changing) }
         // What is left empty only said that the answer is complete or how far it is.
         if path == "ExecutePlan" { a.payloads.retain { p => p.len() > 2 } }
-        if changes { s.log.push((path.clone(), request.to_vec())); s.told = s.log.len() }
+        if changes { s.note(path, request); s.told = s.log.len() }
     } else if error_id(a.status) is .Some(id) {
         let ask = std.bytes.Bytes.new()
         put_bytes(mut ask, 1, inside(request, 1) catch { Broken { .. } => request[0..0] })
@@ -292,7 +356,9 @@ priv fn Session.look_up(mut s: Session, path: str, request: [u8], key: str, chan
 
 priv fn missing(e: SqlError) -> grpc.Status {
     if e.class != "UNSUPPORTED_FEATURE" { return refused(e) }
-    refused(SqlError { class: e.class.clone(), message: "${e.message}, and there is no recording of it. Run once with a real Spark: FERROROD_SPARK=host:port" })
+    // A stream has no answer that could be kept.
+    let way = if e.message.contains("tream") { "" } else { ", and there is no recording of it. The answer can be recorded once from a real Spark: FERROROD_SPARK=host:port" }
+    refused(SqlError { class: e.class.clone(), message: "${e.message}$way. What is missing, and where to tell of it: https://github.com/heywindy/ferrorod/blob/main/docs/support.md" })
 }
 
 /// Why the engine is not asked.
@@ -302,22 +368,42 @@ priv fn Session.not_used(s: Session) -> SqlError {
 }
 
 /// Settings that do not change what the engine answers.
+/// New columns of what is written become columns of the table.
+priv const GROWS: str = "spark.databricks.delta.schema.autoMerge.enabled"
+priv const VECTORS: str = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+
+/// How many groups a task keeps in a map beside an aggregate that collects, and whether it has such a map.
+priv const MAP_LIMIT: str = "spark.sql.objectHashAggregate.sortBased.fallbackThreshold"
+priv const MAP_OF_OBJECTS: str = "spark.sql.execution.useObjectHashAggregateExec"
+
 priv fn is_harmless(name: str, value: str) -> bool {
+    if name == MAP_LIMIT { return (std.num.parse_i64(value.trim()) ?? 0) > 0 }
+    if name == MAP_OF_OBJECTS { return value.lower() == "true" || value.lower() == "false" }
     if name == "spark.sql.ansi.enabled" { return value.lower() == "true" || value.lower() == "false" }
-    if name == "spark.sql.sources.default" { return value.lower() == "parquet" || value.lower() == "delta" }
-    if name == "spark.sql.session.timeZone" || name == "spark.sql.mapKeyDedupPolicy" { return true }
+    // How Delta finds and keeps its files is nothing to an answer. The one about deletion vectors shows in the properties of new tables.
+    if name == VECTORS || name == GROWS { return value.lower() == "true" || value.lower() == "false" }
+    if name == MOST_ROUNDS { return !(most_rounds(value) is .None) }
+    if asks_about(name, value) is .Some(list) { return !list.any(|a| a.use_ == Use.Anything) }
+    if name == "spark.sql.session.timeZone" || name == "spark.sql.mapKeyDedupPolicy" || name == API_MODE { return true }
     if !name.starts_with("spark.") || name == "spark.sql.repl.eagerEval.enabled" { return true }
     // Delta is a part of the engine, and needs no such help.
     if name == "spark.sql.extensions" { return value == "io.delta.sql.DeltaSparkSessionExtension" }
     if name == "spark.sql.catalog.spark_catalog" { return value == "org.apache.spark.sql.delta.catalog.DeltaCatalog" }
-    if name == "spark.databricks.delta.retentionDurationCheck.enabled" || name.starts_with("spark.databricks.delta.optimizeWrite.") || name.starts_with("spark.databricks.delta.autoCompact.") || name.starts_with("spark.databricks.delta.snapshotPartitions") { return true }
+    if name == "spark.databricks.delta.retentionDurationCheck.enabled" || name == "spark.databricks.delta.vacuum.logging.enabled" || name.starts_with("spark.databricks.delta.optimizeWrite.") || name.starts_with("spark.databricks.delta.autoCompact.") || name.starts_with("spark.databricks.delta.snapshotPartitions") { return true }
     // The optimizer only changes how an answer is found, except where Spark keeps an old mistake for those who want it. A value that holds anyway is not kept, so this one is another.
     if name.starts_with("spark.sql.optimizer.decorrelate") || (name.starts_with("spark.sql.optimizer.") && name.lower().contains("legacy")) || name == "spark.sql.optimizer.metadataOnly" { return false }
     // Only these can change what a query means. The rest tells a JVM where its parts are and how it works.
     let about_queries = false
     for start in ["spark.sql.", "spark.databricks.", "spark.hadoop.", "spark.plugins", "spark.connect.", "spark.pyspark.", "spark.files.", "spark.api."] { if name.starts_with(start) { about_queries = true } }
     if !about_queries || name.starts_with("spark.sql.warehouse.dir") || name == "spark.sql.catalogImplementation" { return true }
-    for start in ["spark.sql.repl.", "spark.sql.optimizer.", "spark.sql.cbo.", "spark.sql.codegen.", "spark.sql.broadcastTimeout", "spark.sql.join.", "spark.sql.ui.", "spark.sql.debug.", "spark.sql.shuffle.", "spark.sql.adaptive.", "spark.sql.execution.arrow.", "spark.sql.session.localRelation", "spark.ui.", "spark.app.", "spark.executor.", "spark.driver.", "spark.sql.pyspark.", "spark.sql.execution.pandas.", "spark.sql.warehouse.", "spark.default.parallelism", "spark.sql.autoBroadcast"] { if name.starts_with(start) { return true } }
+    let harmless = [
+        "spark.sql.repl.", "spark.sql.optimizer.", "spark.sql.cbo.", "spark.sql.codegen.",
+        "spark.sql.broadcastTimeout", "spark.sql.join.", "spark.sql.ui.", "spark.sql.debug.", "spark.sql.shuffle.",
+        "spark.sql.adaptive.", "spark.sql.execution.arrow.", "spark.sql.session.localRelation", "spark.ui.",
+        "spark.app.", "spark.executor.", "spark.driver.", "spark.sql.pyspark.", "spark.sql.execution.pandas.",
+        "spark.sql.maxMetadataStringLength", "spark.sql.warehouse.", "spark.default.parallelism", "spark.sql.autoBroadcast",
+    ]
+    for start in harmless { if name.starts_with(start) { return true } }
     false
 }
 
@@ -326,6 +412,7 @@ priv fn cannot_change(name: str) -> SqlError { SqlError { class: "CANNOT_MODIFY_
 /// Why a setting cannot have this value, as far as that is known.
 priv fn Session.refusal(s: Session, name: str, value: str) -> Option<SqlError> needs { std.sys.Fs } {
     if name == "spark.sql.session.timeZone" { let _: Option<Zone> = try { .Some(zone_on_disk(value)?) } catch { e => return .Some(SqlError { class: "INVALID_CONF_VALUE.TIME_ZONE", message: "The value '$value' in the config \"$name\" is invalid. Cannot resolve the given timezone." }) } }
+    if name == MOST_ROUNDS { let _ = std.num.parse_i64(value.trim()) catch { std.Malformed => return .Some(SqlError { class: "\0illegal", message: "$name should be int, but was $value" }), std.Overflow => return .Some(SqlError { class: "\0illegal", message: "$name should be int, but was $value" }) } }
     if known_setting(name) is .Some(k) {
         if k.fixed { return .Some(cannot_change(name)) }
         if k.value is .Some(usual) {
@@ -336,22 +423,28 @@ priv fn Session.refusal(s: Session, name: str, value: str) -> Option<SqlError> n
 }
 
 priv fn Session.setting_now(s: Session, name: str) -> Option<str> {
+    if name == ASKED_HOW { return .Some(s.ways_told()) }
+    if name == FILES_IN_PARTS { return .Some(std.sync.Shared.with_mutex(s.python) { mut own => "${own.ways.get(FILES_IN_PARTS) ?? 0}" }) }
     for (k, v) in s.confs { if k == name { return .Some(v.clone()) } }
     if setting(name) is .Some(v) { return .Some(v.clone()) }
     if known_setting(name) is .Some(k) { return k.value.clone() }
     .None
 }
 
+/// The same, and what is counted now.
+priv fn Session.setting_or_count(s: Session, name: str) -> Option<str> needs { Machine, std.sys.Net, std.sys.Process } { if name == HOLDS { .Some(s.holds_told()) } else { s.setting_now(name) } }
+
 /// `SET a = b`, `SET a` and `RESET`, which are settings in the form of a query.
 priv fn Session.set_by_sql(mut s: Session, sql: str) -> Option<Table> needs { std.sys.Fs } fails { SqlError } {
     let t = sql.trim()
     if t.ends_with(";") { t = t[0..t.len() - 1].trim() }
     let up = t.upper()
-    let none = Table.of([], [], false)
-    if up == "RESET" { s.confs = []; return .Some(none) }
+    let none = Table.of([], [], .Sure)
+    if up == "RESET" { s.confs = first_settings(s.place); s.engine.read_with_these(); s.engine.unsettle(); return .Some(none) }
     if up.starts_with("RESET ") { s.set(t[6..t.len()].trim(), .None); return .Some(none) }
     if !up.starts_with("SET ") { return .None }
     let rest = t[4..t.len()].trim()
+    if up == "SET TIME ZONE LOCAL" { rest = "$TIME_ZONE=${s.place.zone}" }
     if up.starts_with("SET TIME ZONE '") && rest.ends_with("'") && rest.len() > 11 { rest = "spark.sql.session.timeZone=${rest[11..rest.len() - 1]}" }
     let first = rest.upper()
     for w in ["-V", "TIME ", "VAR ", "VARIABLE ", "CATALOG ", "ROLE ", "\"", "`"] { if first.starts_with(w) { return .None } }
@@ -369,23 +462,28 @@ priv fn Session.set_by_sql(mut s: Session, sql: str) -> Option<Table> needs { st
         if value is .None { if name.starts_with("spark.") { return .None }; value = .Some("<undefined>") }
     }
     let columns: Vec<Column> = [Column { of: "", name: "key", kind: .Text, nullable: false }, Column { of: "", name: "value", kind: .Text, nullable: false }]
-    .Some(Table.of(columns, [[.Text(name), .Text(value ?? "")]], false))
+    .Some(Table.of(columns, [[.Text(name), .Text(value ?? "")]], .Sure))
 }
 
 priv fn Session.set(mut s: Session, name: str, value: Option<str>) {
+    if name == API_MODE { s.engine.by_name = (value ?? "").lower() == "connect" }
     let kept: Vec<(str, str)> = []
     for (k, v) in s.confs { if k != name { kept.push((k.clone(), v.clone())) } }
+    let value: Option<str> = if value is .None && name == TIME_ZONE { .Some(s.place.zone.clone()) } else { value.clone() }
     if value is .Some(v) {
         // Naming what holds anyway asks no other question.
         let same = if setting(name) is .Some(usual) { usual == v } else if known_setting(name) is .Some(k) { k.value is .Some(usual) && same_name(usual, v) } else { false }
         if !same { kept.push((name.clone(), v.clone())) }
     }
     kept.sort_by(|a, b| { if a.0 < b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater } })
+    // What all settings say is that of each, one after the other. So it changed if that of this one did: `one_setting_shows` in spec/Settings.lean.
+    let before = s.read_late(name)
     s.confs = kept
+    if s.read_late(name) != before { s.engine.read_with_these() }
     s.engine.unsettle()
 }
 
-priv fn Session.config(mut s: Session, request: [u8], question: [u8]) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error } {
+priv fn Session.config(mut s: Session, request: [u8]) -> Answer needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error, Broken } {
     let req = spark.connect.ConfigRequest.decode(request, DEEP)?
     let op: Option<spark.connect.ConfigRequest_Operation_OpType> = if req.operation is .Some(o) { o.op_type.clone() } else { .None }
     let wanted: Vec<(str, Option<str>)> = []
@@ -410,13 +508,13 @@ priv fn Session.config(mut s: Session, request: [u8], question: [u8]) -> Answer 
                 good.push((p.key.clone(), p.value.clone()))
             }
             for (k, v) in good { s.set(k, v) }
-            s.log.push(("Config", request.to_vec()))
+            s.note("Config", request)
             return Answer.good([spark.connect.ConfigResponse { warnings }.encode()])
         },
         .Some(.Unset(x)) => {
             for k in x.keys { if known_setting(k) is .Some(n) { if n.fixed { return Answer.bad(refused(cannot_change(k))) } } }
             for k in x.keys { s.set(k, .None) }
-            s.log.push(("Config", request.to_vec()))
+            s.note("Config", request)
             return Answer.good([spark.connect.ConfigResponse {}.encode()])
         },
         .Some(.Get(x)) => { must_exist = true; for k in x.keys { wanted.push((k.clone(), .None)) } },
@@ -432,12 +530,12 @@ priv fn Session.config(mut s: Session, request: [u8], question: [u8]) -> Answer 
     let pairs: Vec<spark.connect.KeyValue> = []
     let unknown: Option<str> = if wanted.len() == 0 { .Some("all settings") } else { .None }
     for (k, other) in wanted {
-        let value = s.setting_now(k)
+        let value = s.setting_or_count(k)
         if value is .None { if known_setting(k) is .None { unknown = .Some(k.clone()) }; value = other.clone() }
         pairs.push(spark.connect.KeyValue { key: k.clone(), value })
     }
     let .Some(name) = unknown else { return Answer.good([spark.connect.ConfigResponse { pairs }.encode()]) }
-    let key = s.key("Config", question, false, "")
+    let key = s.key("Config", question_of(request, CONFIG)?, false, "")?
     if s.look_up("Config", request, key, false)? is .Some(a) { return a }
     // Spark has more settings than it tells of.
     if name.starts_with("spark.") || name == "all settings" { if must_exist { return Answer.bad(missing(unsupported("the setting $name"))) } }
@@ -446,114 +544,340 @@ priv fn Session.config(mut s: Session, request: [u8], question: [u8]) -> Answer 
 }
 
 /// The engine says which file it needs, and gets it, until it needs no more.
+/// The same for how the tasks of a GROUP BY work.
+priv fn row_of_tasks(k: str, v: str) -> Option<Vec<Value>> {
+    let n = std.num.parse_i64(v.trim()) ?? 0
+    if k == "spark.sql.shuffle.partitions" && n > 0 { return .Some(world_row("shuffles", "", n, [])) }
+    if k == MAP_LIMIT && n > 0 { return .Some(world_row("limit", "", n, [])) }
+    if k == MAP_OF_OBJECTS && v.lower() == "false" { return .Some(world_row("limit", "", 0, [])) }
+    setting_of_exchange(k, v)
+}
+
+/// What the engine is told about a setting, when it matters there.
+priv fn row_of_setting(k: str, v: str) -> Option<Vec<Value>> {
+    if k == "spark.sql.sources.default" && v.lower() == "delta" { return .Some(world_row("delta", "", 0, [])) }
+    if k == "spark.sql.warehouse.dir" && (v.starts_with("/") || v.starts_with("file:/")) {
+        let place = if v.starts_with("/") { "file:$v" } else { v.clone() }
+        return .Some(world_row("warehouse", if place.ends_with("/") { place[0..place.len() - 1].clone() } else { place }, 0, []))
+    }
+    if k == "spark.databricks.delta.retentionDurationCheck.enabled" && v.lower() == "false" { return .Some(world_row("short", "", 0, [])) }
+    if k == "spark.databricks.delta.vacuum.logging.enabled" && v.lower() == "false" { return .Some(world_row("quiet", "", 0, [])) }
+    if k == GROWS && v.lower() == "true" { return .Some(world_row("grows", "", 0, [])) }
+    if k == VECTORS { return .Some(world_row("vectors", v.lower(), 0, [])) }
+    if k == "spark.sql.mapKeyDedupPolicy" && is_word(v, "LAST_WIN") { return .Some(world_row("last", "", 0, [])) }
+    if row_of_tasks(k, v) is .Some(r) { return .Some(r.clone()) }
+    // Spark may group in another way with these.
+    if k.starts_with("spark.sql.execution.arrow.") || k.starts_with("spark.sql.execution.pandas.") || k == "spark.sql.shuffle.partitions" || k == MAP_OF_OBJECTS { return .None }
+    for start in ["spark.sql.adaptive.", "spark.sql.optimizer.", "spark.sql.execution.", "spark.sql.shuffle.", "spark.sql.codegen.", "spark.sql.leafNode", "spark.sql.objectHashAggregate."] { if k.starts_with(start) { return .Some(world_row("own ways", "", 0, [])) } }
+    if k == "spark.sql.ansi.enabled" && v.lower() == "false" { return .Some(world_row("old", "", 0, [])) }
+    .None
+}
+
+/// What a view made before reads again of this setting, when it is not as usual: who asks for it late, and all that the engine is told and a view does not keep
+/// (`keeps_own`), as how many parts a shuffle has. Rows that were worked out under another one are not those of this question: only when nothing that they read is another one are they the same (`unread_changes_nothing` in spec/Settings.lean).
+priv fn Session.read_late(s: Session, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in s.confs {
+        if k != name { continue }
+        for a in asks_about(k, v) ?? [] { if is_read_late(a) { out.push(a.said.clone()) } }
+        if row_of_setting(k, v) is .Some(r) { if !keeps_own(r) { out.push("$k = $v") } }
+    }
+    out
+}
+
+/// Settings that have another value than the usual one and are refused where somebody reads them. See src/functions/settings.blood.
+priv fn Session.asks_now(s: Session) -> Vec<Vec<Value>> {
+    let rows: Vec<Vec<Value>> = []
+    for (k, v) in s.confs {
+        if k == VECTORS || k == GROWS || k == MOST_ROUNDS { continue }
+        let list = asks_about(k, v) ?? []
+        if list.len() == 0 { continue }
+        if list.any(|a| a.use_ == Use.Splits) { rows.push(world_row("own ways", "", 0, [])) }
+        rows.push([.Text("asks"), .Text(k.clone()), .Whole(0), .List([.Text(v.clone())])])
+    }
+    rows
+}
+
 /// The settings that the engine needs to know, and the time zone with its changes.
 priv fn Session.world_now(mut s: Session, request: str) -> Vec<Vec<Value>> needs { std.sys.Fs, std.sys.Clock } fails { SqlError } {
     let rows: Vec<Vec<Value>> = []
     s.engine.zone = "UTC"
+    s.engine.most = USUAL_ROUNDS
+    if s.place.seed is .Some(n) { rows.push(world_row("seed", "", n, [])) }
     for (k, v) in s.confs {
-        if k == "spark.sql.sources.default" && v.lower() == "delta" { rows.push(world_row("delta", "", 0, [])) }
-        if k == "spark.sql.mapKeyDedupPolicy" && is_word(v, "LAST_WIN") { rows.push(world_row("last", "", 0, [])) }
-        if k == "spark.sql.ansi.enabled" && v.lower() == "false" { rows.push(world_row("old", "", 0, [])) }
+        if k == MOST_ROUNDS { s.engine.most = most_rounds(v) ?? USUAL_ROUNDS }
+        if row_of_setting(k, v) is .Some(r) { rows.push(r) }
         if k != "spark.sql.session.timeZone" { continue }
-        let z = zone_on_disk(v)?
+        if s.zone_read is .None || (s.zone_read ?? Zone {}).name != v { s.zone_read = .Some(zone_on_disk(v)?) }
+        let z = s.zone_read ?? Zone {}
         rows.push(world_row("session", v, if z.again { 1 } else { 0 }, z.steps))
         s.engine.zone = v.clone()
     }
+    for r in s.asks_now() { rows.push(r.clone()) }
+    if s.place.bricks { rows.push(world_row("bricks", "", 0, [])); rows.push(world_row("delta", "", 0, [])) }
+    if s.place.room > 0 { rows.push(world_row("room", "${s.place.room}", 0, [])) }
+    // Told from the start: a question that finds out late that it needs them is worked out twice.
+    rows.push(world_row("cores", "", s.place.cores.to_i64(), []))
     for r in s.known { rows.push(r.clone()) }
     // A question that finds out late that it needs the time is worked out twice.
     for w in ["now", "current_", "curdate", "localtimestamp", "unix_timestamp", "today"] { if request.contains(w) { rows.push(world_row("now", "", std.sys.Clock.wall().ns.div_floor(1000), [])); break } }
     rows
 }
 
+/// What the engine asks about the world outside. Anything else is a mistake in the question.
+priv fn Session.found_out(s: Session, e: SqlError) -> Vec<Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { SqlError } {
+    match e.class {
+        c if c == NEEDS_ZONE_IF => {
+            let z: Option<Zone> = try { .Some(zone_on_disk(e.message)?) } catch { x => if x.class == "INVALID_TIMEZONE" { .None } else { fail x } }
+            match z { .Some(z) => world_row("zone", e.message, if z.again { 1 } else { 0 }, z.steps), .None => world_row("no zone", e.message, 0, []) }
+        },
+        c if c == NEEDS_ZONE => { let z = zone_on_disk(e.message)?; world_row("zone", e.message, if z.again { 1 } else { 0 }, z.steps) },
+        c if c == NEEDS_CORES => world_row("cores", "", s.place.cores.to_i64(), []),
+        c if c == NEEDS_HERE => world_row("here", s.engine.here, 0, []),
+        c if c == NEEDS_OWNER => world_row("owner", s.place.owner, 0, []),
+        c if c == NEEDS_NOW => world_row("now", "", std.sys.Clock.wall().ns.div_floor(1000), []),
+        _ => {
+            if s.engine.means_function(e) { fail unsupported("a function of SQL here") }
+            if s.engine.means_variable(e) { fail unsupported("a variable here") }
+            fail SqlError { class: e.class.clone(), message: e.message.clone() }
+        },
+    }
+}
+
+/// Who asks for the files of a view: the view, if it keeps a list, and else the question.
+priv fn Session.reader_of_view(s: Session, id: i64, root: Option<spark.connect.Relation>) -> Option<spark.connect.Relation> {
+    if !s.listed.of.contains(0 - id) { return match root { .Some(r) => .Some(r.clone()), .None => .None } }
+    for v in s.engine.views {
+        if v.id.to_i64() != id || v.made.len() == 0 { continue }
+        let r = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => continue }
+        r.common = .Some(spark.connect.RelationCommon { plan_id: .Some(0 - id) })
+        return .Some(r)
+    }
+    .None
+}
+
 /// Finds what the engine misses. A question that needs nothing more fails for good.
-priv fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, only_types: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
-    if e.class == NEEDS_PYTHON { s.engine.lay(python_result(e.message), if only_types { python_guess() } else { s.python_rows(e.message)? }); return }
-    if e.class == NEEDS_FRESH { s.engine.renew(e.message); return }
+fn Session.provide(mut s: Session, e: SqlError, mut rows: Vec<Vec<Value>>, only_types: bool, root: Option<spark.connect.Relation>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    if e.class == NEEDS_FRESH { provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), false) } { if !s.engine.renew(e.message) { fail unsupported("a view that is gone") } }; return }
+    if e.class == NEEDS_EXACT { rows.push(world_row("exact", "", 0, [])); s.engine.learn_world(rows); return }
+    if e.class == NEEDS_HISTORY { if !s.engine.bring_history(e.message) { fail unsupported("old versions of a table that another session changed") }; return }
     if e.class == NEEDS_VIEW {
+        let id = std.num.parse_i64(e.message.split(":")[0]) ?? 0
+        let before = s.listed.there.len()
+        let own = s.reader_of_view(id, root)
         loop {
-            s.engine.fill(e.message) catch { x => {
+            // What a view holds is kept, so its functions run even when this question is about types.
+            provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), false) } { s.engine.fill(e.message)? } catch { x => {
                 if !x.class.starts_with("\0") { fail x }
-                s.provide(x, mut rows, false)?
+                s.provide(x, mut rows, false, if own is .Some(r) { .Some(r.clone()) } else { .None })?
                 continue
             } }
+            s.list_filled(id.to_u64(), before)
             return
         }
+    }
+    if e.class == NEEDS_FOLDER {
+        let parts = e.message.split("\0")
+        let known = s.lent(.None)
+        let wrong: Option<SqlError> = .None
+        let held = folder_as_table(parts[1], parts[0] == "rows", known) catch { e => { wrong = .Some(e); View { name: "", table: Table.of([], [], .Sure) } } }
+        s.engine.doubts = known.doubts
+        if wrong is .Some(x) { fail x.clone() }
+        s.engine.lay_folder(held)
+        return
+    }
+    if e.class == NEEDS_AGAIN {
+        let w = wanted_of(e.message)?
+        let files = s.files_listed(e.message, w, root)?
+        let t = s.on_disk(mut w, move files, e.message)?
+        s.engine.lay_again(e.message, t)?
+        return
     }
     if e.class == NEEDS_FILE {
         let w = wanted_of(e.message)?
         w.zone = s.zone_now()?
-        let t = table_on_disk(mut w)?
+        // The first line of a CSV file is looked at by who wants the rows.
+        if only_types && !(w.columns is .None) { w.options.retain { o => o.0.lower() != "enforceschema" } }
+        let files = s.files_listed(e.message, w, root)?
+        let t = s.on_disk(mut w, move files, e.message)?
         s.engine.lay(e.message, t)
         return
     }
-    if e.class == NEEDS_ZONE_IF {
-        let z: Option<Zone> = try { .Some(zone_on_disk(e.message)?) } catch { x => if x.class == "INVALID_TIMEZONE" { .None } else { fail x } }
-        rows.push(match z { .Some(z) => world_row("zone", e.message, if z.again { 1 } else { 0 }, z.steps), .None => world_row("no zone", e.message, 0, []) })
-    } else if e.class == NEEDS_ZONE { let z = zone_on_disk(e.message)?; rows.push(world_row("zone", e.message, if z.again { 1 } else { 0 }, z.steps)) }
-    else if e.class == NEEDS_CORES { rows.push(world_row("cores", "", (if s.place.cores > 0 { s.place.cores } else { cores_here() }).to_i64(), [])) }
-    else if e.class == NEEDS_NOW { rows.push(world_row("now", "", std.sys.Clock.wall().ns.div_floor(1000), [])) }
-    else if s.engine.means_function(e) { fail unsupported("a function of SQL here") }
-    else if s.engine.means_variable(e) { fail unsupported("a variable here") }
-    else { fail SqlError { class: e.class.clone(), message: e.message.clone() } }
-    if e.class != NEEDS_NOW { s.known.push(rows[rows.len() - 1].clone()) }
+    rows.push(s.found_out(e)?)
+    let found = rows[rows.len() - 1].clone()
+    if e.class != NEEDS_NOW && e.class != NEEDS_HERE && !s.engine.meet_zone(found) { s.known.push(found) }
     s.engine.learn_world(rows)
 }
 
-fn Session.zone_now(s: Session) -> Zone needs { std.sys.Fs } fails { SqlError } { if s.engine.zone == "UTC" { Zone {} } else { zone_on_disk(s.engine.zone)? } }
+/// Takes over what other sessions did to the tables that all of them see.
+fn Session.catch_up(mut s: Session, shelf: Shelf) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), false) } { s.engine.sync(shelf) }
+}
 
-priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest, question: [u8]) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
-    defer { s.engine.lift() }
-    s.engine.let_go(req.client_type ?? "")
+/// What is known of files, for somebody who reads some. `doubts` go along and have to come back, as there is one for each write.
+priv fn Session.lent(mut s: Session, move files: Option<Vec<Found>>) -> Known_files {
+    let m = s.engine.memory()
+    m.cores = .Some(s.place.cores)
+    Known_files { doubts: std.mem.replace(mut s.engine.doubts, Doubts {}), m, files }
+}
+
+priv fn Session.on_disk(mut s: Session, mut w: Wanted, move files: Option<Vec<Found>>, request: str) -> Table needs { std.tasks.Tasks, std.sys.Fs } fails { SqlError } {
+    let known = s.lent(files)
+    let wrong: Option<SqlError> = .None
+    let t = table_on_disk(mut w, known, request) catch { e => { wrong = .Some(e); Table.of([], [], .Sure) } }
+    s.engine.doubts = known.doubts
+    if wrong is .Some(e) { fail e.clone() }
+    t
+}
+
+fn Session.zone_now(s: Session) -> Zone needs { std.sys.Fs } fails { SqlError } {
+    let z = if s.engine.zone == "UTC" { Zone {} } else { zone_on_disk(s.engine.zone)? }
+    z.asks = s.engine.memory().zone.asks.clone()
+    z
+}
+
+/// The same when somebody wants to hear of orders for which there is no rule.
+priv fn Session.with_ties(mut s: Session, req: spark.connect.ExecutePlanRequest, text: str) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio } fails { SqlError } {
+    s.looked = Second_look {}
+    defer { s.tell_look(s.looked, req.client_type ?? "") }
+    s.with_files(req, text)?
+}
+
+priv fn Session.with_files(mut s: Session, req: spark.connect.ExecutePlanRequest, text: str) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    if !s.engine.counting { return s.with_files_there(req, text)? }
+    std.sync.Shared.with_mutex(s.python) { mut own => own.added = [] }
+    let wrong: Option<SqlError> = .None
+    let out = s.with_files_there(req, text) catch { e => { wrong = .Some(e); [] } }
+    let added: Vec<str> = std.sync.Shared.with_mutex(s.python) { mut own => std.mem.take(mut own.added) }
+    s.engine.count_added(added, wrong is .None)
+    if wrong is .Some(e) { fail e.clone() }
+    out
+}
+
+/// Does with the files what the engine asked for.
+priv fn Session.did_chore(mut s: Session) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { SqlError } {
+    let .Some(c) = s.engine.chore else { return false }
+    s.engine.finished = .Some(do_chore(c, s.place.cores)?)
+    true
+}
+
+/// Removes the files of tables that nobody has any more. Only those are looked at that this request has laid or let go, and not all that are held (`tidied` in spec/Holds.lean).
+priv fn Session.tidy(mut s: Session) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(s.python) { mut own =>
+        let maybe = s.engine.files_let_go()
+        maybe.append_move(std.mem.replace(mut own.fresh, []))
+        for f in maybe {
+            own.looked_at += 1
+            if !own.files.contains(f) { continue }
+            match s.engine.needs_file(f) {
+                .Yes => {},
+                .Yet => own.fresh.push(f.clone()),
+                .No => { let _ = own.files.remove(f); std.sys.Fs.remove(f) ?? () },
+            }
+        }
+    }
+}
+
+/// Writes down what the answer leaves behind, and says to views and lists which places are others now.
+priv fn Session.put_away(mut s: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    let places: Vec<str> = []
+    if s.engine.writing is .Some(x) { let zone = s.zone_now()?; provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), false) } { s.engine.doubts.note(put_on_disk(x, zone, s.engine.memory())?, x) }; places.push(x.to.clone()) }
     s.engine.writing = .None
+    for v in s.engine.folders_held() { if put_folder(v, s.engine.memory().zone.asks)? is .Some(all) { for (mark, doubt) in all { s.engine.doubts.keep(v.name, mark, doubt) }; places.push(v.name.clone()) } }
+    if !(s.engine.finished is .None) { if s.engine.chore is .Some(c) { places.push(c.place()) } }
+    if places.len() == 0 && !(s.engine.then is .None) { places.push(NOWHERE.clone()) }
+    for place in places { provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), false) } { s.engine.changed(place.lower(), met_by(s.engine.folders_of_views(), place)); s.engine.wrote(place.lower()) }; s.list_again((bare_path(place) ?? place).lower()) }
+}
+
+/// Lists of DataFrames and views that are gone go too.
+priv fn Session.look_at_lists(mut s: Session, client: str) {
+    let views = s.engine.views_gone()
+    if views.len() > 0 { std.sync.Shared.with_mutex(s.python) { mut own => for v in views { let _ = own.bodies.remove(v) } } }
+    s.listed.let_go(numbers_gone(client), views)
+}
+/// The question, where its files are needed.
+fn root_wanted(e: SqlError, req: spark.connect.ExecutePlanRequest) -> Option<spark.connect.Relation> { if e.class == NEEDS_FILE || e.class == NEEDS_AGAIN || e.class == NEEDS_VIEW { root_of(req) } else { .None } }
+
+fn Session.with_files_there(mut s: Session, req: spark.connect.ExecutePlanRequest, text: str) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    defer { s.engine.lift(); std.sync.Shared.with_mutex(s.python) { mut own => own.answers = [] }; s.tidy() }
+    s.engine.let_go(req.client_type ?? "")
+    s.look_at_lists(req.client_type ?? "")
+    s.engine.deep = s.place.luck.len() > 0
+    s.engine.lay_command(req)
+    s.look_at_files()
+    s.engine.writing = .None
+    s.engine.chore = .None
+    s.engine.finished = .None
     s.engine.then = .None
     // Spark runs no function before somebody wants the rows.
     let only_types = !(sql_in(req) is .None) && effect_of(req) is .None
-    let rows = s.world_now(lower_text(question))?
+    let rows = s.world_now(text)?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     s.engine.lay_variables()
+    let before: Option<Service> = if s.wants_ties() { .Some(s.engine.watch()) } else { .None }
     loop {
         s.engine.then = .None
-        let a = s.engine.execute(req) catch { e => {
-            s.provide(e, mut rows, only_types)?
+        std.sync.Shared.with_mutex(s.python) { mut own => own.turn += 1 }
+        let a = provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), only_types) } { s.engine.execute(req)? } catch { e => {
+            if e.class == NEEDS_CHORE && s.did_chore()? { continue }
+            if is_of_a_row(e) && !(before is .None) { s.tell_luck_of_error(req, mut rows) }
+            s.provide(exact_first(e, s.engine.views), mut rows, only_types, root_wanted(e, req))?
             continue
         } }
-        let place = ""
-        if s.engine.writing is .Some(x) { put_on_disk(x, s.zone_now()?)?; place = x.to.lower() }
-        if place != "" { s.engine.writing = .None; s.engine.changed(place); s.engine.wrote(place) }
+        // Before anything is put away, so that what is refused leaves nothing behind.
+        match move before { .Some(b) => { s.look_or_refuse(req, move b, rows)?; s.looked.luck = s.look_for_luck(req, mut rows) }, .None => () }
+        s.put_away()?
+        s.list_after(req, text)
         return a
     }
 }
 
-priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest, question: [u8]) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
-    defer { s.engine.lift() }
+priv fn Session.analyzed(mut s: Session, req: spark.connect.AnalyzePlanRequest, text: str) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { SqlError } {
+    defer { s.engine.lift(); std.sync.Shared.with_mutex(s.python) { mut own => own.answers = [] } }
     s.engine.let_go(req.client_type ?? "")
-    let rows = s.world_now(lower_text(question))?
+    s.look_at_lists(req.client_type ?? "")
+    s.engine.lay_question(req)
+    s.look_at_files()
+    let rows = s.world_now(text)?
     if rows.len() > 0 { s.engine.learn_world(rows) }
     s.engine.lay_variables()
     loop {
-        return s.engine.analyze(req) catch { e => {
-            s.provide(e, mut rows, true)?
+        let a = provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), true) } { s.engine.analyze(req)? } catch { e => {
+            s.provide(e, mut rows, true, if e.class == NEEDS_FILE || e.class == NEEDS_AGAIN || e.class == NEEDS_VIEW { root_analyzed(req) } else { .None })?
             continue
         } }
+        match req.analyze {
+            .Some(.Schema(_)) => { if root_analyzed(req) is .Some(r) { s.list_kept(r) } },
+            .Some(.Persist(x)) => { if x.relation is .Some(r) { s.listed.asked = []; s.list_kept(r); s.list_held(r, true) } },
+            .Some(.Unpersist(x)) => { if x.relation is .Some(r) { s.list_held(r, false) } },
+            _ => {},
+        }
+        return a
     }
 }
 
-priv fn Session.execute(mut s: Session, request: [u8], question: [u8]) -> Answer needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error } {
+priv fn Session.execute(mut s: Session, given: [u8]) -> Answer needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } fails { grpc.Status, proto.Error, Broken } {
+    let q = question_of(given, EXECUTE)?
+    if q.text.contains(ADDS) { s.engine.counting = true }
+    // How often Spark runs a function shows in what it counts, so every place of a DataFrame matters then.
+    let counts = s.engine.counting && s.engine.adders_asked(given).len() > 0
+    let whole = if counts { written_out(given, EXECUTE)? } else { [] }
+    let request = if counts { whole.view_of() } else { given }
     let req = spark.connect.ExecutePlanRequest.decode(request, DEEP)?
     if sql_in(req) is .Some(sql) {
         let done: Option<Table> = try { s.set_by_sql(sql)? } catch { e => return Answer.bad(refused(e)) }
-        if done is .Some(t) { s.log.push(("ExecutePlan", request.to_vec())); return Answer.good([answer_with(t) catch { e => return Answer.bad(refused(e)) }]) }
+        if done is .Some(t) { s.note("ExecutePlan", request); return Answer.good([answer_with(t) catch { e => return Answer.bad(refused(e)) }]) }
     }
     let effect = effect_of(req)
     // What a name meant before matters to `CREATE OR REPLACE` only when the new definition contains it too.
-    let but = match effect { .Makes { name, fresh, .. } => if fresh && lower_text(question).split(name).len() == 2 { name.clone() } else { "" }, _ => "" }
-    let key = s.key("ExecutePlan", question, asks_for_all(req), but)
+    let but = match effect { .Makes { name, fresh, .. } => if fresh && q.text.split(name).len() == 2 { name.clone() } else { "" }, _ => "" }
+    let key = s.key("ExecutePlan", q, asks_for_all(req), but)?
     let own: Option<Vec<Vec<u8>>> = .None
     let why = s.not_used()
-    if s.may_use_engine(question) { try { own = .Some(s.with_files(req, question)?) } catch { e => { why = e } } }
+    if s.may_use_engine(q) { try { own = .Some(if s.place.ties == "" && s.place.ties_fail == "" { s.with_files(req, q.text)? } else { s.with_ties(req, q.text)? }) } catch { e => { why = e } } }
     let changes = !(effect is .None)
     let a = if own is .Some(p) {
-        if changes { s.log.push(("ExecutePlan", request.to_vec())) }
+        if changes { s.note("ExecutePlan", request) }
         Answer.good(p)
     } else {
         match s.look_up("ExecutePlan", request, key, changes)? { .Some(found) => found, .None => Answer.bad(missing(why)) }
@@ -562,25 +886,37 @@ priv fn Session.execute(mut s: Session, request: [u8], question: [u8]) -> Answer
     // The engine's own views stay. Whatever else gets a name hides them.
     if own is .None && !(effect is .None) { s.engine.strange = true }
     if own is .None { match effect { .Makes { name, .. } => s.engine.forget(name), .Changes(name) => s.engine.forget(name), .Drops { name, .. } => s.engine.forget(name), _ => () } }
-    s.learn(effect, key, question, !(own is .None))
+    s.learn(effect, key, q, !(own is .None))
     a
 }
 
 /// The answer to one call, ready to send.
-pub fn Session.answer(mut s: Session, path: str, request: [u8]) -> Answer needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+pub fn Session.answer(mut s: Session, path: str, request: [u8]) -> Answer needs { Machine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
+    let asks = path == "ExecutePlan" || path == "AnalyzePlan"
+    let short: Option<Vec<u8>> = try { if asks { s.names_for_rows(request, if path == "ExecutePlan" { EXECUTE } else { ANALYZE })? } else { .None } } catch { Broken { .. } => .None }
+    match short { .Some(r) => s.answer_by_name(path, r.view_of()), .None => s.answer_by_name(path, request) }
+}
+
+/// The same for a request that has names for the rows of the program.
+priv fn Session.answer_by_name(mut s: Session, path: str, request: [u8]) -> Answer needs { Machine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls } {
     let a = try {
+        if s.place.classic && (path == "ExecutePlan" || path == "AnalyzePlan") { s.keep_marked(request, if path == "ExecutePlan" { EXECUTE } else { ANALYZE })? }
         match path {
-            "ExecutePlan" => s.execute(request, same_in_every_run(request, EXECUTE)?.view_of())?,
-            "Config" => s.config(request, same_in_every_run(request, CONFIG)?.view_of())?,
+            "ExecutePlan" => { let whole = s.parts_of(request, EXECUTE)?; s.execute(whole.view_of())? },
+            "Config" => s.config(request)?,
             "AnalyzePlan" => {
-                if s.known_already(request) is .Some(p) { return s.finished("AnalyzePlan", request, Answer.good([p.clone()])) }
+                let short = request
+                if s.known_already(request) is .Some(p) { return s.finished("AnalyzePlan", request, Answer.good([s.with_meaning(short, p)])) }
+                let request = s.parts_of(request, ANALYZE)?.view_of()
                 let own: Option<Vec<u8>> = .None
                 let why = s.not_used()
+                let q = question_of(request, ANALYZE)?
                 let req = spark.connect.AnalyzePlanRequest.decode(request, DEEP)?
-                let question = same_in_every_run(request, ANALYZE)?
-                if s.may_use_engine(question.view_of()) || req.analyze is .Some(.SparkVersion(_)) { try { own = .Some(s.analyzed(req, question.view_of())?) } catch { e => { why = e } } }
-                if own is .Some(p) { Answer.good([p]) } else {
-                    let key = s.key("AnalyzePlan", question.view_of(), false, "")
+                // The others look at the steps of a plan themselves.
+                if !(req.analyze is .Some(.Schema(_)) || req.analyze is .Some(.IsLocal(_)) || req.analyze is .Some(.IsStreaming(_))) { req = spark.connect.AnalyzePlanRequest.decode(written_out(request, ANALYZE)?.view_of(), DEEP)? }
+                if s.may_use_engine(q) || req.analyze is .Some(.SparkVersion(_)) { try { own = .Some(s.analyzed(req, q.text)?) } catch { e => { why = e } } }
+                if own is .Some(p) { Answer.good([s.with_meaning(short, p)]) } else {
+                    let key = s.key("AnalyzePlan", q, false, "")?
                     match s.look_up("AnalyzePlan", request, key, false)? { .Some(found) => found, .None => Answer.bad(missing(why)) }
                 }
             },
@@ -598,26 +934,111 @@ pub fn Session.answer(mut s: Session, path: str, request: [u8]) -> Answer needs 
         proto.Error { .. } => Answer.bad(grpc.Status.internal("ferrorod cannot read this request")),
         e => Answer.bad(e),
     }
+    if s.engine.doubt is .Some(text) { if !s.doubted { std.sys.Stdio.eprintln(text) }; s.doubted = true; s.engine.doubt = .None }
     if !a.is_good() {
-        if a.details.len() > 0 { if error_id(a.status) is .Some(id) { s.errors.insert(id, a.details.clone()) } }
+        if a.details.len() > 0 { if error_id(a.status) is .Some(id) { s.keep_details(id, a.details) } }
         return a
     }
     s.finished(path, request, a)
 }
 
+/// A program asks for the details of an error when it gets it, and never for those of an old one.
+priv const ERRORS_KEPT: u64 = 64
+
+priv fn Session.keep_details(mut s: Session, id: str, details: [u8]) {
+    s.errors.insert(id.clone(), details.to_vec())
+    if s.errors.len() > ERRORS_KEPT { let first = s.errors.keys()[0].clone(); let _ = s.errors.shift_remove(first) }
+}
+
+/// A table or a query in a question for its columns: what the steps above it can see of it, as a mark in front of the answer. The program asks for no step twice that means
+/// the same over the same, see `Meanings` in python/beside.py.
+priv fn Session.with_meaning(s: Session, request: [u8], answer: Vec<u8>) -> Vec<u8> {
+    if !s.place.classic { return answer.clone() }
+    let .Some(id) = source_asked(request) else { return answer.clone() }
+    let .Some(k) = s.engine.steps.find(id.to_i64()) else { return answer.clone() }
+    let text = std.bytes.Bytes.new()
+    for c in s.engine.steps.list[k].columns { text.push_str("$c\n") }
+    let out = std.bytes.Bytes.with_capacity(answer.len() + 19)
+    put_bytes(mut out, 100, std.hash.blake3(text.into_vec().view_of())[0..16])
+    out.push_bytes(answer.view_of())
+    out.into_vec()
+}
+
+/// How the program is told that it named a part that is not here. It sends the whole then.
+priv const PARTS_MISSING: str = "ferrorod needs the parts "
+
+/// A request that says all it needs, and each part of its plans once.
+priv fn Session.parts_of(mut s: Session, request: [u8], kind: u64) -> Vec<u8> fails { grpc.Status, Broken } {
+    let missing: Vec<u64> = []
+    let out = parts_once(request, kind, mut s.parts, mut missing)?
+    if missing.len() > 0 { fail grpc.Status { code: .FailedPrecondition, message: "$PARTS_MISSING${std.text.join(missing.map({ n => "$n" }), ",")}", details_bin: .None } }
+    out
+}
+
+/// Keeps the parts that a program marked in its request, and lets go of those that it no longer has.
+priv fn Session.keep_marked(mut s: Session, request: [u8], kind: u64) fails { Broken } {
+    for n in numbers_gone(std.bytes.to_str(inside(request, if kind == EXECUTE { 4 } else { 3 })?) ?? "") { let _ = s.parts.remove(n.to_u64()) }
+    for n in keep_parts(request, kind, mut s.parts)? { if s.engine.steps.find(n.to_i64()) is .Some(k) { s.engine.steps.lose(k) } }
+}
+
 /// The answer to a question for a schema when only its last steps are new. Whatever is not plain goes the long way.
-priv fn Session.known_already(mut s: Session, request: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
-    if !s.trusted { return .None }
-    for (k, v) in s.confs { if !is_harmless(k, v) { return .None } }
-    for n in s.named { if n.kind is .Function { return .None } }
-    let .Some(q) = s.engine.skimmed(request) else { return .None }
+priv fn Session.known_already(mut s: Session, request: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    if !s.is_plain() || s.asks_now().len() > 0 { return s.slowly("a setting") }
+    if s.unknown_functions().len() > 0 { return s.slowly("a function of the user that is not known yet") }
+    let .Some(q) = s.engine.skimmed(request) else {
+        let why = if s.engine.steps.list.len() == 0 { "nothing is known" } else if s.engine.reads_stale(request) { "it may read a view that is old" } else { "not made from what is known" }
+        return s.slowly("$why: ${kind_asked(request)}")
+    }
     defer { s.engine.lift() }
-    s.engine.let_go(std.bytes.to_str(inside(request, 3) catch { Broken { .. } => return .None }) ?? "")
+    let client = std.bytes.to_str(inside(request, 3) catch { Broken { .. } => return .None }) ?? ""
+    s.engine.let_go(client)
+    s.look_at_lists(client)
+    // The long way answers then, and says what is wrong.
     let rows = s.world_now(lower_text(q.short.view_of())) catch { SqlError { .. } => return .None }
     if rows.len() > 0 { s.engine.learn_world(rows) }
     s.engine.lay_variables()
-    s.engine.quick(q)
+    let known = provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), true) } { s.engine.quick(q) }
+    if known is .None { return s.slowly("only its last steps are new, but not plain: ${kind_asked(request)}") }
+    s.count_way(if q.itself { "known" } else { "only what is new" })
+    known
 }
+
+/// `spark.conf.get` of this name tells how the questions for a schema were answered since the session began. It is for finding out why a program is slow.
+const ASKED_HOW: str = "ferrorod.schema.ways"
+
+priv fn Session.count_way(mut s: Session, way: str) {
+    for w in mut s.asked_how { if w.0 == way { w.1 += 1; return } }
+    s.asked_how.push((way.clone(), 1))
+}
+
+/// The whole plan has to be read, for this reason.
+priv fn Session.slowly(mut s: Session, why: str) -> Option<Vec<u8>> { s.count_way("whole plan, $why"); .None }
+
+/// `spark.conf.get` of this name tells how much the session holds: what nobody can name any more must not be among it.
+const HOLDS: str = "ferrorod.session.holds"
+
+priv fn Session.holds_told(s: Session) -> str needs { Machine, std.sys.Net, std.sys.Process } {
+    let out = s.engine.held_counts()
+    let (resting, looked) = std.sync.Shared.with_mutex(s.python) { mut own => (own.files.len(), own.looked_at + 0) }
+    if resting > 0 { out.push("resting=$resting") }
+    if looked > 0 { out.push("looked_at=$looked") }
+    let (given, rows) = std.sync.Shared.with_mutex(s.python) { mut own => (own.given.of.len(), own.given.held + 0) }
+    if given > 0 { out.push("given=$given"); out.push("given_bytes=$rows") }
+    let (bodies, size) = std.sync.Shared.with_mutex(s.python) { mut own => let size: u64 = 0; for b in own.bodies.values_view() { size += b.len() }; (own.bodies.len(), size) }
+    out.push("bodies=$bodies")
+    out.push("body_bytes=$size")
+    for (what, n) in [("names", s.named.len()), ("parts", s.parts.len()), ("log", s.log.len()), ("errors", s.errors.len()), ("known", s.known.len() + s.engine.met.there.len() + s.engine.met.none.len()), ("ways", s.asked_how.len())] { if n > 0 { out.push("$what=$n") } }
+    for (what, n) in s.listed.counts() { if n > 0 { out.push("$what=$n") } }
+    let program = s.place.python
+    let outside = std.sync.Shared.with_mutex(s.python) { mut own => own.worker_holds(program) }
+    outside.push(("threads", Machine.threads()))
+    outside.push(("files", Machine.files()))
+    outside.push(("queues", Machine.queues()))
+    for (what, n) in outside { out.push("$what=$n") }
+    std.text.join(out, " ")
+}
+
+priv fn Session.ways_told(s: Session) -> str { std.text.join(s.asked_how.map({ w => "${w.1} ${w.0}" }), "\n") }
 
 /// What every answer says about the session that gave it.
 priv fn Session.finished(mut s: Session, path: str, request: [u8], move a: Answer) -> Answer {
@@ -641,8 +1062,9 @@ priv fn Session.finished(mut s: Session, path: str, request: [u8], move a: Answe
     a
 }
 
-pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
+pub fn Session.close(move s: Session) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let Session { spark, python, .. } = move s
-    if python is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    std.sync.Shared.with_mutex(python) { mut own => if own.raw is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }; for f in own.files.items() { std.sys.Fs.remove(f) ?? () } }
+    std.sync.Shared.release_mutex(move python)
     if move spark is .Some(channel) { channel.close() }
 }

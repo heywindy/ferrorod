@@ -1,0 +1,304 @@
+/// What is known of the order of the rows although that of their table is open. A window puts the rows of a group in one task and sorts them, so inside of it they stand as its
+/// ORDER BY says, whatever lay below: several files, or a join. "Open" is no word about a table then, but about two of its rows. Proved in spec/Inside.lean.
+///
+/// What Spark does not work out settles nothing: it leaves out a window whose columns nobody reads in the end. So each window that settled something is remembered by its columns.
+namespace ferrorod
+
+/// Two rows of one `block` with another `tie` stand here as they do in Spark; nothing is known of any others. Both are empty where no window came after the order was open.
+@derive(Eq)
+pub struct Inside {
+    pub block: Vec<u32> = [],
+    pub tie: Vec<u32> = [],
+    /// The windows below, the lowest first.
+    pub windows: Vec<Settler> = [],
+    /// Whether the keys of the last window alone told all rows apart. Said by `after`, for its `Settler`.
+    pub apart: bool = false,
+    /// The last step made one row of equal ones, as DISTINCT does, and Spark leaves it out for who counts no row twice and reads none of these columns: those that it made of several rows.
+    /// Empty: that step is another one.
+    pub goes: Vec<bool> = [],
+    /// The columns whose cells belong to the places of the line and not to the rows: where the order is open, it is open which row has which of them, and nothing else. Empty: there is none.
+    pub placed: Vec<bool> = [],
+    /// The columns that are a key of the rows, as far as Spark knows one.
+    pub keyed: Keyed = .No,
+}
+
+/// `gives`: the columns that are there only with this window, and nothing once a condition has read one: then Spark works it out whoever reads what. `saw`: it has rows with equal keys, and
+/// what it gives depends on the order in which those below left them. `alone`: it told all rows apart by its own keys, and the rows are in the same tasks without those below it, so the order is the same too.
+@derive(Eq)
+pub struct Settler { pub gives: Vec<bool>, pub saw: bool, pub alone: bool = false }
+
+fn Settler.is_read(w: Settler, read: [bool]) -> bool {
+    if w.gives.len() == 0 { return true }
+    for i in 0..w.gives.len() { if w.gives[i] && i < read.len() && read[i] { return true } }
+    false
+}
+
+/// The same for the rows that a condition keeps, which read the columns `asked` (`condition_keeps`).
+fn Inside.left(x: Inside, kept: [u64], asked: [u64]) -> Inside {
+    let out = Inside { keyed: x.keyed.clone(), windows: x.met(asked), goes: if asked.any(|i| i < x.goes.len() && x.goes[i]) { [] } else { x.goes.clone() } }
+    if x.block.len() > 0 {
+        out.block.reserve(kept.len()); out.tie.reserve(kept.len())
+        for i in kept { out.block.push(x.block[i] + 0); out.tie.push(x.tie[i] + 0) }
+    }
+    out
+}
+
+priv fn Inside.met(x: Inside, asked: [u64]) -> Vec<Settler> {
+    let out = x.windows.clone()
+    for w in mut out { if asked.any(|i| i < w.gives.len() && w.gives[i]) { w.gives = [] } }
+    out
+}
+
+/// The same for a step that may have sent rows away or turned them: then nothing is known.
+fn Inside.shown_if(move x: Inside, all: bool, made: [Expr]) -> Inside { if all { x.shown(made) } else { Inside { windows: x.windows.clone(), keyed: x.keyed.clone() }.shown(made) } }
+
+/// The same past a DISTINCT. Where its columns hold a key it is left out for who reads less of them, and then a window below may go.
+fn Inside.shown_past(move x: Inside, all: bool, distinct: bool, made: [Expr]) -> Inside {
+    if !distinct || !all { return x.shown_if(all, made) }
+    let out = x.shown(made)
+    Inside { windows: if out.keyed is .By(_) { out.windows.clone() } else { [] }, keyed: out.keyed.clone() }
+}
+
+/// What is left of it after a step that turned the rows or made others of them, and read the columns `asked`: a window below may still go. The first `width` columns are the old ones.
+fn Inside.below(x: Inside, asked: [u64], width: u64) -> Inside {
+    let out = Inside { windows: x.met(asked) }
+    for w in mut out.windows { w.gives.truncate(width); if w.gives.len() > 0 && !w.gives.contains(true) { w.gives = [false] } }
+    out
+}
+
+/// The windows below both parts of a UNION, which has the columns of each.
+fn Inside.beside(x: Inside, other: Inside, may_be_one: bool) -> Inside {
+    // They may be one plan that is written in two ways, and that Spark takes once.
+    let out = Inside { windows: x.windows.clone(), keyed: if may_be_one && x.keyed is .By(_) && other.keyed is .By(_) && x.windows == other.windows { .Unknown } else { .No } }
+    for w in other.windows { out.windows.push(w.clone()) }
+    out
+}
+
+/// The windows below the two sides of a join, of which the left one has `width` columns. Those that its condition reads are always there.
+fn Inside.met_by(x: Inside, other: Inside, width: u64, check: Option<Expr>, kind: Joining, using: [u64] = []) -> Inside {
+    let only_left = kind is .Semi || kind is .Anti
+    let on: Vec<u64> = using.to_vec()
+    if check is .Some(e) { columns_in(e, mut on) }
+    let all = x.windows.clone()
+    for w in other.windows {
+        let own = w.clone()
+        if w.gives.len() > 0 { let wide: Vec<bool> = Vec.filled(width, false); for g in w.gives { wide.push(g) }; own.gives = wide }
+        all.push(own)
+    }
+    let meet: Vec<(u64, u64)> = if check is .Some(e) { columns_that_meet(e, width) } else { [] }
+    let out = Inside { windows: Inside { windows: all }.met(on), keyed: x.keyed.met_by(other.keyed, width, kind, meet) }
+    // Nobody can read the columns of the other side any more.
+    if only_left { for w in mut out.windows { w.gives.truncate(width); if w.gives.len() > 0 && !w.gives.contains(true) { w.gives = [false] } } }
+    out
+}
+
+/// What is known of the rows of the left side, where they pass through a join: rows of one block with one key go to one task, in turn, and are sorted by nothing but that key (`join_keeps`).
+/// `left`: which row stands where. Rows that are there several times are not told apart.
+fn Inside.through(x: Inside, left: [u64], sides: [Matched], mut out: Inside) needs { std.tasks.Tasks } {
+    if sides.len() == 0 { return }
+    let keys: Vec<Col> = []
+    for s in sides { keys.push(s.left.pick(left)) }
+    let of: Vec<i64> = Vec.with_capacity(left.len())
+    for i in left { of.push(x.block[i].to_i64()) }
+    keys.push(Col { cells: .Whole { of, tag: .Whole }, holes: [] })
+    let groups = groups_of(keys, left.len())
+    let last: Vec<u64> = Vec.filled(groups.first.len(), EMPTY)
+    let (block, tie): (Vec<u32>, Vec<u32>) = (Vec.with_capacity(left.len()), Vec.with_capacity(left.len()))
+    for k in 0..left.len() {
+        let g = groups.of[k]
+        // This join put them in another line.
+        if last[g] != EMPTY && left[k] < last[g] { return }
+        last[g] = left[k] + 0
+        block.push(g.to_u32())
+        tie.push(x.tie[left[k]] + 0)
+    }
+    out.block = block
+    out.tie = tie
+}
+
+/// The same once other columns are made of those that were there.
+fn Inside.shown(move x: Inside, made: [Expr]) -> Inside {
+    let out = x
+    if out.windows.len() == 0 && out.goes.len() == 0 && out.placed.len() == 0 && out.keyed is .No { return out }
+    let on: Vec<Vec<u64>> = []
+    for e in made { let own: Vec<u64> = []; columns_in(e, mut own); on.push(own) }
+    let plain: Vec<bool> = []
+    for e in made { plain.push(e is .At(_)) }
+    out.keyed = out.keyed.shown(on, plain)
+    if out.goes.len() > 0 { let now: Vec<bool> = []; for own in on { now.push(own.any(|i| i >= out.goes.len() || out.goes[i])) }; out.goes = now }
+    if out.placed.len() > 0 { let now: Vec<bool> = []; for own in on { now.push(own.len() > 0 && own.all(|i| i < out.placed.len() && out.placed[i])) }; out.placed = now }
+    for w in mut out.windows {
+        if w.gives.len() == 0 { continue }
+        let now: Vec<bool> = []
+        for own in on { now.push(own.any(|i| i < w.gives.len() && w.gives[i])) }
+        // Nobody can read it any more: it is not one that is always there.
+        w.gives = if now.len() == 0 { [false] } else { now }
+    }
+    out
+}
+
+/// Once the rows are kept, by a checkpoint or a cache, nothing below them is left out any more: what the windows settled stays so, whoever reads what.
+fn Inside.ended(move x: Inside) -> Inside { let out = x; out.windows = []; out.goes = []; out.keyed = .No; out }
+
+/// What is known for somebody who reads only these columns.
+fn Inside.for_reader(move x: Inside, read: [bool]) -> Inside { if x.block.len() == 0 || x.stays_for(read) { x } else { Inside { windows: x.windows.clone(), goes: x.goes.clone(), keyed: x.keyed.clone() } } }
+
+/// Whether the last step is left out for who reads only these columns, if he counts no row twice.
+fn Inside.may_go(x: Inside, read: [bool]) -> bool {
+    for i in 0..x.goes.len() { if x.goes[i] && (i >= read.len() || read[i]) { return false } }
+    x.goes.len() > 0
+}
+
+/// Whether the last window is there, and all those below it that it needed.
+priv fn Inside.stays_for(x: Inside, read: [bool]) -> bool {
+    let n = x.windows.len()
+    n == 0 || x.windows[n - 1].is_read(read) && (x.windows[n - 1].alone || x.windows.all(|w| w.is_read(read)))
+}
+
+/// Whether nothing is known for this reader although it would be without the windows that he does not read.
+fn Inside.is_lost(x: Inside, read: [bool]) -> bool { x.windows.any(|w| !w.is_read(read)) && (x.block.len() == 0 || !x.stays_for(read)) }
+
+/// Whether a window gave what it would not give to somebody who reads only these columns: Spark leaves out one below it then, whose order it saw.
+fn Inside.is_stale(x: Inside, read: [bool]) -> bool {
+    let gone = false
+    for w in x.windows { let here = w.is_read(read); if here && w.saw && gone { return true }; gone = gone || !here }
+    false
+}
+
+/// Whether some window gave what hangs on one below it.
+fn Inside.hangs(x: Inside) -> bool { for i in 1..x.windows.len() { if x.windows[i].saw { return true } }; false }
+
+/// Along sorted rows, whose places are `places`: numbers that are the same only for those of which nobody knows the order. `which` is the same for equal keys.
+/// Rows of several blocks with equal keys are all open (`blocks_show`).
+fn Inside.told(x: Inside, places: [u64], which: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(places.len())
+    let (from, now) = (0u64, 0u64)
+    while from < places.len() {
+        let to = from + 1
+        while to < places.len() && which[to] == which[from] { to += 1 }
+        let apart = x.tells_apart(places[from..to])
+        for k in from..to { if k > from && apart && x.tie[places[k]] != x.tie[places[k - 1]] { now += 1 }; out.push(now + 0) }
+        now += 1
+        from = to
+    }
+    out
+}
+
+/// After a window by the columns `by` with the order `keys`, of which the first `groups` divide the rows (`window_settles`). `line`: the rows in its order. `stays`: it divides what was
+/// divided already, so no row goes to another task, and each block is sorted as a whole (`block_stays`). `sizes`: how many rows of the line each task has, nothing when nobody knows it. A task
+/// sorts all that it has, so then it is the block (`task_settles`).
+fn Inside.after(x: Inside, by: Vec<Col>, keys: Vec<Key>, groups: u64, line: [u64], stays: bool, sizes: [u64] = []) -> Inside needs { std.tasks.Tasks } {
+    let n = line.len()
+    // One number for all keys of a row, the partition in front.
+    let p = packed(by, keys, n, groups) ?? packed_by_groups(by, groups, n)
+    let known = x.block.len() == n
+    let out = Inside { block: Vec.with_capacity(n), tie: Vec.with_capacity(n), apart: true }
+    let (part, now): (u32, u32) = (0, 0)
+    let from: u64 = 0
+    let tasks: Vec<u32> = []
+    for t in 0..sizes.len() { for _ in 0..sizes[t] { tasks.push(t.to_u32()) } }
+    let told = tasks.len() == n
+    // Along the line equal keys stand together, so that it is enough to look at the row before.
+    while from < n {
+        let code = p.code[line[from]] + 0
+        if from > 0 && code >> p.rest != p.code[line[from - 1]] >> p.rest { part += 1 }
+        let to = from + 1
+        while to < n && p.code[line[to]] == code { to += 1 }
+        if to > from + 1 { out.apart = false }
+        let apart = known && x.tells_apart(line[from..to])
+        for k in from..to {
+            if k > from && apart && x.tie[line[k]] != x.tie[line[k - 1]] { now += 1 }
+            out.block.push(if told { tasks[k] + 0 } else if stays && known { x.block[line[k]] + 0 } else { part + 0 })
+            out.tie.push(now + 0)
+        }
+        now += 1
+        from = to
+    }
+    out
+}
+
+/// Keys that do not fit into one number: the numbers of their groups do.
+priv fn packed_by_groups(by: Vec<Col>, groups: u64, n: u64) -> Packed needs { std.tasks.Tasks } {
+    let (part, all) = (if groups == 0 { Vec.filled(n, 0u64) } else { groups_of(by[0..groups].to_vec(), n).of }, groups_of(by, n).of)
+    Packed { code: Vec.from_fn(n, |i| (part[i] << 32) | all[i]), bits: 64, rest: 32 }
+}
+
+/// Whether these rows, which are equal for a window, stand in one block and in its order.
+priv fn Inside.tells_apart(x: Inside, rows: [u64]) -> bool {
+    if x.block.len() == 0 { return false }
+    for k in 1..rows.len() { let (a, b) = (rows[k - 1], rows[k]); if x.block[a] != x.block[b] || x.tie[a] > x.tie[b] { return false } }
+    true
+}
+
+/// The same with the columns that belong to the places, if the last step says which.
+fn Inside.with_places(move x: Inside, placed: Vec<bool>) -> Inside { let out = x; if placed.len() > 0 { out.placed = placed.clone() }; out }
+
+/// Whether rows that stand together and of which nobody knows the order are equal in this column.
+fn Inside.is_even(x: Inside, c: Col) -> bool {
+    if c.cells is .Unread(_) || c.wrong.len() > 0 { return false }
+    for k in 1..x.block.len() { if x.block[k] == x.block[k - 1] && x.tie[k] == x.tie[k - 1] && !same(c.at(k), c.at(k - 1)) { return false } }
+    true
+}
+
+/// The groups whose rows somebody who sees only `read` of them gets in one order (`list_is_known`, `list_looks_known`). `of`: the group of each row. Nothing where no group is known.
+fn Inside.settled(x: Inside, read: Col, of: [u64], count: u64) -> Vec<bool> {
+    if x.block.len() == 0 || x.block.len() != of.len() { return [] }
+    let (good, last): (Vec<bool>, Vec<u64>) = (Vec.filled(count, true), Vec.filled(count, EMPTY))
+    for i in 0..of.len() {
+        let g = of[i]
+        if last[g] != EMPTY && good[g] {
+            let p = last[g]
+            good[g] = x.block[p] == x.block[i] && (x.tie[p] < x.tie[i] || x.tie[p] == x.tie[i] && same(read.at(p), read.at(i)))
+        }
+        last[g] = i
+    }
+    good
+}
+
+/// The groups of which every order gives the same first value, or the last one if `last`: the rows that may come first are equal in it (`first_is_known`). `skip`: NULLs do not count.
+fn Inside.ends_settled(x: Inside, read: Col, of: [u64], count: u64, last: bool, skip: bool) -> Vec<bool> {
+    if x.block.len() == 0 || x.block.len() != of.len() { return [] }
+    let n = of.len()
+    let (good, at): (Vec<bool>, Vec<u64>) = (Vec.filled(count, true), Vec.filled(count, EMPTY))
+    for k in 0..n {
+        let i = if last { n - 1 - k } else { k }
+        let (g, p) = (of[i], at[of[i]] + 0)
+        if !good[g] || skip && read.is_hole(i) { continue }
+        if p == EMPTY { at[g] = i } else { good[g] = x.block[p] == x.block[i] && (x.tie[p] != x.tie[i] || same(read.at(p), read.at(i))) }
+    }
+    good
+}
+
+test "the first of a group is known when those that may be it are equal" {
+    let x = Inside { block: [0, 0, 0, 0, 1], tie: [0, 0, 1, 1, 2] }
+    let seen = Col { cells: .Whole { of: [7, 7, 1, 2, 5], tag: .Whole }, holes: [] }
+    assert x.ends_settled(seen, [0, 0, 0, 0, 1], 2, false, false) == [true, true] && x.ends_settled(seen, [0, 0, 0, 0, 1], 2, true, true) == [false, true]
+    assert x.ends_settled(seen, [0, 0, 0, 0, 0], 1, false, false) == [false]
+}
+
+test "a window tells rows apart, and equal ones only as they were" {
+    let open = Inside {}
+    assert open.told([0, 1, 2], [5, 5, 6]) == [0, 0, 1]
+    let x = Inside { block: [0, 0, 0, 1], tie: [0, 1, 1, 2] }
+    assert x.told([0, 1, 2, 3], [7, 7, 7, 8]) == [0, 1, 1, 2]
+    // Two blocks come in any turn.
+    assert x.told([0, 1, 2, 3], [7, 7, 7, 7]) == [0, 0, 0, 0]
+    assert x.left([1, 3], []).tie == [1, 2]
+}
+
+test "a group is known in one block, and with a tie only if its rows look the same" {
+    let x = Inside { block: [0, 0, 1, 1, 2, 3], tie: [0, 1, 2, 2, 3, 4] }
+    let seen = Col { cells: .Whole { of: [1, 2, 3, 3, 5, 6], tag: .Whole }, holes: [] }
+    assert x.settled(seen, [0, 0, 1, 1, 2, 2], 3) == [true, true, false]
+    seen = Col { cells: .Whole { of: [1, 2, 3, 4, 5, 6], tag: .Whole }, holes: [] }
+    assert x.settled(seen, [0, 0, 1, 1, 2, 2], 3) == [true, false, false]
+}
+
+test "a window that nobody reads settles nothing, and who saw its order is not what Spark gives" {
+    let x = Inside { block: [0], tie: [0], windows: [Settler { gives: [false, true, false], saw: false }, Settler { gives: [false, false, true], saw: true }] }
+    assert x.clone().for_reader([true, true, true]).tie.len() == 1 && x.clone().for_reader([true, false, true]).tie.len() == 0
+    assert x.is_stale([true, false, true]) && !x.is_stale([true, true, false]) && !x.is_stale([false, true, true])
+    assert !x.left([0], [1]).is_stale([true, false, true])
+    let less = x.clone().shown([.At(0), .At(2)])
+    assert less.is_stale([true, true]) && !less.is_stale([true, false])
+}

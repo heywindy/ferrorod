@@ -1,0 +1,288 @@
+/// Operators over more rows than fit into memory. They are the same operators: each of them sees only the columns that it decides by, and what it
+/// decides is which row of the input stands where. The other columns are fetched from the files afterwards, some rows at a time.
+///
+/// When even those columns do not fit, the rows are divided. Rows with equal keys have equal hashes, so a part by hash holds whole groups, and
+/// a part by ranges holds rows that stand together in the order. Each part gives numbers of rows, and these say how the parts belong together.
+namespace ferrorod
+
+/// More parts than this would only cost time.
+priv const MOST_PARTS: u64 = 256
+/// The cells that an operator works on take about so many times as much while it works.
+priv const AT_WORK: u64 = 3
+
+/// In how many parts the columns `which` have to be worked on.
+fn Table.parts_for(t: Table, which: Vec<u64>, m: Memory) -> u64 {
+    let .Some(far) = t.far else { return 1 }
+    if m.way() == AS_LARGE { return if t.count > 1 { 3 } else { 1 } }
+    if m.way() == AS_SMALL { return 1 }
+    if far.rows() == 0 || m.room == 0 { return 1 }
+    let size = (far.size(which, 0, far.groups.len()).to_f64() * (t.count.to_f64() / far.rows().to_f64())).to_u64() + t.count * 8 * which.len()
+    let left = m.for_work()
+    let n = size * AT_WORK / (if left < LEAST { LEAST } else { left }) + 1
+    if n > MOST_PARTS { MOST_PARTS } else { n }
+}
+
+/// The rows at `rows`, also some of them twice.
+fn Far.at_rows(f: Far, rows: Vec<u64>) -> Far {
+    let line: Vec<u64> = Vec.with_capacity(rows.len())
+    if f.lined { for i in rows { line.push(f.line[i]) } } else { line.append_copy(rows) }
+    Far { request: f.request.clone(), files: f.files.clone(), leaves: f.leaves.clone(), groups: f.groups.clone(), line, lined: true }
+}
+
+/// Which rows are in which part, for parts by the hash of `keys`, which are bound to the columns of `t`. In each part they stand in their order.
+/// `None`: these keys cannot be divided.
+fn rows_by_hash(t: Table, keys: Vec<Expr>, parts: u64, mut m: Memory) -> Option<Vec<Vec<u64>>> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(far) = t.far else { return .None }
+    let which: Vec<u64> = []
+    for k in keys { real_columns_in(k, t.columns.len(), mut which) }
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..parts { out.push([]) }
+    let step = t.rows_at_a_time(far, which, m)
+    let a: u64 = 0
+    while a < t.count {
+        let b = if a + step < t.count { a + step } else { t.count }
+        let piece = t.between(far, a, b).with_cells(which, m)?
+        let hashes: Vec<u64> = Vec.filled(b - a, 0)
+        for k in keys { let c = column(k, piece.cols, b - a, mut m)?; if !hashed(c, mut hashes) { return .None } }
+        for i in 0..b - a { out[(hashes[i].wrapping_mul(0x9E3779B97F4A7C15) >> 33) % parts].push(a + i) }
+        a = b
+    }
+    .Some(out)
+}
+
+/// Adds the hashes of the cells. False: equal ones could have two hashes, since these are values of any kind.
+priv fn hashed(c: Col, mut hashes: Vec<u64>) -> bool {
+    if c.is_flat() { c.hash_into(mut hashes); return true }
+    // A piece with nothing but NULL has no kind, and has to say the same as NULL among others.
+    if !c.is_all_null() { return false }
+    let none = Col { cells: .Flag(Vec.filled(hashes.len(), false)), holes: Vec.filled(hashes.len(), true) }
+    none.hash_into(mut hashes)
+    true
+}
+
+/// How many rows of these columns may be in memory together.
+priv fn Table.rows_at_a_time(t: Table, far: Far, which: Vec<u64>, m: Memory) -> u64 needs { std.tasks.Tasks } {
+    let size = far.size(which, 0, far.groups.len())
+    let page = lot(PAGE_ROWS, t.count)
+    let most = at_once(m)
+    if size <= most { return if t.count == 0 { 1 } else { t.count } }
+    let n = (far.rows().to_f64() * most.to_f64() / size.to_f64()).to_u64()
+    if n < page { page } else { n }
+}
+
+/// The rows `a` to `b`.
+priv fn Table.between(t: Table, far: Far, a: u64, b: u64) -> Table {
+    if a == 0 && b == t.count { return copy_of(t) }
+    let rows: Vec<u64> = Vec.with_capacity(b - a)
+    for i in a..b { rows.push(i) }
+    t.at_rows(far, rows)
+}
+
+/// The same by numbers alone.
+fn Table.some_rows_of(t: Table, rows: Vec<u64>) -> Table needs { std.tasks.Tasks } { match t.far { .Some(f) => t.at_rows(f, rows), .None => t.pick(rows, t.stands) } }
+
+priv fn Table.at_rows(t: Table, far: Far, rows: Vec<u64>) -> Table {
+    let out = Table { columns: t.columns.clone(), cols: still_apart(rows.len(), t.columns.len()), count: rows.len(), stands: t.stands.clone() }
+    out.far = .Some(far.at_rows(rows))
+    out
+}
+
+/// The first row of each group of equal keys, as `groups_of` finds them.
+fn first_rows_apart(t: Table, by: Vec<u64>, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(far) = t.far else { fail no_way_apart() }
+    let parts = t.parts_for(by, m)
+    let keys: Vec<Expr> = []
+    for i in by { keys.push(.At(i)) }
+    let dealt: Option<Vec<Vec<u64>>> = if parts > 1 { rows_by_hash(t, keys, parts, mut m)? } else { .None }
+    let .Some(all) = dealt else { return first_of_groups(t, by, m)? }
+    let there: Vec<bool> = Vec.filled(t.count, false)
+    for rows in all { if rows.len() > 0 { for i in first_of_groups(t.at_rows(far, rows), by, m)? { there[rows[i]] = true } } }
+    let out: Vec<u64> = []
+    for i in 0..t.count { if there[i] { out.push(i) } }
+    out
+}
+
+priv fn first_of_groups(t: Table, by: Vec<u64>, m: Memory) -> Vec<u64> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let some = t.with_cells(by, m)?
+    let keys: Vec<Col> = []
+    for i in by { some.cols[i].sound()?; keys.push(some.cols[i].clone()) }
+    groups_of(keys, t.count).first
+}
+
+/// A column that an operator did not see: it is column `at` of the table `side`.
+priv const FETCHED: str = "\0fetched"
+fn fetched_later(n: u64, side: u64, at: u64) -> Col { Col { cells: .Unread(n), holes: [], wrong: [Wrong { row: side, class: FETCHED, message: "$at" }] } }
+
+/// Which rows of a table an operator gave out. `there`: which of them there are, or nothing if all.
+struct Given_rows { of: Table, rows: Vec<u64>, there: Vec<bool> }
+
+/// `t` with the columns that `fetched_later` names. They go straight into files when they are much.
+fn fetched_in(move t: Table, from: Vec<Given_rows>, m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out = t
+    // For each table the columns here and there.
+    let wanted: Vec<(Vec<u64>, Vec<u64>)> = []
+    for _ in from { wanted.push(([], [])) }
+    let own: Vec<u64> = []
+    let size: u64 = 0
+    for k in 0..out.cols.len() {
+        if out.cols[k].wrong.len() == 1 { if out.cols[k].wrong[0].class == FETCHED {
+            let side = out.cols[k].wrong[0].row
+            let at = std.num.parse_u64(out.cols[k].wrong[0].message) ?? 0
+            wanted[side].0.push(k)
+            wanted[side].1.push(at)
+            size += from[side].size_of(at, out.count)
+            continue
+        } }
+        own.push(k)
+        size += out.cols[k].held()
+    }
+    if size <= at_once(m) {
+        for s in 0..from.len() {
+            let got = from[s].cells(wanted[s].1, m)?
+            for i in 0..got.len() { out.cols[wanted[s].0[i]] = std.mem.replace(mut got[i], Col { cells: .Unread(0), holes: [] }) }
+        }
+        return out
+    }
+    let far = Far.empty(out.count, out.cols.len())
+    let mine: Vec<Col> = []
+    // What nobody asked for is not there in the files either.
+    own.retain(|k| !(out.cols[k].cells is .Unread(_)) || out.cols[k].any_wrong())
+    for k in own { if out.cols[k].any_wrong() { fail no_way_apart() }; mine.push(std.mem.replace(mut out.cols[k], Col { cells: .Unread(0), holes: [] })) }
+    if !far.put_columns(mine, own, out.count)? { fail no_way_apart() }
+    mine = []
+    for s in 0..from.len() {
+        if wanted[s].0.len() == 0 { continue }
+        if from[s].of.count == 0 { if !far.put_columns(from[s].cells(wanted[s].1, m)?, wanted[s].0, out.count)? { fail no_way_apart() }; continue }
+        let .Some(old) = from[s].of.far else { if !far.put_columns(from[s].cells(wanted[s].1, m)?, wanted[s].0, out.count)? { fail no_way_apart() }; continue }
+        if !far.add_from(old.at_rows(from[s].rows), wanted[s].1, wanted[s].0, from[s].there, out.count, m)? { fail no_way_apart() }
+    }
+    out.cols = still_apart(out.count, out.columns.len())
+    out.far = .Some(far)
+    out
+}
+
+priv fn Given_rows.size_of(g: Given_rows, at: u64, count: u64) -> u64 {
+    let n: u64 = match g.of.far { .Some(f) => if f.rows() == 0 { 0 } else { (f.size([at], 0, f.groups.len()).to_f64() * (count.to_f64() / f.rows().to_f64())).to_u64() }, .None => if g.of.count == 0 { 0 } else { (g.of.cols[at].held().to_f64() * (count.to_f64() / g.of.count.to_f64())).to_u64() } }
+    n + 1
+}
+
+/// All cells of these columns, in memory.
+fn Given_rows.cells(g: Given_rows, which: Vec<u64>, m: Memory) -> Vec<Col> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out: Vec<Col> = []
+    if which.len() == 0 { return out }
+    if g.of.count == 0 { for _ in which { out.push(Col.of(Vec.filled(g.rows.len(), .Null))) }; return out }
+    let got: Vec<Col> = match g.of.far { .Some(f) => f.at_rows(g.rows).taken(which, 0, g.rows.len(), m)?, .None => { let own: Vec<Col> = []; for i in which { own.push(g.of.cols[i].pick(g.rows)) }; own } }
+    if g.there.len() == 0 { return got }
+    let places = in_places(g.rows.len())
+    for c in got { out.push(c.pick_or_null(places, g.there)) }
+    out
+}
+
+/// Which rows are in which part, when the parts follow each other in the order of `by`. Rows that are equal there are in one part.
+fn rows_by_range(t: Table, by: Vec<Expr>, order: Vec<Key>, parts: u64, mut m: Memory) -> Vec<Vec<u64>> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(far) = t.far else { fail no_way_apart() }
+    let which: Vec<u64> = []
+    for k in by { real_columns_in(k, t.columns.len(), mut which) }
+    // Some rows, evenly from everywhere, show where the parts begin.
+    let few: Vec<u64> = []
+    let step = t.count / (parts * 64) + 1
+    let r: u64 = 0
+    while r < t.count { few.push(r); r += step }
+    let some = t.at_rows(far, few).with_cells(which, m)?
+    let shown: Vec<Col> = []
+    for k in by { shown.push(column(k, some.cols, few.len(), mut m)?) }
+    let line = places_by(shown, order, few.len(), .None)
+    let begins: Vec<Vec<Value>> = []
+    for p in 1..parts {
+        let v = values_at(shown, line[p * few.len() / parts])
+        if begins.len() == 0 || order_of(begins[begins.len() - 1], v, order) != 0 { begins.push(v) }
+    }
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..begins.len() + 1 { out.push([]) }
+    let many = t.rows_at_a_time(far, which, m)
+    let a: u64 = 0
+    while a < t.count {
+        let b = if a + many < t.count { a + many } else { t.count }
+        let piece = t.between(far, a, b).with_cells(which, m)?
+        let cols: Vec<Col> = []
+        for k in by { cols.push(column(k, piece.cols, b - a, mut m)?) }
+        let part: Vec<u64> = Vec.filled(b - a, 0)
+        let page = lot(PAGE_ROWS, b - a)
+        std.tasks.par_for_chunks_mut(mut part, page, |q, mut own| { for i in 0..own.len() {
+            let row = values_at(cols, q * page + i)
+            let (low, high): (u64, u64) = (0, begins.len())
+            while low < high { let mid = (low + high) / 2; if order_of(begins[mid], row, order) <= 0 { low = mid + 1 } else { high = mid } }
+            own[i] = low
+        } })
+        for i in 0..b - a { out[part[i]].push(a + i) }
+        a = b
+    }
+    out
+}
+
+priv fn values_at(cols: Vec<Col>, i: u64) -> Vec<Value> { let v: Vec<Value> = []; for c in cols { v.push(c.at(i)) }; v }
+
+/// Where the rows are cannot be said of parts.
+fn parts_unknown(p: Parts) -> Parts { match p { .Gathered(g) => .Gathered(Gathered { hard: g.hard.clone(), windows: g.windows, below: .None, sorted: g.sorted, tasks: if g.tasks is .Of(_) { .Unknown } else { g.tasks.clone() } }), .Known(k) if k.len() == 1 => .Known(k.clone()), _ => .Unknown } }
+
+/// `lay` for columns that are in files too, in the order of the rows of `t`.
+fn Table.lay_far(mut t: Table, new: Far, m: Memory) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(old) = t.far else { fail no_way_apart() }
+    let far = old.clone()
+    let (base, from, there) = far.rows_there(t.count)
+    let which = in_places(new.leaves.len())
+    let size = new.size(which, 0, new.groups.len())
+    let most = if size == 0 { base } else { (new.rows().to_f64() * at_once(m).to_f64() / size.to_f64()).to_u64() }
+    let (g, at): (u64, u64) = (0, 0)
+    while g < far.groups.len() {
+        let end = g
+        let n: u64 = 0
+        while end < far.groups.len() && (n == 0 || n + far.groups[end].rows <= most) { n += far.groups[end].rows; end += 1 }
+        let got: Vec<Col> = if new.rows() == 0 { [] } else { new.at_rows(from[at..at + n].to_vec()).taken(which, 0, n, m)? }
+        let places = in_places(n)
+        let pieces: Vec<Col> = []
+        for c in got {
+            let own = c.pick_or_null(places, there[at..at + n])
+            let k: u64 = 0
+            for x in g..end { pieces.push(own.cut(k, k + far.groups[x].rows)); k += far.groups[x].rows }
+        }
+        let .Some(laid) = Python.laid(pieces) else { fail no_way_apart() }
+        let before = far.files.len()
+        for f in laid.files { far.files.push(FarFile { path: f.clone(), size: 0, time: OURS }) }
+        for x in g..end { for k in which { let c = laid.chunks[k * (end - g) + x - g]; c.file += before; far.groups[x].chunks.push(c) } }
+        at += n
+        g = end
+    }
+    for _ in which { far.leaves.push(own_leaf()) }
+    t.far = .Some(far)
+    for c in still_apart(t.count, which.len()) { t.cols.push(c.clone()) }
+}
+
+priv fn holds_double(t: Type) -> bool { match t { .Double | .Float => true, .List { of, .. } => holds_double(of.view()), .Record(fields) => { for f in fields { if holds_double(f.kind) { return true } }; false }, .Map { key, value, .. } => holds_double(key.view()) || holds_double(value.view()), _ => false } }
+
+/// Without -0.0 in the columns `which`, as keys are.
+fn Table.plain_apart(t: Table, which: Vec<u64>, m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let some: Vec<u64> = []
+    for i in which { if holds_double(t.columns[i].kind) && !some.contains(i) { some.push(i) } }
+    let .Some(far) = t.far else { return copy_of(t) }
+    if some.len() == 0 { return copy_of(t) }
+    let new: Vec<Col> = []
+    for c in far.taken(some, 0, t.count, m)? { new.push(c.plain()) }
+    let wide = copy_of(t)
+    wide.lay(new)?
+    let made: Vec<Expr> = []
+    for i in 0..t.columns.len() { made.push(.At(i)) }
+    for k in 0..some.len() { made[some[k]] = .At(t.columns.len() + k) }
+    let out = copy_of(t)
+    out.far = .Some(wide.made_apart(made, Vec.filled(made.len(), false), m)?)
+    out
+}
+
+/// The first `n` columns.
+fn Table.narrowed(move t: Table, n: u64) -> Table {
+    let out = t
+    out.columns.truncate(n)
+    out.cols.truncate(n)
+    if out.far is .Some(f) { let own = f.clone(); own.leaves.truncate(n); for g in mut own.groups { g.chunks.truncate(n) }; out.far = .Some(own) }
+    out
+}

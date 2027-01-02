@@ -1,0 +1,147 @@
+/// Columns of Delta that become wider when other rows come: whole numbers of more bytes, and structs with more fields.
+namespace ferrorod
+
+/// How wide a whole number is that Delta makes wider by itself.
+priv fn whole_width(t: Type) -> u64 { match t { .Tiny => 1, .Small => 2, .Int => 3, _ => 0 } }
+
+/// The type of a column after rows of the type `a` came to one of the type `b`, and whether that is another one.
+fn kinds_merged(a: Type, b: Type, name: str) -> (Type, bool) fails { SqlError } {
+    if a is .Null { fail unsupported("adding ${sql_name(a)} to a column of ${sql_name(b)}") }
+    match b {
+        .Record(own) => if a is .Record(more) { return fields_merged(more, own, name)? },
+        .List { of: y, nulls } => if a is .List { of: x, .. } {
+            let (k, grew) = kinds_merged(x.view(), y.view(), name)?
+            return (.List { of: Box.new(k), nulls }, grew)
+        },
+        .Map { key: k2, value: v2, nulls } => if a is .Map { key: k1, value: v1, .. } {
+            let (k, grew) = kinds_merged(k1.view(), k2.view(), name)?
+            let (v, also) = kinds_merged(v1.view(), v2.view(), name)?
+            return (.Map { key: Box.new(k), value: Box.new(v), nulls }, grew || also)
+        },
+        _ => {},
+    }
+    if a == b { return (b.clone(), false) }
+    let (x, y) = (whole_width(a), whole_width(b))
+    if x > 0 && y > 0 { return if x > y { (a.clone(), true) } else { (b.clone(), false) } }
+    fail SqlError { class: "DELTA_FAILED_TO_MERGE_FIELDS", message: "Failed to merge fields '$name' and '$name'" }
+}
+
+priv fn fields_merged(more: Vec<Field>, own: Vec<Field>, name: str) -> (Type, bool) fails { SqlError } {
+    let out: Vec<Field> = []
+    let grew = false
+    for f in own {
+        let kind = f.kind.clone()
+        if field_called(more, f.name) is .Some(i) { let (k, wider) = kinds_merged(more[i].kind, f.kind, name)?; kind = k; if wider { grew = true } }
+        out.push(Field { name: f.name.clone(), kind, nullable: f.nullable, notes: f.notes.clone() })
+    }
+    for f in more { if field_called(own, f.name) is .None { out.push(Field { name: f.name.clone(), kind: opened(f.kind), nullable: true }); grew = true } }
+    (.Record(out), grew)
+}
+
+priv fn field_called(fields: Vec<Field>, name: str) -> Option<u64> { for i in 0..fields.len() { if same_name(fields[i].name, name) { return .Some(i) } }; .None }
+
+/// Whether structs have the same fields in the same places.
+priv fn laid_alike(a: Type, b: Type) -> bool {
+    match a {
+        .Record(xs) => if b is .Record(ys) {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !same_name(xs[i].name, ys[i].name) || !laid_alike(xs[i].kind, ys[i].kind) { return false } }
+            true
+        } else { true },
+        .List { of: x, .. } => if b is .List { of: y, .. } { laid_alike(x.view(), y.view()) } else { true },
+        .Map { key: k1, value: v1, .. } => if b is .Map { key: k2, value: v2, .. } { laid_alike(k1.view(), k2.view()) && laid_alike(v1.view(), v2.view()) } else { true },
+        _ => true,
+    }
+}
+
+/// The type of what `laid_as` makes: the fields of `to`, with the types that they have in `from`.
+priv fn kind_laid_as(from: Type, to: Type) -> Type {
+    match to {
+        .Record(ys) => if from is .Record(xs) {
+            let out: Vec<Field> = []
+            for y in ys { out.push(match field_called(xs, y.name) {
+                .Some(i) => Field { name: y.name.clone(), kind: kind_laid_as(xs[i].kind, y.kind), nullable: true },
+                .None => Field { name: y.name.clone(), kind: y.kind.clone(), nullable: true },
+            }) }
+            return .Record(out)
+        },
+        .List { of: y, .. } => if from is .List { of: x, .. } { return .List { of: Box.new(kind_laid_as(x.view(), y.view())), nulls: true } },
+        .Map { key: k2, value: v2, .. } => if from is .Map { key: k1, value: v1, .. } { return .Map { key: Box.new(kind_laid_as(k1.view(), k2.view())), value: Box.new(kind_laid_as(v1.view(), v2.view())), nulls: true } },
+        _ => {},
+    }
+    from.clone()
+}
+
+priv fn fields_laid_as(vs: Vec<Value>, xs: Vec<Field>, ys: Vec<Field>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for y in ys { out.push(match field_called(xs, y.name) { .Some(i) => laid_as(vs[i], xs[i].kind, y.kind), .None => .Null }) }
+    out
+}
+
+/// A value with its fields in the places that they have in `to`, and NULL for those that it lacks.
+fn laid_as(v: Value, from: Type, to: Type) -> Value {
+    match v {
+        .Record(vs) => if from is .Record(xs) { if to is .Record(ys) { return .Record(fields_laid_as(vs, xs, ys)) } },
+        .List(vs) => if from is .List { of: x, .. } { if to is .List { of: y, .. } {
+            let out: Vec<Value> = []
+            for i in vs { out.push(laid_as(i, x.view(), y.view())) }
+            return .List(out)
+        } },
+        .Map(vs) => if from is .Map { key: k1, value: v1, .. } { if to is .Map { key: k2, value: v2, .. } {
+            let out: Vec<Value> = []
+            for i in vs { if i is .Record(pair) { out.push(.Record([laid_as(pair[0], k1.view(), k2.view()), laid_as(pair[1], v1.view(), v2.view())])) } }
+            return .Map(out)
+        } },
+        _ => {},
+    }
+    v.clone()
+}
+
+/// Whether a file with columns of the type `from` can be read as `to`: its structs lack fields, or have more of them.
+fn fits_laid(from: Type, to: Type) -> bool {
+    if laid_alike(from, to) || !shares_fields(from, to) { return false }
+    let made: Option<(Type, bool)> = try { .Some(kinds_merged(kind_laid_as(from, to), to, "")?) } catch { SqlError { .. } => .None }
+    match made { .Some((_, grew)) => !grew, .None => false }
+}
+
+/// Spark makes NULL of a struct of which a file has no field at all.
+priv fn shares_fields(from: Type, to: Type) -> bool {
+    match to {
+        .Record(ys) => if from is .Record(xs) {
+            let some = false
+            for y in ys { if field_called(xs, y.name) is .Some(i) { some = true; if !shares_fields(xs[i].kind, y.kind) { return false } } }
+            some
+        } else { true },
+        .List { of: y, .. } => if from is .List { of: x, .. } { shares_fields(x.view(), y.view()) } else { true },
+        .Map { value: y, .. } => if from is .Map { value: x, .. } { shares_fields(x.view(), y.view()) } else { true },
+        _ => true,
+    }
+}
+
+/// Gives the structs in a column the fields of `to`.
+fn lay_column(mut t: Table, at: u64, to: Type) {
+    let from = t.columns[at].kind.clone()
+    if laid_alike(from, to) { return }
+    let out: Vec<Value> = Vec.with_capacity(t.count)
+    for i in 0..t.count { out.push(laid_as(t.cols[at].at(i), from, to)) }
+    t.cols[at] = Col.of(out)
+    t.columns[at].kind = kind_laid_as(from, to)
+}
+
+/// The structs that a MERGE makes wider: those of the target get the new fields, and those of the source the same places.
+fn widen_for_merge(mut target: Table, mut source: Table) -> bool {
+    let wider = false
+    for i in 0..source.columns.len() {
+        let .Some(j) = place_in(target.columns, source.columns[i].name) else { continue }
+        let (a, b) = (source.columns[i].kind.clone(), target.columns[j].kind.clone())
+        if laid_alike(a, b) { continue }
+        // Types that do not go together are the matter of whoever casts them.
+        let made: Option<(Type, bool)> = try { .Some(kinds_merged(a, b, "")?) } catch { SqlError { .. } => .None }
+        let .Some((k, grew)) = made else { continue }
+        if grew { wider = true }
+        lay_column(mut target, j, k)
+        target.columns[j].kind = k.clone()
+        lay_column(mut source, i, k)
+    }
+    wider
+}

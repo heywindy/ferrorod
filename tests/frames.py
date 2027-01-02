@@ -227,8 +227,8 @@ def run(s, program, frame):
 
 def stop():
     for p in STARTED:
-        try: os.killpg(p, signal.SIGKILL)
-        except ProcessLookupError: pass
+        try: os.killpg(p, signal.SIGKILL); os.waitpid(p, 0)
+        except (ProcessLookupError, ChildProcessError): pass
 
 
 def main():

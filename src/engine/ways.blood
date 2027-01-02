@@ -1,0 +1,87 @@
+/// Which way a step goes. A large table is divided and worked on by all cores, a small one is not worth it, and a table that does not fit into
+/// memory lies in files. The answer never depends on the way, and that is a law that can be tested: FERROROD_PATHS=large takes the way of large
+/// tables for every table, also for one with three rows, and FERROROD_PATHS=small takes the plain way for all of them.
+///
+/// So every number at which something changes stands here, and is asked for with `beyond`, `near`, `lot` or `batch`. tests/ways.py looks whether one
+/// stands somewhere else. docs/paths.md says what each of them does.
+namespace ferrorod
+
+/// From so many rows on they are shared out over the cores.
+const MANY: u64 = 131072
+/// So many rows are a piece for one core.
+const PIECE: u64 = 65536
+/// From so many rows on the rows of a GROUP BY are put in a line, group after group, and windows are worked out side by side.
+const FEW: u64 = 8192
+/// From so many rows on what has no fast way is worked out row by row on all cores.
+const SHARED: u64 = 8192
+/// From so many rows on it pays to look at an expression before it is worked out.
+const SOME: u64 = 16
+/// From so many rows on it is tried whether an expression depends on few values. Then it is worked out once for each of them.
+const SAMPLED: u64 = 2048
+/// From so many items on `IN` looks them up.
+const LISTED: u64 = 17
+/// From so many values on a set of a group is found by hashes.
+const HASHED: u64 = 16
+/// Up to so many values the order of a set is known without the partitions. That is a fact about Spark and no way to choose, so no switch moves it.
+const SURE_SET: u64 = 11
+/// Up to so many items a list that is written in the query is not made for a lambda.
+const WRITTEN: u64 = 64
+/// So many items of lists are looked at together.
+const TOGETHER: u64 = 65536
+/// So many pairs are asked at a time when every row meets every other.
+const PAIRS: u64 = 262144
+/// The first rows of an ORDER BY are looked for without sorting the others, if they are fewer than this and than a part of all.
+const FIRST_ROWS: u64 = 1024
+const FIRST_SHARE: u64 = 16
+/// From so many groups on the partitions are added up one after the other, with room for one set of sums.
+const MANY_SUMS: u64 = 4097
+/// Keys with so many bits are sorted as numbers.
+const KEY_BITS: u64 = 63
+/// The rows of a page and of a group in files that are written anew.
+const PAGE_ROWS: u64 = 16384
+const LOT_ANEW: u64 = 16384
+/// So many rows of a table at rest lie together, or fewer when they are wide: a chunk is what has to be in memory for one of its rows.
+const LOT: u64 = 65536
+/// Of a table with more rows nobody writes down in which partition each of them is.
+const FOLLOWED: u64 = 100000
+/// A file of Parquet with fewer bytes is read as a whole.
+const FAR_FROM: u64 = 1048576
+/// A table with fewer bytes is not worth a file.
+const REST_FROM: u64 = 1048576
+/// From so many views on it is looked first which of them a query can mean.
+const MANY_VIEWS: u64 = 9
+/// So many queries are remembered.
+const TREES: u64 = 64
+const STEPS: u64 = 4096
+const STEP_COLUMNS: u64 = 262144
+const NEW_STEPS: u64 = 64
+/// So many bytes of rows of a part are kept for the places in a plan that are still to come.
+const KEPT_BYTES: u64 = 67108864
+
+pub const BY_SIZE: u64 = 0
+pub const AS_LARGE: u64 = 18446744073709551615
+pub const AS_SMALL: u64 = 18446744073709551614
+/// No table is so large, and it can be added to a number of rows.
+const NEVER: u64 = 1099511627776
+
+/// Every step that shares its work out asks this service how, so it also says which way. No machine has as many threads as `AS_SMALL`.
+pub layer Paths(way: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn carrier_limit() -> u64 { if way == BY_SIZE { std.tasks.Tasks.carrier_limit() } else { way } }
+    fn width() -> u64 { if way == AS_LARGE { 3 } else if way == AS_SMALL { 1 } else { std.tasks.Tasks.width() } }
+    ..
+}
+
+fn as_large() -> bool needs { std.tasks.Tasks } { std.tasks.Tasks.carrier_limit() == AS_LARGE }
+fn as_small() -> bool needs { std.tasks.Tasks } { std.tasks.Tasks.carrier_limit() == AS_SMALL }
+
+/// From how many on the other way is taken, which is for many.
+fn beyond(n: u64) -> u64 needs { std.tasks.Tasks } { if as_large() { 1 } else if as_small() { NEVER } else { n } }
+
+/// Up to which number a way is taken that is only good for few.
+fn near(n: u64) -> u64 needs { std.tasks.Tasks } { if as_large() { 0 } else { n } }
+
+/// How many of `count` rows are one piece. As large there are three pieces, however few rows there are.
+fn lot(n: u64, count: u64) -> u64 needs { std.tasks.Tasks } { if as_large() { count / 3 + 1 } else if as_small() { NEVER } else { n } }
+
+/// How many are looked at together.
+fn batch(n: u64) -> u64 needs { std.tasks.Tasks } { if as_large() { 3 } else if as_small() { NEVER } else { n } }

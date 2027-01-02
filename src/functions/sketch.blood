@@ -5,8 +5,44 @@ fn is_sketch(name: str) -> bool { name == "percentile_cont" || name == "percenti
 
 priv fn real(x: f64) -> Expr { .Literal { value: .Double(x), kind: .Double } }
 
+priv fn out_of_range(what: str, range: str, now: str) -> SqlError { SqlError { class: "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE", message: "The $what must be between $range (current value = $now)" } }
+
+/// `count_min_sketch` makes no DOUBLE of what it gets.
+priv fn sketch_kinds(name: str, args: Vec<Expr>, scope: Scope) -> () fails { SqlError } {
+    if name != "count_min_sketch" { return }
+    for (i, which) in [(1u64, "second"), (2, "third"), (3, "4th")] {
+        let given = bind(args[i], scope)?.kind
+        if given is .Null { continue }
+        if i < 3 && !(given is .Double) { fail unexpected(which, "\"DOUBLE\"", given) }
+        if i == 3 && !given.is_whole() { fail unexpected(which, "(\"INT\" or \"BIGINT\")", given) }
+    }
+}
+
+/// Whether the constant `v` at the place `i` is one that the aggregate can work with.
+priv fn sketch_limits(name: str, i: u64, v: Value) -> () fails { SqlError } {
+    if v is .Double(x) && name == "count_min_sketch" {
+        if x <= 0.0 { fail out_of_range(if i == 1 { "eps" } else { "confidence" }, if i == 1 { "(0.0, 1.7976931348623157E308]" } else { "(0.0, 1.0]" }, "${java_double(x)}D") }
+        if x >= 1.0 && i == 2 { fail out_of_range("confidence", "(0.0, 1.0]", "${java_double(x)}D") }
+        if x != x || x - x != 0.0 { fail unsupported("count_min_sketch with ${java_double(x)}") }
+    }
+    if name == "histogram_numeric" || name.contains("percentile") && i == 2 {
+        let n = as_double(cast(v, .Double)?)
+        if name == "histogram_numeric" && n < 2.0 { fail out_of_range("nb", "[2, 2147483647]", "${n.to_i64()}") }
+        if name != "histogram_numeric" && (n < 1.0 || n > 2147483647.0) { fail out_of_range("accuracy", "(0, 2147483647]", "${n.to_i64()}L") }
+        if n > 2147483647.0 { fail SqlError { class: "CAST_OVERFLOW", message: "The value ${n.to_i64()}L of the type \"BIGINT\" cannot be cast to \"INT\" due to an overflow" } }
+    }
+}
+
+/// How many values there are with `n` more. Beyond 2^52 a DOUBLE does not count them one by one.
+priv fn counted_on(total: i64, n: i64) -> i64 fails { SqlError } { if n > 4503599627370496 - total { fail unsupported("a percentile of so many values") }; total + n }
+
+/// What an aggregate of this file reads, and an error that names it.
+fn bind_sketch(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlError } {
+    sketch_argument(name, args, scope) catch { e => fail if name.starts_with("percentile_c") || name.starts_with("percentile_d") { e } else { about(e, call_of(name, args), scope) } }
+}
+
 /// All that such an aggregate has to know, as one struct.
-fn sketch_argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlError } {
+priv fn sketch_argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { SqlError } {
     let most: u64 = match name { "approx_count_distinct" => 2, "count_min_sketch" => 4, _ => 3 }
     let least: u64 = match name { "approx_count_distinct" => 1, "count_min_sketch" => 4, _ => 2 }
     if name == "histogram_numeric" { most = 2 }
@@ -32,9 +68,10 @@ fn sketch_argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { Sq
     } else if name == "percentile_approx" || name == "approx_percentile" || name == "histogram_numeric" {
         if !(kind.is_whole() || kind.is_float() || kind is .Date || kind is .Moment || kind is .Local) { fail unsupported("$name of ${sql_name(kind)}") }
     }
+    sketch_kinds(name, args, scope)?
     for i in 1..args.len() {
         if name == "percentile" && i == 2 { list.push(args[2].clone()); continue }
-        let b = bind(args[i], Scope.of([], m.zone.old)) catch { SqlError { .. } => fail SqlError { class: "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", message: "the input of `$name` should be a foldable expression" } }
+        let b = bind(args[i], Scope.of([], m.zone.old, m.zone.asks)) catch { e => fail or_ours(e, SqlError { class: "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", message: "the input of `$name` should be a foldable expression" }) }
         let v = eval(b.what, [], mut m)?
         if v is .Null { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_NULL", message: "an argument of `$name` must not be null" } }
         if name.contains("percentile") && i == 1 {
@@ -46,6 +83,7 @@ fn sketch_argument(name: str, args: Vec<Expr>, scope: Scope) -> Bound fails { Sq
             }
         }
         if name == "approx_count_distinct" && !(b.kind is .Double || b.kind is .Decimal { .. }) { fail SqlError { class: "_LEGACY_ERROR_TEMP_1104", message: "The second argument should be a double literal." } }
+        sketch_limits(name, i, v)?
         let shape: Type = if b.kind is .List { .. } { list_of(.Double, false) } else if i == 1 || name != "count_min_sketch" { .Double } else { .Double }
         list.push(.Known { value: if name == "count_min_sketch" && i == 3 { v } else { cast(v, shape)? }, kind: if name == "count_min_sketch" && i == 3 { b.kind } else { shape }, nullable: false })
     }
@@ -125,7 +163,7 @@ fn sketch_result(name: str, rows: Vec<Value>, last: Value, together: bool) -> Va
             if given.len() > 4 { if given[4] == Value.Bool(true) { pairs.reverse() } }
             let sums: Vec<i64> = []
             let total: i64 = 0
-            for p in pairs { total += p.1; sums.push(total) }
+            for p in pairs { total = counted_on(total, p.1)?; sums.push(total) }
             let out: Vec<Value> = []
             for p in shares {
                 if name == "percentile_disc" { out.push(.Double(pairs[reaches(sums, (total.to_f64() * as_double(p)).ceil().to_i64())].0)); continue }
@@ -197,8 +235,11 @@ priv fn JavaRandom.double(mut r: JavaRandom) -> f64 { let high = r.next(26) << 2
 /// The bytes of a count-min sketch.
 @overflow(wrap)
 priv fn count_min(values: Vec<Value>, kind: str, eps: f64, sure: f64, seed: i64) -> Value fails { SqlError } {
-    let wide = (2.0 / eps).ceil().to_i64()
-    let deep = (-(1.0 - sure).ln() / 2.0f64.ln()).ceil().to_i64()
+    let across = (2.0 / eps).ceil()
+    let deep = (-strict_log1p(-sure) / 2.0f64.ln()).ceil().to_i64()
+    // With 8 bytes for each, at most what a single value may take.
+    if across * deep.to_f64() > 8388608.0 || across < 1.0 || across > 2147483647.0 { fail unsupported("a count_min_sketch of this size") }
+    let wide = across.to_i64()
     let dice = JavaRandom.new(signed32(seed.to_u64() & 0xffffffff))
     let by: Vec<u64> = []
     for _ in 0..deep { loop {

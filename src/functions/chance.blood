@@ -8,14 +8,16 @@ pub enum Parts {
     Unknown,
     /// Rows that came with the question. Spark works them out at once, as if in one partition, and spreads them only when it must.
     Local,
-    /// The same, but Spark reads them only when it runs.
-    Handed,
+    /// The rows of `createDataFrame` with a JVM, so many in each: an RDD, which Spark reads only when it runs.
+    Handed(Vec<u64>),
     /// Over all cores.
     Spread,
-    /// What is left of so many rows that were spread over all cores.
+    /// What is left of so many rows that were spread over all cores, while nobody has told how many there are.
     Thinned { of: u64, kept: Vec<u64> },
-    /// So many rows in each.
+    /// So many rows in each. Of a single one Spark knows beforehand that it is one (`is_planned_as_one`).
     Known(Vec<u64>),
+    /// The same for rows that lie in line, of files and after conditions and joins. It says of a large table what `Homes` says of each row of a small one.
+    Counted { sizes: Vec<u64>, dealt: bool },
     /// The same, but which rows are where depends on more than we follow.
     Mixed(Vec<u64>),
     /// The partition of each row. `ways`: Spark may take any of these. `dealt`: somebody asked for these partitions, so they may be good enough for what comes next.
@@ -29,54 +31,275 @@ pub enum Parts {
 /// `hard`: the columns that only the groups or the windows can give. While nobody reads them, Spark leaves windows out, and groups
 /// as well when equal rows do not matter to the next ones. `sorted`: an ORDER BY did it, which only a join ignores. Then `below` counts: which row came from which partition.
 @derive(Eq)
-pub struct Gathered { pub hard: Vec<bool>, pub windows: bool, pub below: Option<Vec<(u64, u64)>>, pub sorted: bool = false }
+pub struct Gathered { pub hard: Vec<bool>, pub windows: bool, pub below: Option<Vec<(u64, u64)>>, pub sorted: bool = false, pub takes: Takes = .First, pub tasks: Tasks = .One, pub over: Over = Over {}, pub unread: Vec<Unread> = [] }
+
+/// How the rows stand when nobody reads the columns `of`: Spark leaves out the aggregates or the windows that give them, and with these the order that they made.
+/// `line`: the rows then, as they are counted now. `parts`: where they are, one entry.
+/// `bytes`: how they were sent, where that is another way than with what goes.
+@derive(Eq)
+pub struct Unread { pub inside: Inside = Inside {}, pub of: Vec<bool>, pub line: Vec<u64>, pub parts: Vec<Parts>, pub stands: Stands, pub bytes: Option<Weight> = .None }
+
+/// How many tasks give rows that an exchange brought together. `One`: a single one read all of it, as it was little. `Alone`: there is one by the plan. `Of`: so many rows each.
+@derive(Eq)
+pub enum Tasks { One, Alone, Of(Vec<u64>), Unknown }
 
 /// `ways`: as for `Homes`, with the join; none when nobody can say. `alone`: the same without it. `hard`: the columns that need the join.
+/// `fed`: for a LIMIT right above, which row each of them was in its partition of the side that stays (`Fed`).
 /// `firm`: the rows stay where they are also when a condition makes an inner join of it.
 @derive(Eq)
-pub struct Joined { pub ways: Vec<Vec<u64>>, pub alone: Vec<Parts>, pub hard: Vec<bool>, pub firm: bool }
+pub struct Joined { pub ways: Vec<Vec<u64>>, pub alone: Vec<Parts>, pub hard: Vec<bool>, pub firm: bool, pub one: bool = false, pub fed: Option<Fed> = .None }
 
-/// Above so many rows nobody writes down where each of them is.
-priv const FOLLOWED: u64 = 100000
+/// What a LIMIT over an outer join has to know. `place`: which row each was in its partition of the side that stays, of which each partition gives its first rows only.
+/// `home`: where it goes of so many `ways`. Empty: it makes no difference.
+@derive(Eq)
+pub struct Fed { pub place: Vec<u32> = [], pub home: Vec<u64> = [], pub ways: u64 }
+
 /// Spark sends a side of a join to every partition of the other when it takes it for no larger than this.
-priv const SENT: f64 = 10485760.0
+const SENT: f64 = 10485760.0
+
+/// Whether the right side of an inner join is sent to where the left one is, for sure.
+fn is_sent(left: Weight, right: Weight) -> bool { right.high > 0.0 && right.high <= right.bound && right.high <= left.low }
+
+/// Whether the left side of a join with `=` stays where it is and the right one is sent there, or the other way round. `None`: nobody can say, or both are moved.
+fn sent_right(kind: Joining, left: Weight, right: Weight) -> Option<bool> {
+    // A hint goes before the sizes. Where both sides have one that says `broadcast`, the smaller one goes, and one for a join by sorting or hashing sends both.
+    let (hint_left, hint_right) = (left.sent == .Some(true) && (kind is .Inner || kind is .Right), right.sent == .Some(true) && !(kind is .Right || kind is .Full))
+    if hint_left != hint_right { return .Some(hint_right) }
+    if !hint_left && (left.sorted || right.sorted || is_looked_up(kind, left, true) || is_looked_up(kind, right, false)) { return .None }
+    let (few, few_left) = (right.high > 0.0 && (hint_right || right.high <= right.bound), left.high > 0.0 && (hint_left || left.high <= left.bound))
+    match kind {
+        .Left | .Semi | .Anti => if few { .Some(true) } else { .None },
+        .Right => if few_left { .Some(false) } else { .None },
+        .Inner => if few && right.high <= left.low { .Some(true) } else if few_left && right.low > left.high { .Some(false) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether a hint makes a table of this side, in which the rows of the other one are looked up after both were sent by the key. Of a SEMI or ANTI JOIN that is never the left one,
+/// and then the hint says nothing.
+fn is_looked_up(kind: Joining, w: Weight, left: bool) -> bool { w.sent == .Some(false) && !w.sorted && !(left && (kind is .Semi || kind is .Anti)) }
 
 /// What Spark takes a row for.
 priv fn taken_for(t: Type) -> f64 {
     match t {
         .Text => 20.0,
         .Long | .Double | .Moment | .Local => 8.0,
-        .Bool => 1.0,
+        .Bool | .Tiny | .Null => 1.0,
+        .Small => 2.0,
+        .Int | .Float | .Date => 4.0,
+        .Span { from, .. } => if from <= 1 { 4.0 } else { 8.0 },
+        .Calendar => 16.0,
+        .Variant => 2048.0,
         .Decimal { precision, .. } => if precision <= 18 { 8.0 } else { 16.0 },
         .Binary => 100.0,
         .List { of, .. } => taken_for(of.view()),
         .Map { key, value, .. } => taken_for(key.view()) + taken_for(value.view()),
         .Record(fields) => { let sum = 0.0; for f in fields { sum += taken_for(f.kind) }; sum },
-        _ => 20.0,
     }
 }
 fn row_width(columns: Vec<Column>) -> f64 { let sum = 8.0; for c in columns { sum += taken_for(c.kind) }; sum }
 
 /// Spark reckons with a number of rows and what their columns take. The number stays the same through all steps that only choose columns, so it is what a table remembers.
-fn weight_of(rows: f64) -> Weight { Weight { low: rows, high: rows } }
+fn weight_of(rows: f64) -> Weight { Weight { low: rows, high: rows, holds: .Some([]) } }
 /// Rows that a program handed over, which Spark takes for larger than anything.
+fn weight_of_range(t: Table, step: i64) -> Weight { let w = weight_of(t.count.to_f64() / 2.0); w.rises = if step > 0 { .Some(0) } else { .None }; w }
 fn weight_of_handed() -> Weight { weight_of(1000000000000000000.0) }
 /// A table in files. How large these would be is known roughly.
-fn weight_of_files(t: Table) -> Weight { let w = row_width(t.columns); Weight { low: 100.0 / w, high: t.count.to_f64() * 4.0 + 50000.0 / w } }
+fn weight_of_files(t: Table) -> Weight {
+    let w = row_width(t.columns)
+    let (low, high) = bytes_of_a_file(t.columns)
+    let rows = if t.cols.any(|c| c.cells is .Unread(_)) { t.count.to_f64() * 4.0 * w } else { bytes_of_rows(t.cols, t.count, 1.0e18) }
+    let files = if t.count > SENDERS.to_u64() { SENDERS } else if t.count > 0 { t.count.to_f64() } else { 1.0 }
+    Weight { low: low / w, high: (high * (if t.stands is .Sure { 1.0 } else { files }) + rows * 1.1 + most_told_twice(t.columns, rows)) / w, holds: .Some([]) }
+}
+
+/// The same for files that are there. Those of others, and text, are as large for Spark as here. Of several it may read one alone, where a condition is about what is in them.
+fn weight_of_opened(t: Table, files: Vec<Opened>) -> Weight {
+    let w = row_width(t.columns)
+    let (least, most) = bytes_of_a_file(t.columns)
+    let (low, high): (Option<f64>, f64) = (.None, 0.0)
+    for f in files {
+        let n = f.size.to_f64()
+        let own = if f.packed { least } else { n }
+        high += if f.packed { most + n * 1.1 + most_told_twice(t.columns, n) } else { n }
+        if f.rows > 0 && own < (low ?? own + 1.0) { low = .Some(own) }
+    }
+    Weight { low: (low ?? 0.0) / w, high: high / w, holds: .Some([]) }
+}
+
+/// What a file of Parquet takes besides its rows, at least and at most: 340 tables of 1 to 200 rows that Spark wrote are within. It is never told from our own way to pack them, which is another one.
+priv fn bytes_of_a_file(columns: Vec<Column>) -> (f64, f64) {
+    let n: u64 = 0
+    for c in columns { n += leaves_in(c.kind) }
+    (250.0 + 150.0 * n.to_f64(), 600.0 + 350.0 * n.to_f64())
+}
+
+/// The smallest and the largest text of a column stand in a file several times, unless they are very long.
+priv fn most_told_twice(columns: Vec<Column>, bytes: f64) -> f64 {
+    let n: u64 = 0
+    for c in columns { if !are_numbers([c.clone()]) { n += leaves_in(c.kind) } }
+    let longest = 4096.0 * n.to_f64()
+    6.0 * if n == 0 { 0.0 } else if bytes < longest { bytes } else { longest }
+}
 /// After explode the size is still that of the rows before.
-fn weight_after(b: Weight, from: Vec<Column>, to: Vec<Column>) -> Weight { Weight { low: b.low * 8.0 / row_width(to), high: b.high * row_width(from) / 8.0 } }
+fn weight_after(b: Weight, from: Vec<Column>, to: Vec<Column>) -> Weight { Weight { low: b.low * 8.0 / row_width(to), high: b.high * row_width(from) / 8.0, holds: b.holds.clone(), gates: b.gates.clone(), rises: b.rises.clone(), zeros: b.zeros.clone() } }
+
+/// Among the names that count later: all do.
+const EACH: str = "*"
+/// Behind the name of a side: perhaps all of its columns.
+const MAY_BE: str = "?"
+
+/// Whether a column of this side counts later, besides those that are `hidden`. The others are as in `side_bytes`.
+fn may_be_read(t: Table, hidden: Vec<u64>, asked: Option<Vec<str>>, twice: Vec<str>, others: Vec<str>) -> bool {
+    let bare = 8.0
+    for i in hidden { bare += taken_for(t.columns[i].kind) }
+    side_bytes(t, hidden, asked, twice, others).1.high > bare
+}
+
+/// What the names that count later say of the columns of a side, found out in one pass: a side has many columns where many tables are joined, and each of them is named.
+/// `all`: all columns count. `said`: the names as they are. `behind`: those of `twice` that somebody said with something in front, and `far` what that was where it is neither nothing nor
+/// of the other side, with `several` where there is more than one. `whole`: what stands in front where all columns of it count, `perhaps` where they may, and `strange` that it is nobody known.
+priv struct Heads {
+    all: bool = false
+    said: Set<str>
+    twice: Set<str>
+    others: Set<str>
+    behind: Set<str>
+    far: Map<str, str>
+    several: Set<str>
+    whole: Set<str>
+    perhaps: Set<str>
+    strange: bool = false
+}
+
+priv fn Heads.of(columns: Vec<Column>, names: Vec<str>, twice: Vec<str>, others: Vec<str>) -> Heads {
+    let h = Heads { all: names.contains(EACH), said: Set.new(), twice: Set.new(), others: Set.new(), behind: Set.new(), far: Map.new(), several: Set.new(), whole: Set.new(), perhaps: Set.new() }
+    if names.len() == 0 || h.all { return h }
+    for n in twice { let _ = h.twice.insert(n.clone()) }
+    for o in others { let _ = h.others.insert(o.clone()) }
+    let known: Set<str> = Set.new()
+    let last = ""
+    for i in 0..columns.len() { if i == 0 || columns[i].of != last { last = columns[i].of.clone(); let _ = known.insert(last.lower()) } }
+    for x in names {
+        let _ = h.said.insert(x.clone())
+        let at = last_mark(x) ?? continue
+        let of = x[0..at].clone()
+        let n = x[at + 1..x.len()].clone()
+        let (each, may) = (n == EACH, n == MAY_BE)
+        if each || may {
+            if !h.others.contains(of) && !known.contains(of) { h.strange = true }
+            if each { let _ = h.whole.insert(of) } else { let _ = h.perhaps.insert(of) }
+            continue
+        }
+        if !h.twice.contains(n) { continue }
+        let _ = h.behind.insert(n.clone())
+        if of == "" || h.others.contains(of) { continue }
+        let other: Option<bool> = match h.far.get_view(n) { .Some(f) => .Some(f != of), .None => .None }
+        match other { .None => { let _ = h.far.insert(n, of) }, .Some(true) => { let _ = h.several.insert(n) }, .Some(false) => () }
+    }
+    h
+}
+
+/// Whether a column may count later, and whether it does for sure.
+priv fn Heads.column_counts(h: Heads, c: Column) -> (bool, bool) {
+    if h.all { return (true, true) }
+    let (own, name) = (c.of.lower(), c.name.lower())
+    let all = h.whole.contains(own)
+    if all && !h.others.contains(own) { return (true, true) }
+    if !h.said.contains(name) { return (h.strange || all || h.perhaps.contains(own), false) }
+    if h.twice.contains(name) { h.is_meant(name, own) } else { (true, true) }
+}
+
+/// Whether a name that both sides of a join have may mean the column of this one, and whether it does for sure. `own`: what stands in front of it here.
+priv fn Heads.is_meant(h: Heads, name: str, own: str) -> (bool, bool) {
+    if h.several.contains(name) { return (true, false) }
+    if h.far.get_view(name) is .Some(f) { if f != own { return (true, false) } }
+    let mine = own != "" && h.said.contains("$own\0$name")
+    (!h.behind.contains(name) || mine || h.said.contains("\0$name"), mine && !h.others.contains(own))
+}
 
 /// The bytes of one side of a join. `needed`: the columns of its condition. `asked`: the names that count later, or `None` when nobody knows.
-/// `twice`: names that both sides have.
-fn side_bytes(t: Table, needed: Vec<u64>, asked: Option<Vec<str>>, twice: Vec<str>) -> (Weight, Weight) {
+/// `twice`: names that both sides have, and `others`: what the columns of the other side have in front.
+fn side_bytes(t: Table, needed: Vec<u64>, asked: Option<Vec<str>>, twice: Vec<str>, others: Vec<str>) -> (Weight, Weight) {
     let (low, high): (f64, f64) = (8.0, 8.0)
+    let heads = Heads.of(t.columns, asked ?? [], twice, others)
+    // The columns that the groups send besides their keys: for sure, and perhaps.
+    let (told, more): (u64, u64) = (0, 0)
+    let hard: Vec<bool> = if t.parts is .Gathered(g) { g.hard.clone() } else { [] }
     for i in 0..t.columns.len() {
+        let (was_low, was_high) = (low, high)
         let w = taken_for(t.columns[i].kind)
-        let name = t.columns[i].name.lower()
-        if needed.contains(i) { low += w; high += w } else if asked is .Some(names) { if names.contains(name) { high += w; if !twice.contains(name) { low += w } } } else { high += w }
+        let (may, sure) = if needed.contains(i) { (true, true) } else if asked is .Some(_) { heads.column_counts(t.columns[i]) } else { (true, false) }
+        if may { high += w }
+        if sure { low += w }
+        if i < hard.len() && hard[i] { if low > was_low { told += 1 }; if high > was_high { more += 1 } }
     }
-    let n = if t.parts is .Local { weight_of(t.count.to_f64()) } else { t.bytes.clone() }
-    (Weight { low: n.low * low, high: n.high * high }, Weight { low, high })
+    let came: Option<f64> = if t.parts is .Gathered(g) && !g.windows && told == more && t.bytes.grouped is .Some(s) { s.bytes(told) } else { .None }
+    let (least, most) = if t.parts is .Local { (t.count.to_f64(), t.count.to_f64()) } else { (t.bytes.low, t.bytes.high) }
+    (Weight { low: least * low, high: most * high, sent: t.bytes.sent, sorted: t.bytes.sorted, staged: t.bytes.staged, arrives: t.bytes.arrives, came }, Weight { low, high })
+}
+
+/// What came of groups with so many columns besides their keys: a row has a bit for each column, in words of eight bytes, and eight bytes for each.
+priv fn Sent_groups.bytes(s: Sent_groups, more: u64) -> Option<f64> {
+    let .Some(rows) = s.rows else { return .None }
+    let fields = s.keys.len() + more
+    .Some((rows * 8 * (fields + (fields + 63) / 64)).to_f64())
+}
+
+/// Whether each of these columns takes eight bytes in a row that is sent.
+fn are_numbers(columns: Vec<Column>) -> bool {
+    columns.all(|c| match c.kind { .Long | .Double | .Moment | .Local | .Bool | .Tiny | .Small | .Int | .Float | .Date | .Span { .. } => true, .Decimal { precision, .. } => precision <= 18, _ => false })
+}
+
+/// What DISTINCT sends: all of its columns are keys.
+fn sent_of_distinct(columns: Vec<Column>, below: Option<Vec<(u64, u64)>>) -> Sent_groups { Sent_groups { keys: in_places(columns.len()), rows: if are_numbers(columns) { groups_sent(below) } else { .None } } }
+
+/// How many rows the partitions send of these groups. `below`: which group has rows from which partition.
+fn groups_sent(below: Option<Vec<(u64, u64)>>) -> Option<u64> {
+    let .Some(all) = below else { return .None }
+    let (met, pairs): (u64, Vec<(u64, u64)>) = (0, [])
+    for (g, p) in all { pairs.push((g + 0, p + 0)) }
+    pairs.sort_by(|a, b| if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a == b { .Equal } else { .Greater })
+    for i in 0..pairs.len() { if i == 0 || pairs[i] != pairs[i - 1] { met += 1 } }
+    .Some(met)
+}
+
+/// A side that was sent around before is weighed again when it has arrived, and then Spark may turn the join round. It counts what each task before had sent,
+/// which is at least a row for each group, and at most `SENDERS` of them.
+priv fn seen_later(w: Weight, t: Table) -> Weight {
+    if !w.staged || w.high <= 0.0 { return w.clone() }
+    let out = w.clone()
+    if w.came is .Some(x) { out.low = x; out.high = x; return out }
+    let few = t.count.to_f64() * 16.0
+    let all = w.arrives ?? (bytes_of_rows(t.cols, t.count, SENT) + (t.count * (16 + 8 * t.cols.len())).to_f64()) * SENDERS
+    if few < out.low { out.low = few }
+    if all > out.high { out.high = all }
+    out
+}
+priv const SENDERS: f64 = 1000.0
+
+/// A size that is one of two. The first of them is the likelier one.
+priv fn either_size(a: Weight, b: Weight) -> Weight {
+    let out = a.clone()
+    if b.low < out.low { out.low = b.low }
+    if b.high > out.high { out.high = b.high }
+    out.likely = .Some(middle_of(a))
+    out
+}
+
+/// What a size is most likely.
+fn middle_of(w: Weight) -> f64 { w.likely ?? (w.low * w.high).sqrt() }
+
+/// By what Spark decides in the end which side of a join is sent. A side that it takes for small from the start, and that waits for nobody, is on its way at once and stays so:
+/// only where it was to wait for groups it may turn the join round, once it has seen them.
+fn weighed_at_last(kind: Joining, a: Table, b: Table, left: Weight, right: Weight) -> (Weight, Weight) {
+    if sent_right(kind, left, right) is .Some(of_left) { if !(if of_left { right.staged } else { left.staged }) { return (left.clone(), right.clone()) } }
+    let (x, y) = (seen_later(left, a), seen_later(right, b))
+    if !left.staged || !right.staged || !(kind is .Inner) { return (x, y) }
+    // Both arrive at their own time. Spark decides by the one that is there and by what it took the other for, and looks at both only if they are there together.
+    let first = sent_right(kind, x, right)
+    if first is .Some(_) && first == sent_right(kind, left, y) && first == sent_right(kind, x, y) { return (x, y) }
+    (either_size(x, left), either_size(y, right))
 }
 
 fn weight_joined(a: (Weight, Weight), b: (Weight, Weight)) -> Weight {
@@ -85,9 +308,24 @@ fn weight_joined(a: (Weight, Weight), b: (Weight, Weight)) -> Weight {
     Weight { low: (if x < y { x } else { y }) / (a.1.high + b.1.high), high: (if p > q { p } else { q }) / (a.1.low + b.1.low - 8.0) }
 }
 
+/// What is sent when each row goes once. `None`: nobody counted what went before, or its cells are in files.
+fn Table.sent_as_it_is(t: Table) -> Option<f64> {
+    if t.is_at_rest() || t.bytes.staged && t.bytes.arrives is .None || t.cols.any(|c| c.len() != t.count) { return .None }
+    let now = bytes_of_rows(t.cols, t.count, SENT) + (t.count * 16 * (t.cols.len() + 1)).to_f64()
+    .Some(if t.bytes.arrives is .Some(x) { if x > now { x } else { now } } else { now })
+}
+
+/// The same where several tasks gave the rows.
+priv fn ways_by_task(tasks: Tasks, count: u64) -> Option<Vec<Vec<u64>>> {
+    let .Of(sizes) = tasks else { return .None }
+    let own: Vec<u64> = []
+    for p in 0..sizes.len() { for _ in 0..sizes[p] { own.push(p) } }
+    if own.len() == count { .Some([own]) } else { .None }
+}
+
 /// Where each row is, in every way that Spark may take. `None` when that is open.
 fn ways_of(t: Table, m: Memory) -> Option<Vec<Vec<u64>>> {
-    if t.count > FOLLOWED { return .None }
+    if t.count > m.followed() { return .None }
     let one: Vec<u64> = Vec.filled(t.count, 0)
     if t.count <= 1 { return .Some([one]) }
     match t.parts {
@@ -95,6 +333,7 @@ fn ways_of(t: Table, m: Memory) -> Option<Vec<Vec<u64>>> {
         .Homes { ways, .. } => return .Some(ways.clone()),
         .Joined(j) => return if j.ways.len() == 0 { .None } else { .Some(j.ways.clone()) },
         .Gathered(g) => {
+            if !g.sorted && (g.tasks is .Unknown || g.tasks is .Of(_)) { return ways_by_task(g.tasks, t.count) }
             if !g.windows && !g.sorted { return .Some([one]) }
             let .Some(below) = g.below else { return .None }
             if below.len() != t.count { return .None }
@@ -105,6 +344,7 @@ fn ways_of(t: Table, m: Memory) -> Option<Vec<Vec<u64>>> {
         .Mixed(p) => if p.len() > 1 { return .None },
         _ => (),
     }
+    // How the rows were divided is not known then, and what needs that is refused.
     let sizes = try { scanned(t, m)? } catch { SqlError { .. } => .None }
     let .Some(parts) = sizes else { return .None }
     let own: Vec<u64> = Vec.with_capacity(t.count)
@@ -112,10 +352,78 @@ fn ways_of(t: Table, m: Memory) -> Option<Vec<Vec<u64>>> {
     if own.len() == t.count { .Some([own]) } else { .None }
 }
 
-priv fn is_dealt(t: Table) -> bool { if t.parts is .Homes { dealt, .. } { dealt } else { false } }
+/// Whether Spark knows from the plan that there is one partition, and not only once it runs. Then nobody has to send the rows anywhere. So it is for a range of one piece, after
+/// LIMIT and after coalesce(1). Rows that a program handed over and those of files are sent by the key, even when they happen to lie in one partition (`brought` in spec/Joins.lean).
+fn is_planned_as_one(t: Table, m: Memory) -> bool {
+    match t.parts {
+        .Known(p) => p.len() <= 1,
+        .Spread | .Thinned { .. } => m.cores == .Some(1),
+        .Joined(j) => j.one,
+        .Gathered(g) => g.tasks is .Alone,
+        _ => false,
+    }
+}
+
+fn is_dealt(t: Table) -> bool { match t.parts { .Homes { dealt, .. } | .Counted { dealt, .. } => dealt, _ => false } }
+
+/// The partitions of rows that are made of those of `t`, in their order. It takes no more room for more rows. `None`: they are in another order, or nobody can say.
+fn still_in_line(t: Table, rows: Vec<u64>, m: Memory) -> Option<Vec<u64>> {
+    for i in 1..rows.len() { if rows[i] < rows[i - 1] { return .None } }
+    let sizes = try { scanned(t, m)? } catch { SqlError { .. } => .None }
+    let .Some(p) = sizes else { return .None }
+    .Some(counted(p, rows))
+}
+
+/// Whether Spark writes these rows as one file: from one partition, in the order that they have. That reads as the same rows in the same order, however long
+/// it is (spec/Files.lean, `one_file_in_line`). Several files come in order of their sizes, which depend on how they are packed: nobody knows that order here.
+fn is_one_file(t: Table, m: Memory) -> bool fails { SqlError } { !t.stands.is_open() && files_of(t, m)? == .Some(1) }
+
+/// As how many files Spark writes these rows. Nothing after joins and groups where nobody can know whether it puts small partitions together.
+priv fn files_of(t: Table, m: Memory) -> Option<u64> fails { SqlError } {
+    if t.count <= 1 { return .Some(1) }
+    // Who cannot say which side of a join is sent cannot say where its rows are.
+    if t.stands is .Unknown(_) || t.stands.has_no_rule() { return .None }
+    // Windows that nobody reads are left out, and then the rows are where they were.
+    if t.parts is .Gathered(g) { if g.windows && !g.hard.any(|h| h) { return .None } }
+    let .Some(parts) = scanned(t, m)? else { return .None }
+    let full: u64 = 0
+    for n in parts { if n > 0 { full += 1 } }
+    .Some(full)
+}
+
+/// What `table` becomes once the rows `from`, of which it is made, are written down.
+fn Table.in_files(mut table: Table, from: Table, m: Memory) fails { SqlError } {
+    let one = is_one_file(from, m)?
+    // Only what is known to be several files has another order than here for sure.
+    let several = from.count > 1 && (from.stands is .Open(.Files(_)) || (files_of(from, m)? ?? 1) > 1)
+    table.stands = if several { if from.stands is .Open(.Files(more)) { .Open(.Files(more.clone())) } else { .Open(.Files(if (m.cores ?? 1) > 1 { ", because the session has more than one thread" } else { "" })) } } else { from.stands.or(!one || from.stands is .Unknown(_), .Stored) }
+    table.parts = if one { in_one_file(table) } else { parts_in_files(from, m) }
+    table.bytes = weight_of_files(table)
+}
+
+/// The same when these rows come to those of a table that is in files. `table` is both.
+fn Table.in_more_files(mut table: Table, old: Table, from: Table, m: Memory) fails { SqlError } {
+    if from.count == 0 { table.stands = old.stands.clone(); table.parts = old.parts.clone() }
+    else if old.count == 0 { table.in_files(from, m)?; return }
+    else { let _ = cores_of(m)?; table.stands = .Open(.Files(", because they were written in several steps")); table.parts = parts_with_more(old, from, m) }
+    table.bytes = weight_of_files(table)
+}
+
+/// The same for a table with a folder for each value, or with buckets: nobody knows here how many files there are.
+fn Table.in_many_files(mut table: Table) { table.stands = Stands.of(table.count > 1, .Files(", because the table has partitions or buckets")); table.parts = .Unknown; table.bytes = weight_of_files(table) }
+
+/// A file is read as one partition when it is no larger than what Spark takes for the cost to open one (`one_law`). As text a number takes more room than here,
+/// and JSON names every column again.
+priv fn in_one_file(t: Table) -> Parts {
+    let size: u64 = 65536
+    for i in 0..t.cols.len() { size += t.cols[i].held() * 3 + t.count * (t.columns[i].name.len() + 4) }
+    if size <= TO_OPEN { .Counted { sizes: [t.count], dealt: false } } else { .Unknown }
+}
+/// spark.sql.files.openCostInBytes.
+const TO_OPEN: u64 = 4194304
 
 /// The partitions of a table that was written down: each of them became a file, and is read as a partition of its own while there are cores for all.
-fn parts_in_files(t: Table, m: Memory) -> Parts {
+priv fn parts_in_files(t: Table, m: Memory) -> Parts {
     let .Some(ways) = ways_of(t, m) else { return .Unknown }
     files_read(ways, m)
 }
@@ -134,7 +442,7 @@ priv fn files_read(ways: Vec<Vec<u64>>, m: Memory) -> Parts {
 }
 
 /// The same after more rows were added: they are in files of their own.
-fn parts_with_more(old: Table, new: Table, m: Memory) -> Parts {
+priv fn parts_with_more(old: Table, new: Table, m: Memory) -> Parts {
     let .Some(x) = ways_of(old, m) else { return .Unknown }
     let .Some(y) = ways_of(new, m) else { return .Unknown }
     if x.len() * y.len() > 4 { return .Unknown }
@@ -152,7 +460,7 @@ fn parts_with_more(old: Table, new: Table, m: Memory) -> Parts {
 /// The rows of a join stay where the larger side was, as long as Spark can send the other one around. `l` and `r`: from which rows they are.
 fn homes_joined(a: Table, b: Table, kind: Joining, l: Vec<u64>, r: Vec<u64>, left: Weight, right: Weight, equal: bool, m: Memory) -> Parts {
     let with = homes_with(a, b, kind, l, r, left, right, equal, m)
-    if !(kind is .Left || kind is .Right) || l.len() > FOLLOWED { return with }
+    if !(kind is .Left || kind is .Right) || l.len() > m.followed() || with is .Counted { .. } { return with }
     let ways: Vec<Vec<u64>> = if with is .Homes { ways: w, .. } { w.clone() } else { [] }
     let alone: Vec<Parts> = if kind is .Left { parts_repeated(a, l, 0, m) } else { parts_repeated(b, r, a.columns.len(), m) }
     // When each row has one match at most, the join can go in any case.
@@ -163,18 +471,18 @@ fn homes_joined(a: Table, b: Table, kind: Joining, l: Vec<u64>, r: Vec<u64>, lef
     let hard: Vec<bool> = []
     for _ in a.columns { hard.push(kind is .Right) }
     for _ in b.columns { hard.push(kind is .Left) }
-    let firm = left.high > 0.0 && right.high > 0.0 && (if kind is .Left { right.high <= left.low && right.high <= SENT } else { right.low > left.high && left.high <= SENT })
-    .Joined(Joined { ways, alone, hard, firm })
+    let firm = left.high > 0.0 && right.high > 0.0 && (if kind is .Left { right.high <= left.low && right.high <= right.bound } else { right.low > left.high && left.high <= left.bound })
+    .Joined(Joined { ways, alone, hard, firm, one: is_planned_as_one(if kind is .Left { a } else { b }, m) && !(with is .Unknown) })
 }
 
 /// Where the rows of a table are after a join gave some of them out more than once. Its columns start at `first` now. Nothing when nobody can say.
 priv fn parts_repeated(t: Table, rows: Vec<u64>, first: u64, m: Memory) -> Vec<Parts> {
     match t.parts {
-        .Gathered(g) => [.Gathered(Gathered { hard: hard_from(g.hard, first), windows: g.windows, below: if g.below is .Some(old) { .Some(pairs_again(old, t.count, rows)) } else { .None }, sorted: g.sorted })],
+        .Gathered(g) => [.Gathered(Gathered { hard: hard_from(g.hard, first), windows: g.windows, below: if g.below is .Some(old) { .Some(pairs_again(old, t.count, rows)) } else { .None }, sorted: g.sorted, tasks: if g.tasks is .Of(_) { .Unknown } else { g.tasks.clone() } })],
         .Joined(j) => {
             let alone: Vec<Parts> = []
-            for p in j.alone { for x in parts_repeated(Table { columns: [], cols: [], count: t.count, parts: p.clone() }, rows, first, m) { alone.push(x.clone()) } }
-            [.Joined(Joined { ways: ways_at(j.ways, rows), alone, hard: hard_from(j.hard, first), firm: j.firm })]
+            for p in j.alone { for x in parts_repeated(Table { columns: [], cols: [], stands: .Sure, count: t.count, parts: p.clone() }, rows, first, m) { alone.push(x.clone()) } }
+            [.Joined(Joined { ways: ways_at(j.ways, rows), alone, hard: hard_from(j.hard, first), firm: j.firm, one: j.one })]
         },
         _ => if ways_of(t, m) is .Some(w) { [.Homes { ways: ways_at(w, rows), dealt: is_dealt(t) }] } else { [] },
     }
@@ -192,22 +500,58 @@ priv fn pairs_again(old: Vec<(u64, u64)>, count: u64, rows: Vec<u64>) -> Vec<(u6
 }
 
 /// The same partitions once other columns are made of those that were there. `made`: for each of them what it reads, and whether it stands for itself only.
-fn parts_shown(p: Parts, made: Vec<(Vec<u64>, bool)>) -> Parts {
+fn parts_shown(p: Parts, made: Vec<Shown>) -> Parts {
     match p {
-        .Gathered(g) => .Gathered(Gathered { hard: hard_shown(g.hard, made), windows: g.windows, below: g.below.clone(), sorted: g.sorted }),
+        .Gathered(g) => .Gathered(Gathered { hard: hard_shown(g.hard, made), windows: g.windows, below: g.below.clone(), sorted: g.sorted, takes: g.takes.clone(), tasks: g.tasks.clone(), over: g.over.shown(made, g.hard.len()), unread: unread_shown(g.unread, made) }),
         .Joined(j) => {
             let alone: Vec<Parts> = []
-            for x in j.alone { alone.push(parts_shown(x, made)) }
-            .Joined(Joined { ways: j.ways.clone(), alone, hard: hard_shown(j.hard, made), firm: j.firm })
+            let hard = hard_shown(j.hard, made)
+            // Who leaves this join out leaves out the next one below too, when he reads nothing of it either.
+            for x in j.alone { let now = parts_shown(x, made); if now is .Joined(k) { if k.alone.len() > 0 && is_within_hard(k.hard, hard) { alone.append_cloned(k.alone); continue } }; alone.push(now) }
+            .Joined(Joined { ways: j.ways.clone(), alone, hard, firm: j.firm, one: j.one, fed: j.fed.clone() })
         },
         _ => p.clone(),
     }
 }
 
-priv fn hard_shown(old: Vec<bool>, made: Vec<(Vec<u64>, bool)>) -> Vec<bool> {
-    let out: Vec<bool> = []
-    for (on, own) in made { let any = own; for i in on { any = any || i >= old.len() || old[i] }; out.push(any) }
+priv fn unread_shown(all: Vec<Unread>, made: Vec<Shown>) -> Vec<Unread> {
+    let (out, what): (Vec<Unread>, Vec<Expr>) = ([], [])
+    for x in made { what.push(x.what.clone()) }
+    for u in all {
+        let bytes: Option<Weight> = if u.bytes is .Some(b) { .Some(b.made_of(what, u.of.len())) } else { .None }
+        out.push(Unread { inside: u.inside.clone().shown(what), of: hard_shown(u.of, made), line: u.line.clone(), parts: [parts_shown(u.parts[0], made)], stands: u.stands.clone(), bytes }.at_once())
+    }
     out
+}
+
+/// The same where whoever leaves this out leaves out the next one below too, as he reads none of its columns either: then only what stands below both is kept. Otherwise every window says again
+/// what all those below it say, and a stack of them grows with the square of its height (`left_at_once` in spec/Reads.lean).
+fn Unread.at_once(move u: Unread) -> Unread {
+    let .Gathered(g) = u.parts[0] else { return u }
+    if g.unread.len() == 0 { return u }
+    let next = g.unread[0].clone()
+    if !is_within_hard(next.of, u.of) { return u }
+    let line: Vec<u64> = Vec.with_capacity(next.line.len())
+    for i in next.line { line.push(u.line[i] + 0) }
+    Unread { of: u.of.clone(), line, parts: next.parts.clone(), stands: next.stands.clone(), inside: next.inside.clone(), bytes: if next.bytes is .None { u.bytes.clone() } else { next.bytes.clone() } }
+}
+
+/// Whether nobody can read one of these columns without one of those.
+priv fn is_within_hard(these: [bool], those: [bool]) -> bool { for i in 0..these.len() { if these[i] && (i >= those.len() || !those[i]) { return false } }; true }
+
+priv fn hard_shown(old: Vec<bool>, made: Vec<Shown>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for x in made { let any = x.own; for i in x.on { any = any || i >= old.len() || old[i] }; out.push(any) }
+    out
+}
+
+/// After a checkpoint. Its rows are there, so nothing below them can be left out any more, whoever reads what.
+fn Parts.settled(p: Parts) -> Parts {
+    match p {
+        .Gathered(g) => .Gathered(Gathered { hard: Vec.filled(g.hard.len(), true), windows: g.windows, below: .None, sorted: g.sorted, takes: g.takes.clone(), tasks: g.tasks.clone() }),
+        .Joined(j) => { let own = j.clone(); own.hard = Vec.filled(j.hard.len(), true); .Joined(own) },
+        _ => p.clone(),
+    }
 }
 
 /// After a condition that depends on more than it shows: what only groups or a join can give may be among it.
@@ -217,21 +561,36 @@ fn parts_unsure(p: Parts) -> Parts {
 }
 
 priv fn homes_with(a: Table, b: Table, kind: Joining, l: Vec<u64>, r: Vec<u64>, left: Weight, right: Weight, equal: bool, m: Memory) -> Parts {
-    let few = right.high > 0.0 && right.high <= SENT
-    let few_left = left.high > 0.0 && left.high <= SENT
+    if sent_right(kind, left, right) is .Some(of_left) { return if of_left { parts_kept(a, l, m) } else { parts_kept(b, r, m) } }
+    if left.sent is .Some(_) || right.sent is .Some(_) { return .Unknown }
+    let few = right.high > 0.0 && right.high <= right.bound
+    let few_left = left.high > 0.0 && left.high <= left.bound
     let ways: Vec<Vec<u64>> = []
     let stay_left = !(kind is .Right || kind is .Full)
     let stay_right = kind is .Right || kind is .Inner
     if kind is .Inner && left.high > 0.0 && right.high > 0.0 { if right.high <= left.low { stay_right = false } else if right.low > left.high { stay_left = false } }
     // Neither side can stay for a FULL JOIN. Both are sorted by the key, and so few rows end in one partition.
-    if kind is .Full && equal && few && few_left && l.len() <= FOLLOWED { return .Homes { ways: [Vec.filled(l.len(), 0)], dealt: false } }
+    if kind is .Full && equal && few && few_left && l.len() <= m.followed() { return .Homes { ways: [Vec.filled(l.len(), 0)], dealt: false } }
     // What Spark takes for too large to send is spread by the key first. Once it sees how little that is, it reads it all as one partition.
     let little = (a.count + b.count).to_f64() * (row_width(a.columns) + row_width(b.columns)) < 500000.0
-    if equal && little && left.high > 0.0 && right.high > 0.0 && l.len() + r.len() <= FOLLOWED && (!stay_left || right.low > SENT) && (!stay_right || left.low > SENT) { return .Homes { ways: [Vec.filled(if l.len() > 0 { l.len() } else { r.len() }, 0)], dealt: false } }
+    if equal && little && left.high > 0.0 && right.high > 0.0 && l.len() + r.len() <= m.followed() && (!stay_left || right.low > right.bound) && (!stay_right || left.low > left.bound) { return .Homes { ways: [Vec.filled(if l.len() > 0 { l.len() } else { r.len() }, 0)], dealt: false } }
     if kind is .Full || (stay_left && !few) || (stay_right && !few_left) { return .Unknown }
-    if stay_left { let .Some(w) = ways_of(a, m) else { return .Unknown }; for x in w { let own: Vec<u64> = Vec.with_capacity(l.len()); for i in l { own.push(x[i]) }; ways.push(own) } }
-    if stay_right { let .Some(w) = ways_of(b, m) else { return .Unknown }; for x in w { let own: Vec<u64> = Vec.with_capacity(r.len()); for i in r { own.push(x[i]) }; ways.push(own) } }
-    .Homes { ways, dealt: stay_left && is_dealt(a) || stay_right && is_dealt(b) }
+    // Both may stay: then each is a way that Spark may take.
+    let kept: Vec<Parts> = []
+    if stay_left { kept.push(parts_kept(a, l, m)) }
+    if stay_right { kept.push(parts_kept(b, r, m)) }
+    if kept.len() == 1 { return kept[0].clone() }
+    for k in kept { if k is .Homes { ways: more, .. } { for w in more { ways.push(w.clone()) } } else { return .Unknown } }
+    .Homes { ways, dealt: is_dealt(a) || is_dealt(b) }
+}
+
+/// The partitions of the rows of a join that stay where those of `t` are. `rows`: of which row each is.
+priv fn parts_kept(t: Table, rows: Vec<u64>, m: Memory) -> Parts {
+    if is_planned_as_one(t, m) && !(t.parts is .Gathered(_)) { return .Known([rows.len()]) }
+    if t.count <= m.followed() && rows.len() <= m.followed() {
+        return if ways_of(t, m) is .Some(w) { .Homes { ways: ways_at(w, rows), dealt: is_dealt(t) } } else { .Unknown }
+    }
+    if still_in_line(t, rows, m) is .Some(sizes) { .Counted { sizes: sizes.clone(), dealt: is_dealt(t) } } else { .Unknown }
 }
 
 /// Which group has rows from which partition. `None` when that is open.
@@ -281,7 +640,7 @@ fn grouped_from(t: Table, reads: Vec<u64>, plain: bool, apart: bool, m: Memory) 
         let bare = plain
         for i in reads { if i >= j.hard.len() || j.hard[i] { bare = false } }
         if bare {
-            for p in j.alone { let .Some(more) = grouped_from(Table { columns: [], cols: [], count: t.count, parts: p.clone() }, reads, plain, apart, m) else { return .None }; for w in more { out.push(w.clone()) } }
+            for p in j.alone { let .Some(more) = grouped_from(Table { columns: [], cols: [], stands: .Sure, count: t.count, parts: p.clone() }, reads, plain, apart, m) else { return .None }; for w in more { out.push(w.clone()) } }
             return if out.len() == 0 { .None } else { .Some(out) }
         }
     }
@@ -291,15 +650,28 @@ fn grouped_from(t: Table, reads: Vec<u64>, plain: bool, apart: bool, m: Memory) 
     .Some(out)
 }
 
+/// A number of partitions that a program asks for.
+fn parts_wanted(n: i64) -> u64 fails { SqlError } { if n < 0 || n > 1000000 { fail unsupported("$n partitions") }; n.to_u64() }
+
 /// The size of `k` parts of `n` things.
 fn split_evenly(n: u64, k: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..k { out.push((i + 1) * n / k - i * n / k) }; out }
+
+/// Python hands rows over in pieces of so many at most, and Spark deals the pieces out evenly (spec/Files.lean, `handed`).
+fn handed_out(n: u64, k: u64) -> Vec<u64> {
+    let each = n / k
+    if each > 1024 { each = 1024 } else if each == 0 { each = 1 }
+    let out: Vec<u64> = []
+    let (from, pieces): (u64, u64) = (0, 0)
+    for p in split_evenly((n + each - 1) / each, k) { pieces += p; let end = if pieces * each < n { pieces * each } else { n }; out.push(end - from); from = end }
+    out
+}
 
 priv fn unknown_parts() -> SqlError { unsupported("what depends on the partitions of such a table") }
 
 fn cores_of(m: Memory) -> u64 fails { SqlError } { m.cores ?? (fail SqlError { class: NEEDS_CORES, message: "" }) }
 
 /// How many of these rows are in every partition.
-priv fn counted(sizes: Vec<u64>, kept: [u64]) -> Vec<u64> {
+fn counted(sizes: Vec<u64>, kept: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []
     let end: u64 = 0
     let i: u64 = 0
@@ -316,11 +688,12 @@ priv fn counted(sizes: Vec<u64>, kept: [u64]) -> Vec<u64> {
 fn partitions_of(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
     match t.parts {
         .Unknown => .None,
-        .Local | .Handed => .Some([t.count]),
+        .Local => .Some([t.count]),
         .Spread => .Some(split_evenly(t.count, cores_of(m)?)),
         .Thinned { of, kept } => .Some(counted(split_evenly(of, cores_of(m)?), kept)),
-        .Known(p) | .Mixed(p) => .Some(p.clone()),
-        .Gathered(_) => .Some([t.count]),
+        .Known(p) | .Mixed(p) | .Handed(p) => .Some(p.clone()),
+        .Counted { sizes, .. } => .Some(sizes.clone()),
+        .Gathered(g) => match g.tasks { .One | .Alone => .Some([t.count]), .Of(s) => .Some(s.clone()), .Unknown => if t.count <= 1 { .Some([t.count]) } else { .None } },
         .Joined(j) => sizes_in_line(j.ways),
         .Homes { ways, .. } => sizes_in_line(ways),
     }
@@ -336,7 +709,7 @@ priv fn sizes_in_line(ways: Vec<Vec<u64>>) -> Option<Vec<u64>> {
 
 /// The partitions when something has to read the table.
 fn scanned(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
-    if t.parts is .Local || t.parts is .Handed {
+    if t.parts is .Local {
         if t.count <= 1 { return .Some([t.count]) }
         let n = cores_of(m)?
         return .Some(split_evenly(t.count, if t.count < n { t.count } else { n }))
@@ -344,20 +717,41 @@ fn scanned(t: Table, m: Memory) -> Option<Vec<u64>> fails { SqlError } {
     partitions_of(t, m)?
 }
 
-/// Two tables with one partition each are joined into one, whichever way Spark takes. Which row is where in it is open.
-fn parts_joined(a: Table, b: Table, count: u64, m: Memory) -> Parts { if in_one(a, m) && in_one(b, m) { .Mixed([count]) } else { .Unknown } }
+/// Rows that are made of those of `t` stay in the partition of the old one. `from`: of which row each is, in rising order.
+fn parts_of_new(t: Table, from: [u64], m: Memory) -> Option<Parts> fails { SqlError } {
+    if scanned(t, m)? is .Some(parts) { return .Some(if parts.len() != 1 || is_planned_as_one(t, m) { .Known(counted(parts, from)) } else { .Counted { sizes: counted(parts, from), dealt: false } }) }
+    if ways_of(t, m) is .Some(ways) { return .Some(.Homes { ways: ways_at(ways, from), dealt: false }) }
+    .None
+}
+
+/// Two tables with one partition each are joined into one, whichever way Spark takes. `Unknown`: what the join says of itself stands.
+fn parts_joined(a: Table, b: Table, out: Table, m: Memory) -> Parts {
+    if out.parts is .Joined(j) { if !(j.fed is .None) { return .Unknown } }
+    if !(in_one(a, m) && in_one(b, m)) { return .Unknown }
+    if out.stands.is_open() { .Mixed([out.count]) } else if is_planned_as_one(a, m) && is_planned_as_one(b, m) { .Known([out.count]) } else { .Counted { sizes: [out.count], dealt: false } }
+}
 
 priv fn in_one(t: Table, m: Memory) -> bool {
     match t.parts {
         .Known(p) | .Mixed(p) => p.len() <= 1,
-        .Local | .Handed | .Spread | .Thinned { .. } => t.count <= 1 || m.cores == .Some(1),
-        .Gathered(g) => !g.windows && !g.sorted || t.count <= 1,
-        .Homes { .. } | .Joined(_) => t.count <= 1,
+        .Handed(p) => t.count <= 1 || p.len() <= 1,
+        .Counted { sizes, .. } => t.count <= 1 || sizes.len() <= 1,
+        .Local | .Spread | .Thinned { .. } => t.count <= 1 || m.cores == .Some(1),
+        // A join leaves out a sort below it, so that the rows are where they were before.
+        .Gathered(g) => t.count <= 1 || (g.tasks is .One || g.tasks is .Alone) && !g.windows && (!g.sorted || are_in_first(ways_of(t, m) ?? [])),
+        .Homes { ways, .. } => t.count <= 1 || are_in_first(ways),
+        .Joined(j) => t.count <= 1 || are_in_first(j.ways),
         .Unknown => false,
     }
 }
 
-priv fn in_places(n: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..n { out.push(i) }; out }
+/// Whether all rows are in the first partition, whichever way Spark takes.
+priv fn are_in_first(ways: Vec<Vec<u64>>) -> bool { ways.len() > 0 && !ways.any(|w| w.any(|p| p > 0)) }
+
+fn in_places(n: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..n { out.push(i) }; out }
+
+/// Whether one of these columns is there only once the groups or the windows are made.
+priv fn Gathered.is_asked(g: Gathered, on: Vec<u64>) -> bool { for i in on { if i >= g.hard.len() || g.hard[i] { return true } }; false }
 
 /// What is left of the partitions when only these rows stay, which keep their order. `asked`: the columns that decided it, or all.
 fn ways_at(ways: Vec<Vec<u64>>, rows: [u64]) -> Vec<Vec<u64>> {
@@ -366,37 +760,63 @@ fn ways_at(ways: Vec<Vec<u64>>, rows: [u64]) -> Vec<Vec<u64>> {
     out
 }
 
-fn parts_left(t: Table, kept: [u64], asked: Option<Vec<u64>> = .None) -> Parts {
+/// Which of the groups that are `kept` has rows from which partition.
+priv fn pairs_left(old: Vec<(u64, u64)>, count: u64, kept: [u64]) -> Vec<(u64, u64)> {
+    let now: Vec<Option<u64>> = Vec.filled(count, .None)
+    for i in 0..kept.len() { now[kept[i]] = .Some(i) }
+    let left: Vec<(u64, u64)> = []
+    for (r, p) in old { if now[r] is .Some(i) { left.push((i, p + 0)) } }
+    left
+}
+
+fn parts_left(t: Table, kept: [u64], m: Memory, asked: Option<Vec<u64>> = .None) -> Parts {
     match t.parts {
         .Local => .Local,
-        .Handed => .Handed,
+        .Handed(p) => .Handed(counted(p, kept)),
         .Known(p) => .Known(counted(p, kept)),
+        // One partition stays one, whichever rows of it are left.
+        .Mixed(p) if p.len() <= 1 => .Mixed([kept.len()]),
         .Homes { ways, dealt } => .Homes { ways: ways_at(ways, kept), dealt },
         .Joined(j) => {
             // A condition over the other side can make an inner join of it.
             for i in asked ?? in_places(j.hard.len()) { if i >= j.hard.len() || j.hard[i] { return if j.firm && j.ways.len() > 0 { .Homes { ways: ways_at(j.ways, kept), dealt: false } } else { .Unknown } } }
             let alone: Vec<Parts> = []
-            for p in j.alone { alone.push(parts_left(Table { columns: [], cols: [], count: t.count, parts: p.clone() }, kept, asked)) }
-            .Joined(Joined { ways: ways_at(j.ways, kept), alone, hard: j.hard.clone(), firm: j.firm })
+            for p in j.alone { alone.push(parts_left(Table { columns: [], cols: [], stands: .Sure, count: t.count, parts: p.clone() }, kept, m, asked)) }
+            .Joined(Joined { ways: ways_at(j.ways, kept), alone, hard: j.hard.clone(), firm: j.firm, one: j.one })
         },
-        .Gathered(g) => {
-            // Conditions over other columns are asked before the groups are made. Windows stay, and so do the others once somebody asks for what only they know.
-            if !g.sorted { for i in asked ?? in_places(g.hard.len()) { if i >= g.hard.len() || g.hard[i] { return .Known([kept.len()]) } } }
-            let below: Option<Vec<(u64, u64)>> = .None
-            if g.below is .Some(old) {
-                let now: Vec<Option<u64>> = Vec.filled(t.count, .None)
-                for i in 0..kept.len() { now[kept[i]] = .Some(i) }
-                let left: Vec<(u64, u64)> = []
-                for (r, p) in old { if now[r] is .Some(i) { left.push((i, p)) } }
-                below = .Some(left)
-            }
-            .Gathered(Gathered { hard: g.hard.clone(), windows: g.windows, below, sorted: g.sorted })
-        },
-        // To remember more than this costs more than the question is likely to be worth.
-        .Spread => if kept.len() > 100000 { .Unknown } else { .Thinned { of: t.count, kept: kept.to_vec() } },
+        .Gathered(g) => g.left_with(t.count, kept, m, asked),
+        .Counted { sizes, dealt } => .Counted { sizes: counted(sizes, kept), dealt },
+        .Spread => if m.cores == .Some(1) { .Known([kept.len()]) } else if m.cores is .Some(k) { .Counted { sizes: counted(split_evenly(t.count, k), kept), dealt: false } } else { .Thinned { of: t.count, kept: kept.to_vec() } },
         .Thinned { of, kept: old } => { let out: Vec<u64> = Vec.with_capacity(kept.len()); for k in kept { out.push(old[k]) }; .Thinned { of, kept: out } },
         _ => .Unknown,
     }
+}
+
+/// The same for groups and windows. Conditions over other columns are asked before the groups are made. Windows stay, and so do the others once somebody asks for what only they know.
+priv fn Gathered.left_with(g: Gathered, count: u64, kept: [u64], m: Memory, asked: Option<Vec<u64>>) -> Parts {
+    let tasks: Tasks = if g.tasks is .Of(s) { .Of(counted(s, kept)) } else { g.tasks.clone() }
+    let below: Option<Vec<(u64, u64)>> = if g.below is .Some(old) { .Some(pairs_left(old, count, kept)) } else { .None }
+    if g.sorted || !g.is_asked(asked ?? in_places(g.hard.len())) {
+        return .Gathered(Gathered { hard: g.hard.clone(), windows: g.windows, below, sorted: g.sorted, tasks, over: g.over.left(count, kept, asked, m), unread: g.unread_left(count, kept, m, asked) })
+    }
+    if tasks is .Alone { return .Known([kept.len()]) }
+    // What one task gave to a checkpoint is one partition, though no plan said so.
+    if tasks is .One && g.windows && g.below is .None && g.over.sender() is .None && !g.hard.contains(false) { return .Counted { sizes: [kept.len()], dealt: false } }
+    .Gathered(Gathered { hard: Vec.filled(g.hard.len(), true), windows: g.windows, below: if g.windows { below } else { .None }, tasks, over: g.over.left(count, kept, asked, m) })
+}
+
+/// How the rows that are left stand when nobody reads what is above them.
+priv fn Gathered.unread_left(g: Gathered, count: u64, kept: [u64], m: Memory, asked: Option<Vec<u64>>) -> Vec<Unread> {
+    let out: Vec<Unread> = []
+    if g.unread.len() == 0 { return out }
+    let now: Vec<Option<u64>> = Vec.filled(count, .None)
+    for i in 0..kept.len() { now[kept[i]] = .Some(i) }
+    for u in g.unread {
+        let (line, left): (Vec<u64>, Vec<u64>) = ([], [])
+        for i in 0..u.line.len() { if now[u.line[i]] is .Some(k) { line.push(k + 0); left.push(i) } }
+        out.push(Unread { of: u.of.clone(), line, parts: [parts_left(Table { columns: [], cols: [], stands: .Sure, count, parts: u.parts[0].clone() }, left, m, asked)], stands: u.stands.clone(), bytes: u.bytes.clone() })
+    }
+    out
 }
 
 /// java.util.Random with the numbers of Spark's XORShiftRandom.
@@ -526,11 +946,20 @@ fn seeded(e: Expr) -> bool { let all: Vec<(Expr, bool)> = []; chances_in(e, true
 
 fn has_chance(e: Expr) -> bool { let out: Vec<(Expr, bool)> = []; chances_in(e, true, mut out); out.len() > 0 }
 
+/// Whether what is drawn asks for nothing in the row.
+fn is_drawn_alone(e: Expr) -> bool { let out: Vec<(Expr, bool)> = []; chances_in(e, true, mut out); for (what, _) in out { if what is .Call { name: "shuffle", .. } { return false } }; true }
+
 /// How many arguments come before the seed.
 priv fn before_seed(name: str) -> u64 { match name { "uniform" => 2, "randstr" | "shuffle" => 1, _ => 0 } }
 
+priv fn places_are_sure(t: Table, what: str, m: Memory) fails { SqlError } {
+    if t.count < 2 { return }
+    if !t.stands.has_no_rule() { fail unsupported(what) }
+    m.look.must_stand(t, what, true)?
+}
+
 /// The expression with a column in place of everything that is drawn. The new columns are added to the table. `alone`: the query reads no column.
-fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
     let found: Vec<(Expr, bool)> = []
     chances_in(e, true, mut found)
     let out = e.clone()
@@ -543,7 +972,7 @@ fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { 
         if args.len() < first || args.len() > first + (if place { 0 } else { 1 }) { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires $first parameters but the actual number is ${args.len()}." } }
         let seed: Option<i64> = .None
         if args.len() > first {
-            let b = bind(args[first], Scope.of([], m.zone.old)) catch { SqlError { .. } => fail SqlError { class: "SEED_EXPRESSION_IS_UNFOLDABLE", message: "The seed expression of `$name` must be foldable" } }
+            let b = bind(args[first], Scope.of([], m.zone.old, m.zone.asks)) catch { x => fail or_ours(x, SqlError { class: "SEED_EXPRESSION_IS_UNFOLDABLE", message: "The seed expression of `$name` must be foldable" }) }
             let v = eval(b.what, [], mut m)?
             if v is .Whole(n) { seed = .Some(n + 0) } else if v is .Null { seed = .Some(0) } else { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The seed of `$name` must be a whole number" } }
         }
@@ -551,15 +980,16 @@ fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { 
         if !place && seed is .None { for k in 0..i { if found[k].0 == what { fail unsupported("the same $name() twice without a seed") } } }
         let known = partitions_of(t, m)?
         if known is .None && !place && !(seed is .None) { fail unknown_parts() }
-        if (t.loose && !(seed is .None) || t.parts is .Mixed(_)) && t.count > 1 && !alone { fail unsupported("$name() where it is open which row is where") }
+        if (t.stands.is_open() && !(seed is .None) || t.parts is .Mixed(_)) && !alone { places_are_sure(t, "$name() where it is open which row is where", m)? }
         if !(seed is .None) && !sure { fail unsupported("$name() with a seed where not every row gets to it") }
         let parts = known ?? [t.count]
         let from = seed ?? (if place { 0 } else { m.time()?.wrapping_mul(2654435761).wrapping_add(i.to_i64()) })
         let kind: Type = .Double
         let nullable = false
         let own: Vec<Bound> = []
-        for a in args[0..first] { own.push(bind(a, Scope.of(columns, m.zone.old))?) }
+        for a in args[0..first] { own.push(bind(a, Scope.of(columns, m.zone.old, m.zone.asks))?) }
         let fixed: Vec<Value> = []
+        // Spark has an error of its own for each of these, which is not in here.
         if name == "uniform" || name == "randstr" { for b in own { if !needs_no_row(b.what) { fail unsupported("$name with arguments that are not fixed") }; fixed.push(eval(b.what, [], mut m) catch { SqlError { .. } => fail unsupported("$name with arguments that are not fixed") }) } }
         match name {
             "uniform" => {
@@ -619,21 +1049,21 @@ fn drawn_for(e: Expr, mut t: Table, alone: bool, mut m: Memory) -> Expr needs { 
         }
         let at = t.columns.len()
         t.columns.push(Column { of: "\0asked", name: "$at", kind, nullable })
-        t.cols.push(Col.of(values))
+        t.put_beside(Col.of(values))?
         out = changed(out, .Put { what: what.clone(), by: .Name { of: "\0asked", name: "$at" } })?
     }
     out
 }
 
-priv fn hex64(n: u64) -> str { let s = ""; for i in 0..16 { let d = (n >> (60 - 4 * i)) & 15; s.push("0123456789abcdef"[d..d + 1]) }; s }
+fn hex64(n: u64) -> str { let s = ""; for i in 0..16 { let d = (n >> (60 - 4 * i)) & 15; s.push("0123456789abcdef"[d..d + 1]) }; s }
 
 /// The rows that a sample keeps. `sorted_first`: inside of every partition, so that the parts of a split never share a row.
-fn sampled(t: Table, low: f64, high: f64, seed: i64, sorted_first: bool, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn sampled(t: Table, low: f64, high: f64, seed: i64, sorted_first: bool, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let m = Memory.of(views)
     if low <= 0.0 && high >= 1.0 { return t.clone() }
-    if high - low <= 0.0 { return t.pick([], false) }
+    if high - low <= 0.0 { return t.pick([], .Sure) }
     let .Some(parts) = scanned(t, m)? else { fail unknown_parts() }
-    if t.loose && t.count > 1 && !(sorted_first && parts.len() == 1) { fail unsupported("a sample of rows without an order") }
+    if !(sorted_first && parts.len() == 1) { if m.look.refuses(t, "sample() of rows without an order") is .Some(e) { fail e } }
     let of = if sorted_first { let x = t.clone(); x.parts = .Known(parts.clone()); sorted_inside(x, everything_up(t), views)? } else { t.clone() }
     let kept: Vec<u64> = []
     let row: u64 = 0
@@ -642,8 +1072,8 @@ fn sampled(t: Table, low: f64, high: f64, seed: i64, sorted_first: bool, views: 
         for _ in 0..parts[p] { let x = dice.double(); if x >= low && x < high { kept.push(row) }; row += 1 }
     }
     of.parts = .Known(parts)
-    let out = of.pick(kept, t.loose)
-    out.parts = parts_left(of, kept)
+    let out = of.pick(kept, t.stands)
+    out.parts = parts_left(of, kept, m)
     out
 }
 
@@ -651,10 +1081,10 @@ fn sampled(t: Table, low: f64, high: f64, seed: i64, sorted_first: bool, views: 
 fn sampled_by(t: Table, by: Expr, shares: Vec<(Expr, f64)>, seed: i64, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
     let m = Memory.of(views)
     let .Some(parts) = partitions_of(t, m)? else { fail unknown_parts() }
-    if t.loose && t.count > 1 { fail unsupported("a sample of rows without an order") }
-    let b = bind(by, Scope.of(t.columns, m.zone.old))?
+    if m.look.refuses(t, "sample() of rows without an order") is .Some(e) { fail e }
+    let b = bind(by, Scope.of(t.columns, m.zone.old, m.zone.asks))?
     let groups: Vec<Value> = []
-    for (e, _) in shares { groups.push(eval(bind(e, Scope.of([], m.zone.old))?.what, [], mut m)?) }
+    for (e, _) in shares { groups.push(eval(bind(e, Scope.of([], m.zone.old, m.zone.asks))?.what, [], mut m)?) }
     let kept: Vec<u64> = []
     let row: u64 = 0
     for p in 0..parts.len() {
@@ -668,15 +1098,15 @@ fn sampled_by(t: Table, by: Expr, shares: Vec<(Expr, f64)>, seed: i64, views: Ve
             row += 1
         }
     }
-    let out = t.pick(kept, false)
-    out.parts = parts_left(t, kept)
+    let out = t.pick(kept, t.stands)
+    out.parts = parts_left(t, kept, m)
     out
 }
 
 fn everything_up(t: Table) -> Vec<Order> { let out: Vec<Order> = []; for i in 0..t.columns.len() { if !(t.columns[i].kind is .Map { .. }) { out.push(Order { by: .At(i), down: false, nulls_first: true }) } }; out }
 
 /// Sorts every partition for itself.
-fn sorted_inside(t: Table, order: Vec<Order>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn sorted_inside(t: Table, order: Vec<Order>, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let .Some(parts) = scanned(t, Memory.of(views))? else { fail unknown_parts() }
     if t.parts is .Mixed(_) { fail unsupported("sorting inside partitions where it is open which row is where") }
     let out: Option<Table> = .None
@@ -685,7 +1115,7 @@ fn sorted_inside(t: Table, order: Vec<Order>, views: Vec<View>) -> Table needs {
         let places: Vec<u64> = []
         for i in from..from + n { places.push(i) }
         from += n
-        let q = query([Item { what: .Star(""), name: .None }], t.pick(places, t.loose))
+        let q = query([Item { what: .Star(""), name: .None }], t.pick(places, t.stands))
         let part = run_one(q, views, order, .None)?
         out = match out { .Some(o) => .Some(stacked(o, part, true, Memory.of(views))?), .None => .Some(part) }
     }
@@ -699,10 +1129,12 @@ fn sorted_inside(t: Table, order: Vec<Order>, views: Vec<View>) -> Table needs {
 fn dealt(t: Table, n: u64, views: Vec<View>) -> Table fails { SqlError } {
     if n == 0 { fail SqlError { class: "INTERNAL_ERROR", message: "requirement failed: Number of partitions (0) must be positive." } }
     let out = t.clone()
+    out.bytes.staged = true
+    out.bytes.arrives = t.sent_as_it_is()
     let known = scanned(t, Memory.of(views))?
     let one = if known is .Some(p) { p.len() <= 1 } else { false }
-    if n == 1 { out.parts = .Known([t.count]); out.loose = t.loose || !one && t.count > 1; return out }
-    out.loose = t.count > 1
+    if n == 1 { out.parts = .Known([t.count]); out.stands = t.stands.or(!one && t.count > 1, .Dealt); return out }
+    out.stands = Stands.of(t.count > 1, .Dealt)
     let .Some(parts) = known else { out.parts = .Unknown; return out }
     let sizes: Vec<u64> = Vec.filled(n, 0)
     for p in 0..parts.len() {
@@ -722,22 +1154,22 @@ fn joined_parts(t: Table, n: u64, views: Vec<View>) -> Table fails { SqlError } 
     if n >= parts.len() { return out }
     let sizes: Vec<u64> = []
     for i in 0..n { let sum: u64 = 0; for k in i * parts.len() / n..(i + 1) * parts.len() / n { sum += parts[k] }; sizes.push(sum) }
-    out.parts = if t.parts is .Mixed(_) { .Mixed(sizes) } else { .Known(sizes) }
+    out.parts = if t.parts is .Mixed(_) { .Mixed(sizes) } else if sizes.len() == 1 { .Counted { sizes, dealt: false } } else { .Known(sizes) }
     out
 }
 
 /// repartition(n, columns) and repartitionByRange(n, columns).
-fn dealt_by(t: Table, n: Option<u64>, by: Vec<Expr>, order: Vec<Order>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn dealt_by(t: Table, n: Option<u64>, by: Vec<Expr>, order: Vec<Order>, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let m = Memory.of(views)
     let out = t.clone()
     // Without a number Spark puts so few rows together again.
-    let .Some(many) = n else { out.parts = .Known([t.count]); out.loose = t.count > 1; return out }
+    let .Some(many) = n else { out.parts = .Known([t.count]); out.stands = Stands.of(t.count > 1, .Dealt); return out }
     if many == 0 { fail SqlError { class: "INTERNAL_ERROR", message: "requirement failed: Number of partitions (0) must be positive." } }
     let homes: Vec<u64> = Vec.filled(t.count, 0)
     let count = many
     if order.len() == 0 {
         let args: Vec<Expr> = by.clone()
-        let b = bind(call_of("hash", args), Scope.of(t.columns, m.zone.old))?
+        let b = bind(call_of("hash", args), Scope.of(t.columns, m.zone.old, m.zone.asks))?
         for i in 0..t.count { homes[i] = whole_of(eval(b.what, t.row(i), mut m)?).rem_floor(many.to_i64()).to_u64() }
     } else {
         // All rows are in the sample that says where a range ends.
@@ -746,10 +1178,10 @@ fn dealt_by(t: Table, n: Option<u64>, by: Vec<Expr>, order: Vec<Order>, views: V
         for c in t.columns { found.push(c.clone()) }
         for c in t.cols { cols.push(c.clone()) }
         let shifted: Vec<Item> = [Item { what: .At(0), name: .Some("row") }]
-        let given = Table { columns: found, cols, count: t.count }
+        let given = Table { columns: found, cols, stands: t.stands.clone(), count: t.count }
         let names: Vec<Order> = []
         for o in order {
-            let b = bind(o.by, Scope.of(t.columns, m.zone.old))?
+            let b = bind(o.by, Scope.of(t.columns, m.zone.old, m.zone.asks))?
             let at = given.columns.len()
             let values: Vec<Value> = []
             for i in 0..t.count { values.push(eval(b.what, t.row(i), mut m)?) }
@@ -796,9 +1228,9 @@ fn dealt_by(t: Table, n: Option<u64>, by: Vec<Expr>, order: Vec<Order>, views: V
         sizes.push(n)
         if n > 1 { loose = true }
     }
-    out = t.pick(places, loose)
+    out = t.pick(places, Stands.of(loose, .Dealt))
     out.parts = .Known(sizes.clone())
-    if t.count <= FOLLOWED { let own: Vec<u64> = Vec.with_capacity(t.count); for p in 0..sizes.len() { for _ in 0..sizes[p] { own.push(p) } }; out.parts = .Homes { ways: [own], dealt: true } }
+    if t.count <= m.followed() { let own: Vec<u64> = Vec.with_capacity(t.count); for p in 0..sizes.len() { for _ in 0..sizes[p] { own.push(p) } }; out.parts = .Homes { ways: [own], dealt: true } }
     out
 }
 

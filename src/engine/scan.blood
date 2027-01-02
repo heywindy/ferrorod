@@ -1,0 +1,188 @@
+/// Reading a table that is still in its files: only the columns that a question names, and only the rows that its conditions leave.
+namespace ferrorod
+
+/// A file is not what it was when its table was made.
+pub const NEEDS_AGAIN: str = "\0again"
+
+/// The conditions in `sift` that this table can answer alone, as one. What cannot be asked now is asked later anyway.
+priv fn asked_of_table(columns: Vec<Column>, sift: Vec<Expr>, mut m: Memory) -> Option<Expr> {
+    let scope = Scope.of(columns, m.zone.old, m.zone.asks)
+    let all: Option<Expr> = .None
+    let parts: Vec<Expr> = []
+    for e in sift { parts_in(e, mut parts) }
+    for e in parts {
+        if said_of_one(e, scope) is .Some(x) { all = .Some(if all is .Some(y) { .Binary { op: "AND", left: Box.new(y.clone()), right: Box.new(x.clone()) } } else { x.clone() }) }
+    }
+    all
+}
+
+/// A condition on one column is asked once for each of its different values, and AND and OR join what was found.
+/// `None`: something goes wrong for a value, or it has no form for this.
+priv fn by_values(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    if e is .Binary { op, left, right } { if op == "AND" || op == "OR" {
+        let .Some(a) = by_values(left.view(), cols, n, mut m) else { return .None }
+        let .Some(b) = by_values(right.view(), cols, n, mut m) else { return .None }
+        return logic(op == "OR", a, b)
+    } }
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    if used.len() == 1 { if cols[used[0]].cells is .Same { of, each } {
+        let few = each.view().len()
+        let own: Vec<Col> = []
+        for i in 0..cols.len() { own.push(if i == used[0] { each.view().to_owned() } else { Col { cells: .Unread(few), holes: [] } }) }
+        let .Some(c) = operand(e, own, few, mut m) else { return .None }
+        let .Flag(v) = c.cells else { return .None }
+        if c.wrong.len() > 0 { return .None }
+        let out: Vec<bool> = Vec.filled(n, false)
+        for i in 0..n { out[i] = v[of[i].to_u64()] }
+        let holes: Vec<bool> = []
+        if c.holes.len() > 0 { holes = Vec.filled(n, false); for i in 0..n { holes[i] = c.holes[of[i].to_u64()] } }
+        return .Some(Col { cells: .Flag(out), holes })
+    } }
+    let own: Vec<Col> = []
+    for i in 0..cols.len() { own.push(if used.contains(i) { spread_out(cols[i], []) } else { Col { cells: .Unread(n), holes: [] } }) }
+    let .Some(c) = operand(e, own, n, mut m) else { return .None }
+    if c.wrong.len() > 0 || !(c.cells is .Flag(_)) { .None } else { .Some(c) }
+}
+
+/// Every condition is asked only for the rows that those before it leave.
+priv fn kept_in_turn(e: Expr, given: Vec<Col>, n: u64, mut m: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let parts: Vec<Expr> = []
+    parts_in(e, mut parts)
+    let cols: Vec<Col> = given.clone()
+    let left = n
+    let rows: Option<Vec<u64>> = .None
+    for k in 0..parts.len() {
+        let .Some(c) = by_values(parts[k], cols, left, mut m) else { return .None }
+        let now = rows_flagged(c)
+        if now.len() == left { continue }
+        left = now.len()
+        if k + 1 < parts.len() {
+            let used: Vec<u64> = []
+            for p in parts[k + 1..parts.len()] { columns_in(p, mut used) }
+            for i in 0..cols.len() { cols[i] = if used.contains(i) { cols[i].pick(now) } else { Col { cells: .Unread(left), holes: [] } } }
+        }
+        rows = .Some(if rows is .Some(old) { let out: Vec<u64> = Vec.filled(left, 0); for i in 0..left { out[i] = old[now[i]] }; out } else { now })
+    }
+    .Some(if rows is .Some(r) { r.clone() } else { in_places(n) })
+}
+
+priv fn each_alone(cols: Vec<Col>) -> Vec<Col> needs { std.tasks.Tasks } { let out: Vec<Col> = []; for c in cols { out.push(spread_out(c, [])) }; out }
+
+/// The cells at `rows`, or all of them when it is empty, each with its own value.
+priv fn spread_out(c: Col, rows: [u64]) -> Col needs { std.tasks.Tasks } {
+    let .Same { of, each } = c.cells else { return if rows.len == 0 { c.clone() } else { c.pick(rows) } }
+    let places: Vec<u64> = Vec.filled(if rows.len == 0 { of.len() } else { rows.len }, 0)
+    if rows.len == 0 { for i in 0..of.len() { places[i] = of[i].to_u64() } } else { for i in 0..rows.len { places[i] = of[rows[i]].to_u64() } }
+    each.view().pick(places)
+}
+
+/// The rows of one group that meet the condition. `None`: it fails for one of them, and then nobody has asked.
+priv fn kept_in_group(e: Expr, cols: Vec<Col>, n: u64, move own: Memory) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let m = own
+    try {
+        // Who asks the same of all rows says what hangs on the sign of a zero, and needs every row of a file for it (`one_zero_alone`).
+        if cols.any(|c| c.has_minus_zero()) { return .None }
+        if kept_in_turn(e, cols, n, mut m) is .Some(rows) { return .Some(rows.clone()) }
+        .Some(kept_by(e, each_alone(cols), n, mut m)?)
+    } catch { SqlError { .. } => .None }
+}
+
+/// What the condition reads, all of it, group by group, and for each group the rows that it leaves. Those are `None` when it fails for one of them.
+priv struct Sifted { first: Vec<u64>, early: Vec<Col>, kept: Vec<Option<Vec<u64>>> }
+
+priv fn sifted_groups(far: Far, e: Expr, n: u64, m: Memory) -> Sifted needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let first: Vec<u64> = []
+    columns_in(e, mut first)
+    let jobs: Vec<FarJob> = []
+    let lots: Vec<u64> = []
+    for g in 0..far.groups.len() { lots.push(g); for i in first { jobs.push(FarJob { group: g, leaf: i, all: true, kept: [], coded: true }) } }
+    let early: Vec<Col> = if jobs.len() > 0 { Python.columns_of(far, jobs)? } else { [] }
+    let kept: Vec<Option<Vec<u64>>> = std.tasks.par_map(lots, |g| {
+        let mine: Vec<Col> = []
+        for _ in 0..n { mine.push(Col { cells: .Unread(far.groups[g].rows), holes: [] }) }
+        for k in 0..first.len() { mine[first[k]] = early[g * first.len() + k].clone() }
+        kept_in_group(e, mine, far.groups[g].rows, m.twin())
+    })
+    Sifted { first, early, kept }
+}
+
+/// The rows that the condition leaves of the columns that it read itself, group by group. Those that nobody else reads stay empty.
+priv fn Sifted.own(s: Sifted, far: Far, want: Vec<u64>) -> Vec<Col> needs { std.tasks.Tasks } {
+    let places: Vec<(u64, u64)> = []
+    for g in 0..far.groups.len() { for k in 0..s.first.len() { places.push((g, k)) } }
+    std.tasks.par_map(places, |x| {
+        let none = Col { cells: .Unread(0), holes: [] }
+        if !want.contains(s.first[x.1]) { return none }
+        let c = s.early[x.0 * s.first.len() + x.1]
+        let .Some(rows) = s.kept[x.0] else { return none }
+        if rows.len() == far.groups[x.0].rows { return spread_out(c, []) }
+        if rows.len() == 0 { none } else { spread_out(c, rows) }
+    })
+}
+
+/// Where `i` stands. `None`: nowhere.
+priv fn found_at(list: Vec<u64>, i: u64) -> Option<u64> { for k in 0..list.len() { if list[k] == i { return .Some(k + 0) } }; .None }
+
+/// Which rows of the whole table are left, of those that each group of rows keeps.
+priv fn rows_left_of(far: Far, kept: Vec<Option<Vec<u64>>>) -> Vec<u64> {
+    let (left, start): (Vec<u64>, u64) = ([], 0)
+    for g in 0..kept.len() {
+        if kept[g] is .Some(rows) { for i in rows { left.push(start + i) } }
+        start += far.groups[g].rows
+    }
+    left
+}
+
+/// The columns that `r` reads of a table in files, under the names of `columns`.
+fn far_rows(t: Table, far: Far, columns: Vec<Column>, r: Reads, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if far.lined { return lined_rows(t, columns, r, views)? }
+    let m = Memory.of(views)
+    let n = columns.len()
+    let groups = far.groups.len()
+    let want: Vec<u64> = []
+    for i in 0..n { if r.has(columns[i].name) { want.push(i) } }
+    // What the condition reads comes first.
+    let s = Sifted { first: [], early: [], kept: [] }
+    // Who looks why a row fails asks whether a side had any rows at all, and not what a condition from above leaves of them. In memory a side has all of them too.
+    let sift: Vec<Expr> = if r.quiet is .None_ { r.sift.clone() } else { [] }
+    if asked_of_table(columns, sift, mut m) is .Some(e) {
+        s = sifted_groups(far, in_filter_order(e), n, m)?
+        for k in s.kept { if k is .None { return far_rows(t, far, columns, r.unsifted(), views)? } }
+    }
+    let late: Vec<u64> = []
+    for i in want { if !s.first.contains(i) { late.push(i) } }
+    let more: Vec<FarJob> = []
+    let count: u64 = 0
+    for g in 0..groups {
+        let rows: Vec<u64> = if s.kept.len() == 0 { [] } else { s.kept[g].clone() ?? [] }
+        let all = s.kept.len() == 0 || rows.len() == far.groups[g].rows
+        count += if all { far.groups[g].rows } else { rows.len() }
+        if all { rows = [] }
+        for i in late { more.push(FarJob { group: g, leaf: i, all, kept: rows.clone() }) }
+    }
+    // Eight bytes for each cell are the least.
+    m.need("reading files", count * late.len() * 8)?
+    let rest: Vec<Col> = if more.len() > 0 { Python.columns_of(far, more)? } else { [] }
+    let sifted = s.own(far, want)
+    let cols: Vec<Col> = std.tasks.par_map(want, |i| {
+        let places: Vec<u64> = []
+        if found_at(late, i) is .Some(k) { for g in 0..groups { places.push(g * late.len() + k) }; return all_behind(rest, places) }
+        let k = found_at(s.first, i) ?? 0
+        for g in 0..groups { places.push(g * s.first.len() + k) }
+        all_behind(sifted, places)
+    })
+    let out: Vec<Col> = []
+    for _ in 0..n { out.push(Col { cells: .Unread(count), holes: [] }) }
+    for k in 0..want.len() { out[want[k]] = std.mem.replace(mut cols[k], Col { cells: .Unread(0), holes: [] }) }
+    let parts = if count == t.count { t.parts.clone() } else { parts_left(t, rows_left_of(far, s.kept), m) }
+    Table { columns: columns.clone(), cols: out, count, stands: t.stands.clone(), parts, bytes: t.bytes.clone() }
+}
+
+/// The columns that `r` reads of a table that was kept, with everything else that is known of it.
+fn read_back(t: Table, r: Reads, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(far) = t.far else { let own = t.only(t.columns, r); own.files = t.files.clone(); return own }
+    let out = far_rows(t, far, t.columns, r, views)?
+    out.files = t.files.clone()
+    out
+}

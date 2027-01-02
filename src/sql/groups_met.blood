@@ -1,0 +1,52 @@
+/// The order of rows that a query with groups was asked for: `WHERE a <= (SELECT max(b) FROM u WHERE u.k = t.k)`.
+/// Spark joins the rows with the groups, and keeps those without one. Where the condition sends NULL away it is an inner join (`kept_then_gone` in spec/Joins.lean), and then the groups may stay while
+/// the rows go. So the rows stand as that join leaves them. Recorded in tests/suite/windows_beside_all.json.
+namespace ferrorod
+
+/// The groups of one such query. `on`: over the columns around, the number of the row, and those of `groups`. `answer`: the column that holds what it gave, in the condition.
+struct Groups_met { groups: Table, on: Expr, answer: str = "" }
+
+/// The rows `kept` as they stand once every query of the condition `f` was joined. `None`: it is not known, or something goes wrong that the condition itself did not say.
+fn Table.in_line_of(input: Table, kept: Vec<u64>, f: Expr, met: Vec<Groups_met>, r: Reads, mut m: Memory) -> Option<Table> needs { std.tasks.Tasks } {
+    try {
+        let t = input.numbered()
+        let width = t.columns.len()
+        let (read, stays) = (r.again(), Vec.filled(input.count, false))
+        for i in kept { stays[i] = true }
+        read.names.push(TURN.clone())
+        read.sift = [f.clone()]
+        read.later = .None
+        for x in met {
+            let groups = copy_of(x.groups)
+            let last = groups.columns.len() - 1
+            groups.columns[last] = Column { of: ASKED, name: x.answer.clone(), kind: groups.columns[last].kind.clone(), nullable: true }
+            t = join(t, groups, .Left, .Some(x.on.clone()), [], read, mut m)?.first_columns(width)
+        }
+        let (left, places): (Vec<u64>, Vec<u64>) = ([], [])
+        let line = turns_of(t, width - 1)?
+        for i in 0..line.len() { if stays[line[i]] { left.push(i); places.push(line[i] + 0) } }
+        if left.len() != kept.len() { return .None }
+        let out = input.pick(places, t.stands)
+        out.parts = parts_left(t, left, m, .None)
+        out.bytes = t.bytes.clone()
+        out.inside = t.inside.left(left, [])
+        .Some(out)
+    } catch { SqlError { .. } => .None }
+}
+
+/// The same rows with their numbers as the last column.
+priv fn Table.numbered(t: Table) -> Table {
+    let out = copy_of(t)
+    let numbers = with_turns(t, [])
+    let last = t.columns.len()
+    out.columns.push(Column { of: TURN, name: TURN, kind: .Long, nullable: false })
+    out.cols.push(numbers.cols[last].clone())
+    out
+}
+
+/// The first `n` columns, and all that is known of the rows by them.
+priv fn Table.first_columns(t: Table, n: u64) -> Table {
+    let (each, places): (Vec<Shown>, Vec<Expr>) = ([], [])
+    for i in 0..n { each.push(Shown { what: .At(i), on: [i], own: false, same: true }); places.push(.At(i)) }
+    Table { columns: t.columns[0..n].to_vec(), cols: t.cols[0..n].to_vec(), count: t.count, stands: t.stands.clone(), parts: parts_shown(t.parts, each), bytes: t.bytes.made_of(places, t.columns.len()), inside: t.inside.clone().shown(places) }
+}

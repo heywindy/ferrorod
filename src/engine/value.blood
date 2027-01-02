@@ -22,8 +22,11 @@ pub enum Type {
     Variant,
 }
 
-@derive(Eq, Show)
-pub struct Field { pub name: str, pub kind: Type, pub nullable: bool }
+/// `notes`: what is said about it, as JSON. That makes no other type of it.
+@derive(Show)
+pub struct Field { pub name: str, pub kind: Type, pub nullable: bool, pub notes: str = "" }
+
+impl std.Eq for Field { fn eq(a: Field, b: Field) -> bool { a.name == b.name && a.nullable == b.nullable && a.kind == b.kind } }
 
 /// `Whole` holds both INT and BIGINT; the type of the column says which.
 @derive(Eq, Show)
@@ -50,9 +53,138 @@ pub struct Column {
     pub notes: str = "",
 }
 
-/// A size in bytes, from below and from above.
+/// What the joins below a table met. `joined`: a join gave it. `dry`: that or one below it has no rows, or a side without any. `lost`: a row failed in it and was passed over (`Quiet.Past`), and `raced`: that was met by a side without rows, so nobody knows which of them Spark sees first. `beside`: that side stood in the same join, which is settled while no join comes after it.
 @derive(Eq)
-pub struct Weight { pub low: f64 = 0.0, pub high: f64 = 0.0 }
+pub struct Passed { pub joined: bool = false, pub dry: bool = false, pub lost: bool = false, pub raced: bool = false, pub beside: bool = false }
+
+/// A size in bytes, from below and from above. `holds`: the conditions that every row meets, as far as Spark notes them. `None`: nobody knows.
+/// `rises`: the column by which each partition is sorted already, as that of `range` is.
+/// `staged`: something below was sent around already, and then Spark knows its real size and decides again which side of a join goes.
+/// `arrives`: at most so many bytes came to it there, by what the last exchange sent. `None`: nobody counted.
+/// `grouped`: these are groups, and `came`: exactly so many bytes came of them.
+/// `divided`: by what the rows stand divided over the tasks.
+/// `sent`: what a hint says, `broadcast` or one that deals rows out by the key, and `sorted`: it asks for a join by sorting.
+/// `likely`: what it is most often, where that is not the middle.
+/// `gone`: Spark sees while it plans that there are no rows, as after WHERE false or LIMIT 0. Says nothing of a table that has some.
+/// `one`: a LIMIT leaves one row at most.
+/// `early`: it has no rows, and that is known before the stages of its own are done: a side of a join below had none and waited for nothing.
+/// `bound`: a side of a join of no more bytes is small enough to be sent to the other.
+/// `outer`: the columns that have NULL in a row for which a join below found no match.
+@derive(Eq)
+pub struct Weight { pub low: f64 = 0.0, pub high: f64 = 0.0, pub holds: Option<Vec<Expr>> = .None, pub sent: Option<bool> = .None, pub sorted: bool = false, pub likely: Option<f64> = .None, pub bound: f64 = SENT, pub gates: Vec<Gate> = [], pub rises: Option<u64> = .None, pub staged: bool = false, pub arrives: Option<f64> = .None, pub grouped: Option<Sent_groups> = .None, pub came: Option<f64> = .None, pub divided: Divided = Divided {}, outer: Vec<u64> = [], pub zeros: Zeros = Zeros {}, pub gone: bool = false, pub early: bool = false, pub one: bool = false, pub met: Passed = Passed {}, pub steps: Vec<Strainer> = [] }
+
+/// In which columns the keys of these groups are, and how many rows the partitions sent: each one row for every group of which it had any. `None`: nobody counted, or such a row has no fixed size.
+@derive(Eq)
+pub struct Sent_groups { pub keys: Vec<u64>, pub rows: Option<u64> = .None }
+
+/// What stands between a condition and the rows: a window, a GROUP BY, a LIMIT, or that they did not come from files. `of`: the columns that come through it. Only a condition on `keys` passes.
+/// `by`: what it gives itself. `side`: it is one side of a join. `said`: below it are rows that are part of the question, and `mixed`: others stand beside them. `always`: it is there whether somebody reads that or not. The lowest comes first in `steps`.
+@derive(Eq)
+pub struct Strainer { pub of: Vec<u64>, pub keys: Vec<u64>, pub by: Vec<u64>, pub always: bool, pub side: bool = false, pub said: bool = false, pub mixed: bool = false }
+
+/// A window or a LIMIT below, which had to have all rows before any of them went. `by`: the columns that the window gives. `keys`: those
+/// that all its partitions have. `over`: the columns from below with errors. `always`: it is there whether somebody reads it or not.
+@derive(Eq)
+pub struct Gate { pub by: Vec<u64>, pub keys: Vec<u64>, pub over: Vec<u64>, pub always: bool = false }
+
+/// What is known of an order of rows (spec/Order.lean, `Known`). Only a rule by name refuses: where the model has none, the rows are given as they stand here, and the report of ties tells it.
+@derive(Eq)
+pub enum Stands {
+    /// It is that of Spark.
+    Sure,
+    /// By this rule Spark leaves it open itself, or it was seen to differ from ours.
+    Open(Rule),
+    /// Nobody has a rule for it.
+    Unknown(Gap),
+}
+
+/// Why an order is open. Each has recorded questions in `tests/spark_ties.json` or `tests/spark_readers.json`.
+@derive(Eq)
+pub enum Rule {
+    /// What opened it, for the message: of which table, why there are several, and which join took them over.
+    Files(str),
+    Stored,
+    /// Which join, for the message.
+    Joined(str),
+    /// A join above a FULL JOIN sends its rows once more, or does not. Nothing else below was open.
+    Resent(str),
+    Weighed, Grouped, Exchanged, Hashed, Dealt, Kept, Ranged, Cut, Each, Python, Counted, Drawn,
+    /// The report asks for it: what nobody has a rule for refuses too.
+    NoRule(Gap) }
+
+/// The plans that the model has no rule for.
+@derive(Eq)
+pub enum Gap { Unseen, Race, Apart, Sunk, Moved, Shared, Once, Ordered(str) }
+
+fn Stands.of(open: bool, rule: Rule) -> Stands { if open { .Open(rule.clone()) } else { .Sure } }
+fn Stands.is_open(s: Stands) -> bool { s is .Open(_) }
+/// The same, or open by this rule.
+fn Stands.or(s: Stands, open: bool, rule: Rule) -> Stands { if open && !s.is_open() { .Open(rule.clone()) } else { s.clone() } }
+/// Rows of both together: what is open stays open, and what nobody knows is not known.
+fn Stands.and(a: Stands, b: Stands) -> Stands { if a.is_open() || b is .Sure { a.clone() } else if b.is_open() || a is .Sure { b.clone() } else { a.clone() } }
+
+/// Rows that come from several files, once a step has put them in another order: what is open then is so by this rule.
+fn Stands.past_files(s: Stands, rule: Rule) -> Stands { if s is .Open(.Files(_)) { .Open(rule.clone()) } else { s.clone() } }
+
+/// The rule in the words of a refusal.
+fn Rule.said(r: Rule) -> str {
+    match r {
+        .Files(more) => "the rows are in several files$more",
+        .Stored => "the rows were written in several steps",
+        .Weighed => "Spark sends the smaller one of two sides of a join, and how large a table in files is for Spark is known only roughly. broadcast() around one of them says it",
+        .Joined(_) | .Resent(_) => "it is open which side of a join Spark sends to the other",
+        .Grouped => "groups come in the order in which the partitions send them",
+        .Exchanged => "several tasks may read the rows that were sent around",
+        .Hashed => "Spark keeps more than four windows in no order",
+        .Dealt => "repartition() deals the rows out",
+        .Drawn => "a query of WITH that draws something, as rand() does, and that is read more than once has its rows dealt out by Spark. An ORDER BY by all that matters, above it, makes the order sure",
+        .Kept => "DISTINCT or dropDuplicates() takes any of the equal rows",
+        .Ranged => "the rows were sorted by keys that are equal",
+        .Cut => "a LIMIT below takes any of the rows",
+        .Each => "a query for each row gave them",
+        .Python => "groups that went through Python come in any order",
+        .Counted => "a cross table has its rows in no order",
+        .NoRule(f) => "$NO_RULE${f.said()}",
+    }
+}
+
+/// A join by what it gives: the last column is of its right side, but for a semi join. A report names a place by its rule, and so this is told beside it.
+fn join_named(t: Table, kind: Option<str>) -> str {
+    if t.columns.len() == 0 { return "" }
+    let c = t.columns[t.columns.len() - 1].clone()
+    let of = if c.of == "" || c.of.contains("\0") { "" } else { "${c.of}." }
+    if c.name.contains("\0") { "" } else { " in the ${if kind is .Some(k) { "$k " } else { "" }}join that gives `$of${c.name}`" }
+}
+
+/// Rows of several files that a join hands on.
+fn Stands.through(s: Stands, join: str) -> Stands { if s is .Open(.Files(more)) && join != "" && !more.contains("took them over") { .Open(.Files("$more, and Spark took them over$join")) } else { s.clone() } }
+/// Of which table they are. The one that is next to the files counts.
+fn Stands.named(s: Stands, table: str) -> Stands { if s is .Open(.Files(more)) && !more.contains("`") && !table.contains("\0") { .Open(.Files(" of `$table`$more")) } else { s.clone() } }
+
+/// The same behind a refusal, for the report.
+fn Stands.noted(s: Stands) -> str { if s is .Open(r) && s.has_no_rule() { " (${r.said()})" } else { "" } }
+
+/// What a LIMIT says that cannot tell which rows are the first.
+fn Stands.cut(s: Stands) -> str { if s is .Open(r) { "LIMIT where the order of the rows is open (${r.said()}${if r is .Joined(which) { which.clone() } else if r is .Resent(which) { which.clone() } else { "" }})" } else { "LIMIT where the order of the rows is open" } }
+/// Open only because the report is asked.
+fn Stands.has_no_rule(s: Stands) -> bool { s is .Open(.NoRule(_)) }
+
+const NOBODY_KNOWS: str = "nobody knows"
+/// Before the form of a plan that the model has no rule for. The report of ties knows its own refusals by it.
+const NO_RULE: str = "there is no rule yet for "
+
+fn Gap.said(f: Gap) -> str {
+    match f {
+        .Unseen => "a window below that may be read by nobody, as Spark would leave it out",
+        .Race => "the two sides of a join that are ready at the same time",
+        .Apart => "a side of a join that windows gave, where Spark may read each partition by itself",
+        .Sunk => "a window that Spark works out before another one below it, over such rows",
+        .Moved => "rows that NULL in their only key moves, which come from nobody knows which tasks",
+        .Shared => "groups that send so much that several tasks may read them",
+        .Once => "the values of a group that DISTINCT gives, each once",
+        .Ordered(r) => "this order of rows, where $r",
+    }
+}
 
 @derive(Eq)
 pub struct Table {
@@ -60,14 +192,20 @@ pub struct Table {
     /// The cells, one entry for each of `columns`.
     pub cols: Vec<Col>,
     pub count: u64,
-    /// True when Spark promises no order of the rows, so that the first of them could be any.
-    pub loose: bool = false,
+    /// Whether the rows stand here in the order that Spark gives them. Whoever makes a table has to say it.
+    pub stands: Stands,
     pub parts: Parts = .Unknown,
     /// How many bytes Spark takes it for before it has read anything: at least and at most. Zero when nobody knows.
     pub bytes: Weight = Weight {},
     /// The keys of a join with USING that it does not show. Only a name with a table in front reaches them.
     pub behind: Vec<Column> = [],
     pub behind_cols: Vec<Col> = [],
+    /// Where the rows come from, only for what was just read.
+    pub files: Vec<str> = [],
+    /// Its columns are still in the files.
+    pub far: Option<Far> = .None,
+    /// What is known of the order of its rows where `stands` is open.
+    pub inside: Inside = Inside {},
 }
 
 /// What Spark notes about such a column when it is chosen.
@@ -80,6 +218,9 @@ pub const BEHIND: str = "\0behind"
 /// a wrong answer would be worse than none.
 @derive(Show)
 pub struct SqlError { pub class: str, pub message: str }
+
+/// Names of our own start with the character of zero, and it stands between the parts of a name. So no name of a program may hold it.
+pub fn no_mark(name: str) fails { SqlError } { if name.contains("\0") { fail unsupported("a name with the character of zero: ${name.replace("\0", "\\0")}") } }
 
 pub fn unsupported(what: str) -> SqlError { SqlError { class: "UNSUPPORTED_FEATURE", message: "ferrorod cannot do this yet: $what" } }
 
@@ -193,6 +334,7 @@ pub fn compare(a: Value, b: Value) -> i64 {
 
 priv fn compare_units(a: i64, s1: i64, b: i64, s2: i64) -> i64 {
     let s = if s1 > s2 { s1 } else { s2 }
+    // Too many digits for 38: they are compared with as many as they need.
     let x = rescaled(a, s1, s) catch { SqlError { .. } => return compare_big(.Decimal { units: a, scale: s1 }, .Decimal { units: b, scale: s2 }) }
     let y = rescaled(b, s2, s) catch { SqlError { .. } => return compare_big(.Decimal { units: a, scale: s1 }, .Decimal { units: b, scale: s2 }) }
     if x == y { 0 } else if x < y { -1 } else { 1 }

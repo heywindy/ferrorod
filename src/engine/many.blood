@@ -1,0 +1,430 @@
+/// Joins of several tables as one step. `FROM a, b, c WHERE a.x = b.x AND b.y = c.y` says nothing of an order, and taken as it stands
+/// it makes every pair of rows. Here each table first drops the rows that its own conditions refuse, and then they meet one after the other,
+/// always the one next that leaves the fewest rows. Until the end only the numbers of the rows are kept, not their cells.
+///
+/// What is unusual gives up, and the tables meet as they are written.
+namespace ferrorod
+
+/// More pairs than this are never made without a condition.
+priv const PAIRS_AT_MOST: u64 = 4000000000
+
+/// One part of the condition. `on`: the tables that it reads. `on_says`, `where`: who says it, and it may be both. When it says that something of one table is equal to something of others, `left` and `right` are these.
+priv struct Bond { what: Expr, on: Vec<u64>, on_says: bool = false, where: bool = false, left: Option<(Expr, Vec<u64>)> = .None, right: Option<(Expr, Vec<u64>)> = .None, done: bool = false }
+
+/// The tables of a tree of inner joins, and what ON says. False when there is something else in it.
+priv fn taken_apart(s: Source, mut leaves: Vec<Source>, mut on: Vec<Expr>) -> bool {
+    if s is .Join { left, right, kind: .Inner, on: e, using } {
+        // What stands on the right of a LATERAL may read all that is on its left, so these are one table here. So it is with USING, which hides columns.
+        let whole = using.len() > 0 || right.view() is .Each(_) || right.view() is .Lateral { .. } || right.view() is .Function { .. }
+        if whole { leaves.push(s.clone()); return true }
+        if e is .Some(x) { parts_in(x, mut on) }
+        return taken_apart(left.view(), mut leaves, mut on) && taken_apart(right.view(), mut leaves, mut on)
+    }
+    leaves.push(s.clone())
+    true
+}
+
+/// What every branch of an OR says too: `(a AND b) OR (a AND c)` says `a`.
+priv fn said_by_all(e: Expr, mut out: Vec<Expr>) {
+    let branches: Vec<Expr> = []
+    ors_in(e, mut branches)
+    if branches.len() < 2 { return }
+    let lists: Vec<Vec<Expr>> = []
+    for b in branches { let l: Vec<Expr> = []; parts_in(b, mut l); lists.push(l) }
+    for x in lists[0] {
+        let all = true
+        for l in lists { if !l.contains(x) { all = false } }
+        if all { out.push(x.clone()) }
+    }
+}
+
+/// `(a AND b) OR (a AND c)` as `a AND (b OR c)`, which is the same with NULL too. A join then sees `a`.
+fn factored(e: Expr) -> Expr {
+    if e is .Binary { op: "AND", left, right } { return .Binary { op: "AND", left: Box.new(factored(left.view())), right: Box.new(factored(right.view())) } }
+    let common: Vec<Expr> = []
+    said_by_all(e, mut common)
+    if common.len() == 0 { return e.clone() }
+    let branches: Vec<Expr> = []
+    ors_in(e, mut branches)
+    let all: Option<Expr> = .None
+    for c in common { all = also(all, c) }
+    let either: Option<Expr> = .None
+    for b in branches {
+        let rest: Option<Expr> = .None
+        let own: Vec<Expr> = []
+        parts_in(b, mut own)
+        for p in own { if !common.contains(p) { rest = also(rest, p) } }
+        // A branch that says nothing else is true whenever the others can be.
+        let .Some(more) = rest else { return all ?? e.clone() }
+        either = .Some(if either is .Some(x) { .Binary { op: "OR", left: Box.new(x.clone()), right: Box.new(more.clone()) } } else { more.clone() })
+    }
+    if all is .Some(a) { if either is .Some(b) { return .Binary { op: "AND", left: Box.new(a.clone()), right: Box.new(b.clone()) } } }
+    e.clone()
+}
+
+priv fn ors_in(e: Expr, mut out: Vec<Expr>) {
+    if e is .Binary { op: "OR", left, right } { ors_in(left.view(), mut out); ors_in(right.view(), mut out); return }
+    out.push(e.clone())
+}
+
+/// What `e` says at least of the rows of one table alone. `None`: nothing.
+fn said_of_one(e: Expr, scope: Scope) -> Option<Expr> {
+    if e is .Binary { op, left, right } { if op == "AND" || op == "OR" {
+        let a = said_of_one(left.view(), scope)
+        let b = said_of_one(right.view(), scope)
+        if a is .Some(x) { if b is .Some(y) { return .Some(.Binary { op: op.clone(), left: Box.new(x.clone()), right: Box.new(y.clone()) }) } }
+        if op == "OR" { return .None }
+        return if a is .None { b } else { a }
+    } }
+    if !may_wait(e) || has_chance(e) { return .None }
+    let b: Option<Expr> = try { .Some(bound_only(e, scope)?) } catch { SqlError { .. } => .None }
+    if b is .Some(x) { if is_within(x, 0, scope.columns.len()) { return b } }
+    .None
+}
+
+/// The tables that an expression over all columns reads. `begins`: where the columns of each begin, and the end.
+priv fn tables_of(e: Expr, begins: Vec<u64>) -> Vec<u64> {
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    let out: Vec<u64> = []
+    for u in used { for t in 0..begins.len() - 1 { if u >= begins[t] && u < begins[t + 1] && !out.contains(t) { out.push(t) } } }
+    out
+}
+
+/// The tables as far as they have met: for each of `tables` the row that stands in every row of the result.
+priv struct Met { tables: Vec<u64>, rows: Vec<Vec<u64>>, count: u64 }
+
+/// The values of `e` for the rows from `from` to `to` that have met.
+priv fn values_met(e: Expr, met: Met, leaves: Vec<Table>, begins: Vec<u64>, from: u64, to: u64, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    let cols: Vec<Col> = []
+    for t in 0..leaves.len() {
+        let at: u64 = 0
+        while at < met.tables.len() && met.tables[at] != t { at += 1 }
+        for i in 0..leaves[t].cols.len() { cols.push(if used.contains(begins[t] + i) { leaves[t].cols[i].pick(met.rows[at][from..to]) } else { Col { cells: .Unread(to - from), holes: [] } }) }
+    }
+    if e is .At(i) { return cols[i].clone() }
+    column(e, cols, to - from, mut m)?
+}
+
+/// Those of the rows that meet a condition. `None`: all of them.
+priv fn sifted_met(own: Met, e: Expr, leaves: Vec<Table>, begins: Vec<u64>, m: Memory) -> Option<Met> needs { std.tasks.Tasks } fails { SqlError } {
+    let jobs: Vec<u64> = []
+    let at: u64 = 0
+    let piece = lot(PIECE, own.count)
+    while at < own.count { jobs.push(at); at += piece }
+    let found: Vec<Option<Vec<u64>>> = std.tasks.par_map(jobs, |from| {
+        let mine = m.twin()
+        let to = if from + piece < own.count { from + piece } else { own.count }
+        try {
+            let c = values_met(e, own, leaves, begins, from, to, mut mine)?
+            let out: Vec<u64> = []
+            for i in 0..to - from { if !c.is_hole(i) { if c.at(i) is .Bool(true) { out.push(from + i) } } }
+            .Some(out)
+        } catch { SqlError { .. } => .None }
+    })
+    let kept: Vec<u64> = []
+    for f in found { let .Some(x) = f else { fail unsupported("such a condition") }; kept.append_copy(x) }
+    if kept.len() == own.count { return .None }
+    let rows: Vec<Vec<u64>> = std.tasks.par_map(own.rows, |r| { let out: Vec<u64> = Vec.filled(kept.len(), 0); for i in 0..kept.len() { out[i] = r[kept[i]] }; out })
+    .Some(Met { tables: own.tables.clone(), rows, count: kept.len() })
+}
+
+/// The keys of both sides for all conditions that tie the table `next` to those that have met.
+priv fn ties(bonds: Vec<Bond>, met: Met, next: u64, leaves: Vec<Table>, begins: Vec<u64>, sample: Option<Vec<u64>>, mut m: Memory) -> Vec<Matched> needs { std.tasks.Tasks } fails { SqlError } {
+    let out: Vec<Matched> = []
+    // A few rows are enough to see how many each finds.
+    let few: Option<Met> = if sample is .Some(s) { let rows: Vec<Vec<u64>> = []; for r in met.rows { let x: Vec<u64> = []; for i in s { x.push(r[i]) }; rows.push(x) }; .Some(Met { tables: met.tables.clone(), rows, count: s.len() }) } else { .None }
+    for b in bonds {
+        if !is_tie(b, met.tables, next) { continue }
+        let .Some(l) = b.left else { continue }
+        let .Some(r) = b.right else { continue }
+        let turned = l.1 == [next]
+        let (far, near) = if turned { (r.0.clone(), l.0.clone()) } else { (l.0.clone(), r.0.clone()) }
+        let left = if few is .Some(f) { values_met(far, f, leaves, begins, 0, f.count, mut m)? } else { values_met(far, met, leaves, begins, 0, met.count, mut m)? }
+        let own = inward(near, begins[next])
+        let right = if own is .At(i) { leaves[next].cols[i].clone() } else { column(own, leaves[next].cols, leaves[next].count, mut m)? }
+        if !can_meet(left, right) && left.len() > 0 && right.len() > 0 { fail unsupported("such keys") }
+        out.push(Matched { left, right, nulls: false })
+    }
+    out
+}
+
+priv fn is_tie(b: Bond, met: Vec<u64>, next: u64) -> bool {
+    if b.done { return false }
+    let .Some(l) = b.left else { return false }
+    let .Some(r) = b.right else { return false }
+    let (far, near) = if l.1 == [next] { (r.1.clone(), l.1.clone()) } else { (l.1.clone(), r.1.clone()) }
+    if near != [next] || far.len() == 0 { return false }
+    for t in far { if !met.contains(t) { return false } }
+    true
+}
+
+/// How many rows each of the rows that have met would find in the table `next`, from a sample.
+priv fn found_each(bonds: Vec<Bond>, met: Met, next: u64, leaves: Vec<Table>, begins: Vec<u64>, mut m: Memory) -> f64 needs { std.tasks.Tasks } fails { SqlError } {
+    if met.count == 0 { return 0.0 }
+    let some: Vec<u64> = []
+    let many: u64 = if met.count < 1024 { met.count } else { 1024 }
+    for i in 0..many { some.push(i * met.count / many) }
+    let sides = ties(bonds, met, next, leaves, begins, .Some(some), mut m)?
+    let .Some((l, _)) = pairs_met(sides, many, leaves[next].count, m)? else { fail unsupported("such keys") }
+    l.len().to_f64() / many.to_f64()
+}
+
+/// The whole join, or `None` when it is for somebody else. `r`: what is read of it, and what its rows have to meet later. That is asked here already.
+fn join_of_many(whole: Source, on_first: bool, r: Reads, views: Vec<View>) -> Option<Table> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if is_dry(views) { return .None }
+    let sources: Vec<Source> = []
+    let on: Vec<Expr> = []
+    if !taken_apart(whole, mut sources, mut on) || sources.len() < 2 { return .None }
+    for e in on { if !may_wait(e) || has_chance(e) { return .None } }
+    let inside = r.again()
+    for e in on { inside.add_own(e); inside.sift.push(e.clone()) }
+    for e in r.sift { inside.add_own(e) }
+    let leaves: Vec<Table> = []
+    for s in sources {
+        let t = load(s, views, inside.of_side(s, sources).below(.Inner)) catch { e => { if is_of_a_row(e) { return .None }; fail e } }
+        if has_wrong(t) || t.behind.len() > 0 || t.cols.any(|c| c.has_minus_zero()) { return .None }
+        leaves.push(t)
+    }
+    let out: Option<Table> = try { .Some(joined_many(mut leaves, on, on_first, r, views)?) } catch { e => if e.class.starts_with("\0") || e.class == "UNABLE_TO_ACQUIRE_MEMORY" { fail e } else { .None } }
+    // Where no row was left the tables after that were asked nothing, and one of them may have a row that fails.
+    if out is .Some(t) { if t.count == 0 && inside.sift.any(|e| may_fail(e)) { return .None } }
+    out
+}
+
+/// Both of them, or the one that is there.
+fn also(a: Option<Expr>, b: Expr) -> Option<Expr> { .Some(if a is .Some(x) { .Binary { op: "AND", left: Box.new(x.clone()), right: Box.new(b.clone()) } } else { b.clone() }) }
+
+/// One condition over all tables. `None`: it says nothing here. Only what ON says may fail.
+priv fn bond_of(e: Expr, of_on: bool, scope: Scope, begins: Vec<u64>) -> Option<Bond> fails { SqlError } {
+    let x = bind(e, scope) catch { x => { if of_on { fail x }; return .None } }
+    if !(x.kind is .Bool) { if of_on { fail unsupported("such a condition") }; return .None }
+    let one = Bond { what: x.what.clone(), on: tables_of(x.what, begins) }
+    let .Binary { op: "=", left, right } = x.what else { return .Some(one) }
+    let (p, q) = (tables_of(left.view(), begins), tables_of(right.view(), begins))
+    if p.len() == 0 || q.len() == 0 { return .Some(one) }
+    if p.len() == 1 && !q.contains(p[0]) || q.len() == 1 && !p.contains(q[0]) { one.left = .Some((left.view().to_owned(), p)); one.right = .Some((right.view().to_owned(), q)) }
+    .Some(one)
+}
+
+/// The conditions, each of them once, and how many of those in ON are equalities between tables. `known`: first those of ON, `of_on` many.
+priv fn bonds_of(known: Vec<Expr>, of_on: u64, scope: Scope, begins: Vec<u64>) -> (Vec<Bond>, u64) fails { SqlError } {
+    let asked = known.clone()
+    for e in known { said_by_all(e, mut asked) }
+    let bonds: Vec<Bond> = []
+    let equal: u64 = 0
+    for k in 0..asked.len() {
+        let .Some(one) = bond_of(asked[k], k < of_on, scope, begins)? else { continue }
+        if k < of_on && one.left is .Some(_) { equal += 1 }
+        let twice = false
+        one.on_says = k < of_on
+        one.where = !one.on_says
+        for old in mut bonds { if old.what == one.what { twice = true; old.where = old.where || one.where && k < known.len() } }
+        if !twice { bonds.push(one) }
+    }
+    (bonds, equal)
+}
+
+/// The rows of the table `t` that its own conditions leave.
+priv fn sifted_alone(mut leaves: Vec<Table>, t: u64, mut bonds: Vec<Bond>, on_first: bool, known: Vec<Expr>, begin: u64, mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    let mine: Option<Expr> = .None
+    let own = Scope.of(leaves[t].columns, m.zone.old, m.zone.asks)
+    // Each in its turn, as where two tables meet: see `says_first`. What both say is asked with the first.
+    for turn in [on_first, !on_first] { for b in mut bonds { if b.on == [t] && !b.done && (if turn { b.on_says } else { b.where }) { b.done = true; mine = also(mine, inward(b.what, begin)) } } }
+    for e in known { if e is .Binary { op: "OR", .. } { if said_of_one(e, own) is .Some(x) { mine = also(mine, x) } } }
+    // Of rows that came with the question Spark drops those without a key while it plans, before it deals them out.
+    if leaves[t].parts is .Local { if safely_asked(leaves[t], own, 0, known, true) is .Some(x) { mine = also(mine, x) } }
+    let .Some(e) = mine else { return }
+    let kept = kept_by(e, leaves[t].cols, leaves[t].count, mut m)?
+    if kept.len() == leaves[t].count { return }
+    // What a condition leaves stays in its order and where it is.
+    let parts = parts_left(leaves[t], kept, m)
+    let inside = leaves[t].inside.left(kept, [])
+    leaves[t] = leaves[t].pick(kept, leaves[t].stands)
+    leaves[t].parts = parts
+    leaves[t].inside = inside
+}
+
+/// The table that leaves the fewest rows, of those that a condition ties to the ones that have met. `None`: there is no such table.
+priv fn best_next(bonds: Vec<Bond>, met: Met, leaves: Vec<Table>, begins: Vec<u64>, mut m: Memory) -> Option<u64> needs { std.tasks.Tasks } fails { SqlError } {
+    let tied: Vec<u64> = []
+    for t in 0..leaves.len() {
+        if met.tables.contains(t) { continue }
+        for b in bonds { if is_tie(b, met.tables, t) { tied.push(t); break } }
+    }
+    if tied.len() == 1 { return .Some(tied[0]) }
+    let best: Option<u64> = .None
+    let least = 0.0
+    for t in tied {
+        let each = found_each(bonds, met, t, leaves, begins, mut m)?
+        if best is .None || each < least { best = .Some(t + 0); least = each }
+    }
+    best
+}
+
+/// The rows that have met, each with those of the table `t` that have its keys.
+priv fn met_with(met: Met, t: u64, mut bonds: Vec<Bond>, leaves: Vec<Table>, begins: Vec<u64>, mut m: Memory) -> Met needs { std.tasks.Tasks } fails { SqlError } {
+    let sides = ties(bonds, met, t, leaves, begins, .None, mut m)?
+    let .Some((l, right)) = pairs_met(sides, met.count, leaves[t].count, m)? else { fail unsupported("such keys") }
+    for b in mut bonds { if is_tie(b, met.tables, t) { b.done = true } }
+    let rows: Vec<Vec<u64>> = std.tasks.par_map(met.rows, |x| { let out: Vec<u64> = Vec.filled(l.len(), 0); for i in 0..l.len() { out[i] = x[l[i]] }; out })
+    rows.push(right)
+    let tables = met.tables.clone()
+    tables.push(t)
+    Met { tables, rows, count: l.len() }
+}
+
+/// The smallest table that has not met the others.
+priv fn smallest_left(met: Met, leaves: Vec<Table>) -> u64 {
+    let next = leaves.len()
+    for t in 0..leaves.len() { if !met.tables.contains(t) && (next == leaves.len() || leaves[t].count < leaves[next].count) { next = t } }
+    next
+}
+
+/// Whether all tables that a condition reads are among these.
+priv fn Bond.is_within(b: Bond, tables: Vec<u64>) -> bool { for t in b.on { if !tables.contains(t) { return false } }; true }
+
+priv fn joined_many(mut leaves: Vec<Table>, on: Vec<Expr>, on_first: bool, r: Reads, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = Memory.of(views)
+    let n = leaves.len()
+    let all: Vec<Column> = []
+    let begins: Vec<u64> = [0]
+    let start: u64 = 0
+    let pairs: f64 = 1.0
+    for t in 0..n { for c in leaves[t].columns { all.push(c.clone()) }; begins.push(all.len()); if leaves[t].count > leaves[start].count { start = t }; pairs = pairs * leaves[t].count.to_f64() }
+    let known: Vec<Expr> = on.clone()
+    let later: Vec<Expr> = []
+    for e in r.sift { parts_in(e, mut later) }
+    // A lambda that Spark asks before the tables meet is asked so by the joins of two.
+    if later.any(|e| may_be_early(e) && !may_wait(e)) { fail unsupported("a lambda") }
+    for e in later { if may_wait(e) && !has_chance(e) { known.push(e.clone()) } }
+    let (bonds, equal_in_on) = bonds_of(known, on.len(), Scope.of(all, m.zone.old, m.zone.asks), begins)?
+    // Spark tells for small tables in which partition each row is, and so does the join of two. Here nobody knows.
+    if leaves[start].count <= m.followed() && (equal_in_on + 1 >= n || pairs <= m.followed().to_f64()) { fail unsupported("small tables") }
+    for t in 0..n { sifted_alone(mut leaves, t, mut bonds, on_first, known, begins[t], mut m)? }
+    start = 0
+    for t in 1..n { if leaves[t].count > leaves[start].count { start = t } }
+    let met = Met { tables: [start], rows: [in_places(leaves[start].count)], count: leaves[start].count }
+    while met.tables.len() < n {
+        met = match best_next(bonds, met, leaves, begins, mut m)? {
+            .Some(t) => met_with(met, t, mut bonds, leaves, begins, mut m)?,
+            // Nothing ties the others to these: every row meets every other. The smallest comes first.
+            .None => met_with_all(met, smallest_left(met, leaves), bonds, leaves, begins, m)?,
+        }
+        for b in mut bonds {
+            if b.done || !b.is_within(met.tables) { continue }
+            b.done = true
+            match move sifted_met(met, b.what, leaves, begins, m)? { .Some(x) => { met = x }, .None => () }
+        }
+    }
+    let parts = parts_of_met(met, leaves, bonds, r, m)
+    let open = met.is_open(parts, leaves[0].stands.is_open())
+    if open && equal_in_on > 0 && parts is .Counted { .. } { open = !met.turned(leaves) }
+    let size: u64 = 0
+    for t in leaves { size += t.held_by(met.count, r) }
+    m.need("JOIN", size)?
+    let cols = met.cells(leaves, r)
+    let out = Table { columns: all, cols, count: met.count, stands: .Sure, parts, inside: inside_of_all(leaves, bonds, begins) }
+    out.stands = if open { opened_below(leaves.map(|t| t.stands.clone()), join_named(out, .Some(Joining.Inner.word()))) ?? Stands.Open(.Joined("")) } else { .Sure }
+    out
+}
+
+/// The windows below all of them, and their keys, as Spark joins them one after the other.
+priv fn inside_of_all(leaves: Vec<Table>, bonds: Vec<Bond>, begins: Vec<u64>) -> Inside {
+    let out = leaves[0].inside.below([], leaves[0].columns.len())
+    out.keyed = leaves[0].inside.keyed.clone()
+    for t in 1..leaves.len() {
+        let tie: Option<Expr> = .None
+        for b in bonds { if b.on.contains(t) && !b.on.any(|i| i > t) { tie = also(tie, b.what.clone()) } }
+        out = out.met_by(leaves[t].inside, begins[t], tie, .Inner)
+    }
+    out
+}
+
+/// The columns of all tables for the rows that have met, as far as somebody reads them.
+priv fn Met.cells(met: Met, leaves: Vec<Table>, r: Reads) -> Vec<Col> needs { std.tasks.Tasks } {
+    let wanted: Vec<(u64, u64)> = []
+    for t in 0..leaves.len() { for i in 0..leaves[t].columns.len() { wanted.push((t, i)) } }
+    std.tasks.par_map(wanted, |w| {
+        if !r.has(leaves[w.0].columns[w.1].name) { return Col { cells: .Unread(met.count), holes: [] } }
+        let at: u64 = 0
+        while met.tables[at] != w.0 { at += 1 }
+        leaves[w.0].cols[w.1].pick(met.rows[at])
+    })
+}
+
+/// Whether nobody knows in which order the rows come. `loose`: that of the first table is open.
+priv fn Met.is_open(met: Met, parts: Parts, loose: bool) -> bool { !(parts is .Counted { .. }) || loose || !met.each_once() }
+
+/// Two tables in the order in which Spark joins them when the second is sent around: the matches of a row come from the last to the first. False: nobody can say it.
+priv fn Met.turned(mut met: Met, leaves: Vec<Table>) -> bool {
+    if leaves.len() != 2 || leaves[0].stands.is_open() || met.count > LINES { return false }
+    // Groups come in another order when Spark takes those without a key away before it makes them, and here nobody does.
+    let open = leaves[1].stands.is_open() || leaves[1].parts is .Gathered(_) || leaves[1].parts is .Unknown
+    let first: u64 = if met.tables[0] == 0 { 0 } else { 1 }
+    let (stay, sent) = (met.rows[first].clone(), met.rows[1 - first].clone())
+    let there: Vec<bool> = []
+    let sure = turned_matches(mut stay, mut sent, mut there, open)
+    if sure { met.rows[first] = stay; met.rows[1 - first] = sent }
+    sure
+}
+
+/// Whether the rows of the first table stand in their old order, each of them once at most.
+priv fn Met.each_once(met: Met) -> bool {
+    let at: u64 = 0
+    while met.tables[at] != 0 { at += 1 }
+    for i in 1..met.count { if met.rows[at][i] <= met.rows[at][i - 1] { return false } }
+    true
+}
+
+/// Spark joins the tables one after the other. The rows stay where those of the first are as long as each of the others is small enough to be sent there.
+priv fn parts_of_met(met: Met, leaves: Vec<Table>, bonds: Vec<Bond>, r: Reads, m: Memory) -> Parts needs { std.tasks.Tasks } {
+    let so_far = Table { columns: leaves[0].columns.clone(), cols: [], stands: leaves[0].stands.clone(), count: leaves[0].count, parts: leaves[0].parts.clone(), bytes: leaves[0].bytes.clone() }
+    for t in 1..leaves.len() {
+        // The keys are sent too, whoever reads them later.
+        let tie: Option<Expr> = .None
+        for b in bonds { if b.on.contains(t) && !b.on.any(|i| i > t) { tie = also(tie, b.what.clone()) } }
+        let (left, right, both) = weights_of_join(tie, so_far, leaves[t], .Inner, r, m)
+        if !is_sent(left, right) { return .Unknown }
+        for c in leaves[t].columns { so_far.columns.push(c.clone()) }
+        so_far.bytes = both
+    }
+    let at: u64 = 0
+    while met.tables[at] != 0 { at += 1 }
+    match still_in_line(leaves[0], met.rows[at], m) { .Some(sizes) => .Counted { sizes, dealt: is_dealt(leaves[0]) }, .None => .Unknown }
+}
+
+/// The rows from `from` to `to` that have met, each with all of `others`.
+priv fn every_pair(met: Met, tables: Vec<u64>, from: u64, to: u64, others: u64) -> Met {
+    let count = (to - from) * others
+    let rows: Vec<Vec<u64>> = []
+    for r in met.rows { let x: Vec<u64> = Vec.with_capacity(count); for i in from..to { for _ in 0..others { x.push(r[i]) } }; rows.push(x) }
+    let last: Vec<u64> = Vec.with_capacity(count)
+    for _ in from..to { for j in 0..others { last.push(j) } }
+    rows.push(last)
+    Met { tables: tables.clone(), rows, count }
+}
+
+/// Every row that has met with every row of the table `next`, as far as the conditions let them.
+priv fn met_with_all(met: Met, next: u64, bonds: Vec<Bond>, leaves: Vec<Table>, begins: Vec<u64>, m: Memory) -> Met needs { std.tasks.Tasks } fails { SqlError } {
+    let others = leaves[next].count
+    if met.count * others > PAIRS_AT_MOST { fail unsupported("a join of so many rows without a condition") }
+    let tables = met.tables.clone()
+    tables.push(next)
+    let asked: Vec<Expr> = []
+    for b in bonds { if !b.done && b.is_within(tables) { asked.push(b.what.clone()) } }
+    let out = Met { tables: tables.clone(), rows: Vec.filled(tables.len(), []), count: 0 }
+    let step = if others == 0 { met.count + 1 } else { 4194304 / others + 1 }
+    let at: u64 = 0
+    while at < met.count {
+        let to = if at + step < met.count { at + step } else { met.count }
+        let lot = every_pair(met, tables, at, to, others)
+        for e in asked { match move sifted_met(lot, e, leaves, begins, m)? { .Some(x) => { lot = x }, .None => () } }
+        for k in 0..out.rows.len() { out.rows[k].append_copy(lot.rows[k]) }
+        out.count += lot.count
+        at = to
+    }
+    out
+}

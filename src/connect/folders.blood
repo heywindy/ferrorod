@@ -1,0 +1,188 @@
+/// Folders of Delta as tables. A command about one gets it as a table for as long as it runs, does what it does to any other table of Delta,
+/// and leaves the new versions to who may touch the disk. A table with a LOCATION is another name for such a folder.
+namespace ferrorod
+
+/// The home of a folder that is a table for now. Its name is the path, and `olds` says how many versions and rows it had.
+const FOLDER: str = "\0folder"
+/// The folder has to be read first: `rows` or `facts`, and the path.
+const NEEDS_FOLDER: str = "\0folder needed"
+/// Among the properties of a folder: the id of the table, how many files it has and how large they are, and since when files are left over.
+const ID: str = "\0id"
+const FILES: str = "\0files"
+const LEFT: str = "\0left"
+/// And which files these are, as `files_told` reads it.
+const PIECES: str = "\0pieces"
+
+/// The path in ``delta.`/a/path` ``.
+fn folder_in(name: str) -> Option<str> {
+    let parts = name.split("\0")
+    if parts.len() != 2 || parts[0].lower() != "delta" || !parts[1].contains("/") { return .None }
+    let path = bare_path(parts[1]) catch { SqlError { .. } => return .None }
+    .Some(path)
+}
+
+/// The folder that a table is another name for.
+fn View.folder(v: View) -> Option<str> { if v.form == "delta" && v.versions.len() == 0 { v.said(PLACE) } else { .None } }
+
+/// The folder that a name means, by its path or by a table with that LOCATION.
+fn folder_of(views: Vec<View>, name: str) -> Option<str> {
+    if folder_in(name) is .Some(p) { return .Some(p) }
+    let .Some(at) = place_of_view(views, name) else { return .None }
+    views[at].folder()
+}
+
+/// Where the folder is among the views, once it was read. `None`: there is no table of Delta.
+fn folder_at(views: Vec<View>, path: str, rows: bool) -> Option<u64> fails { SqlError } {
+    for i in 0..views.len() { if views[i].home == FOLDER && views[i].name == path {
+        if views[i].lost { return .None }
+        if rows && views[i].waits { break }
+        return .Some(i)
+    } }
+    fail SqlError { class: NEEDS_FOLDER, message: "${if rows { "rows" } else { "facts" }}\0$path" }
+}
+
+/// Whether something else is at that place. Only after `folder_at`.
+priv fn found_there(views: Vec<View>, path: str) -> Option<str> {
+    for v in views { if v.home == FOLDER && v.name == path { if v.wrong is .Some((what, _)) { return .Some(what.clone()) } } }
+    .None
+}
+
+fn not_a_folder(path: str) -> SqlError { SqlError { class: "DELTA_MISSING_DELTA_TABLE", message: "`$path` is not a Delta table." } }
+
+/// The table that a name means, whatever it is. Of a folder only what is said about it.
+fn known_at(views: Vec<View>, name: str) -> u64 fails { SqlError } {
+    if folder_of(views, name) is .Some(path) { return folder_at(views, path, false)? ?? (fail not_a_folder(path)) }
+    place_of_view(views, name) ?? (fail not_found(name))
+}
+
+/// A command about rows says otherwise that a folder is not there.
+fn Service.rows_there(s: Service, name: str) fails { SqlError } {
+    let .Some(path) = folder_of(s.views, name) else { return }
+    if folder_at(s.views, path, true)? is .Some(_) { return }
+    if found_there(s.views, path) is .Some(_) { fail SqlError { class: "DELTA_TABLE_NOT_FOUND", message: "Delta table `$path` doesn't exist." } }
+    fail SqlError { class: "PATH_NOT_FOUND", message: "Path does not exist: $path. SQLSTATE: 42K03" }
+}
+
+/// The name of a table in a message.
+fn View.told(v: View) -> str { if v.home == FOLDER { "delta.`file:${v.name}`" } else { "spark_catalog.${v.home}.${v.name}" } }
+fn View.told_apart(v: View) -> str { if v.home == FOLDER { "delta.`file:${v.name}`" } else { "`spark_catalog`.`${v.home}`.`${v.name}`" } }
+
+/// The database and the table that a name means, or FOLDER and the path.
+fn Service.address_or_folder(s: Service, name: str) -> (str, str) fails { SqlError } {
+    if folder_in(name) is .Some(path) { let _ = folder_at(s.views, path, false)?; return (FOLDER, path) }
+    s.address(name)?
+}
+
+fn isolation_of(d: Doing) -> str { if d.name.starts_with("VACUUM") || d.name == "OPTIMIZE" { "SnapshotIsolation" } else { "Serializable" } }
+
+fn same_columns(a: Vec<Column>, b: Vec<Column>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_name(a[i].name, b[i].name) || opened(a[i].kind) != opened(b[i].kind) || a[i].nullable != b[i].nullable { return false } }
+    true
+}
+
+/// CREATE TABLE … LOCATION, and whatever makes such a table anew.
+fn Service.make_placed(mut s: Service, name: str, t: Table, parts: Vec<str>, how: Making, made: str, mapped: bool, about: Vec<(str, str)>, same: bool) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (home, last) = s.address(name)?
+    s.need_folder(home)?
+    let old: Option<str> = .None
+    let there = s.there(home, last)
+    if there {
+        if how == Making.IfNew { return }
+        if how == Making.New { fail exists_already(if home == FOLDER { "delta" } else { home }, last) }
+        old = s.views[known_place(s.views, home, last)].folder()
+        if old is .None { fail unsupported("LOCATION for a table that is there without one") }
+    } else if how == Making.Replace { fail not_found(name) }
+    let rest: Vec<(str, str)> = []
+    let place = old.clone()
+    for (k, x) in about { if k == PLACE { place = .Some(x.clone()) } else { rest.push((k.clone(), x.clone())) } }
+    let path: str = match place { .Some(x) => x.clone(), .None => fail unsupported("a table without a place") }
+    if there && old != .Some(path.clone()) { fail unsupported("another LOCATION for a table") }
+    let target = "delta\0$path"
+    let full = SqlError { class: "DELTA_CREATE_TABLE_WITH_NON_EMPTY_LOCATION", message: "Cannot create table ('`$home`.`$last`'). The associated location ('file:$path') is not empty and also not a Delta table." }
+    if folder_at(s.views, path, false)? is .Some(at) {
+        if there || how == Making.OrReplace { s.make_delta(target, t, parts, .Replace, made, mapped, rest, same)? }
+        else if made.ends_with("AS SELECT") { fail full }
+        else { s.views[at].is_as_told(t, parts, rest, path)? }
+    } else {
+        if found_there(s.views, path) == .Some("full") { fail full }
+        if t.columns.len() == 0 { fail unsupported("a table without columns") }
+        s.make_delta(target, t, parts, .New, made, mapped, rest)?
+    }
+    if !there { s.then = .Some(View { name: last, table: Table.of([], [], .Sure), home: home.clone(), here: home == s.here, form: "delta", about: [(PLACE, path)] }) }
+}
+
+/// Whether a table that is there is the one that CREATE TABLE tells of.
+priv fn View.is_as_told(v: View, t: Table, parts: Vec<str>, rest: Vec<(str, str)>, path: str) fails { SqlError } {
+        if t.columns.len() > 0 && !same_columns(t.columns, v.table.columns) { fail SqlError { class: "DELTA_CREATE_TABLE_SCHEME_MISMATCH", message: "The specified schema does not match the existing schema at file:$path." } }
+        if t.columns.len() > 0 && parts != v.parts { fail SqlError { class: "DELTA_CREATE_TABLE_WITH_DIFFERENT_PARTITIONING", message: "The specified partitioning does not match the existing partitioning at file:$path." } }
+        for (k, x) in rest { if v.said(k) != .Some(x.clone()) { fail SqlError { class: "DELTA_CREATE_TABLE_WITH_DIFFERENT_PROPERTY", message: "The specified properties do not match the existing properties at file:$path." } } }
+}
+
+/// Whether the name is one of a table with a LOCATION.
+fn Service.is_placed(s: Service, name: str) -> bool { folder_in(name) is .None && !(folder_of(s.views, name) is .None) }
+
+fn known_place(views: Vec<View>, home: str, name: str) -> u64 { for i in 0..views.len() { if views[i].home == home && views[i].name == name { return i } }; views.len() }
+
+/// `df.write.format("delta").save(path)`.
+fn Service.save_folder(mut s: Service, o: spark.connect.WriteOperation, to: str) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(input) = o.input else { fail unsupported("writing nothing") }
+    let path = bare_path(to)?
+    let options: Vec<(str, str)> = []
+    let whole = false
+    for x in o.options { if x.key.lower() != "path" { options.push((x.key.clone(), x.value.clone())); if x.key.lower() == "replacewhere" { whole = true } } }
+    check_views(input, s.views, mut s.trees)?
+    let rows = table_of(input, s.views)?
+    for c in mut rows.columns { c.of = ""; c.nullable = true }
+    let over = o.mode is .Overwrite
+    let mode = if over { "Overwrite" } else if o.mode is .Append { "Append" } else if o.mode is .Ignore { "Ignore" } else { "ErrorIfExists" }
+    let parts: Vec<str> = []
+    for p in o.partitioning_columns { let own = p.clone(); for c in rows.columns { if same_name(c.name, p) { own = c.name.clone() } }; parts.push(own) }
+    let .Some(at) = folder_at(s.views, path, whole)? else {
+        let (_, _, place) = options_of_delta(options)?
+        if over && place != "" { all_in_place(rows, place, s.views)? }
+        return s.make_delta("delta\0$path", rows, parts, .New, "$WRITES$mode")?
+    }
+    if o.mode is .Ignore { return }
+    if !over && !(o.mode is .Append) { fail SqlError { class: "DELTA_PATH_EXISTS", message: "Cannot write to already existent path file:$path without setting OVERWRITE = 'true'." } }
+    s.save_delta(at, rows, over, options, parts, s.apart(at, lower_text(input.encode().view_of())), true)?
+}
+
+/// Whether a name stands alone in a text.
+priv fn says(text: str, name: str) -> bool {
+    let parts = text.split(name)
+    for i in 1..parts.len() {
+        let a = parts[i - 1]
+        let b = parts[i]
+        if (a == "" || !part_of_word(a.byte(a.len() - 1))) && (b == "" || !part_of_word(b.byte(0))) { return true }
+    }
+    false
+}
+priv fn part_of_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' }
+
+/// Whether rows come to a table from elsewhere, which Delta calls a blind append. `None`: they may come from the table itself.
+fn Service.apart(s: Service, at: u64, own: str) -> Option<bool> {
+    let text = with_kept_views(own, s.views)
+    let folder = s.views[at].home == FOLDER
+    if is_built(text) { return .None }
+    // A path is there for no other reason, but any text can have the name of a table.
+    if says(text, s.views[at].name.lower()) { return if folder { .Some(false) } else { .None } }
+    let seen = s.seen_by(text)
+    for v in s.views {
+        if folder && v.folder() == .Some(s.views[at].name.clone()) && says(text, v.name.lower()) { return .None }
+        if v.id > 0 && seen.contains(v.id) && v.reads_from(if folder { "/" } else { s.views[at].name.lower() }) { return .None }
+    }
+    .Some(true)
+}
+
+/// What stands before the mode where a folder is written and not a table is made.
+const WRITES: str = "WRITE "
+
+/// What was written when a table is only another name for what is there.
+const NOWHERE: str = "\0nowhere"
+
+/// Keeps a folder as a table until the command is done.
+pub fn Service.lay_folder(mut s: Service, move v: View) { s.views.retain { x => !(x.home == FOLDER && x.name == v.name) }; s.views.push(move v) }
+
+/// The folders that this command has as tables.
+pub fn Service.folders_held(s: Service) -> Vec<View> { let out: Vec<View> = []; for v in s.views { if v.home == FOLDER { out.push(v.again()) } }; out }

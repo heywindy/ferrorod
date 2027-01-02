@@ -4,6 +4,7 @@ Every step is what a suite does many times: it makes its small tables again, put
 The two servers take turns, and the best of several rounds counts, so other work on the machine matters little.
 """
 import os, socket, subprocess, sys, time
+from ports import free_port
 from pyspark.sql.connect.session import SparkSession
 import pyspark.sql.functions as F
 
@@ -13,7 +14,7 @@ KEEP = []
 
 
 def started(server):
-    with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+    port = free_port()
     process = subprocess.Popen([server, str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(200):
         try: socket.create_connection(("127.0.0.1", port), 0.2).close(); break

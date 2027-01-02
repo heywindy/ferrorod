@@ -83,7 +83,7 @@ def main():
             else: wrong += 1; print("WRONG  ", line, "\n   spark", str(b)[:700], "\n   ours ", str(a)[:700])
     print(f"stories{' without ANSI' if OLD else ''}: {len(stories)} with {same + refused + after + wrong} steps: {same} the same as Spark, {refused} refused, {after} after a refused one, {wrong} wrong")
     sys.stdout.flush()
-    for p in STARTED: os.killpg(p, signal.SIGKILL)
+    for p in STARTED: os.killpg(p, signal.SIGKILL); os.waitpid(p, 0)
     os._exit(wrong > 0)
 
 

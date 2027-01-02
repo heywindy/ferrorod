@@ -1,0 +1,385 @@
+/// Windows over windows. Spark works out a window before the one below it when it divides the rows by fewer terms, all of them terms of that one, and reads only columns
+/// that are there below it: its optimizer calls this TransposeWindow. So the upper window does not see the order that the lower one makes. A table remembers the windows that
+/// gave it, as far as nothing but projections, and conditions over what they divide by, came after them (spec/Order.lean, `Turned`; recorded in `tests/spark_ties.json`).
+namespace ferrorod
+
+/// The place of a column that nobody gives on: no other one is equal to it.
+const LOST: u64 = 18446744073709551615
+
+/// The windows over one partition and order, as the last projection gives their columns on.
+@derive(Eq)
+pub struct Layer {
+    /// Bound to the columns that are there now.
+    pub wins: Vec<Win>,
+    /// The columns that Spark makes above these windows, or from what they give.
+    pub hard: Vec<bool>,
+    /// The columns that depend on what they give, and how: column 0 is the first of these windows, and the columns of the table come after all of them.
+    pub reads: Vec<bool>,
+    pub made: Vec<(u64, Expr)>,
+    /// The place of each row in the order of these windows, the same for equal keys. Nothing for too many rows, or while they are in files.
+    pub rank: Vec<u32> = [],
+    /// Rows with equal keys are there, and what the windows give depends on their order.
+    pub sees: bool = false,
+    /// The sort moves rows with equal keys, as one number with NULLs does.
+    pub moves: bool = false,
+    /// Of this query: no projection came after them yet.
+    pub fresh: bool = false,
+}
+
+/// The windows right below, the lowest first. `base`: the rows in the order in which they stood below all of these, and `from` the partitions. `top`: the last window of all, whose partitions and order
+/// stay through any condition. `sent`: the window for which the rows were last sent, kept for when its layer is gone.
+@derive(Eq)
+pub struct Over { pub layers: Vec<Layer> = [], pub base: Vec<u64> = [], pub from: Parts = .Unknown, pub top: Option<Win> = .None, pub sent: Option<Win> = .None }
+
+/// How one column comes from those before: `what` of them, which it reads, whether it has to be worked out where it stands, and whether it is one of them under its own name.
+pub struct Shown { pub what: Expr, pub on: Vec<u64>, pub own: bool, pub same: bool }
+
+/// Where the columns that are only given on stand now. `named`: only those that keep their name, as another name is another column for Spark.
+priv fn places_shown(made: Vec<Shown>, width: u64, named: bool) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.filled(width, .None)
+    for o in 0..made.len() { if made[o].what is .At(i) { if (made[o].same || !named) && i < width { if out[i] is .None { out[i] = .Some(o) } } } }
+    out
+}
+
+priv fn placed_or_lost(e: Expr, to: Vec<Option<u64>>) -> Expr { at_places(e, to) catch { SqlError { .. } => .At(LOST) } }
+
+priv fn Win.placed(w: Win, to: Vec<Option<u64>>) -> Win {
+    let (args, partition, order): (Vec<Expr>, Vec<Expr>, Vec<Order>) = ([], [], [])
+    for e in w.args { args.push(placed_or_lost(e, to)) }
+    for e in w.partition { partition.push(placed_or_lost(e, to)) }
+    for o in w.order { order.push(Order { by: placed_or_lost(o.by, to), down: o.down, nulls_first: o.nulls_first }) }
+    Win { name: w.name.clone(), args, partition, order, frame: same_frame(w.frame), blind: w.blind }
+}
+
+priv fn Win.is_whole(w: Win) -> bool { !w.args.contains(.At(LOST)) && !w.partition.contains(.At(LOST)) && !w.order.any(|o| o.by == .At(LOST)) }
+
+/// The same windows once other columns are made of those that were there. `width`: how many these were.
+fn Over.shown(v: Over, made: Vec<Shown>, width: u64) -> Over {
+    if v.layers.len() == 0 && v.top is .None && v.sent is .None { return v.clone() }
+    let to = places_shown(made, width, true)
+    let any_name = places_shown(made, width, false)
+    let out = Over { base: v.base.clone(), from: v.from.clone(), top: if v.top is .Some(w) { .Some(w.placed(to)) } else { .None }, sent: if v.sent is .Some(w) { .Some(w.placed(to)) } else { .None } }
+    for l in v.layers {
+        let (wins, hard, reads): (Vec<Win>, Vec<bool>, Vec<bool>) = ([], [], [])
+        for w in l.wins { wins.push(w.placed(to)) }
+        for x in made { reads.push(x.on.any(|i| i >= l.reads.len() || l.reads[i])) }
+        for x in made { hard.push(if l.fresh { x.on.any(|i| i >= l.hard.len() || l.hard[i]) } else { !x.same || x.own || x.on.any(|i| i >= l.hard.len() || l.hard[i]) }) }
+        out.layers.push(Layer { wins, hard, reads, made: l.made_shown(made, any_name), rank: l.rank.clone(), sees: l.sees, moves: l.moves })
+    }
+    out
+}
+
+/// How the columns that depend on these windows are made now. One that is made of what was made is left out: nobody works it out again.
+priv fn Layer.made_shown(l: Layer, made: Vec<Shown>, to: Vec<Option<u64>>) -> Vec<(u64, Expr)> {
+    let n = l.wins.len()
+    let (all, mine): (Vec<Option<u64>>, Vec<Option<u64>>) = ([], [])
+    for k in 0..n { all.push(.Some(k)) }
+    for t in to { all.push(if t is .Some(o) { .Some(n + o) } else { .None }) }
+    // Of this query: the windows stand behind its columns still.
+    for i in 0..to.len() { let at: Option<u64> = all[n + i].clone(); for (c, e) in l.made { if c == i && l.fresh { if e is .At(k) { at = .Some(k + 0) } } }; mine.push(at) }
+    let out: Vec<(u64, Expr)> = []
+    for o in 0..made.len() {
+        if l.fresh { if made[o].on.any(|i| i >= l.reads.len() || l.reads[i]) { push_placed(o, made[o].what, mine, mut out) } }
+        else if made[o].what is .At(i) { for (c, e) in l.made { if c == i { push_placed(o, e, all, mut out) } } }
+    }
+    out
+}
+
+/// Nothing where a column that it reads is not there any more.
+priv fn push_placed(o: u64, e: Expr, to: Vec<Option<u64>>, mut out: Vec<(u64, Expr)>) {
+    let there: Option<Expr> = try { .Some(at_places(e, to)?) } catch { SqlError { .. } => .None }
+    if there is .Some(x) { out.push((o, x.clone())) }
+}
+
+/// The same for rows that stand in another line: `line` says where each of them was.
+fn Over.lined(v: Over, line: Vec<u64>) -> Over {
+    if v.layers.len() == 0 { return v.clone() }
+    let back: Vec<u64> = Vec.filled(line.len(), 0)
+    for i in 0..line.len() { back[line[i]] = i }
+    let out = v.clone()
+    out.base = those_at(back, v.base)
+    for l in mut out.layers { if l.rank.len() == line.len() { let old = l.rank.clone(); for i in 0..line.len() { l.rank[i] = old[line[i]] + 0 } } }
+    out
+}
+
+/// What is left of it after a condition that reads the columns `asked`. It goes below a window when it reads only what this divides by, and is between the others then.
+fn Over.left(v: Over, count: u64, kept: [u64], asked: Option<Vec<u64>>, m: Memory) -> Over {
+    let out = Over { top: v.top.clone(), sent: v.sender() }
+    let on = asked ?? []
+    let first = v.layers.len()
+    while first > 0 && on.len() > 0 && !on.any(|i| !v.layers[first - 1].wins[0].partition.contains(.At(i))) { first -= 1 }
+    if first == v.layers.len() { return out }
+    let now: Vec<Option<u64>> = Vec.filled(count, .None)
+    for i in 0..kept.len() { now[kept[i]] = .Some(i) }
+    let line = v.base.clone()
+    for k in 0..v.layers.len() {
+        let l = v.layers[k].clone()
+        if l.rank.len() != count { line = []; l.rank = [] }
+        if k < first { line = by_rank(line, l.rank); if l.moves { line = [] }; continue }
+        let rank: Vec<u32> = []
+        if l.rank.len() == count { for i in kept { rank.push(l.rank[i] + 0) } }
+        l.rank = rank
+        out.layers.push(l)
+    }
+    let there: Vec<u64> = []
+    for p in 0..line.len() { if now[line[p]] is .Some(k) { out.base.push(k + 0); there.push(p) } }
+    out.from = if first > 0 { .Gathered(Gathered { hard: [], windows: true, below: .None }) } else { parts_left(Table { columns: [], cols: [], count: line.len(), stands: .Sure, parts: v.from.clone() }, there, m) }
+    // Without the order below nobody can begin there.
+    if out.base.len() != kept.len() { for l in mut out.layers { l.rank = [] } }
+    out
+}
+
+/// These rows sorted by `rank`; those with the same one stay as they follow each other.
+fn by_rank(line: Vec<u64>, rank: Vec<u32>) -> Vec<u64> {
+    if line.len() != rank.len() { return [] }
+    let starts: Vec<u64> = Vec.filled(1, 0)
+    for r in rank { while starts.len() < r.to_u64() + 2 { starts.push(0) }; starts[r.to_u64() + 1] += 1 }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let out: Vec<u64> = Vec.filled(line.len(), 0)
+    for i in line { let r = rank[i].to_u64(); out[starts[r]] = i + 0; starts[r] += 1 }
+    out
+}
+
+/// The layer of the windows `own`, which are numbers `at` of their query. `line`: the rows in the order of these windows. `by`: their keys, as row `line[k]` has them at `places[k]`.
+fn layer_of(own: Vec<Win>, at: Vec<u64>, t: Table, by: Vec<Col>, places: Vec<u64>, line: Vec<u64>, m: Memory) -> Layer {
+    let scope = Scope.of(t.columns, m.zone.old, m.zone.asks)
+    let (wins, hard, made): (Vec<Win>, Vec<bool>, Vec<(u64, Expr)>) = ([], Vec.filled(t.columns.len(), false), [])
+    for w in own { wins.push(bound_win(w, scope)) }
+    for i in 0..at.len() { let c = t.columns.len() + at[i]; while hard.len() <= c { hard.push(false) }; hard[c] = true; made.push((c, .At(i))) }
+    let out = Layer { wins, reads: hard.clone(), hard, made, fresh: true }
+    if line.len() > LINES { return out }
+    let rank: Vec<u32> = Vec.filled(line.len(), 0)
+    let (now, ties): (u32, bool) = (0, false)
+    for i in 0..line.len() {
+        if i > 0 { if by.any(|c| !same(c.at(places[i]), c.at(places[i - 1]))) { now += 1 } else { ties = true } }
+        rank[line[i]] = now + 0
+    }
+    out.rank = rank
+    out.sees = ties && own.any(sees_order)
+    out.moves = by.len() == 1 && in_places(line.len()).any(|i| by[0].at(i) is .Null)
+    out
+}
+
+/// The same where several tasks have the rows: along their line equal keys still stand together, but a smaller key may come later. Another window below would have the rows in other tasks, and
+/// there each sorts by the keys.
+fn Layer.by_keys_alone(mut l: Layer, by: Vec<Col>, line: Vec<u64>, places: Vec<u64>) needs { std.tasks.Tasks } {
+    if l.rank.len() != line.len() || line.len() < 2 { return }
+    let from: Vec<u64> = Vec.filled(line.len(), 0)
+    for i in 0..line.len() { from[places[i]] = line[i] + 0 }
+    let keys: Vec<Key> = []
+    for _ in l.wins[0].partition { keys.push(Key { down: false, nulls_first: true }) }
+    for o in l.wins[0].order { if keys.len() < by.len() { keys.push(Key { down: o.down, nulls_first: o.nulls_first }) } }
+    if keys.len() != by.len() { l.rank = []; return }
+    let (rank, now, last): (Vec<u32>, u32, u32) = (Vec.filled(line.len(), 0), 0, 0)
+    let sorted = places_by(by, keys, line.len(), .None)
+    for k in 0..sorted.len() {
+        let old = l.rank[from[sorted[k]]] + 0
+        if k > 0 && old != last { now += 1 }
+        last = old
+        rank[from[sorted[k]]] = now + 0
+    }
+    l.rank = rank
+}
+
+fn bound_win(w: Win, scope: Scope) -> Win {
+    let (args, partition, order): (Vec<Expr>, Vec<Expr>, Vec<Order>) = ([], [], [])
+    for e in w.args { args.push(bound_or_lost(e, scope)) }
+    for e in w.partition { partition.push(bound_or_lost(e, scope)) }
+    for o in w.order { order.push(Order { by: bound_or_lost(o.by, scope), down: o.down, nulls_first: o.nulls_first }) }
+    Win { name: w.name.clone(), args, partition, order, frame: same_frame(w.frame), blind: w.blind }
+}
+
+priv fn bound_or_lost(e: Expr, scope: Scope) -> Expr { bound_only(e, scope) catch { SqlError { .. } => .At(LOST) } }
+
+/// Whether Spark works out the windows `w` before those of `l`, which are below. `here`: they are of one query, which makes its columns below all its windows.
+priv fn sinks_below(w: Vec<Win>, l: Layer, here: bool) -> bool {
+    let (mine, old) = (w[0].partition.clone(), l.wins[0].partition.clone())
+    if mine.len() >= old.len() || mine.any(|e| e == .At(LOST) || !old.contains(e)) { return false }
+    if here { return true }
+    let all: Vec<Expr> = []
+    for x in w { for e in x.args { all.push(e.clone()) }; for e in x.partition { all.push(e.clone()) }; for o in x.order { all.push(o.by.clone()) } }
+    for e in all {
+        let on: Vec<u64> = []
+        columns_in(e, mut on)
+        // What is not one of the columns is worked out between the two.
+        if !(e is .At(_)) && on.len() > 0 || on.any(|i| i >= l.hard.len() || l.hard[i]) { return false }
+    }
+    true
+}
+
+/// A place in the stack: windows from below, or those of this query.
+@derive(Eq)
+priv enum Slot { Old(u64), New(u64) }
+
+/// Where the windows of a query go among those below it.
+priv fn slots_of(layers: Vec<Layer>, own: Vec<Layer>) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for i in 0..layers.len() { out.push(.Old(i)) }
+    for k in 0..own.len() {
+        let at = out.len()
+        while at > 0 && (match out[at - 1] { .Old(i) => sinks_below(own[k].wins, layers[i], false), .New(i) => sinks_below(own[k].wins, own[i], true) }) { at -= 1 }
+        let above = out[at..out.len()].to_vec()
+        out.truncate(at)
+        out.push(.New(k))
+        for s in above { out.push(s.clone()) }
+    }
+    out
+}
+
+/// What the windows of a query give, and how they leave the rows. `over`: they and those below, for who comes next.
+struct Worked { numbers: Vec<Numbered>, line: Option<Vec<u64>>, tasks: Tasks, takes: Takes, over: Over = Over {}, by: Vec<Col> = [], inside: Inside = Inside {} }
+
+/// The windows of a query of which some go below those that gave the table. `None`: none does, or nobody can say what it sees there; then `input` carries the mark.
+fn windows_sunk(windows: Vec<Win>, mut input: Table, bytes: f64, mut sunk: bool, mut m: Memory) -> Option<Worked> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Gathered(g) = input.parts else { return .None }
+    let below = g.over.clone()
+    if below.layers.len() == 0 || windows.len() == 0 { return .None }
+    let n = input.count
+    let turns = windows_in_turn(windows)
+    let own: Vec<Layer> = []
+    for t in turns { let wins: Vec<Win> = []; for i in t { wins.push(windows[i].clone()) }; own.push(layer_of(wins, t, Table.of(input.columns, [], .Sure), [], [], [], m)) }
+    let slots = slots_of(below.layers, own)
+    let deepest = slots.len()
+    for i in 0..slots.len() { if slots[i] is .New(_) { deepest = i; break } }
+    if !in_places(slots.len()).any(|i| i > deepest && slots[i] is .Old(_)) { return .None }
+    sunk = true
+    let settled = std.mem.replace(mut input.inside, Inside {}).windows
+    // How the rows stand is not known, but which windows are below.
+    input.inside.windows = settled.clone()
+    let known = (!input.is_at_rest() || n <= LINES) && (g.tasks is .One || g.tasks is .Alone || deepest == 0 && g.tasks is .Of(_)) && below.base.len() == n && !below.layers.any(|l| l.rank.len() != n || l.moves)
+    let out: Option<Worked> = if !known { .None } else if input.is_at_rest() {
+        // The cells that somebody reads are fetched, and what the windows give stands beside the files.
+        let near = input.with_cells(read_by_windows(windows, input.columns), m)?
+        let w = work_down(windows, turns, slots, below, settled, mut near, bytes, mut m)?
+        if w is .Some(x) { let cols: Vec<Col> = []; for v in x.numbers { cols.push(v.values.clone()) }; input.lay(cols)? }
+        w
+    } else { work_down(windows, turns, slots, below, settled, mut input, bytes, mut m)? }
+    if out is .None { input.stands = input.stands.and(m.unknown(.Sunk)) }
+    out
+}
+
+/// Works the stack out from below, each window on the rows as the one before left them.
+priv fn work_down(windows: Vec<Win>, turns: Vec<Vec<u64>>, slots: Vec<Slot>, below: Over, settled: Vec<Settler>, mut input: Table, bytes: f64, mut m: Memory) -> Option<Worked> needs { std.tasks.Tasks } fails { SqlError } {
+    let n = input.count
+    let numbers: Vec<Numbered> = []
+    for _ in windows { numbers.push(Numbered { values: Col { cells: .Unread(0), holes: [] }, kind: .Null, nullable: true }) }
+    // `was`: how the rows stood without the windows of this query.
+    let (line, was, layers): (Vec<u64>, Vec<u64>, Vec<Layer>) = (below.base.clone(), below.base.clone(), [])
+    let (tasks, takes, sent): (Tasks, Takes, f64) = (.One, .First, bytes)
+    // All rows are in one task, so they are told apart by every window that came so far.
+    let (tie, settlers): (Vec<u32>, Vec<Settler>) = (Vec.filled(n, 0), [])
+    let follows = settled.len() == below.layers.len()
+    // To which task the lowest window sent each row, where that is more than one: what stands above divides by more, and finds the rows where they are.
+    let task: Vec<u32> = []
+    for s in slots {
+        match s {
+            .Old(i) => {
+                let l = below.layers[i].clone()
+                let now = by_task(by_rank(line, l.rank), task)
+                was = by_rank(was, l.rank)
+                // An ORDER BY below changed how rows with equal keys follow each other here.
+                if l.sees && now != was { if !l.work_again(line, mut input, mut m)? { return .None } }
+                line = now
+                takes = .First
+                if follows { let w = settled[i].clone(); w.saw = l.sees; w.alone = l.tells_all(); settlers.push(w) }
+                layers.push(l)
+            },
+            .New(k) => {
+                let own: Vec<Win> = []
+                for i in turns[k] { own.push(windows[i].clone()) }
+                let now = input.as_lined(own, line)
+                // Nobody sent them yet.
+                if layers.len() == 0 { now.parts = below.from.clone() }
+                if task.len() > 0 { return .None }
+                let w = one_window(own, now, false, sent, .None, mut m)?
+                if !w.tasks.is_known_to(layers.len()) { return .None }
+                put_back(w.numbers, line, turns[k], mut numbers)
+                let places = w.line ?? in_places(n)
+                line = those_at(line, places)
+                layers.push(layer_of(own, turns[k], input, w.by, places, line, m))
+                task = layers[layers.len() - 1].in_tasks_of(w, line, places)
+                tasks = w.tasks.clone()
+                takes = w.takes.clone()
+                let l = layers[layers.len() - 1].clone()
+                settlers.push(settler_of(own, turns[k], input, l, l.tells_all()))
+                for i in turns[k] { sent += (n * 8).to_f64() + bytes_beside(numbers[i].values, n, m.one_task()) }
+            },
+        }
+        tie = finer(tie, layers[layers.len() - 1].rank, line)
+    }
+    let top = layers[layers.len() - 1].wins[0].clone()
+    let block: Vec<u32> = if task.len() == 0 { Vec.filled(n, 0) } else { those_ties(task, line) }
+    let inside = if !follows { Inside { windows: all_settlers(settled, settlers) } } else if tie.len() != n || !m.asks_inside(input.stands) { Inside { windows: settlers } } else { Inside { block, tie: those_ties(tie, line), windows: settlers } }
+    .Some(Worked { numbers, line: .Some(line), tasks, takes, over: Over { layers, base: below.base.clone(), from: below.from.clone(), top: .Some(top) }, inside })
+}
+
+/// What a window gave along the line, by the rows themselves.
+priv fn put_back(given: Vec<Numbered>, line: Vec<u64>, whose: Vec<u64>, mut numbers: Vec<Numbered>) needs { std.tasks.Tasks } {
+    let back: Vec<u64> = Vec.filled(line.len(), 0)
+    for i in 0..line.len() { back[line[i]] = i }
+    for i in 0..given.len() { numbers[whose[i]] = Numbered { values: given[i].values.pick(back), kind: given[i].kind.clone(), nullable: given[i].nullable } }
+}
+
+priv fn all_settlers(a: Vec<Settler>, b: Vec<Settler>) -> Vec<Settler> { let out = a.clone(); for w in b { out.push(w.clone()) }; out }
+
+/// Two rows in one task are told apart after a sort by another rank, or as they were before (`window_settles`). `tie`: of each row. `line`: the rows after the sort. Nothing once a rank is not known.
+priv fn finer(tie: Vec<u32>, rank: Vec<u32>, line: Vec<u64>) -> Vec<u32> {
+    if tie.len() != line.len() || rank.len() != line.len() { return [] }
+    let out: Vec<u32> = Vec.filled(line.len(), 0)
+    let now: u32 = 0
+    for k in 1..line.len() {
+        let (a, b) = (line[k - 1], line[k])
+        if rank[a] != rank[b] || tie[a] != tie[b] { now += 1 }
+        out[b] = now + 0
+    }
+    out
+}
+
+/// The task of each row where the window `w` has several. Nothing where there is one.
+priv fn Layer.in_tasks_of(mut l: Layer, w: Worked, line: Vec<u64>, places: Vec<u64>) -> Vec<u32> needs { std.tasks.Tasks } {
+    let .Of(sizes) = w.tasks else { return [] }
+    l.by_keys_alone(w.by, line, places)
+    tasks_along(line, sizes)
+}
+
+/// Whether it is known in which task each row is. Of several that is so for the lowest window alone.
+priv fn Tasks.is_known_to(t: Tasks, below: u64) -> bool { t is .One || t is .Alone || below == 0 && t is .Of(_) }
+
+/// The task of each row, where the tasks have so many rows of the line each.
+priv fn tasks_along(line: Vec<u64>, sizes: Vec<u64>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(line.len(), 0)
+    let (at, one): (u64, u32) = (0, 0)
+    for x in sizes { for _ in 0..x { out[line[at]] = one + 0; at += 1 }; one += 1 }
+    out
+}
+
+/// The rows of each task behind those of the one before, each as it stood among its own.
+priv fn by_task(line: Vec<u64>, task: Vec<u32>) -> Vec<u64> { if task.len() == 0 { line.clone() } else { by_rank(line, task) } }
+
+priv fn those_ties(tie: Vec<u32>, line: Vec<u64>) -> Vec<u32> { let out: Vec<u32> = Vec.with_capacity(line.len()); for i in line { out.push(tie[i] + 0) }; out }
+
+/// Whether the keys of these windows are different in all rows.
+priv fn Layer.tells_all(l: Layer) -> bool { let most: u32 = 0; for r in l.rank { if r > most { most = r + 0 } }; l.rank.len() > 0 && most.to_u64() + 1 == l.rank.len() }
+
+/// The table with its rows in this order, as far as these windows read it.
+priv fn Table.as_lined(t: Table, own: Vec<Win>, line: Vec<u64>) -> Table needs { std.tasks.Tasks } {
+    let which = read_by_windows(own, t.columns)
+    let cols: Vec<Col> = []
+    for i in 0..t.cols.len() { cols.push(if which.contains(i) { t.cols[i].pick(line) } else { Col { cells: .Unread(t.count), holes: [] } }) }
+    Table { columns: t.columns.clone(), cols, count: t.count, stands: t.stands.clone(), parts: .Gathered(Gathered { hard: [], windows: true, below: .None }) }
+}
+
+/// What the windows of a layer give when the rows come to them in this order. False: what they read is not there any more, or something was made of it.
+priv fn Layer.work_again(l: Layer, line: Vec<u64>, mut input: Table, mut m: Memory) -> bool needs { std.tasks.Tasks } fails { SqlError } {
+    if input.is_at_rest() || l.wins.any(|w| !w.is_whole()) { return false }
+    for i in read_by_windows(l.wins, input.columns) { if input.cols[i].cells is .Unread(_) { return false } }
+    for i in 0..input.cols.len() { if l.reads[i] && !l.made.any(|x| x.0 == i) { return false } }
+    let w = one_window(l.wins, input.as_lined(l.wins, line), false, 0.0, .None, mut m)?
+    let back: Vec<u64> = Vec.filled(line.len(), 0)
+    for i in 0..line.len() { back[line[i]] = i }
+    let all: Vec<Col> = []
+    for x in w.numbers { all.push(x.values.pick(back)) }
+    for c in input.cols { all.push(c.clone()) }
+    for (i, e) in l.made { if !(input.cols[i].cells is .Unread(_)) { input.cols[i] = column(e, all, line.len(), mut m)? } }
+    true
+}

@@ -1,4 +1,5 @@
 """The examples in the documentation of PySpark, which its own authors run as tests: every server gets all of them, and real Spark says what is right.
+What ours answers in another way must be in docs/differences.md.
 usage: doctests.py servers.json [out.json] [--known answers.json]
 --known keeps what the other servers answered, and asks only ours when the file is there."""
 import os
@@ -103,15 +104,23 @@ def main():
                 if m[1] == w[1] == "ok" and plain(m[2]) == plain(w[2]): right += 1; continue
                 fine = False
                 if m[1] == w[1] == "error" and m[2].split(":")[0] == w[2].split(":")[0]: right += 1; continue
-                if m[1] == "error": refused += 1
+                # An example that shows an error is not wrong when ours is a refusal.
+                if m[1] == "error" or "UNSUPPORTED_FEATURE" in plain(m[2]): refused += 1; m = [m[0], "error", m[2]]
                 else: wrong += 1
                 bad.append([t, m[1], w[0], m[2], w[2]])
             whole += fine
         report[n] = bad
         print(f"  {n:6} {whole:5} complete, {right:5} examples right, {refused:4} errors, {wrong:4} different, {got[n]['seconds']:6.1f} s")
     if len(sys.argv) > 2: json.dump(report, open(sys.argv[2], "w"), ensure_ascii=False)
+    # What differs has a row and a reason in the page, and what is there still differs.
+    page = open(os.path.join(os.path.dirname(here), "..", "docs", "differences.md")).read()
+    named = set(re.findall(r"`(\w+\.\w+)`", page.split("\n## Different\n")[1].split("\n## ")[0])) & {".".join(t.split(".")[-2:]) for t in real}
+    differ = {".".join(t.split(".")[-2:]) for t, kind, *_ in report["ours"] if kind == "ok"}
+    for t in sorted(differ - named): print("WRONG", t, "differs and is not in docs/differences.md")
+    for t in sorted(named - differ): print("WRONG", t, "is in docs/differences.md and does not differ")
+    return differ != named
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--ask": ask(int(sys.argv[2]), sys.argv[3])
-    else: main()
+    else: sys.exit(main())

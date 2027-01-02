@@ -6,100 +6,272 @@ fn table_for(n: u64) -> u64 { let size: u64 = 16; while size < (n + 1) * 4 / 3 {
 
 /// The items as they stand in a table of this size: by their place in it, then by their hash.
 fn as_hashed(items: Vec<Value>, size: u64, kind: Type) -> Vec<Value> fails { SqlError } {
-    let marks: Vec<(u64, i64)> = []
-    for v in items {
-        let h = if v is .Record(_) || v is .List(_) || v is .Bytes(_) { murmur_of(.Bytes(laid_out(v, kind)?), "BINARY", 42)? } else { scala_hash(v)? }
+    let out: Vec<Value> = []
+    for p in hashed_order(items, size, kind)? { out.push(items[p].clone()) }
+    out
+}
+
+/// The same, as the places of the items.
+fn hashed_order(items: Vec<Value>, size: u64, kind: Type) -> Vec<u64> fails { SqlError } {
+    // One alone has its place without a hash, which not every type has.
+    let count = items.len()
+    if count < 2 { return in_places(count) }
+    let hashes: Vec<u32> = []
+    for v in items { hashes.push(if v is .Record(_) || v is .List(_) || v is .Bytes(_) { murmur_of(.Bytes(laid_out(v, kind)?), "BINARY", 42)? } else { scala_hash(v)? }) }
+    order_of_hashes(hashes, size)
+}
+
+/// The places of items with these hashes, as they stand in a table of this size.
+fn order_of_hashes(hashes: [u32], size: u64) -> Vec<u64> {
+    let marks: Vec<(u64, i64)> = Vec.with_capacity(hashes.len())
+    for h in hashes {
         let mixed = h ^ (h >> 16)
         let own = mixed.to_i64()
         marks.push((mixed.to_u64() & (size - 1), if own >= 2147483648 { own - 4294967296 } else { own }))
     }
-    let places: Vec<u64> = []
-    for i in 0..items.len() { places.push(i) }
+    let places: Vec<u64> = Vec.with_capacity(marks.len())
+    if marks.len() <= 16 {
+        // Each takes its place among those before it.
+        for i in 0..marks.len() {
+            places.push(i)
+            let k = i
+            while k > 0 && marks[i] < marks[places[k - 1]] { places[k] = places[k - 1]; k -= 1 }
+            places[k] = i
+        }
+        return places
+    }
+    for i in 0..marks.len() { places.push(i) }
     places.sort_by(|a, b| {
         let (x, y) = (marks[a], marks[b])
         if x.0 != y.0 { if x.0 < y.0 { .Less } else { .Greater } } else if x.1 != y.1 { if x.1 < y.1 { .Less } else { .Greater } } else if a < b { .Less } else { .Greater }
     })
-    let out: Vec<Value> = []
-    for p in places { out.push(items[p].clone()) }
-    out
+    places
 }
 
-// ---- sets whose order is open: Spark's depends on where the rows were, and we cannot tell ----
+// ---- sets and lists whose order is open: Spark's depends on where the rows were, and we cannot tell ----
 
 /// Such a cell keeps its items, and this says what is wrong with it.
-const OPEN_ORDER: str = "the order of so large a collect_set, which depends on the partitions; sort_array() around it makes it the same everywhere"
+const OPEN_ORDER: str = "the order of a large collect_set, or of a list beside many groups or of rows whose order is open, which depends on the partitions; sort_array() around it makes it the same everywhere"
 
 fn Wrong.is_order(w: Wrong) -> bool { w.message.ends_with(OPEN_ORDER) }
 
-/// The functions that give the same for every order of their first argument.
-fn any_order(name: str, args: Vec<Expr>) -> bool {
+/// What a function does with a list whose order is open (spec/OpenLists.lean). This is the one place that says so.
+/// `Clears`: it gives the same for every order. `Keeps`: what it gives has the same items, in an order as open. `Reads`: anything else.
+priv enum With_open { Clears, Keeps, Reads }
+
+/// A function that is not here reads.
+priv fn with_open(name: str, args: Vec<Expr>) -> With_open {
     match name {
-        "size" | "array_size" | "cardinality" | "array_contains" | "array_max" | "array_min" | "sort_array" => args.len() > 0,
-        // A comparison of the user may take different items for equal.
-        "array_sort" => args.len() == 1,
-        _ => false,
+        "size" | "array_size" | "cardinality" | "array_contains" | "exists" | "forall" | "arrays_overlap" | "array_max" | "array_min" | "sort_array" | "map_contains_key" | "\0key" => .Clears,
+        _ if name == ADDS_UP => .Clears,
+        // A comparison of the user may take different items for equal. `asked_of_all` has TOLD_APART look whether it does.
+        "array_sort" => .Clears,
+        // A map that was made of pairs in some order gives what belongs to a key.
+        "element_at" | "\0item" => if makes_a_map(args[0]) { .Clears } else { .Reads },
+        "filter" | "transform" => if args.len() == 2 { if args[1] is .Lambda { names, .. } { return if names.len() == 1 { .Keeps } else { .Reads } }; .Reads } else { .Reads },
+        "flatten" | "concat" | "coalesce" | "array" | "reverse" | "array_compact" | "array_distinct" | "array_union" | "array_intersect" | "array_except" | "array_remove" | "array_append" | "array_prepend" |
+        "map_from_entries" | "map_keys" | "map_values" | "map_entries" => .Keeps,
+        _ => .Reads,
     }
 }
 
-/// The same for those that take a condition.
-priv fn asks_all(name: str) -> bool { name == "exists" || name == "forall" }
+priv fn makes_a_map(e: Expr) -> bool { match e { .Ready { what, .. } => makes_a_map(what.view()), .Call { name, .. } => name == "map_from_entries", _ => false } }
 
-/// Whether an expression can tell in which order the items of column `u` are.
-fn shows_order(e: Expr, u: u64) -> bool {
+/// Those that take one of several items which compare as equal. 0.0 and -0.0 do, and then it shows which came first (`sort_clears`, `distinct_sees`).
+priv fn takes_one_of_equal(name: str) -> bool { name == "sort_array" || name == "array_sort" || name == "array_max" || name == "array_min" || name == "array_distinct" || name == "array_union" || name == "array_intersect" || name == "array_except" }
+
+/// Whether the function gives the same for every order of its first argument, whatever that is. `one_form`: no two items that differ compare as equal.
+fn any_order(name: str, args: Vec<Expr>, one_form: bool) -> bool { args.len() > 0 && with_open(name, args) is .Clears && !(args.len() > 1 && args[1] is .Lambda { .. }) && name != "arrays_overlap" && (one_form || !takes_one_of_equal(name)) }
+
+/// Whether values of this type that compare as equal are the same.
+fn has_one_form(kind: Type) -> bool {
+    match kind {
+        .List { of, .. } => has_one_form(of.view()),
+        .Record(fields) => { for f in fields { if !has_one_form(f.kind) { return false } }; true },
+        _ => is_exact(kind),
+    }
+}
+
+/// Whether an expression can tell in which order the items of column `u` are. `may`: what it gives may differ itself, 1: in the order of its items, and 2: also in the order inside of each item.
+fn shows_order(e: Expr, u: u64, may: u64) -> bool {
     match e {
-        .At(i) => i == u,
-        .Unary { of, .. } | .Cast { of, .. } => shows_order(of.view(), u),
-        .IsNull { of, .. } => shows_when_mixed(of.view(), u),
-        .Binary { left, right, .. } => shows_order(left.view(), u) || shows_order(right.view(), u),
-        .Case { whens, other, .. } => { for w in whens { if shows_order(w.on, u) || shows_order(w.then, u) { return true } }; shows_order(other.view(), u) },
-        .In { of, list } => shows_order(of.view(), u) || any_shows(list, u),
-        .Ready { what, .. } => shows_order(what.view(), u),
-        .Lambda { body, .. } => reads(body.view(), u),
+        .At(i) => i == u && may == 0,
+        .Ready { what, .. } => shows_order(what.view(), u, may),
+        .Cast { of, to, .. } => shows_order(of.view(), u, if to is .List { .. } { may } else { 0 }),
+        .IsNull { of, .. } => shows_order(of.view(), u, 2),
+        .Unary { of, .. } => shows_order(of.view(), u, 0),
+        .Binary { left, right, .. } => shows_order(left.view(), u, 0) || shows_order(right.view(), u, 0),
+        .Case { whens, other, .. } => { for w in whens { if shows_order(w.on, u, 0) || shows_order(w.then, u, may) { return true } }; shows_order(other.view(), u, may) },
+        .In { of, list } => shows_order(of.view(), u, 0) || any_shows(list, u, 0),
+        .Lambda { body, .. } => shows_order(body.view(), u, may),
         .Call { name, args, .. } => {
-            if name == "arrays_overlap" { for a in args { if shows_when_mixed(a, u) { return true } }; return false }
-            if any_order(name, args) || asks_all(name) { return shows_when_mixed(args[0], u) || any_shows(args[1..args.len()].to_vec(), u) }
-            any_shows(args, u)
+            let how = with_open(name, args)
+            if args.len() == 0 { return false }
+            if how is .Reads || how is .Keeps && may == 0 { return any_shows(args, u, 0) }
+            let inner = may - (if may > 0 { 1 } else { 0 })
+            let rest = args[1..args.len()].to_vec()
+            match name {
+                "size" | "array_size" | "cardinality" => shows_order(args[0], u, 2),
+                "flatten" => shows_order(args[0], u, 2),
+                "array" => any_shows(args, u, inner),
+                "concat" | "coalesce" => any_shows(args, u, may),
+                "array_compact" | "reverse" => shows_order(args[0], u, may),
+                "transform" => shows_order(args[0], u, 1) || any_shows(rest, u, inner),
+                "array_append" | "array_prepend" => shows_order(args[0], u, may) || any_shows(rest, u, inner),
+                "arrays_overlap" | "array_union" | "array_intersect" | "array_except" => any_shows(args, u, 1),
+                _ => shows_order(args[0], u, 1) || any_shows(rest, u, 0),
+            }
         },
         _ => reads(e, u),
     }
 }
 
-/// The same when only the items of the result count and not their order.
-priv fn shows_when_mixed(e: Expr, u: u64) -> bool {
-    match e {
-        .At(_) => false,
-        .Ready { what, .. } => shows_when_mixed(what.view(), u),
-        .Call { name, args, .. } => match name {
-            "filter" | "transform" => {
-                // With two names the second is the place of the item.
-                if args[1] is .Lambda { names, .. } { if names.len() > 1 { return true } }
-                shows_when_mixed(args[0], u) || shows_order(args[1], u)
-            },
-            "coalesce" | "array_distinct" | "array_compact" | "array_union" | "array_intersect" | "array_except" => { for a in args { if shows_when_mixed(a, u) { return true } }; false },
-            _ => shows_order(e, u),
-        },
-        _ => shows_order(e, u),
-    }
-}
-
-priv fn any_shows(all: Vec<Expr>, u: u64) -> bool { for a in all { if shows_order(a, u) { return true } }; false }
+priv fn any_shows(all: Vec<Expr>, u: u64, may: u64) -> bool { for a in all { if shows_order(a, u, may) { return true } }; false }
 
 priv fn reads(e: Expr, u: u64) -> bool { let used: Vec<u64> = []; columns_in(e, mut used); used.contains(u) }
 
-/// exists() stops at the first item that answers it, so the order decides whether it comes to one that fails.
-/// These work the same conditions out for all items of column `u`: when none of them fails, the order does not matter.
-fn asked_of_all(e: Expr, u: u64, mut out: Vec<Expr>) {
+/// What has to work for the items that there are, so that the order of column `u` does not show. exists() stops at the first item that answers it, so the order decides
+/// whether it comes to one that fails (`error_sees`): its condition is worked out for all items. `width`: how many columns there are, behind which are
+/// the names of lambdas.
+fn asked_of_all(e: Expr, u: u64, width: u64, mut out: Vec<Expr>) {
+    if !reads(e, u) { return }
     match e {
-        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => asked_of_all(of.view(), u, mut out),
-        .Binary { left, right, .. } => { asked_of_all(left.view(), u, mut out); asked_of_all(right.view(), u, mut out) },
-        .Case { whens, other, .. } => { for w in whens { asked_of_all(w.on, u, mut out); asked_of_all(w.then, u, mut out) }; asked_of_all(other.view(), u, mut out) },
-        .In { of, list } => { asked_of_all(of.view(), u, mut out); for a in list { asked_of_all(a, u, mut out) } },
-        .Ready { what, .. } => asked_of_all(what.view(), u, mut out),
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => asked_of_all(of.view(), u, width, mut out),
+        .Binary { left, right, .. } => { asked_of_all(left.view(), u, width, mut out); asked_of_all(right.view(), u, width, mut out) },
+        .Case { whens, other, .. } => { for w in whens { asked_of_all(w.on, u, width, mut out); asked_of_all(w.then, u, width, mut out) }; asked_of_all(other.view(), u, width, mut out) },
+        .In { of, list } => { asked_of_all(of.view(), u, width, mut out); for a in list { asked_of_all(a, u, width, mut out) } },
+        .Ready { what, .. } => asked_of_all(what.view(), u, width, mut out),
         .Call { name, args, .. } => {
-            if asks_all(name) && reads(args[0], u) { out.push(.Call { name: "transform", args: args.clone(), distinct: false }) }
-            for a in args { asked_of_all(a, u, mut out) }
+            if (name == "exists" || name == "forall") && reads(args[0], u) { out.push(call_of("transform", args)) }
+            let compared = name == "array_sort" && args.len() == 2
+            if compared { out.push(call_of(TOLD_APART, args)) }
+            if takes_one_of_equal(name) && !compared { for a in args { if reads(a, u) { out.push(call_of(ONE_FORM, [a.clone(), .Literal { value: .Text(name.clone()), kind: .Text }])) } } }
+            // There is room in every order when there is for the numbers above zero alone, and for those below it (`room_in_every_order`).
+            if name == ADDS_UP { for op in [">", "<"] { out.push(call_of(name, [args[0].clone(), args[1].clone(), one_side_of(args[2], width, op)])) } }
+            // Of two pairs with one key the later one may count.
+            if name == "map_from_entries" { out.push(call_of(ONE_FORM, [args[0].clone(), .Literal { value: .Text(name.clone()), kind: .Text }])) }
+            for a in args {
+                let .Lambda { names, body } = a else { asked_of_all(a, u, width, mut out); continue }
+                asked_in_lambda(name, args[0], names, body.view(), u, width, mut out)
+            }
         },
         _ => (),
+    }
+}
+
+/// The merge of a sum for the numbers on one side of zero only. `so_far`: the column of the sum.
+priv fn one_side_of(merge: Expr, so_far: u64, op: str) -> Expr {
+    let .Lambda { names, body } = merge else { return merge.clone() }
+    let .Some(more) = added_by(body.view(), so_far) else { return merge.clone() }
+    let on: Expr = .Binary { op: op.clone(), left: Box.new(more), right: Box.new(.Literal { value: .Whole(0), kind: .Long }) }
+    .Lambda { names: names.clone(), body: Box.new(.Case { whens: [When { on, then: body.view().to_owned() }], other: Box.new(.At(so_far)), style: .Else }) }
+}
+
+/// Whether it has -0.0 in it, the one value that has another form.
+fn has_minus_zero(v: Value) -> bool {
+    match v {
+        .Double(d) => same(v, .Double(0.0)) && !same_bits(v, .Double(0.0)),
+        .List(x) | .Record(x) | .Map(x) => x.any(|i| has_minus_zero(i)),
+        _ => false,
+    }
+}
+
+/// The same for the body of a lambda, for each item of the list that it goes over.
+priv fn asked_in_lambda(name: str, list: Expr, names: Vec<str>, body: Expr, u: u64, width: u64, mut out: Vec<Expr>) {
+    let inner: Vec<Expr> = []
+    asked_of_all(body, u, width + names.len(), mut inner)
+    for x in inner {
+        let used: Vec<u64> = []
+        columns_in(x, mut used)
+        let own = used.any(|k| k >= width && k < width + names.len())
+        // What does not use the names of the lambda is the same for each item.
+        let over = if own { list.clone() } else { call_of("array", [.Literal { value: .Null, kind: .Null }]) }
+        out.push(if names.len() < 3 && (!own || is_lambda_call(name)) { call_of("transform", [over, .Lambda { names: names.clone(), body: Box.new(x.clone()) }]) } else { call_of(ONE_FORM, []) })
+    }
+}
+
+/// Fails for nothing at all, and for a list in which two items compare as equal and are not the same. The second argument is the function that gets
+/// the list: pairs may not have one key twice, and those that want each value once take 0.0 and -0.0 for two.
+const ONE_FORM: str = "\0one form"
+
+fn must_have_one_form(a: Vec<Value>) -> Value fails { SqlError } {
+    if a.len() == 0 { fail unsupported(OPEN_ORDER) }
+    if a[0] is .Null { return .Null }
+    let (by_key, once) = (a[1] == Value.Text("map_from_entries"), a[1] is .Text(t) && t.starts_with("array_") && t != "array_sort" && t != "array_max" && t != "array_min")
+    let all = items_of(list_in_order("sort_array", [a[0].clone()]))
+    for i in 1..all.len() {
+        if by_key { if all[i - 1] is .Record(x) { if all[i] is .Record(y) { if same(x[0], y[0]) { fail unsupported(OPEN_ORDER) } } }; continue }
+        let equal = same(all[i - 1], all[i]) && !same_bits(all[i - 1], all[i]) && !(all[i] is .Double(_) && once)
+        if equal { fail unsupported(OPEN_ORDER) }
+    }
+    .Null
+}
+
+/// Gets what array_sort() gets, and fails where the comparison does not say of two items that differ which one is the first (`apart_clears`).
+const TOLD_APART: str = "\0told apart"
+
+/// Stands for each item of such a set in a JSON text. The text is as wrong as the set, but what somebody takes out of it is right as long as this is not in it.
+const OPEN_ITEM: str = "<ferrorod: an item whose place is open>"
+
+/// Whether an expression reads the text in column `u` only by its paths.
+fn only_by_path(e: Expr, u: u64) -> bool {
+    match e {
+        .At(i) => i != u,
+        .Unary { of, .. } | .Cast { of, .. } | .IsNull { of, .. } => only_by_path(of.view(), u),
+        .Binary { left, right, .. } => only_by_path(left.view(), u) && only_by_path(right.view(), u),
+        .Case { whens, other, .. } => { for w in whens { if !only_by_path(w.on, u) || !only_by_path(w.then, u) { return false } }; only_by_path(other.view(), u) },
+        .In { of, list } => { for a in list { if !only_by_path(a, u) { return false } }; only_by_path(of.view(), u) },
+        .Ready { what, .. } => only_by_path(what.view(), u),
+        .Call { name, args, .. } => { for i in 0..args.len() { if !(name == "get_json_object" && i == 0 && args[0] is .At(_)) && !only_by_path(args[i], u) { return false } }; true },
+        _ => !reads(e, u),
+    }
+}
+
+/// What stands at the path, unless that depends on the open order.
+fn json_at_known(text: str, path: str) -> Value fails { SqlError } {
+    let v = json_at(text, path)?
+    if v is .Text(t) { if t.contains(OPEN_ITEM) { fail unsupported(OPEN_ORDER) } }
+    v
+}
+
+/// to_json() of a struct with a set of open order as a field, with OPEN_ITEM for each item. `sets`: these sets, by their columns.
+fn with_open_items(e: Expr, sets: Vec<Value>) -> Option<Expr> {
+    if e is .Ready { what, .. } { return with_open_items(what.view(), sets) }
+    let .Call { name: "to_json", args, distinct } = e else { return .None }
+    let .Call { name: "struct", args: given, .. } = args[0] else { return .None }
+    let .Literal { kind: .Record(fields), value } = args[1] else { return .None }
+    let own = given.clone()
+    let kinds = fields.clone()
+    let any = false
+    for i in 0..own.len() {
+        let .At(u) = given[i] else { continue }
+        let .List(items) = sets[u] else { continue }
+        if !(fields[i].kind is .List { .. }) { return .None }
+        any = true
+        let kind: Type = .List { of: Box.new(.Text), nulls: false }
+        own[i] = .Literal { value: .List(Vec.filled(items.len(), .Text(OPEN_ITEM))), kind: kind.clone() }
+        kinds[i].kind = kind
+    }
+    if !any { return .None }
+    .Some(.Call { name: "to_json", args: [.Call { name: "struct", args: own, distinct: false }, .Literal { value: value.clone(), kind: .Record(kinds) }], distinct })
+}
+
+/// The same for each to_json() from which get_json_object() takes something at once.
+fn with_open_paths(e: Expr, sets: Vec<Value>) -> Expr {
+    match e {
+        .Unary { op, of } => .Unary { op: op.clone(), of: Box.new(with_open_paths(of.view(), sets)) },
+        .Cast { of, to, lenient } => .Cast { of: Box.new(with_open_paths(of.view(), sets)), to: to.clone(), lenient },
+        .IsNull { of, negated } => .IsNull { of: Box.new(with_open_paths(of.view(), sets)), negated },
+        .Binary { op, left, right } => .Binary { op: op.clone(), left: Box.new(with_open_paths(left.view(), sets)), right: Box.new(with_open_paths(right.view(), sets)) },
+        .Ready { what, kind, nullable } => .Ready { what: Box.new(with_open_paths(what.view(), sets)), kind: kind.clone(), nullable },
+        .In { of, list } => .In { of: Box.new(with_open_paths(of.view(), sets)), list: Vec.from_fn(list.len(), { i => with_open_paths(list[i], sets) }) },
+        .Case { whens, other, style } => .Case { whens: Vec.from_fn(whens.len(), { i => When { on: with_open_paths(whens[i].on, sets), then: with_open_paths(whens[i].then, sets) } }), other: Box.new(with_open_paths(other.view(), sets)), style },
+        .Call { name, args, distinct } => {
+            let own = Vec.from_fn(args.len(), { i => with_open_paths(args[i], sets) })
+            if name == "get_json_object" { if with_open_items(args[0], sets) is .Some(open) { own[0] = open.clone() } }
+            .Call { name: name.clone(), args: own, distinct }
+        },
+        _ => e.clone(),
     }
 }
 
@@ -175,6 +347,46 @@ priv fn laid_out(v: Value, kind: Type) -> Vec<u8> fails { SqlError } {
         }
     }
     out
+}
+
+/// Lays the fields of a struct out as `laid_out` does. False: this has to be done with a value.
+priv fn laid_into(fields: Vec<Col>, i: u64, kind: Type, mut out: Vec<u8>) -> bool {
+    let .Record(kinds) = kind else { return false }
+    if kinds.len() != fields.len() { return false }
+    let bits = (fields.len() + 63) / 64 * 8
+    out.clear()
+    for _ in 0..bits + 8 * fields.len() { out.push(0) }
+    for k in 0..fields.len() {
+        let at = bits + k * 8
+        if kinds[k].kind is .Decimal { precision, .. } { if precision > 18 { return false } }
+        if fields[k].is_hole(i) { let byte = k / 8; out[byte] = (out[byte].to_u32() | (1u32 << (k % 8).to_u32())).to_u8(); continue }
+        match fields[k].cells {
+            .Whole { of, tag } => put(mut out, at, of[i].to_u64(), if tag is .Units(_) { 8 } else { place_for(kinds[k].kind) }),
+            .Flag(v) => out[at] = if v[i] { 1 } else { 0 },
+            .Double(v) => if kinds[k].kind is .Float { put(mut out, at, v[i].to_f32().to_bits().to_u64(), 4) } else { put(mut out, at, v[i].to_bits(), 8) },
+            .Text { bytes, ends } => {
+                let b = text_at(bytes, ends, i)
+                put(mut out, at, (out.len() << 32) | b.len(), 8)
+                for x in b { out.push(x) }
+                filled_up(mut out)
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The hash that Spark's table takes for a cell, without a value made of it. `out` is room to work in. `None`: this has to be done with a value.
+fn hash_of_cell(c: Col, i: u64, kind: Type, mut out: Vec<u8>) -> Option<u32> {
+    match c.cells {
+        .Text { bytes, ends } => .Some(murmur_of_bytes(text_at(bytes, ends, i), 42)),
+        .Whole { of, tag } => { if tag is .Units(_) { return .None }; let n = of[i]; .Some(if n >= -2147483648 && n <= 2147483647 { low32(n.to_u64()) } else { folded(n.to_u64()) }) },
+        .Records { fields, .. } => {
+            if !laid_into(fields, i, kind, mut out) { return .None }
+            .Some(murmur_of_bytes(out, 42))
+        },
+        _ => .None,
+    }
 }
 
 priv fn no_order() -> SqlError { unsupported("the order of collect_set of such values, unless it is sorted") }

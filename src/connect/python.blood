@@ -25,6 +25,7 @@ priv fn python_started(program: str) -> i32 needs { std.sys.Net, std.sys.Process
     for _ in 0..16 {
         let peer = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => fail lost("it did not call back") }
         let raw = std.os.into_raw(move peer)
+        // Whoever does not send the word is not the Python that was started, and is sent away.
         let first = received(raw, TOKEN) catch { SqlError { .. } => [] }
         if std.bytes.eq(first.view_of(), std.bytes.of_str(word).view_of()) { return raw }
         std.sys.Net.close_quiet(std.os.from_raw(raw))
@@ -52,33 +53,150 @@ priv fn sent(raw: i32, data: [u8]) needs { std.sys.Net } fails { SqlError } {
     std.sys.Net.send(fd, data) catch { std.sys.IoError { .. } => fail unsupported("a Python function that ended its process") }
 }
 
-/// What a request of the engine holds: how to run, the function and its arguments.
-priv fn python_parts(message: str) -> Vec<Vec<u8>> fails { SqlError } {
-    let out: Vec<Vec<u8>> = []
-    let lines = message.split("\n")
-    for i in 0..lines.len() { out.push(if i == 0 { std.bytes.of_str(lines[0]) } else { std.enc.base64_decode_vec(std.bytes.of_str(lines[i]).view_of(), .Standard) catch { std.Malformed { .. } => fail unsupported("this Python function") } }) }
+/// The process of a session, and what it has answered since the request began. A question that comes again, because the engine
+/// had to ask for something else in between, gets the same answer, even from a function that draws numbers.
+/// Among what was added: something was asked for twice.
+const TWICE: str = "twice"
+
+struct Snakepit { raw: Option<i32>, answers: Vec<(Vec<u8>, Vec<u8>, u64)> = [],
+    /// How often this request began anew, because the engine needed something first.
+    turn: u64 = 0,
+    /// The report looks at a query that was answered already: no function runs for it. `missed`: it wanted an answer that is not here.
+    looking: bool = false, missed: bool = false,
+    /// What functions added to accumulators in this request.
+    added: Vec<str> = [],
+    /// Where tables of this session rest, from which size on, what their files begin with, how many there were, and the files that are there.
+    folder: str = "", from: u64 = REST_FROM, mark: str = "", laid: u64 = 0, files: Set<str> = Set.new(),
+    /// Those of them that were laid since somebody last looked which are needed.
+    fresh: Vec<str> = [],
+    /// How many files all requests together have looked at, to find out whether they can go.
+    looked_at: u64 = 0,
+    /// How often the engine took which way.
+    ways: Map<str, u64> = Map.new(),
+    /// What was pickled for each function with a name, by the number of its view. It goes with the view.
+    bodies: Map<u64, Vec<u8>> = Map.new(),
+    /// The rows that the program gave, by their names in the plans: see given.blood.
+    given: Rows_sent = Rows_sent {} }
+
+priv fn Snakepit.has_laid(mut own: Snakepit, path: str) { let _ = own.files.insert(path.clone()); own.fresh.push(path.clone()) }
+
+/// What was pickled for it.
+priv fn Snakepit.body(own: Snakepit, command: Vec<u8>) -> Vec<u8> fails { SqlError } {
+    let .Some(id) = number_of_body(command) else { return command.clone() }
+    match own.bodies.get_view(id) { .Some(b) => b.to_owned(), .None => fail unsupported("a Python function that has gone") }
+}
+
+/// See src/c/memory.c.
+pub shareable extern service Machine {
+    fn in_use() -> u64 = "ferrorod_in_use"
+    fn footprint() -> u64 = "ferrorod_footprint"
+    fn trim() = "ferrorod_trim"
+    fn memory() -> u64 = "ferrorod_machine"
+    fn cores() -> u64 = "ferrorod_cores"
+    fn threads() -> u64 = "ferrorod_threads"
+    fn files() -> u64 = "ferrorod_files"
+    fn queues() -> u64 = "ferrorod_queues"
+    /// To be called before signals are watched.
+    fn watched() = "ferrorod_watched"
+}
+
+/// What the process that runs functions has: its threads, open files and helpers. None: it does not run.
+fn Snakepit.worker_holds(mut own: Snakepit, program: str) -> Vec<(str, u64)> needs { std.sys.Net, std.sys.Process } {
+    if own.raw is .None { return [] }
+    let said = try { asked_of_python(mut own, program, std.bytes.of_str("{\"holds\": true}"), [], [])? } catch { SqlError { .. } => return [] }
+    let out: Vec<(str, u64)> = []
+    let parts = (std.bytes.to_str(said.view_of()[1..said.len()]) ?? "").split(" ")
+    let names: Vec<str> = ["worker_threads", "worker_files", "worker_helpers"]
+    for i in 0..names.len() { if i < parts.len() { out.push((names[i].clone(), std.num.parse_u64(parts[i]) ?? 0)) } }
     out
 }
 
-/// The results of a Python function for all rows of a request.
-fn Session.python_rows(mut s: Session, message: str) -> Table needs { std.sys.Net, std.sys.Process } fails { SqlError } {
-    let parts = python_parts(message)?
-    let raw = match s.python { .Some(r) => r + 0, .None => python_started(s.place.python)? }
+/// `only_types`: nobody wants rows, and then Spark runs no function.
+layer LivePython(move pit: std.sync.Shared<std.sync.Mutex<Snakepit>>, move program: str, move zone: str, move only_types: bool): Python needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    fn results(how: str, command: Vec<u8>, move data: Vec<u8>) -> Table fails { SqlError } {
+        if only_types { return python_guess() }
+        // The engine knows no names of time zones.
+        let head = std.bytes.of_str("{\"zone\": \"$zone\", $how}")
+        let mark: Vec<u8> = []
+        for p in [head.view_of(), command.view_of(), data.view_of()] { for b in std.hash.blake3(p) { mark.push(b) } }
+        std.sync.Shared.with_mutex(pit) { mut own =>
+            let known: Option<Vec<u8>> = .None
+            let again = false
+            for (of, answer, turn) in own.answers { if of == mark { known = .Some(answer.clone()); again = turn == own.turn } }
+            if own.looking {
+                if known is .Some(answer) { return results_in(answer)? }
+                own.missed = true
+                fail unsupported("a Python function that was not called before")
+            }
+            if known is .Some(answer) {
+                // The plan asks for the same twice, and Spark runs the function twice then, or once if it sees it.
+                if again && answer[0] == 'a' { own.added.push(TWICE.clone()) }
+                return results_in(answer)?
+            }
+            let body = own.body(command)?
+            let answer = asked_of_python(mut own, program, head, body, data)?
+            let t = results_in(answer)?
+            if answer[0] == 'a' { own.added.push(std.bytes.to_str(answer.view_of()[9..9 + size_in(answer)]) ?? "") }
+            own.answers.push((mark, answer, own.turn + 0))
+            t
+        }
+    }
+    fn given(name: str, r: Reads) -> Table fails { SqlError } { std.sync.Shared.with_mutex(pit) { mut own => own.given.table(name, r)? } }
+    fn keep_body(id: u64, command: Vec<u8>) { std.sync.Shared.with_mutex(pit) { mut own => own.bodies.insert(id + 0, command.clone()) } }
+    fn columns_of(far: Far, jobs: Vec<FarJob>) -> Vec<Col> fails { SqlError } { far_columns(far, jobs)? }
+    fn at_rest(move t: Table, between: bool) -> Table {
+        let (folder, mark) = std.sync.Shared.with_mutex(pit) { mut own => own.laid += 1; (own.folder.clone(), "${own.mark}-${own.laid}") }
+        let from = std.sync.Shared.with_mutex(pit) { mut own => own.from + 0 }
+        let out = laid_to_rest(t, folder, mark, from, between)
+        if out.is_at_rest() { if out.far is .Some(far) { std.sync.Shared.with_mutex(pit) { mut own => for f in far.files { own.has_laid(f.path) } } } }
+        out
+    }
+    fn laid(cols: Vec<Col>) -> Option<InFiles> {
+        if cols.len() == 0 { return .Some(InFiles { files: [], chunks: [] }) }
+        let (folder, mark) = std.sync.Shared.with_mutex(pit) { mut own => own.laid += 1; (own.folder.clone(), "${own.mark}-${own.laid}") }
+        let .Some(done) = laid_apart(cols, folder, mark) else { return .None }
+        std.sync.Shared.with_mutex(pit) { mut own => for f in done.files { own.has_laid(f) } }
+        .Some(done)
+    }
+    fn done_with(files: Vec<str>) {
+        std.sync.Shared.with_mutex(pit) { mut own => for f in files { let _ = own.files.remove(f) } }
+        for f in files { std.sys.Fs.remove(f) ?? () }
+    }
+    fn took(way: str) { std.sync.Shared.with_mutex(pit) { mut own => if !own.looking { own.ways.insert(way.clone(), (own.ways.get(way) ?? 0) + 1) } } }
+}
+
+priv fn asked_of_python(mut own: Snakepit, program: str, head: Vec<u8>, command: Vec<u8>, move data: Vec<u8>) -> Vec<u8> needs { std.sys.Net, std.sys.Process } fails { SqlError } {
+    let raw = match own.raw { .Some(r) => r + 0, .None => python_started(program)? }
     // Until the answer is whole nobody may use the connection again.
-    s.python = .None
+    own.raw = .None
     let gone = true
     defer { if gone { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
-    // The engine knows no names of time zones.
-    parts[0] = std.bytes.of_str("{\"zone\": \"${s.engine.zone}\", ${message[1..parts[0].len()]}")
-    for p in parts { sent(raw, p.view_of())? }
+    sent(raw, head.view_of())?
+    sent(raw, command.view_of())?
+    let rows = data
+    sent(raw, rows.view_of())?
+    // Python has them now.
+    rows = []
     let size: u64 = 0
-    let head = received(raw, 8)?
-    for i in 0..8 { size = size | (head[i].to_u64() << (i * 8)) }
+    let first = received(raw, 8)?
+    for i in 0..8 { size = size | (first[i].to_u64() << (i * 8)) }
     let answer = received(raw, size)?
     gone = false
-    s.python = .Some(raw)
+    own.raw = .Some(raw)
+    answer
+}
+
+/// How long what the functions added is. It stands before the rows.
+priv fn size_in(answer: Vec<u8>) -> u64 {
+    let size: u64 = 0
+    for i in 0..8 { size = size | (answer[i + 1].to_u64() << (i * 8)) }
+    if size + 9 > answer.len() { 0 } else { size }
+}
+
+priv fn results_in(answer: Vec<u8>) -> Table fails { SqlError } {
     let rest = answer.view_of()[1..answer.len()]
     if answer[0] == 'r' { return from_arrow(rest)? }
+    if answer[0] == 'a' { return from_arrow(answer.view_of()[9 + size_in(answer)..answer.len()])? }
     let text = std.bytes.to_str(rest) ?? "an error that is no text"
     if answer[0] == 'f' { fail SqlError { class: "\0python", message: text.clone() } }
     if answer[0] == 'e' { let lines = text.split("\n"); fail SqlError { class: lines[0].clone(), message: "[${lines[0]}] ${lines[1]}" } }
@@ -86,4 +204,4 @@ fn Session.python_rows(mut s: Session, message: str) -> Table needs { std.sys.Ne
 }
 
 /// Stands in for the results when only their types are asked for.
-fn python_guess() -> Table { Table.of([Column { of: "", name: GUESS, kind: .Null, nullable: true }], [], false) }
+fn python_guess() -> Table { Table.of([Column { of: "", name: GUESS, kind: .Null, nullable: true }], [], .Sure) }

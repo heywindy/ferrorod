@@ -1,0 +1,150 @@
+/// The texts of SQL that stand among the expressions of a plan, as in `filter("…")` and `F.expr("…")`.
+namespace ferrorod
+
+/// Each where it stands. `known`: DataFrames that are not looked into. What is in a step or an expression of another kind is left out.
+fn texts_in_plan(r: spark.connect.Relation, known: Vec<i64>, mut out: Vec<str>) {
+    if plan_number(r) is .Some(id) { if known.contains(id) { return } }
+    let unread: u64 = 0
+    let _ = texts_of_step(r, mut out, mut unread)
+    on_all_inputs(r, |x| { texts_in_plan(x, known, mut out) })
+}
+
+/// Whether this step names tables or views itself: what they are is what they were when it was made.
+fn names_some(r: spark.connect.Relation) -> bool {
+    if names_tables(r) { return true }
+    // A query with DataFrames in it.
+    if r.rel_type is .Some(.WithRelations(x)) { return if x.view().root is .Some(root) { names_some(root.view()) } else { false } }
+    let texts: Vec<str> = []
+    let unread: u64 = 0
+    let _ = texts_of_step(r, mut texts, mut unread)
+    texts.any(|x| queries_said(x.lower()) > 0)
+}
+
+/// The queries and tables of a plan with parts that it only names, each where it stands, and how often each query has a word that one needs. False: there may be more of them.
+fn sources_in_plan(r: spark.connect.Relation, mut queries: Vec<(spark.connect.SQL, u64)>, mut tables: Vec<(str, u64)>, mut texts: Vec<str>) -> bool {
+    match r.rel_type {
+        .Some(.LocalRelation(_)) | .Some(.CachedLocalRelation(_)) | .Some(.Range(_)) => return true,
+        .Some(.Sql(q)) => { queries.push((q.clone(), queries_in_bytes(r))); return true },
+        .Some(.Read(x)) => { if x.read_type is .Some(.NamedTable(n)) { tables.push((n.unparsed_identifier.clone(), queries_in_bytes(r))) }; return true },
+        .Some(.WithRelations(x)) => {
+            let all = true
+            for a in x.view().references { if !sources_in_plan(a, mut queries, mut tables, mut texts) { all = false } }
+            return if x.view().root is .Some(a) { sources_in_plan(a.view(), mut queries, mut tables, mut texts) && all } else { false }
+        },
+        _ => {},
+    }
+    let unread: u64 = 0
+    let _ = texts_of_step(r, mut texts, mut unread)
+    let (all, any) = (true, false)
+    on_all_inputs(r, |x| { any = true; if !sources_in_plan(x, mut queries, mut tables, mut texts) { all = false } })
+    all && any
+}
+
+/// How often a plan has a word that a query needs, at the places where a query can stand. The name of a column, a type, a comment and a row are no such places, whatever they say: a column `valid_from`
+/// opens nothing. A step or an expression of a kind that is not known here counts with all its bytes (`counted_high` in spec/Holds.lean). What the plan only names by a number is not in it.
+fn queries_in_plan(r: spark.connect.Relation) -> u64 {
+    if names_tables(r) { return queries_in_bytes(r) }
+    match r.rel_type {
+        .Some(.LocalRelation(_)) | .Some(.CachedLocalRelation(_)) | .Some(.Range(_)) | .Some(.Read(_)) | .None => return 0,
+        .Some(.WithRelations(x)) => {
+            let many: u64 = if x.view().root is .Some(a) { queries_in_plan(a.view()) } else { 0 }
+            for a in x.view().references { many += queries_in_plan(a) }
+            return many
+        },
+        _ => {},
+    }
+    let texts: Vec<str> = []
+    let many: u64 = 0
+    if !texts_of_step(r, mut texts, mut many) { return queries_in_bytes(r) }
+    for x in texts { many += queries_said(lower_text(std.bytes.of_str(x).view_of())) }
+    on_all_inputs(r, |x| { many += queries_in_plan(x) })
+    many
+}
+
+/// The same for all bytes of a step.
+fn queries_in_bytes(r: spark.connect.Relation) -> u64 { queries_said(lower_text(r.encode().view_of())) }
+
+/// `on_inputs`, and the same for the steps of `df.na`, `df.stat` and `unpivot`.
+priv fn on_all_inputs(r: spark.connect.Relation, f: view spark.connect.Relation -> ()) {
+    match r.rel_type {
+        .Some(.Replace(x)) => on_box(x.view().input, f),
+        .Some(.Unpivot(x)) => on_box(x.view().input, f),
+        .Some(.Transpose(x)) => on_box(x.view().input, f),
+        .Some(.Describe(x)) => on_box(x.view().input, f),
+        .Some(.Summary(x)) => on_box(x.view().input, f),
+        .Some(.Crosstab(x)) => on_box(x.view().input, f),
+        .Some(.Cov(x)) => on_box(x.view().input, f),
+        .Some(.Corr(x)) => on_box(x.view().input, f),
+        .Some(.ApproxQuantile(x)) => on_box(x.view().input, f),
+        .Some(.FreqItems(x)) => on_box(x.view().input, f),
+        .Some(.SampleBy(x)) => on_box(x.view().input, f),
+        _ => on_inputs(r, f),
+    }
+}
+
+priv fn on_box(x: Option<Box<spark.connect.Relation>>, f: view spark.connect.Relation -> ()) { if x is .Some(b) { f(b.view()) } }
+
+/// The texts of SQL in the expressions of this step. `unread`: how often those of another kind have such a word. False: it is a step of another kind.
+priv fn texts_of_step(r: spark.connect.Relation, mut out: Vec<str>, mut unread: u64) -> bool {
+    match r.rel_type {
+        .Some(.Filter(x)) => if x.view().condition is .Some(e) { texts_in(e, mut out, mut unread) },
+        .Some(.Project(x)) => texts_in_all(x.view().expressions, mut out, mut unread),
+        .Some(.WithColumns(x)) => for a in x.view().aliases { if a.expr is .Some(e) { texts_in(e.view(), mut out, mut unread) } },
+        .Some(.Join(x)) => if x.view().join_condition is .Some(e) { texts_in(e, mut out, mut unread) },
+        .Some(.Sort(x)) => texts_in_order(x.view().order, mut out, mut unread),
+        .Some(.Aggregate(x)) => {
+            texts_in_all(x.view().grouping_expressions, mut out, mut unread)
+            texts_in_all(x.view().aggregate_expressions, mut out, mut unread)
+            if x.view().pivot is .Some(v) { if v.col is .Some(e) { texts_in(e, mut out, mut unread) } }
+            for g in x.view().grouping_sets { texts_in_all(g.grouping_set, mut out, mut unread) }
+        },
+        .Some(.Drop(x)) => texts_in_all(x.view().columns, mut out, mut unread),
+        .Some(.RepartitionByExpression(x)) => texts_in_all(x.view().partition_exprs, mut out, mut unread),
+        .Some(.Hint(x)) => texts_in_all(x.view().parameters, mut out, mut unread),
+        .Some(.CollectMetrics(x)) => texts_in_all(x.view().metrics, mut out, mut unread),
+        .Some(.MapPartitions(x)) => if x.view().func is .Some(f) { texts_in_all(f.arguments, mut out, mut unread) },
+        .Some(.GroupMap(x)) => {
+            if !(x.view().initial_input is .None) { return false }
+            texts_in_all(x.view().grouping_expressions, mut out, mut unread)
+            texts_in_all(x.view().sorting_expressions, mut out, mut unread)
+            if x.view().func is .Some(f) { texts_in_all(f.arguments, mut out, mut unread) }
+        },
+        .Some(.SetOp(_)) | .Some(.Limit(_)) | .Some(.Offset(_)) | .Some(.Tail(_)) | .Some(.Deduplicate(_)) | .Some(.SubqueryAlias(_)) | .Some(.Repartition(_)) | .Some(.ToDf(_)) | .Some(.WithColumnsRenamed(_))
+            | .Some(.Sample(_)) | .Some(.ToSchema(_)) | .Some(.FillNa(_)) | .Some(.DropNa(_)) | .Some(.ShowString(_)) | .Some(.HtmlString(_)) | .Some(.Replace(_)) | .Some(.Describe(_)) | .Some(.Summary(_)) | .Some(.Crosstab(_)) | .Some(.Cov(_))
+            | .Some(.Corr(_)) | .Some(.ApproxQuantile(_)) | .Some(.FreqItems(_)) => {},
+        .Some(.Unpivot(x)) => { texts_in_all(x.view().ids, mut out, mut unread); if x.view().values is .Some(v) { texts_in_all(v.values, mut out, mut unread) } },
+        .Some(.Transpose(x)) => texts_in_all(x.view().index_columns, mut out, mut unread),
+        .Some(.SampleBy(x)) => if x.view().col is .Some(e) { texts_in(e, mut out, mut unread) },
+        _ => return false,
+    }
+    true
+}
+
+priv fn texts_in_all(all: Vec<spark.connect.Expression>, mut out: Vec<str>, mut unread: u64) { for e in all { texts_in(e, mut out, mut unread) } }
+
+priv fn texts_in_order(all: Vec<spark.connect.Expression_SortOrder>, mut out: Vec<str>, mut unread: u64) { for o in all { texts_in_box(o.child, mut out, mut unread) } }
+
+priv fn texts_in_box(e: Option<Box<spark.connect.Expression>>, mut out: Vec<str>, mut unread: u64) { if e is .Some(x) { texts_in(x.view(), mut out, mut unread) } }
+
+priv fn texts_in(e: spark.connect.Expression, mut out: Vec<str>, mut unread: u64) {
+    match e.expr_type {
+        .Some(.ExpressionString(s)) => out.push(s.expression.clone()),
+        .Some(.Literal(_)) | .Some(.UnresolvedAttribute(_)) | .Some(.UnresolvedStar(_)) | .Some(.UnresolvedRegex(_)) | .Some(.UnresolvedNamedLambdaVariable(_)) | .None => {},
+        .Some(.Alias(a)) => texts_in_box(a.view().expr, mut out, mut unread),
+        .Some(.Cast(a)) => texts_in_box(a.view().expr, mut out, mut unread),
+        .Some(.SortOrder(o)) => texts_in_box(o.view().child, mut out, mut unread),
+        .Some(.UnresolvedFunction(f)) => texts_in_all(f.arguments, mut out, mut unread),
+        .Some(.CallFunction(f)) => texts_in_all(f.arguments, mut out, mut unread),
+        .Some(.CommonInlineUserDefinedFunction(f)) => texts_in_all(f.arguments, mut out, mut unread),
+        .Some(.NamedArgumentExpression(a)) => texts_in_box(a.view().value, mut out, mut unread),
+        .Some(.LambdaFunction(f)) => texts_in_box(f.view().function, mut out, mut unread),
+        .Some(.UnresolvedExtractValue(x)) => { texts_in_box(x.view().child, mut out, mut unread); texts_in_box(x.view().extraction, mut out, mut unread) },
+        .Some(.UpdateFields(x)) => { texts_in_box(x.view().struct_expression, mut out, mut unread); texts_in_box(x.view().value_expression, mut out, mut unread) },
+        .Some(.Window(w)) => {
+            texts_in_box(w.view().window_function, mut out, mut unread)
+            texts_in_all(w.view().partition_spec, mut out, mut unread)
+            texts_in_order(w.view().order_spec, mut out, mut unread)
+        },
+        _ => unread += queries_said(lower_text(e.encode().view_of())),
+    }
+}

@@ -1,0 +1,108 @@
+/// Whether a question can tell capital letters from small ones. With `spark.sql.caseSensitive` two names that differ in nothing else are two
+/// names. Where no two such names meet, the setting decides nothing.
+namespace ferrorod
+
+/// The names that Spark gives to columns by itself.
+priv const GIVEN_NAMES: str = "id value key col pos count window session_window start end name summary path metrics version timestamp userId userName operation operationParameters job notebook clusterId readVersion isolationLevel isBlindAppend operationMetrics userMetadata engineInfo format description location createdAt lastModified partitionColumns clusteringColumns numFiles sizeInBytes properties minReaderVersion minWriterVersion tableFeatures col_name data_type comment namespace tableName viewName isTemporary databaseName info_name info_value createtab_stmt _metadata file_path file_name file_size file_block_start file_block_length file_modification_time _change_type _commit_version _commit_timestamp num_affected_rows num_updated_rows num_deleted_rows num_inserted_rows default"
+
+/// Words of SQL, which are the same in any letters as long as no column is called so.
+priv const WORDS: str = "add after all alter always analyze and anti any as asc at between both by case cast change check cluster clustered cogroup collate column columns comment commit compact constraint create cross cube current current_date current_timestamp current_user data database databases date day dec decimal declare default delete delta desc describe detail distinct distribute double drop else end escape except execute exists explain external extract false first float following for format formatted from full function generated global group grouping having hour identifier if ignore ilike immediate in inner insert int integer intersect interval into is join json last lateral leading left like limit location long map match matched merge microsecond millisecond minus minute month natural no not null nulls numeric of offset on optimize or order orc outer over overwrite parquet partition partitioned pivot preceding properties qualify range recursive refresh rename replace respect restore right rlike rollup row rows schema schemas second semi set sets short show smallint some sort source start statistics string struct table tables tablesample target tblproperties temp temporary text then timestamp timestamp_ltz timestamp_ntz tinyint to trailing true truncate unbounded union unique unpivot update use using vacuum values varchar char boolean bigint binary byte array variant variable view views void week when where window with within year years months days hours minutes seconds zone zorder"
+
+/// A name with how it was written, and whether it may be a word of SQL or a function there.
+priv struct Spelled { name: str, perhaps: bool }
+
+priv fn is_one_letter(name: str) -> bool {
+    for i in 1..name.len() { if name.byte(i) != name.byte(0) { return false } }
+    true
+}
+
+/// The names in one text.
+priv fn spelled_in(text: str, words: Set<str>, mut out: Vec<Spelled>) {
+    let statement = text.contains(" ") || text.contains("\n")
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_letter(text.byte(i)) { i += 1; continue }
+        let from = i
+        while i < text.len() && (is_letter(text.byte(i)) || is_digit(text.byte(i))) { i += 1 }
+        let name = text[from..i].clone()
+        // `MM` and `mm` are parts of a pattern for dates.
+        if name.len() > 1 && name.len() < 5 && is_one_letter(name) { continue }
+        let one_way = name == name.lower() || name == name.upper()
+        let called = i < text.len() && text.byte(i) == '(' && is_function(name.lower())
+        let quoted = from > 0 && text.byte(from - 1) == '`'
+        out.push(Spelled { perhaps: statement && !quoted && one_way && (called || words.contains(name.lower())), name })
+    }
+}
+
+/// These bytes as a text that somebody can have written. Protobuf has no texts but UTF-8.
+priv fn as_shown(data: [u8]) -> Option<str> {
+    for c in data { if c < 32 && c != '\n' && c != '\r' && c != '\t' || c == 127 { return .None } }
+    .Some(std.bytes.to_str(data) catch { std.Malformed { .. } => return .None })
+}
+
+/// The names in a message: in every text of it, and the columns of rows that it brings.
+priv fn spelled_inside(data: [u8], words: Set<str>, mut out: Vec<Spelled>, depth: u64 = 0) {
+    if data.len == 0 || depth > DEEP_ENOUGH { return }
+    // Rows as Arrow: this is how each message of it begins.
+    if data.len > 8 && data[0] == 255 && data[1] == 255 && data[2] == 255 && data[3] == 255 {
+        let t = from_arrow(data) catch { SqlError { .. } => return }
+        for c in t.columns { spelled_in(c.name, words, mut out); spelled_of_type(c.kind, words, mut out) }
+        return
+    }
+    if as_shown(data) is .Some(text) { spelled_in(text, words, mut out) }
+    // A message can look like a text, and then it is read as both.
+    let found: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < data.len {
+        let tag = varint(data, mut at) catch { Broken { .. } => return }
+        if tag < 8 { return }
+        let end = end_of(data, tag, at) catch { Broken { .. } => return }
+        if tag & 7 == 2 { let _ = varint(data, mut at) catch { Broken { .. } => return }; found.push((at + 0, end)) }
+        at = end
+    }
+    for (from, to) in found { spelled_inside(data[from..to], words, mut out, depth + 1) }
+}
+
+/// Plans are deeper than any type that holds a name only by far.
+priv const DEEP_ENOUGH: u64 = 4000
+
+priv fn spelled_of_type(kind: Type, words: Set<str>, mut out: Vec<Spelled>) {
+    match kind {
+        .List { of, .. } => spelled_of_type(of.view(), words, mut out),
+        .Map { key, value, .. } => { spelled_of_type(key.view(), words, mut out); spelled_of_type(value.view(), words, mut out) },
+        .Record(fields) => for f in fields { spelled_in(f.name, words, mut out); spelled_of_type(f.kind, words, mut out) },
+        _ => (),
+    }
+}
+
+/// Fails when two names differ in nothing but their letters, in the question and in what it reads. The same name in two columns is no matter.
+fn ask_for_letters(question: [u8], views: Vec<View>, asks: Vec<Ask>) fails { SqlError } {
+    if !asks.any(|a| a.use_ == Use.Letters) { return }
+    let words: Set<str> = Set.new()
+    for w in WORDS.split(" ") { words.insert(w.clone()) }
+    let asked_for: Vec<Spelled> = []
+    spelled_inside(question, words, mut asked_for)
+    let named: Set<str> = Set.new()
+    for a in asked_for { named.insert(a.name.lower()) }
+    let there: Vec<Spelled> = []
+    for v in views {
+        // Files have no name that a question could say, and are here only because this one reads them.
+        let inner = v.home == FOLDER || v.name.starts_with("\0")
+        if v.name == WORLD || !inner && !named.contains(v.name.lower()) { continue }
+        if !inner { there.push(Spelled { name: v.name.clone(), perhaps: false }) }
+        for c in v.table.columns { spelled_in(c.name, words, mut there); spelled_of_type(c.kind, words, mut there) }
+    }
+    for w in GIVEN_NAMES.split(" ") { if named.contains(w.lower()) { there.push(Spelled { name: w.clone(), perhaps: false }) } }
+    for a in asked_for { there.push(a.clone()) }
+    let first: Map<str, str> = Map.new()
+    for a in there { if !a.perhaps && first.get_view(a.name.lower()) is .None { first.insert(a.name.lower(), a.name.clone()) } }
+    for a in there {
+        let .Some(other) = first.get_view(a.name.lower()) else { continue }
+        if other == a.name { continue }
+        // `COUNT(*) AS count` is a function and a column.
+        if a.perhaps && is_function(a.name.lower()) && !words.contains(a.name.lower()) { continue }
+        fail unsupported("the names $other and ${a.name} with the setting ${value_said(asks)}")
+    }
+}
+
+priv fn value_said(asks: Vec<Ask>) -> str { for a in asks { if a.use_ == Use.Letters { return a.said.clone() } }; "" }

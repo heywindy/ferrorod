@@ -1,0 +1,200 @@
+/// Which rows of two sides have the same key. The keys become one number each, so that all kinds of them meet in the same way.
+namespace ferrorod
+
+/// The keys of the rows as numbers, and the rows that can meet nobody. When `exact` is off, equal numbers only say that the keys may be equal.
+priv struct KeyMarks { of: Vec<u64>, open: Vec<bool> }
+
+/// Finds the rows of one side by their key. `next`: the next row with the same key, or NONE; empty when every key is there once.
+priv struct Meeting { direct: bool, low: u64, size: u64, heads: Vec<u32>, next: Vec<u32>, of: Vec<u64>, shift: u64 }
+
+priv const NONE: u32 = 4294967295
+
+priv const SPREAD: u64 = 11400714819323198485
+
+priv fn holes_of(sides: Vec<Matched>, left: bool, n: u64) -> Vec<bool> {
+    let open: Vec<bool> = []
+    for s in sides {
+        let c = if left { s.left } else { s.right }
+        if !c.can_be_hole() { continue }
+        if open.len() == 0 { open = Vec.filled(n, false) }
+        if c.holes.len() > 0 { for i in 0..n { open[i] = open[i] || c.holes[i] } } else { for i in 0..n { if c.is_hole(i) { open[i] = true } } }
+    }
+    open
+}
+
+/// The keys of both sides, and whether equal numbers are equal keys. `None`: such keys are for somebody else.
+priv fn marks_of(sides: Vec<Matched>, many: u64, others: u64) -> Option<(KeyMarks, KeyMarks, bool)> needs { std.tasks.Tasks } {
+    let whole = true
+    for s in sides {
+        if s.nulls || !s.left.is_flat() || !s.right.is_flat() || !can_meet(s.left, s.right) { return .None }
+        whole = whole && s.left.cells is .Whole { .. }
+    }
+    let x = KeyMarks { of: Vec.filled(many, 0), open: holes_of(sides, true, many) }
+    let y = KeyMarks { of: Vec.filled(others, 0), open: holes_of(sides, false, others) }
+    if whole && sides.len() == 1 { x.of = as_marks(sides[0].left); y.of = as_marks(sides[0].right); return .Some((x, y, true)) }
+    if whole { if ranges_of(sides) is .Some(ranges) {
+        for k in 0..sides.len() { x.pack(sides[k].left, ranges[k].0, ranges[k].1); y.pack(sides[k].right, ranges[k].0, ranges[k].1) }
+        return .Some((x, y, true))
+    } }
+    for s in sides { s.left.hash_into(mut x.of); s.right.hash_into(mut y.of) }
+    .Some((x, y, false))
+}
+
+priv fn as_marks(c: Col) -> Vec<u64> {
+    let .Whole { of, .. } = c.cells else { return [] }
+    let out: Vec<u64> = Vec.filled(of.len(), 0)
+    for i in 0..of.len() { out[i] = of[i].to_u64() }
+    out
+}
+
+/// The least number of each key on the right and how far the others go from it. `None`: together they do not fit into one number.
+priv fn ranges_of(sides: Vec<Matched>) -> Option<Vec<(i64, u64)>> needs { std.tasks.Tasks } {
+    let room: u64 = 1
+    let ranges: Vec<(i64, u64)> = []
+    for s in sides {
+        let .Whole { of, .. } = s.right.cells else { return .None }
+        let (low, size) = narrow(of, 9223372036854775806) ?? (0, 0)
+        if room > 9223372036854775807u64 / (size + 1) { return .None }
+        room = room * (size + 1)
+        ranges.push((low, size))
+    }
+    .Some(ranges)
+}
+
+/// One more key in the same number. What the right side cannot have meets nobody.
+priv fn KeyMarks.pack(mut x: KeyMarks, c: Col, low: i64, size: u64) {
+    let .Whole { of: p, .. } = c.cells else { return }
+    let n = x.of.len()
+    let off = false
+    for i in 0..n { off = off || p[i].wrapping_sub(low).to_u64() > size || p[i] < low }
+    if off { if x.open.len() == 0 { x.open = Vec.filled(n, false) }; for i in 0..n { x.open[i] = x.open[i] || p[i].wrapping_sub(low).to_u64() > size || p[i] < low } }
+    for i in 0..n { x.of[i] = x.of[i].wrapping_mul(size + 1).wrapping_add(p[i].wrapping_sub(low).to_u64()) }
+}
+
+priv fn KeyMarks.is_open(y: KeyMarks, i: u64) -> bool { y.open.len() > 0 && y.open[i] }
+
+/// The row `i` stands before the one that was first with its key.
+priv fn chained(mut next: Vec<u32>, n: u64, i: u64, old: u32) { if old == NONE { return }; if next.len() == 0 { next = Vec.filled(n, NONE) }; next[i] = old }
+
+priv fn meeting_of(y: KeyMarks) -> Meeting needs { std.tasks.Tasks } {
+    let n = y.of.len()
+    let (low, high) = (18446744073709551615u64, 0u64)
+    for i in 0..n { if !y.is_open(i) { let k = y.of[i]; low = if k < low { k } else { low }; high = if k > high { k } else { high } } }
+    if n > 0 && high >= low && high - low > near(4 * n + 65536) { return meeting_by_hash(y) }
+    let size: u64 = if n == 0 || high < low { 0 } else { high - low + 1 }
+    let heads: Vec<u32> = Vec.filled(size, NONE)
+    let next: Vec<u32> = []
+    // From the last to the first, so that the chains begin with the first.
+    let i = n
+    while i > 0 {
+        i -= 1
+        if y.is_open(i) { continue }
+        let k = y.of[i] - low
+        chained(mut next, n, i, heads[k])
+        heads[k] = i.to_u32()
+    }
+    Meeting { direct: true, low, size, heads, next, of: [], shift: 0 }
+}
+
+/// The keys lie too far from each other for a place of its own for each.
+priv fn meeting_by_hash(y: KeyMarks) -> Meeting {
+    let n = y.of.len()
+    let size: u64 = 64
+    let shift: u64 = 58
+    while size < n * 2 { size = size * 2; shift -= 1 }
+    let heads: Vec<u32> = Vec.filled(size, NONE)
+    let next: Vec<u32> = []
+    let i = n
+    while i > 0 {
+        i -= 1
+        if y.is_open(i) { continue }
+        let k = y.of[i]
+        let at = k.wrapping_mul(SPREAD) >> shift
+        while heads[at] != NONE && y.of[heads[at].to_u64()] != k { at = (at + 1) & (size - 1) }
+        chained(mut next, n, i, heads[at])
+        heads[at] = i.to_u32()
+    }
+    Meeting { direct: false, low: 0, size, heads, next, of: y.of.clone(), shift }
+}
+
+/// The first row with this key, or NONE.
+priv fn Meeting.first(m: Meeting, k: u64) -> u32 {
+    if m.direct { let at = k.wrapping_sub(m.low); return if at < m.size { m.heads[at] } else { NONE } }
+    let at = k.wrapping_mul(SPREAD) >> m.shift
+    loop {
+        let h = m.heads[at]
+        if h == NONE { return NONE }
+        if m.of[h.to_u64()] == k { return h }
+        at = (at + 1) & (m.size - 1)
+    }
+}
+
+/// How many pairs there will be at most.
+priv fn Meeting.pairs(m: Meeting, x: KeyMarks) -> u64 {
+    let each: Vec<u32> = Vec.filled(m.next.len(), 0)
+    for h in m.heads { let at = h; let n: u32 = 0; while at != NONE { n += 1; at = m.next[at.to_u64()] }; if h != NONE { each[h.to_u64()] = n } }
+    let sum: u64 = 0
+    for i in 0..x.of.len() { if x.is_open(i) { continue }; let h = m.first(x.of[i]); if h != NONE { sum += each[h.to_u64()].to_u64() } }
+    sum
+}
+
+priv fn met_between(x: KeyMarks, m: Meeting, sides: Vec<Matched>, exact: bool, from: u64, to: u64) -> (Vec<u64>, Vec<u64>) {
+    let l: Vec<u64> = Vec.with_capacity(to - from)
+    let r: Vec<u64> = Vec.with_capacity(to - from)
+    for i in from..to {
+        if x.open.len() > 0 && x.open[i] { continue }
+        let at = m.first(x.of[i])
+        while at != NONE {
+            let j = at.to_u64()
+            let same = true
+            if !exact { for s in sides { if !cells_equal(s.left, i, s.right, j) { same = false; break } } }
+            if same { l.push(i); r.push(j) }
+            at = if m.next.len() == 0 { NONE } else { m.next[j] }
+        }
+    }
+    (l, r)
+}
+
+/// Two cells that are there, of columns of one form.
+priv fn cells_equal(a: Col, i: u64, b: Col, j: u64) -> bool {
+    match a.cells {
+        .Whole { of, .. } => if b.cells is .Whole { of: other, .. } { of[i] == other[j] } else { false },
+        .Double(v) => if b.cells is .Double(w) { double_bits(v[i]) == double_bits(w[j]) } else { false },
+        .Flag(v) => if b.cells is .Flag(w) { v[i] == w[j] } else { false },
+        .Text { bytes, ends } => if b.cells is .Text { bytes: more, ends: others } { text_at(bytes, ends, i) == text_at(more, others, j) } else { false },
+        _ => false,
+    }
+}
+
+/// The pairs of rows with equal keys, by the rows of the left side and then by those of the right. `None`: the keys are unusual, or there are too many rows.
+fn pairs_met(sides: Vec<Matched>, many: u64, others: u64, room: Memory) -> Option<(Vec<u64>, Vec<u64>)> needs { std.tasks.Tasks } fails { SqlError } {
+    if others >= 4294967295 { return .None }
+    let .Some((x, y, exact)) = marks_of(sides, many, others) else { return .None }
+    let m = meeting_of(y)
+    // With a key that many rows have on both sides there are far more pairs than rows.
+    if m.next.len() > 0 { room.need("JOIN", m.pairs(x) * 16)? }
+    if many < beyond(MANY) { return .Some(met_between(x, m, sides, exact, 0, many)) }
+    let jobs: Vec<u64> = []
+    let piece = lot(PIECE, many)
+    for k in 0..(many - 1) / piece + 1 { jobs.push(k * piece) }
+    let found: Vec<(Vec<u64>, Vec<u64>)> = std.tasks.par_map(jobs, |from| met_between(x, m, sides, exact, from, if from + piece < many { from + piece } else { many }))
+    let all: u64 = 0
+    for f in found { all += f.0.len() }
+    let l: Vec<u64> = Vec.with_capacity(all)
+    let r: Vec<u64> = Vec.with_capacity(all)
+    for f in found { l.append_copy(f.0); r.append_copy(f.1) }
+    .Some((l, r))
+}
+
+test "rows meet by keys of every form" { provide { std.tasks.PoolTasks } {
+    let a: Vec<Value> = [.Whole(5), .Null, .Whole(7), .Whole(5), .Whole(900000000000)]
+    let b: Vec<Value> = [.Whole(7), .Whole(5), .Null, .Whole(5)]
+    let far: Vec<Value> = [.Whole(7), .Whole(5), .Whole(900000000000), .Whole(5)]
+    assert pairs_met([Matched { left: Col.of(a.clone()), right: Col.of(b.clone()), nulls: false }], 5, 4, Memory.new())? == .Some(([0, 0, 2, 3, 3], [1, 3, 0, 1, 3]))
+    assert pairs_met([Matched { left: Col.of(a.clone()), right: Col.of(far.clone()), nulls: false }], 5, 4, Memory.new())? == .Some(([0, 0, 2, 3, 3, 4], [1, 3, 0, 1, 3, 2]))
+    let t: Vec<Value> = [.Text("a"), .Text(""), .Null, .Text("bc")]
+    let u: Vec<Value> = [.Text("bc"), .Null, .Text("a")]
+    assert pairs_met([Matched { left: Col.of(t.clone()), right: Col.of(u.clone()), nulls: false }], 4, 3, Memory.new())? == .Some(([0, 3], [2, 0]))
+    let two: Vec<Matched> = [Matched { left: Col.of(a.clone()), right: Col.of(a.clone()), nulls: false }, Matched { left: Col.of([.Whole(1), .Whole(1), .Whole(2), .Whole(3), .Whole(1)]), right: Col.of([.Whole(1), .Whole(1), .Whole(9), .Whole(3), .Whole(1)]), nulls: false }]
+    assert pairs_met(two, 5, 5, Memory.new())? == .Some(([0, 3, 4], [0, 3, 4]))
+} }

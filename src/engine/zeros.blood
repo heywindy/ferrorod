@@ -1,0 +1,259 @@
+/// 0.0 and -0.0 are equal, and some expressions tell them apart: `CAST(f AS STRING)` gives another text, `hash(f)` another number. Where a condition says that a DOUBLE is equal to
+/// a constant or to another column, Spark asks the other conditions with that one in its place, or asks them with both, or with its own value, by how the plan looks and where the
+/// rows come from. So what hangs on the sign of a zero is refused there. It is looked at by the rows: nothing is refused where both zeros give the same.
+///
+/// A file of Parquet that has one of both alone is not read at all by Spark when the other one is asked for, as it looks for the bits of it in the dictionary of the column.
+namespace ferrorod
+
+/// What is known of the zeros of a table. `stored`: it comes from files of Parquet. `ends`: after which rows each of them ends, and `pieces`: one is so large that Spark looks at more than
+/// one piece of it. No ends: nobody knows any more which row comes of which. `turned`: the groups below made one zero of both. `parted`: a condition below has sent a zero away, or kept it, for its sign.
+@derive(Eq)
+pub struct Zeros { pub stored: bool = false, pub ends: Vec<u64> = [], pub pieces: bool = false, pub turned: bool = false, pub parted: bool = false }
+
+fn zeros_of_files(files: Vec<Opened>) -> Zeros {
+    let (out, n): (Zeros, u64) = (Zeros {}, 0)
+    for f in files { n += f.rows; out.ends.push(n); out.stored = out.stored || f.packed; out.pieces = out.pieces || f.size >= GROUP }
+    out
+}
+
+fn Zeros.and(a: Zeros, b: Zeros) -> Zeros { Zeros { stored: a.stored || b.stored, turned: a.turned || b.turned, parted: a.parted || b.parted } }
+
+fn Zeros.turned_by(z: Zeros, one: bool) -> Zeros { let out = z.clone(); out.turned = z.turned || one; out }
+
+priv fn is_minus_zero(x: f64) -> bool { x == 0.0 && 1.0 / x < 0.0 }
+
+/// The sign alone is set in -0.0. All are looked at without a way out, as several go at once then.
+priv fn holds_minus_zero(v: Vec<f64>) -> bool {
+    let found: u64 = 0
+    for x in v { found = found | (if x.to_bits() == 1u64 << 63 { 1 } else { 0 }) }
+    found > 0
+}
+
+/// Whether one of these cells is -0.0. Never too seldom.
+fn Col.has_minus_zero(c: Col) -> bool {
+    match c.cells {
+        .Double(v) => holds_minus_zero(v),
+        .Any(v) => v.any(|x| x is .Double(d) && is_minus_zero(d)),
+        .Same { each, .. } => each.view().has_minus_zero(),
+        _ => false,
+    }
+}
+
+/// The sign of a zero in row `i`: whether it is -0.0. `None`: it is no zero.
+priv fn Col.zero_at(c: Col, i: u64) -> Option<bool> { match c.at(i) { .Double(d) => if d == 0.0 { .Some(is_minus_zero(d)) } else { .None }, _ => .None } }
+
+/// Whether groups of these keys make one zero of both.
+fn keys_have_minus_zero(keys: Vec<Expr>, cols: Vec<Col>) -> bool {
+    let used: Vec<u64> = []
+    for e in keys { columns_in(e, mut used) }
+    used.any(|i| i < cols.len() && cols[i].has_minus_zero())
+}
+
+/// The column that this is, whatever type it is compared as.
+priv fn column_of(e: Expr) -> Option<u64> { match e { .At(i) => .Some(i + 0), .Cast { of, to, .. } => if to.is_float() { column_of(of.view()) } else { .None }, _ => .None } }
+
+/// Whether it is a zero, and which one.
+priv fn zero_of(e: Expr) -> Option<bool> {
+    match e {
+        .Literal { value, .. } | .Known { value, .. } => match value {
+            .Whole(0) | .Decimal { units: 0, .. } => .Some(false),
+            .Double(d) => if d == 0.0 { .Some(is_minus_zero(d)) } else { .None },
+            _ => .None,
+        },
+        .Cast { of, .. } => zero_of(of.view()),
+        .Unary { op: "-", of } => if zero_of(of.view()) is .Some(minus) { .Some(!minus && (of.view() is .Literal { value: .Double(_), .. })) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The columns that `e` does more with than compare them, of `width`: places behind these are what a lambda calls its own.
+priv fn closely_read(e: Expr, width: u64) -> Vec<u64> { let used: Vec<u64> = []; read_closely(e, mut used); used.retain { i => i < width }; used }
+
+priv fn read_closely(e: Expr, mut out: Vec<u64>) {
+    match e {
+        .Binary { op: "AND" | "OR", left, right } => { read_closely(left.view(), mut out); read_closely(right.view(), mut out) },
+        .Unary { op: "NOT", of } => read_closely(of.view(), mut out),
+        .Binary { op: "=" | "<=>" | "<>" | "!=" | "<" | ">" | "<=" | ">=", left, right } => { used_closely(left.view(), mut out); used_closely(right.view(), mut out) },
+        .IsNull { of, .. } => used_closely(of.view(), mut out),
+        .In { of, list } => { used_closely(of.view(), mut out); for x in list { used_closely(x, mut out) } },
+        _ => columns_in(e, mut out),
+    }
+}
+
+priv fn used_closely(e: Expr, mut out: Vec<u64>) { if column_of(e) is .None { columns_in(e, mut out) } }
+
+/// What conditions say of equal columns, and of columns that are a zero. `asked`: what is asked now, and not only known.
+priv struct Said_equal { pairs: Vec<(u64, u64)> = [], zeros: Vec<(u64, bool)> = [], asked: Vec<(u64, bool)> = [], joined: Vec<u64> = [] }
+
+priv fn Said_equal.add(mut s: Said_equal, e: Expr, here: bool) {
+    if e is .In { of, list } {
+        let .Some(i) = column_of(of.view()) else { return }
+        for x in list { s.add_zero(i, x, list.len() == 1, here) }
+        return
+    }
+    let .Binary { op: "=" | "<=>", left, right } = e else { return }
+    let (p, q) = (column_of(left.view()), column_of(right.view()))
+    if p is .Some(i) {
+        if q is .Some(j) { s.pairs.push((i, j)); if here { s.joined.push(i) } }
+        s.add_zero(i, right.view(), true, here)
+    } else if q is .Some(j) { s.add_zero(j, left.view(), true, here) }
+}
+
+/// If `e` is a zero: the column `i` is asked for it. `alone`: and may be nothing else.
+priv fn Said_equal.add_zero(mut s: Said_equal, i: u64, e: Expr, alone: bool, here: bool) {
+    let .Some(minus) = zero_of(e) else { return }
+    if alone { s.zeros.push((i, minus)) }
+    if here { s.asked.push((i, minus)) }
+}
+
+/// The columns that are equal to this one, and itself.
+priv fn Said_equal.same_as(s: Said_equal, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = [i]
+    let k: u64 = 0
+    while k < out.len() {
+        for (p, q) in s.pairs { if p == out[k] && !out.contains(q) { out.push(q) }; if q == out[k] && !out.contains(p) { out.push(p) } }
+        k += 1
+    }
+    out
+}
+
+/// Whether a condition over the columns of `a` and behind them those of `b` has to be looked at by `zeros_told`. It costs next to nothing where no condition uses a DOUBLE closely or asks for a zero.
+fn zeros_count(what: Expr, a: Vec<Col>, b: Vec<Col>, z: Zeros) -> bool {
+    let (parts, used): (Vec<Expr>, Vec<u64>) = ([], [])
+    parts_in(what, mut parts)
+    let s = Said_equal {}
+    for e in parts { used.append_cloned(closely_read(e, a.len() + b.len())); s.add(e, true) }
+    if z.parted && s.joined.len() + s.asked.len() > 0 || z.turned && used.len() > 0 { return true }
+    for (i, _) in s.asked { used.push(i) }
+    let all: Vec<u64> = []
+    for i in used { for c in s.same_as(i) { if !all.contains(c) { all.push(c) } } }
+    all.any(|i| if i < a.len() { a[i].has_minus_zero() } else { i - a.len() < b.len() && b[i - a.len()].has_minus_zero() })
+}
+
+/// Refuses a condition over `n` rows whose answer hangs on the sign of a zero where Spark may have the other one. `kept`: the rows that it leaves. `w`: of the table of these rows.
+fn zeros_told(what: Expr, cols: Vec<Col>, n: u64, kept: Vec<u64>, w: Weight, mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    if n == 0 || !zeros_count(what, cols, [], w.zeros) { return }
+    let parts: Vec<Expr> = []
+    parts_in(what, mut parts)
+    let s = Said_equal {}
+    for e in parts { s.add(e, true) }
+    if w.holds is .Some(list) { for e in list { s.add(e, false) } }
+    for (i, minus) in s.asked { for c in s.same_as(i) { one_zero_alone(cols[c], minus, n, kept, w.zeros, mut m)? } }
+    if w.zeros.parted { for i in s.joined { for r in kept { if cols[i].zero_at(r) is .Some(_) { fail unsupported(TOLD_ZERO) } } } }
+    for k in 0..parts.len() {
+        for i in closely_read(parts[k], cols.len()) { s.must_not_tell(parts, k, i, cols, n, w.zeros.turned, mut m)? }
+    }
+}
+
+/// Whether a file is left out because it has only the other zero, and nothing else that is asked for. `kept`: what the condition leaves, in the order of the rows.
+priv fn one_zero_alone(c: Col, minus: bool, n: u64, kept: Vec<u64>, z: Zeros, mut m: Memory) fails { SqlError } {
+    if !z.stored && !z.parted { return }
+    if z.parted { for r in kept { if c.zero_at(r) is .Some(_) { fail unsupported(TOLD_ZERO) } } }
+    let known = z.ends.len() > 0 && z.ends[z.ends.len() - 1] == n && !z.pieces
+    let ends: Vec<u64> = if known { z.ends.clone() } else { [n] }
+    let (from, k): (u64, u64) = (0, 0)
+    for to in ends {
+        let (other, own) = (false, false)
+        while k < kept.len() && kept[k] < to { if c.zero_at(kept[k]) == Option<bool>.Some(!minus) { other = true } else { own = true }; k += 1 }
+        if other {
+            for r in from..to { if own { break }; own = c.zero_at(r) == Option<bool>.Some(minus) }
+            if !own { fail unsupported(LONE_ZERO) }
+            if !known { m.told_open("a condition that asks for a zero, where files have 0.0 and -0.0", "a part of a file that has only one of them")? }
+        }
+        from = to + 0
+    }
+}
+
+/// What a join and the WHERE above it ask of a column goes to every column that is equal to it, and so to the files of both sides. Which columns are asked for a zero, and for which one.
+priv fn zeros_asked(a: Table, b: Table, on: Option<Expr>, sift: Vec<Expr>, scope: Scope) -> Vec<(u64, bool)> {
+    if !a.bytes.zeros.stored && !b.bytes.zeros.stored { return [] }
+    let (parts, s): (Vec<Expr>, Said_equal) = ([], Said_equal {})
+    if on is .Some(e) { parts_in(e, mut parts) }
+    for e in sift { parts_in(e, mut parts) }
+    for e in parts { s.add(bound_only(e, scope) catch { SqlError { .. } => continue }, true) }
+    let out: Vec<(u64, bool)> = []
+    for (i, minus) in s.asked { for c in s.same_as(i) { if c < scope.columns.len() && scope.columns[c].kind.is_float() { out.push((c, minus)) } } }
+    out
+}
+
+/// The columns that `lone_in_sides` looks at. Who has them in files reads them before.
+fn asked_zeros(a: Table, b: Table, on: Option<Expr>, sift: Vec<Expr>, scope: Scope) -> Vec<u64> { let out: Vec<u64> = []; for (i, _) in zeros_asked(a, b, on, sift, scope) { if !out.contains(i) { out.push(i) } }; out }
+
+fn lone_in_sides(a: Table, b: Table, on: Option<Expr>, sift: Vec<Expr>, scope: Scope, mut m: Memory) fails { SqlError } {
+    let split = a.cols.len()
+    for (c, minus) in zeros_asked(a, b, on, sift, scope) { if c < split { lone_in(a, c, minus, mut m)? } else { lone_in(b, c - split, minus, mut m)? } }
+}
+
+priv fn lone_in(t: Table, at: u64, minus: bool, mut m: Memory) fails { SqlError } {
+    if at >= t.cols.len() { return }
+    let zeros: Vec<u64> = []
+    for r in 0..t.count { if t.cols[at].zero_at(r) is .Some(_) { zeros.push(r) } }
+    one_zero_alone(t.cols[at], minus, t.count, zeros, t.bytes.zeros, mut m)?
+}
+
+/// Whether a condition keeps or sends away a row for the sign of a zero in it.
+fn parted_by(what: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    let parts: Vec<Expr> = []
+    parts_in(what, mut parts)
+    for e in parts {
+        for i in closely_read(e, cols.len()) {
+            if !cols[i].has_minus_zero() { continue }
+            let rows: Vec<u64> = []
+            for r in 0..n { if cols[i].zero_at(r) is .Some(_) { rows.push(r) } }
+            if sign_counts(e, i, picked(cols, rows), rows.len(), mut m) { return true }
+        }
+    }
+    false
+}
+
+/// Whether `e` says something else of one of these rows if the zero in the column `i` had the other sign.
+priv fn sign_counts(e: Expr, i: u64, rows: Vec<Col>, n: u64, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    let other = rows.clone()
+    let turned: Vec<Value> = []
+    for r in 0..n { turned.push(if rows[i].zero_at(r) is .Some(minus) { .Double(if minus { 0.0 } else { -0.0 }) } else { rows[i].at(r) }) }
+    other[i] = Col.of(turned)
+    try { kept_by(e, rows, n, mut m)? != kept_by(e, other, n, mut m)? } catch { SqlError { .. } => true }
+}
+
+priv const LONE_ZERO: str = "a condition that asks for 0.0 or -0.0 where a file has only the other one. Spark takes them for equal, but does not read such a file when it looks for the one of them. `f + 0.0` in the condition makes one of both"
+priv const TOLD_ZERO: str = "a condition that tells 0.0 from -0.0 beside one that says what the number is equal to. Spark may ask it with either of them. `f + 0.0` makes one of both"
+
+fn tells_of_zeros(e: SqlError) -> bool { e.message.ends_with(LONE_ZERO) || e.message.ends_with(TOLD_ZERO) }
+
+/// The rows in which two columns have zeros of two signs.
+priv fn signs_apart(a: Col, b: Col, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in 0..n { if a.zero_at(r) is .Some(own) { if (b.zero_at(r) ?? own) != own { out.push(r) } } }
+    out
+}
+
+/// The rows with a zero of another sign than this, or with any zero.
+priv fn signs_other_than(a: Col, minus: Option<bool>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in 0..n { if a.zero_at(r) is .Some(own) { if (minus ?? !own) != own { out.push(r) } } }
+    out
+}
+
+/// The condition `k` reads the column `i` closely.
+priv fn Said_equal.must_not_tell(s: Said_equal, parts: Vec<Expr>, k: u64, i: u64, cols: Vec<Col>, n: u64, turned: bool, mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    let same = s.same_as(i)
+    let others: Vec<Option<u64>> = []
+    for (c, _) in s.zeros { if same.contains(c) { others.push(.None); break } }
+    if others.len() == 0 { for c in same { if c != i { others.push(.Some(c)) } } }
+    if turned { others.push(.None) }
+    for o in others {
+        let other: Option<bool> = if turned { .None } else { .Some(s.minus_of(same)) }
+        let rows = if o is .Some(c) { signs_apart(cols[i], cols[c], n) } else { signs_other_than(cols[i], other, n) }
+        if rows.len() == 0 { continue }
+        let few = picked(cols, rows)
+        let rest: Option<Expr> = .None
+        for j in 0..parts.len() { if j != k { rest = also(rest, parts[j]) } }
+        if rest is .Some(e) { few = picked(few, kept_by(e, few, rows.len(), mut m) catch { SqlError { .. } => in_places(rows.len()) }) }
+        let count = few[i].len()
+        if count == 0 { continue }
+        if sign_counts(parts[k], i, few, count, mut m) { fail unsupported(TOLD_ZERO) }
+    }
+}
+
+/// Which zero these columns are said to be.
+priv fn Said_equal.minus_of(s: Said_equal, same: Vec<u64>) -> bool { for (c, minus) in s.zeros { if same.contains(c) { return minus } }; false }

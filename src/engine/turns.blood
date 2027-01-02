@@ -1,0 +1,356 @@
+/// In which order Spark asks the conditions of a filter, and how far down each of them goes (spec/Turns.lean).
+namespace ferrorod
+
+/// The conditions of `what` one by one, as Spark takes them apart: also those below a NOT of an OR.
+priv fn conditions_apart(e: Expr, mut out: Vec<Expr>) {
+    match e {
+        .Binary { op: "AND", left, right } => { conditions_apart(left.view(), mut out); conditions_apart(right.view(), mut out); return },
+        .Binary { op: "OR", left, right } => {
+            if is_false(right.view()) { conditions_apart(left.view(), mut out); return }
+            if is_false(left.view()) { conditions_apart(right.view(), mut out); return }
+        },
+        .Unary { op: "NOT", of } => if of.view() is .Binary { op, left, right } { if when_not(op) is .Some(o) { out.push(.Binary { op: o, left: left.clone(), right: right.clone() }); return }; if op == "OR" {
+            conditions_apart(.Unary { op: "NOT", of: Box.new(left.view().to_owned()) }, mut out)
+            conditions_apart(.Unary { op: "NOT", of: Box.new(right.view().to_owned()) }, mut out)
+            return
+        } },
+        // For a filter NULL is as good as false, and so this is no more than its condition.
+        .Case { whens, other, .. } => if whens.len() == 1 && says_true(whens[0].then) && is_nothing(other.view()) { conditions_apart(whens[0].on, mut out); return },
+        // Spark makes this of it.
+        .Binary { op: "=", left, right } => if left.view() is .At(_) { if left.view() == right.view() { out.push(.IsNull { of: Box.new(left.view().to_owned()), negated: true }); return } },
+        _ => (),
+    }
+    out.push(e.clone())
+}
+
+/// What is true where the comparison is false.
+priv fn when_not(op: str) -> Option<str> { match op { "<" => .Some(">="), ">=" => .Some("<"), ">" => .Some("<="), "<=" => .Some(">"), _ => .None } }
+
+priv fn says_true(e: Expr) -> bool { if e is .Literal { value: .Bool(b), .. } { b } else { false } }
+priv fn is_nothing(e: Expr) -> bool { if e is .Literal { value: .Null, .. } { true } else { is_false(e) } }
+priv fn is_false(e: Expr) -> bool { if e is .Literal { value: .Bool(b), .. } { !b } else { false } }
+
+/// The columns that `e` reads, by their places in a table that starts at `from` and has `width` columns.
+priv fn read_from(e: Expr, from: u64, width: u64) -> Vec<u64> {
+    let (on, out): (Vec<u64>, Vec<u64>) = ([], [])
+    columns_in(e, mut on)
+    for i in on { if i >= from && i < from + width { out.push(i - from) } }
+    out
+}
+
+/// Whether the step is there at all: Spark leaves out a window that nobody reads.
+priv fn Strainer.is_there(s: Strainer) -> bool { s.always || s.by.len() > 0 }
+priv fn Strainer.is_above(s: Strainer, on: Vec<u64>) -> bool { on.all(|i| s.of.contains(i)) }
+priv fn Strainer.lets(s: Strainer, on: Vec<u64>) -> bool { on.all(|i| s.keys.contains(i)) }
+
+/// How many steps a condition on these columns passes on its way down. `gone`: windows that nobody reads count as well. What was written goes down before Spark leaves them out, and what Spark adds after that.
+priv fn depth_of(steps: Vec<Strainer>, on: Vec<u64>, gone: bool) -> u64 {
+    let (n, k): (u64, u64) = (0, steps.len())
+    while k > 0 {
+        k -= 1
+        if !steps[k].is_above(on) || !gone && !steps[k].is_there() { continue }
+        if !steps[k].lets(on) { break }
+        n += 1
+    }
+    n
+}
+
+/// Those that get as far as one another.
+priv fn asked_at_once(here: Vec<Expr>, last: Vec<Expr>, planned: bool) -> Vec<Expr> { if here.len() == 0 { [] } else if planned { [in_one_go(here, last)] } else { in_one_filter(here) } }
+
+/// Whether it gets down to rows that are part of the question.
+priv fn is_planned(steps: Vec<Strainer>, on: Vec<u64>) -> bool {
+    let k = steps.len()
+    while k > 0 {
+        k -= 1
+        if steps[k].is_above(on) && steps[k].is_there() && !steps[k].lets(on) { return steps[k].said }
+    }
+    false
+}
+
+/// Whether it passes all of them, and so is asked of a file before that is read.
+fn reaches_the_rows(steps: Vec<Strainer>, on: Vec<u64>) -> bool { steps.all(|s| !s.is_there() || !s.is_above(on) || s.lets(on)) }
+
+/// On which side of each join below the columns are. What stands on two sides is asked of each alone.
+priv fn side_below(steps: Vec<Strainer>, on: Vec<u64>) -> Vec<bool> { steps.map(|s| s.side && on.all(|i| s.of.contains(i))) }
+
+/// One filter: a condition after the other, and a row goes with the first that is not true. That a column has a value is asked where the first condition needs it, or last, wherever it is written.
+priv fn in_one_filter(parts: Vec<Expr>) -> Vec<Expr> {
+    let (out, there): (Vec<Expr>, Vec<Expr>) = ([], [])
+    for e in parts { if e is .IsNull { of, negated: true } { if of.view() is .At(_) { there.push(e.clone()) } } }
+    for e in parts {
+        if there.contains(e) { continue }
+        let on: Vec<u64> = []
+        columns_in(e, mut on)
+        for t in there { if t is .IsNull { of, .. } { if of.view() is .At(i) { if on.contains(i) && !out.contains(t) { out.push(t.clone()) } } } }
+        out.push(e.clone())
+    }
+    for t in there { if !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+/// All of `parts` as they are asked, the lowest filter first, and then what Spark `added` to each. `planned`: the rows are part of the question, and while it plans Spark asks as SQL says it, from left to right.
+fn asked_in_order(parts: Vec<Expr>, added: Vec<Expr>, steps: Vec<Strainer>, from: u64, width: u64, planned: bool) -> Vec<Expr> {
+    let all: Vec<(Vec<bool>, u64, Expr)> = []
+    let own: Vec<(u64, Expr)> = []
+    let (line, last): (Vec<Expr>, Vec<Expr>) = ([], added.clone())
+    for e in parts { if found_by_itself(e) is .Some(x) { last.push(x.clone()) } else { own.push((depth_of(steps, read_from(e, from, width), true), e.clone())) } }
+    for k in 0..steps.len() + 1 { for x in own { if x.0 + k == steps.len() { line.push(x.1.clone()) } } }
+    last.retain { e => !line.contains(e) }
+    line.append_cloned(last)
+    for e in line { let on = read_from(e, from, width); all.push((side_below(steps, on), depth_of(steps, on, false), e.clone())) }
+    let sides: Vec<Vec<bool>> = []
+    for fails in [true, false] { for x in all { if may_fail(x.2) == fails && !sides.contains(x.0) { sides.push(x.0.clone()) } } }
+    let out: Vec<Expr> = []
+    for s in from_below(sides) {
+        let d = steps.len() + 1
+        while d > 0 {
+            d -= 1
+            let here: Vec<Expr> = []
+            for x in all { if x.0 == s && x.1 == d { here.push(x.2.clone()) } }
+            out.append_move(asked_at_once(here, last, planned || here.any(|e| is_planned(steps, read_from(e, from, width)))))
+        }
+    }
+    out
+}
+
+/// A condition on both sides of a join stays there, and a row has passed all that was handed down to a side before it gets to it (`what_spans_waits` in spec/Turns.lean). `sides`: on which side of each
+/// join below. Those of which none is below the other keep their order.
+priv fn from_below(sides: Vec<Vec<bool>>) -> Vec<Vec<bool>> {
+    let (out, left): (Vec<Vec<bool>>, Vec<Vec<bool>>) = ([], sides.clone())
+    while left.len() > 0 {
+        // The one with the most sides is below no other, so there always is one.
+        let next = left[0].clone()
+        for s in left { if !left.any(|o| is_further_down(o, s)) { next = s.clone(); break } }
+        left.retain { s => s != next }
+        out.push(next)
+    }
+    out
+}
+
+priv fn is_further_down(a: Vec<bool>, b: Vec<bool>) -> bool { a != b && in_places(a.len()).all(|i| a[i] || !b[i]) }
+
+/// While it plans Spark asks as SQL says it: only what is false ends it, and what is NULL does not. First come the columns that a comparison needs.
+priv fn in_one_go(parts: Vec<Expr>, last: Vec<Expr>) -> Expr {
+    let of: Vec<Expr> = []
+    for e in parts { if !(e is .In { .. }) && !last.contains(e) { with_a_value(e, mut of) } }
+    let out: Option<Expr> = .None
+    for e in of { if e is .At(_) { out = .Some(both_of(out, .IsNull { of: Box.new(e.clone()), negated: true })) } }
+    for e in parts { out = .Some(both_of(out, e)) }
+    out ?? .Literal { value: .Bool(true), kind: .Bool }
+}
+
+/// The same as one condition, for who takes it apart again.
+fn in_filter_order(what: Expr) -> Expr {
+    let parts: Vec<Expr> = []
+    conditions_apart(what, mut parts)
+    if parts.len() < 2 || !parts.any(|e| may_fail(e)) { return what.clone() }
+    let out: Option<Expr> = .None
+    for e in in_one_filter(parts) { out = .Some(both_of(out, e)) }
+    out ?? what.clone()
+}
+
+/// The rows that each of these conditions leaves for the next.
+fn kept_one_by_one(parts: Vec<Expr>, cols: Vec<Col>, n: u64, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } fails { SqlError } {
+    let rows: Option<Vec<u64>> = .None
+    for e in parts {
+        let old = rows.clone()
+        let left = if old is .Some(r) { r.len() } else { n }
+        let used: Vec<u64> = []
+        columns_in(e, mut used)
+        let few: Vec<Col> = Vec.with_capacity(cols.len())
+        for i in 0..cols.len() { few.push(if !used.contains(i) { Col { cells: .Unread(left), holes: [] } } else if old is .Some(r) { cols[i].pick(r) } else { cols[i].clone() }) }
+        let now = kept_by(e, few, left, mut m)?
+        if now.len() == left { continue }
+        rows = .Some(if old is .Some(r) { now.map(|k| r[k] + 0) } else { now })
+    }
+    if rows is .Some(r) { r.clone() } else { in_places(n) }
+}
+
+/// The rows for which a WHERE is true, asked as Spark does. It matters only where one of several conditions can fail. `t`: what the rows are, which may be wider by now.
+fn kept_by_filter(what: Expr, t: Table, cols: Vec<Col>, n: u64, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } fails { SqlError } {
+    let parts: Vec<Expr> = []
+    conditions_apart(what, mut parts)
+    let planned = t.parts is .Local
+    if parts.len() < 2 || planned && t.bytes.steps.len() == 0 || !parts.any(|e| may_fail(e)) { return kept_by(what, cols, n, mut m)? }
+    let line = asked_in_order(parts, [], t.bytes.steps, 0, cols.len(), planned)
+    // Each side of a join was asked before they met. A row without a match is gone by then, where somebody asks for a value of the other side.
+    kept_one_by_one(if t.bytes.steps.any(|s| s.side) { values_first(line) } else { line }, cols, n, mut m)?
+}
+
+priv fn values_first(parts: Vec<Expr>) -> Vec<Expr> { let out = parts.filter(|e| is_value_asked(e)); out.append_move(parts.filter(|e| !is_value_asked(e))); out }
+priv fn is_value_asked(e: Expr) -> bool { e is .IsNull { negated: true, .. } }
+
+/// The same of a HAVING, for a part of it that stays above the groups, or that goes below.
+fn kept_by_having(what: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } fails { SqlError } {
+    let parts: Vec<Expr> = []
+    conditions_apart(what, mut parts)
+    if parts.len() < 2 || !parts.any(|e| may_fail(e)) { return kept_by(what, cols, n, mut m)? }
+    kept_one_by_one(in_one_filter(parts), cols, n, mut m)?
+}
+
+/// What Spark adds by itself to what this side of a join is asked: the columns of the condition that need a value, and what is said of an equal column of the other side.
+/// `said`: all that is known of a pair.
+fn added_by_join(said: Vec<Expr>, split: u64, all: u64, right: bool) -> Vec<Expr> {
+    let (from, to) = if right { (split, all) } else { (0u64, split) }
+    let (of, out): (Vec<Expr>, Vec<Expr>) = ([], [])
+    for e in said { with_a_value(e, mut of) }
+    for e in of { if is_of_side(e, from, to, all) { out.push(.IsNull { of: Box.new(e.clone()), negated: true }) } }
+    for e in said_across(said, equal_columns(said, split), all) { if is_of_side(e, from, to, all) { out.push(e.clone()) } }
+    out
+}
+
+/// The rows that one side of a join keeps when it is asked `own`, and what Spark adds to that where it is asked before something that can fail.
+fn kept_of_side(t: Table, own: Expr, added: Vec<Expr>, before: u64, after: u64, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } fails { SqlError } {
+    let parts: Vec<Expr> = []
+    conditions_apart(own, mut parts)
+    if !parts.any(|e| may_fail(e)) { return kept_by(own, wide_of(t, before, after), t.count, mut m)? }
+    let planned = t.parts is .Local
+    if !planned && is_of_both_kinds(t.bytes.steps) { return kept_either_way(t, parts, added, before, after, mut m)? }
+    let line = asked_in_order(parts, added, t.bytes.steps, before, t.columns.len(), planned)
+    // What comes after the last one that can fail tells nothing here.
+    let n = line.len()
+    while n > 0 && !may_fail(line[n - 1]) && added.contains(line[n - 1]) { n -= 1 }
+    kept_one_by_one(line[0..n].to_vec(), wide_of(t, before, after), t.count, mut m)?
+}
+
+/// Whether some of the rows are part of the question and some are not, as UNION makes them.
+priv fn is_of_both_kinds(steps: Vec<Strainer>) -> bool {
+    let (of, others): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ([], [])
+    if steps.any(|s| s.mixed) { return true }
+    for s in steps { if !s.side && s.always && s.keys.len() == 0 && s.by.len() == 0 { if s.said { of.push(s.of.clone()) } else { others.push(s.of.clone()) } } }
+    of.any(|o| others.contains(o))
+}
+
+/// Of such rows nobody knows here which are which. If they fail in one way of asking and not in the other, that is told.
+priv fn kept_either_way(t: Table, parts: Vec<Expr>, added: Vec<Expr>, before: u64, after: u64, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } fails { SqlError } {
+    let wide = wide_of(t, before, after)
+    let one = try { std.Result<Vec<u64>, SqlError>.Ok(kept_one_by_one(asked_in_order(parts, added, t.bytes.steps, before, t.columns.len(), false), wide, t.count, mut m)?) } catch { e => .Err(e) }
+    let other = try { std.Result<Vec<u64>, SqlError>.Ok(kept_one_by_one(asked_in_order(parts, added, t.bytes.steps, before, t.columns.len(), true), wide, t.count, mut m)?) } catch { e => .Err(e) }
+    match (one, other) {
+        (.Ok(a), .Ok(_)) => a,
+        (.Err(e), .Err(_)) => fail e,
+        (.Ok(a), .Err(_)) | (.Err(_), .Ok(a)) => { m.told_open("a condition that fails for a row of a UNION of which only a part is written in the question", "which part the row is of")?; a },
+    }
+}
+
+/// That `e` has a value, as Spark finds out by itself: it comes behind all that was written. Two NOT say so, which nobody writes.
+priv fn said_by_itself(e: Expr) -> Expr { .Unary { op: "NOT", of: Box.new(.Unary { op: "NOT", of: Box.new(.IsNull { of: Box.new(e.clone()), negated: true }) }) } }
+priv fn found_by_itself(e: Expr) -> Option<Expr> {
+    if e is .Unary { op: "NOT", of } { if of.view() is .Unary { op: "NOT", of: x } { if x.view() is .IsNull { negated: true, .. } { return .Some(x.view().to_owned()) } } }
+    .None
+}
+
+/// What ON says, and that the columns have a value which it needs: an outer join below that gives NULL for one of them is an inner one then.
+fn with_values_asked(on: Expr) -> Vec<Expr> {
+    let (of, out): (Vec<Expr>, Vec<Expr>) = ([], [on.clone()])
+    with_a_value(on, mut of)
+    for e in of { out.push(said_by_itself(e)) }
+    out
+}
+
+/// Whether a file is not read for this side, as what gets down to it leaves no row.
+fn is_not_read(t: Table, said: Vec<Expr>, before: u64, after: u64, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    let parts: Vec<Expr> = []
+    for e in said {
+        let on = read_from(e, before, t.columns.len())
+        if on.len() > 0 && !may_fail(e) && is_of_side(e, before, before + t.columns.len(), before + t.columns.len() + after) && reaches_the_rows(t.bytes.steps, on) { parts.push(e.clone()) }
+    }
+    if parts.len() == 0 { return false }
+    (kept_one_by_one(parts, wide_of(t, before, after), t.count, mut m) catch { SqlError { .. } => return false }).len() == 0
+}
+
+/// Puts one more step on top. No condition that reads a column is above a step without columns, and one that reads none passes each of them: of equal ones one says as much as many (`depth_without` in spec/Turns.lean).
+/// So each step that is left has a column that came through it, and there are no more than columns times the steps on the way of one. Otherwise every join of a table with what is made of it doubles them.
+priv fn put_step(mut out: Vec<Strainer>, move s: Strainer) { if s.of.len() > 0 || !out.contains(s) { out.push(s) } }
+
+/// The steps of a table whose columns are `made` of the old ones.
+fn steps_after(steps: Vec<Strainer>, made: Vec<Expr>, width: u64) -> Vec<Strainer> {
+    let out: Vec<Strainer> = []
+    if steps.len() == 0 { return out }
+    let (on, sure) = (columns_of_each(made, width), made.map(|e| !has_chance(e)))
+    for s in steps {
+        let new = Strainer { of: [], keys: [], by: [], always: s.always, side: s.side, said: s.said, mixed: s.mixed }
+        let (of, keys, by) = (flags_at(s.of, width), flags_at(s.keys, width), flags_at(s.by, width))
+        for i in 0..made.len() {
+            if on[i].all(|k| of[k]) { new.of.push(i) }
+            if sure[i] && on[i].all(|k| keys[k]) { new.keys.push(i) }
+            if on[i].any(|k| by[k]) { new.by.push(i) }
+        }
+        put_step(mut out, new)
+    }
+    out
+}
+
+/// Which of the `width` columns each of these reads.
+fn columns_of_each(made: Vec<Expr>, width: u64) -> Vec<Vec<u64>> { made.map(|e| { let on: Vec<u64> = []; real_columns_in(e, width, mut on); on }) }
+
+/// Whether each of so many columns is one of these.
+fn flags_at(of: Vec<u64>, width: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(width, false)
+    for i in of { if i < width { out[i] = true } }
+    out
+}
+
+/// Once a condition reads what a window gives, the window is there whoever reads what.
+fn steps_asked(steps: Vec<Strainer>, what: Expr) -> Vec<Strainer> {
+    let on: Vec<u64> = []
+    columns_in(what, mut on)
+    steps.map(|s| Strainer { of: s.of.clone(), keys: s.keys.clone(), by: s.by.clone(), side: s.side, said: s.said, mixed: s.mixed, always: s.always || s.by.any(|i| on.contains(i)) })
+}
+
+/// A step above the others, which only conditions on `keys` pass.
+fn step_over(width: u64, keys: Vec<u64>) -> Strainer { Strainer { of: in_places(width), keys: keys.clone(), by: [], always: true } }
+
+/// The groups: of GROUPING SETS no key stands for all.
+fn step_of_groups(width: u64, keys: u64, sets: u64) -> Strainer { step_over(width, if sets > 0 { [] } else { in_places(keys) }) }
+
+/// Those of a table, for what is made of it: with one at the bottom where its rows are part of the question.
+fn steps_from(t: Table) -> Vec<Strainer> {
+    if !(t.parts is .Local) { return t.bytes.steps.clone() }
+    let s = step_over(t.columns.len(), [])
+    s.said = true
+    [s]
+}
+
+/// Those below a query whose rows are `made` like this: rows that stay a part of the question need none.
+fn steps_under(t: Table, made: Parts) -> Vec<Strainer> { if made is .Local { t.bytes.steps.clone() } else { steps_from(t) } }
+
+/// A join hands down to each side what is asked of that alone.
+fn steps_of_join(a: Table, b: Table) -> Vec<Strainer> {
+    let (out, n) = (steps_from(a), a.columns.len())
+    for s in steps_from(b) { put_step(mut out, Strainer { of: s.of.map(|i| i + n), keys: s.keys.map(|i| i + n), by: s.by.map(|i| i + n), always: s.always, side: s.side, said: s.said, mixed: s.mixed }) }
+    let (left, right) = (in_places(n), in_places(b.columns.len()).map(|i| i + n))
+    out.push(Strainer { of: left.clone(), keys: left, by: [], always: true, side: true })
+    out.push(Strainer { of: right.clone(), keys: right, by: [], always: true, side: true })
+    out
+}
+
+/// Of UNION each side is asked alone. Where the two have other steps a condition counts as no deeper than it goes on both.
+fn steps_of_union(t: Table, u: Table) -> Vec<Strainer> {
+    let (a, b) = (steps_from(t), steps_from(u))
+    let out = a.clone()
+    // What both begin with is one and the same below either of them, and counts once.
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    for s in b[same..b.len()] { put_step(mut out, s.clone()) }
+    if a.len() == 0 || b.len() == 0 { for s in mut out { if s.said { s.mixed = true } } }
+    out
+}
+
+/// The steps that windows are, one for each PARTITION BY in the order in which they are written. `made`: the columns of the query, of which those from `first` on are the windows.
+fn steps_of_windows(made: Vec<Expr>, first: u64, width: u64, keys: Vec<Vec<Expr>>, asked: bool) -> Vec<Strainer> {
+    let (apart, out): (Vec<Vec<Expr>>, Vec<Strainer>) = ([], [])
+    for p in keys { if !apart.contains(p) { apart.push(p.clone()) } }
+    for p in apart {
+        let s = Strainer { of: in_places(made.len()), keys: [], by: [], always: asked }
+        for i in 0..made.len() {
+            let on: Vec<u64> = []
+            real_columns_in(made[i], width, mut on)
+            if on.any(|k| k >= first && keys[k - first] == p) { s.by.push(i) }
+            if on.all(|k| k < first && p.contains(Expr.At(k))) { s.keys.push(i) }
+        }
+        out.push(s)
+    }
+    out
+}

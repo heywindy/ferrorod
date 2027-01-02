@@ -1,0 +1,69 @@
+/// The time zone of the machine, which a session has until it gets another one. A JVM finds it in this way too.
+namespace ferrorod
+
+priv const ZONES: str = "/usr/share/zoneinfo"
+priv const LOCAL_TIME: str = "/etc/localtime"
+
+/// `tz`: the variable TZ.
+fn home_zone(tz: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let t = if tz.starts_with(":") { tz[1..tz.len()].clone() } else { tz.clone() }
+    if t == "" { return zone_of_link() }
+    // Java knows `GMT+9` and means the east by it; for all others that have such a form the sign is the other way round.
+    if t.starts_with("GMT+") || t.starts_with("GMT-") { if offset_of(t[3..t.len()]) is .Some(o) { return zone_name(o) } }
+    if !t.starts_with("UTC") && !t.starts_with("UT") && t != "Z" && offset_of(t) is .None || t == "UTC" {
+        let known = try { let _ = zone_on_disk(t)?; true } catch { SqlError { .. } => false }
+        if known { return t }
+    }
+    zone_of_rule(t, std.sys.Clock.wall().ns.div_floor(1000))
+}
+
+/// What Java calls a zone of which it knows only how far it is from Greenwich.
+priv fn zone_name(offset: i64) -> str {
+    let minutes = (if offset < 0 { -offset } else { offset }) / 60000000
+    if minutes == 0 { return "GMT" }
+    "GMT${if offset < 0 { "-" } else { "+" }}${two_digits(minutes / 60)}:${two_digits(minutes % 60)}"
+}
+
+/// `JST-9` or `CET-1CEST,M3.5.0,M10.5.0/3`: a zone that says everything itself. What is none of these is Greenwich.
+priv fn zone_of_rule(t: str, now: i64) -> str {
+    let at: u64 = 0
+    skip_name(t, mut at)
+    if at >= t.len() { return "GMT" }
+    let z = Zone { name: t.clone(), steps: [-read_clock(t, mut at) * 1000000] }
+    if t.contains(",") && !z.repeat(t) { return "GMT" }
+    zone_name(z.to_local(now) - now)
+}
+
+/// The zone that the machine is set to.
+priv fn zone_of_link() -> str needs { std.sys.Fs } {
+    let to = std.sys.Fs.read_link(LOCAL_TIME) ?? ""
+    let parts = to.split("zoneinfo/")
+    if parts.len() > 1 { return parts[parts.len() - 1].clone() }
+    // A copy of a file does not say its name.
+    let own = std.sys.Fs.read(LOCAL_TIME) catch { std.sys.IoError { .. } => return "GMT" }
+    for name in ["UTC", "GMT"] { if same_file("$ZONES/$name", own) { return name.clone() } }
+    same_in("", own, 0) ?? "GMT"
+}
+
+priv fn same_file(path: str, own: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let there = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    std.bytes.eq(there.view_of(), own.view_of())
+}
+
+priv fn same_in(folder: str, own: Vec<u8>, deep: u64) -> Option<str> needs { std.sys.Fs } {
+    if deep > 3 { return .None }
+    let some = std.sys.Fs.list("$ZONES$folder") catch { std.sys.IoError { .. } => return .None }
+    for f in some {
+        if f.name.starts_with(".") || ["posixrules", "localtime", "ROC", "posix", "right"].to_vec().contains(f.name) { continue }
+        let inner = "$folder/${f.name}"
+        if same_file("$ZONES$inner", own) { return .Some(inner[1..inner.len()].clone()) }
+        if same_in(inner, own, deep + 1) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+test "zones that say everything themselves" {
+    let winter = 1767225600000000
+    for (t, name) in [("JST-9", "GMT+09:00"), ("UTC+3", "GMT-03:00"), ("UTC0", "GMT"), ("Nowhere/X", "GMT"), ("<+0530>-5:30", "GMT+05:30"), ("CET-1CEST,M3.5.0,M10.5.0/3", "GMT+01:00")] { assert zone_of_rule(t, winter) == name }
+    assert zone_of_rule("CET-1CEST,M3.5.0,M10.5.0/3", winter + 15552000000000) == "GMT+02:00"
+}

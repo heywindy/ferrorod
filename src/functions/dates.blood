@@ -217,25 +217,39 @@ pub fn truncated(micros: i64, unit: str) -> Option<i64> fails { SqlError } {
 priv const MONTH_NAMES: str = "January February March April May June July August September October November December"
 priv const DAY_NAMES: str = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday"
 
+/// The text in quotes that begins at `from`, and where the pattern goes on after it.
+priv fn quoted_run(pattern: str, from: u64) -> (str, u64) fails { SqlError } {
+    let text = "'"
+    let to = from
+    loop {
+        if to >= pattern.len() { fail unsupported("the date pattern $pattern") }
+        if pattern.byte(to) != '\'' {
+            let start = to
+            while to < pattern.len() && pattern.byte(to) != '\'' { to += 1 }
+            text.push(pattern[start..to])
+            continue
+        }
+        // Two quotes are one that is meant.
+        if to + 1 < pattern.len() && pattern.byte(to + 1) == '\'' { text.push("'"); to += 2; continue }
+        return (text, to + 1)
+    }
+}
+
 /// The parts of a date pattern: letters of one kind, or text that stands for itself, which starts with a quote here.
 pub fn runs_of(pattern: str) -> Vec<str> fails { SqlError } {
     let out: Vec<str> = []
     let i: u64 = 0
     while i < pattern.len() {
         let c = pattern.byte(i)
-        if c > 127 || c == '[' || c == ']' || c == '#' || c == '{' || c == '}' { fail unsupported("the date pattern $pattern") }
+        if c == '[' || c == ']' || c == '#' || c == '{' || c == '}' { fail unsupported("the date pattern $pattern") }
         let to = i + 1
+        // What is not of ASCII is no letter of a pattern: `yyyy年M月d日`.
+        if c > 127 { while to < pattern.len() && pattern.byte(to) > 127 { to += 1 }; out.push("'${pattern[i..to]}"); i = to; continue }
         if c == '\'' {
             if to < pattern.len() && pattern.byte(to) == '\'' { out.push("''"); i += 2; continue }
-            let text = "'"
-            loop {
-                if to >= pattern.len() || pattern.byte(to) > 127 { fail unsupported("the date pattern $pattern") }
-                if pattern.byte(to) != '\'' { text.push(pattern[to..to + 1]); to += 1; continue }
-                if to + 1 < pattern.len() && pattern.byte(to + 1) == '\'' { text.push("'"); to += 2; continue }
-                break
-            }
+            let (text, end) = quoted_run(pattern, to)?
             out.push(text)
-            i = to + 1
+            i = end
             continue
         }
         while to < pattern.len() && pattern.byte(to) == c { to += 1 }
@@ -297,6 +311,14 @@ pub fn formatted(micros: i64, pattern: str, offset: i64 = 0) -> str fails { SqlE
 }
 
 /// Whether a pattern can be read by `read_as`. Fields of any width stand only where a text or the end follows.
+/// Whether the old classes of Java read every sign of the pattern as the new ones do.
+pub fn is_plain_pattern(form: str) -> bool fails { SqlError } {
+    for run in runs_of(form)? {
+        if run.byte(0) != '\'' && !["yyyy", "M", "MM", "MMM", "MMMM", "d", "dd", "H", "HH", "h", "hh", "m", "mm", "s", "ss", "a", "E", "EE", "EEE", "EEEE"].to_vec().contains(run) { return false }
+    }
+    true
+}
+
 pub fn check_pattern(form: str) fails { SqlError } {
     let before = ""
     let (halves, whole) = (false, false)

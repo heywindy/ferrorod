@@ -35,12 +35,22 @@ fn bind_variant(name: str, args: Vec<Expr>, b: Vec<Bound>) -> Bound fails { SqlE
             Bound { what: to_variant(first.what, first.kind), kind: .Variant, nullable: first.nullable }
         },
         _ => {
-            let to: Type = if n == 3 { let .Some(t) = is_text(args[2]) else { fail unsupported("$name with a type that is no literal") }; if t.trim().lower() == "variant" { .Variant } else { parse_kind(t)? } } else { .Variant }
+            let to: Type = if n == 3 { let .Some(t) = is_text(args[2]) else { fail unsupported("$name with a type that is no literal") }; if t.trim().lower() == "variant" { .Variant } else { parse_kind(t) catch { e => fail in_text(e) } } } else { .Variant }
             if !(b[1].kind is .Text) { fail unsupported("$name with these arguments") }
             from_variant_to(to)?
             Bound { what: call_of("\0variantget", [first.what.clone(), b[1].what.clone(), .Literal { value: if name == "variant_get" { .Null } else { .Bool(true) }, kind: to.clone() }]), kind: to, nullable: true }
         },
     }
+}
+
+/// The steps of `colon_path` as a path of variant_get.
+fn path_of_colon(path: str) -> str fails { SqlError } {
+    let out = "$$"
+    for step in path.split("\u{1}") {
+        let of = step[1..step.len()].clone()
+        out.push(match step.byte(0) { 'p' => "[$of]", '*' => fail unsupported("* behind the colon of a VARIANT"), _ => if of.contains("'") { fail unsupported("a quote in the path of a VARIANT") } else { "['$of']" } })
+    }
+    out
 }
 
 /// `CAST(x AS VARIANT)`.
@@ -380,6 +390,7 @@ priv fn walled(t: Tree, z: Zone) -> Tree {
     }
 }
 
+/// The VARIANT with its moments as a clock in the zone shows them. What cannot be read stays as it is.
 fn walled_variant(t: str, z: Zone) -> str { if t.contains("@t") { try { kept(walled(inside_of(.Variant(t.clone()))?, z), false) } catch { SqlError { .. } => t.clone() } } else { t.clone() } }
 
 priv fn shown_other(mark: str, of: str) -> str {
@@ -859,4 +870,4 @@ test "a VARIANT keeps what its numbers are" {
     assert written(v, "null") == "{\"a\":[1,1000.0,\"x\\n\",null],\"b\":1.5}"
 }
 
-priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

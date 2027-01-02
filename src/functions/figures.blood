@@ -44,6 +44,18 @@ priv fn rounded_figure(v: Value, digits: u64) -> (std.bigint.BigInt, bool) fails
         // A DOUBLE is a whole number times a power of two, and that is what is rounded.
         let bits = d.to_bits()
         minus = (bits >> 63) == 1
+        // One without a fraction has the digits of its text, and zeros behind them.
+        if d >= 9007199254740992.0 || d <= -9007199254740992.0 {
+            let parts = java_double(d).replace("-", "").split("E")
+            let point = parts[0].find(".") catch { std.NotFound { .. } => fail unsupported("this number") }
+            let digits_of_it = parts[0].replace(".", "")
+            let units = std.num.parse_i64(digits_of_it) catch { std.Malformed { .. } | std.Overflow => fail unsupported("this number") }
+            let places = std.num.parse_i64(parts[1]) catch { std.Malformed { .. } | std.Overflow => fail unsupported("this number") }
+            let more = places - (digits_of_it.len() - point).to_i64()
+            let whole = std.bigint.BigInt.from_i64(units)
+            if more < 0 { let (q, _) = whole.div_rem(big_power(-more)) catch { std.DivByZero => fail unsupported("this number") }; whole = q } else { whole = whole.mul(big_power(more)) }
+            return (whole.mul(big_power(digits.to_i64())), minus)
+        }
         let e = ((bits >> 52) & 2047).to_i64()
         let m = bits & 4503599627370495
         if e == 0 { e = 1 } else { m = m | 4503599627370496 }

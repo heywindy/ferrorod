@@ -1,0 +1,488 @@
+/// How many rounds the analyzer of Spark needs for a plan. Its rules run in a fixed order, again and again, until a round changes nothing, and
+/// it gives up after `spark.sql.analyzer.maxIterations` rounds. So a plan has a time: a rule can work on an expression only when what it stands
+/// on is resolved, in the same round if that rule comes later in the order, and in the next round otherwise. The time of a plan is the longest
+/// way through it. Every time here is two, the earliest and the latest that it can be, because not everything is known: a plan is refused only when
+/// the earliest is too late.
+namespace ferrorod
+
+/// A moment: the round, times A_ROUND, and the place of a rule in it.
+@derive(Copy, Eq)
+struct Turn { low: i64 = 0, high: i64 = 0 }
+
+const A_ROUND: i64 = 64
+/// The first round, before any rule.
+const START: Turn = Turn { low: 64, high: 64 }
+
+// The places of the rules that take part, in the order of `Analyzer.batches`.
+const RELATIONS: i64 = 2
+const NUMBERS: i64 = 6
+const REFERENCES: i64 = 8
+const ALIAS_BESIDE: i64 = 9
+const GROUPINGS: i64 = 12
+const ORDINALS: i64 = 14
+const GENERATORS: i64 = 15
+const GENERATED: i64 = 16
+const FUNCTIONS: i64 = 17
+const NAMES: i64 = 26
+const SUBQUERIES: i64 = 27
+const RENAMES: i64 = 28
+const WINDOW_ORDERS: i64 = 30
+const WINDOW_FRAMES: i64 = 31
+const USING_JOINS: i64 = 32
+const WINDOWS_APART: i64 = 35
+const ALL_IN_ONE: i64 = 36
+const AFTER_GROUPS: i64 = 37
+const LAMBDAS: i64 = 43
+const CAST_ZONES: i64 = 44
+const SETS_BY_NAME: i64 = 48
+const SETS_WIDER: i64 = 51
+const CASTS: i64 = 53
+const WITH_QUERIES: i64 = 54
+
+priv fn next_of(t: i64, rule: i64, again: bool) -> i64 {
+    let (round, place) = (t / A_ROUND, t % A_ROUND)
+    if rule > place || (again && rule == place) { round * A_ROUND + rule } else { (round + 1) * A_ROUND + rule }
+}
+
+/// When `rule` can first work on what is there at `t`. `again`: also within its own turn, as a rule can that goes from the bottom up.
+fn Turn.then(t: Turn, rule: i64, again: bool = true) -> Turn { Turn { low: next_of(t.low, rule, again), high: next_of(t.high, rule, again) } }
+/// The later of the two.
+fn Turn.with(a: Turn, b: Turn) -> Turn { Turn { low: if a.low > b.low { a.low } else { b.low }, high: if a.high > b.high { a.high } else { b.high } } }
+/// It may be as early as `a`, and as late as `b`.
+fn Turn.or(a: Turn, b: Turn) -> Turn { Turn { low: if a.low < b.low { a.low } else { b.low }, high: if a.high > b.high { a.high } else { b.high } } }
+/// It may be so many rounds later.
+fn Turn.vague(t: Turn, rounds: i64) -> Turn { Turn { low: t.low, high: t.high + rounds * A_ROUND } }
+
+/// An expression: when it is resolved, and when a rule changed it last, which can be later. No `kind`: nobody knows it here.
+struct Timed {
+    done: Turn = START, last: Turn = Turn {}, kind: Option<Type> = .None,
+    /// It has a name of its own already.
+    named: bool = false,
+    /// It reads an item before it by its name, that one another before it, and so on: how many.
+    lateral: i64 = 0,
+    sums: bool = false, windows: bool = false, makes: bool = false,
+}
+
+/// What a plan gives: when it is resolved, when it changed last, and its columns. `open`: it may have others.
+struct Timed_plan { done: Turn = START, last: Turn = Turn {}, columns: Vec<Known_column> = [], open: bool = false }
+struct Known_column { of: str, name: str, kind: Option<Type> }
+
+/// Where an expression stands. `at`: when names are resolved. `below`: when the plan below it is resolved, before which Spark casts nothing.
+struct Place_in_plan { below: Turn = START, at: Turn, columns: Vec<Known_column> = [], open: bool = false, inner: Vec<Lambda_name> = [], beside: Vec<Lambda_name> = [], outer: Vec<Known_column> = [] }
+/// A name that is no column: of a lambda, or in `beside` of an item before this one in the same SELECT.
+struct Lambda_name { name: str, at: Turn, kind: Option<Type>, deep: i64 = 0 }
+
+/// A table that a plan reads. When one is there a second time, it gets new numbers for its columns, and that is a change. `sure`: it has the same
+/// numbers each time, as the view of a DataFrame does.
+@derive(Eq)
+struct Read_there { name: str, at: Turn, sure: bool }
+
+/// The change that comes from tables that are there more than once, among those from the place `from` on.
+fn Rounds.numbered_anew(r: Rounds, from: u64) -> Turn {
+    let out = Turn {}
+    for i in from..r.leaves.len() { if r.leaves[i].name == LIKE_NO_OTHER { continue }; for k in from..i { if r.leaves[i].name == r.leaves[k].name {
+        let t = r.leaves[i].at.with(r.leaves[k].at).then(NUMBERS)
+        if !r.leaves[i].sure { t.low = 0 }
+        out = out.with(t)
+    } } }
+    out
+}
+
+/// The name of a table that is not the same as any other, not even as one with this name.
+const LIKE_NO_OTHER: str = "\0\0"
+
+/// Two that are equal say all that more of them would.
+fn Rounds.no_third(mut r: Rounds, from: u64) {
+    let kept: Vec<Read_there> = []
+    for i in from..r.leaves.len() {
+        let l = r.leaves[i].clone()
+        let n: u64 = 0
+        for k in kept { if k == l { n += 1 } }
+        if n < 2 { kept.push(l) }
+    }
+    r.leaves.truncate(from)
+    for l in kept { r.leaves.push(l.clone()) }
+}
+
+/// The tables of a query that was analyzed by itself have different numbers already. The plan around it sees them from then on.
+fn Rounds.numbered_apart(mut r: Rounds, from: u64, at: Turn) {
+    let seen: Vec<str> = []
+    for i in from..r.leaves.len() {
+        if seen.contains(r.leaves[i].name) { r.leaves[i].name = LIKE_NO_OTHER } else { seen.push(r.leaves[i].name.clone()) }
+        r.leaves[i].at = at
+    }
+}
+
+/// Spark puts all queries of WITH in one place: where the only WITH is, or the outermost, and above all of them if there are several beside
+/// each other. What stands above that place waits for all. `ready`: when they are; `inside`: this is below that place already; `many`: there are
+/// several places. `outside`: how many of the queries belong to the query around this one, and `needed`: when those of them were there that are read.
+@derive(Copy)
+struct Withs { ready: Turn = START, inside: bool = false, many: bool = false, outside: u64 = 0, needed: Turn = START, read: bool = false }
+
+/// How many places in a query have WITH, and none of them inside of another.
+fn withs_in(q: Select) -> i64 {
+    if q.with.len() > 0 { return 1 }
+    let n = withs_below(q.source)
+    for u in q.more { n += withs_in(u.of) }
+    n
+}
+priv fn withs_below(s: Source) -> i64 {
+    match s {
+        .Query { of, .. } => withs_in(of.view()),
+        .Lateral { of, .. } | .Renamed { of, .. } | .Each(of) | .Pivot { of, .. } | .Unpivot { of, .. } => withs_below(of.view()),
+        .Join { left, right, .. } => withs_below(left.view()) + withs_below(right.view()),
+        _ => 0,
+    }
+}
+
+/// What was found of a part that is in the plan more than once, with the tables in it.
+struct Timed_part { id: u64, scene: u64, plan: Timed_plan, leaves: Vec<Read_there> }
+
+/// What is known on the way. `apart`: the latest change of a plan that Spark analyzes by itself.
+/// `withs`: how the queries of WITH stand in the query that is analyzed now. `named`: the parts that the plan only names, and `parts`: what was
+/// found of them. That holds while `scene` is the same: names that a text was given can be found or hidden in another. `looked`: the names that were
+/// looked for, and `found`: whether one of them was given. `trees`: the texts that were read.
+struct Rounds { named: Map<u64, spark.connect.Relation> = Map.new(), parts: Vec<Timed_part> = [], scene: u64 = 0, scenes: u64 = 0, looked: Vec<str> = [], found: bool = false, withs: Withs = Withs {}, apart: Turn = Turn {}, queries: Vec<(str, Timed_plan)> = [], frames: Vec<(i64, spark.connect.Relation)> = [], given: Vec<(str, Timed_plan)> = [], leaves: Vec<Read_there> = [], trees: Vec<Text_read> = [], zone: Zone }
+
+fn Timed_plan.under(p: Timed_plan, alias: str) -> Timed_plan {
+    let out = p.copied()
+    if alias != "" { for c in mut out.columns { c.of = alias.clone() } }
+    out
+}
+fn Timed_plan.copied(p: Timed_plan) -> Timed_plan { Timed_plan { done: p.done, last: p.last, columns: known_again(p.columns), open: p.open } }
+fn known_again(list: Vec<Known_column>) -> Vec<Known_column> { let out: Vec<Known_column> = []; for c in list { out.push(Known_column { of: c.of.clone(), name: c.name.clone(), kind: c.kind.clone() }) }; out }
+
+/// Where the expressions of a step stand that has this input.
+fn Timed_plan.inside(p: Timed_plan) -> Place_in_plan { Place_in_plan { below: p.done, at: p.done.then(REFERENCES), columns: known_again(p.columns), open: p.open } }
+
+fn Place_in_plan.kind_of(s: Place_in_plan, of: str, name: str) -> Option<Type> {
+    let found: Option<Type> = .None
+    let many = false
+    for c in s.columns { if same_name(c.name, name) && (of == "" || same_name(c.of, of)) {
+        if many && found != c.kind { return .None }
+        found = c.kind.clone()
+        many = true
+    } }
+    if many { return found }
+    for c in s.outer { if same_name(c.name, name) && (of == "" || same_name(c.of, of)) { return c.kind.clone() } }
+    .None
+}
+
+/// The place of the next item of a SELECT, which can read this one.
+fn Place_in_plan.after_item(mut s: Place_in_plan, name: str, t: Timed) { s.beside.push(Lambda_name { name: name.clone(), at: t.done, kind: t.kind.clone(), deep: t.lateral + 0 }) }
+
+fn Place_in_plan.copied(s: Place_in_plan) -> Place_in_plan { let beside: Vec<Lambda_name> = []; for n in s.beside { beside.push(Lambda_name { name: n.name.clone(), at: n.at, kind: n.kind.clone(), deep: n.deep }) }; Place_in_plan { below: s.below, at: s.at, columns: known_again(s.columns), open: s.open, outer: known_again(s.outer), beside } }
+
+/// Whether the input has a column of this name.
+fn Place_in_plan.has(s: Place_in_plan, name: str) -> bool { for c in s.columns { if same_name(c.name, name) { return true } }; false }
+
+/// What a cast between types may be needed for.
+@derive(Copy, Eq)
+enum Need { No, Yes, Perhaps }
+
+/// The type that Spark gives to two that should be one, and whether one of them is cast for that.
+priv fn meeting(a: Option<Type>, b: Option<Type>) -> (Option<Type>, Need) {
+    let .Some(x) = a else { return (.None, .Perhaps) }
+    let .Some(y) = b else { return (.None, .Perhaps) }
+    if x == y { return (a.clone(), .No) }
+    if x is .Null { return (b.clone(), .Yes) }
+    if y is .Null { return (a.clone(), .Yes) }
+    if x.is_number() && y.is_number() && !(x is .Decimal { .. }) && !(y is .Decimal { .. }) {
+        if x is .Double || y is .Double { return (.Some(.Double), .Yes) }
+        if x is .Float || y is .Float { return (.None, .Yes) }
+        return (.Some(if size_of_whole(x) > size_of_whole(y) { x.clone() } else { y.clone() }), .Yes)
+    }
+    (.None, .Perhaps)
+}
+priv fn size_of_whole(t: Type) -> i64 { match t { .Tiny => 1, .Small => 2, .Int => 3, _ => 4 } }
+
+fn all_met(kinds: Vec<Option<Type>>) -> (Option<Type>, Need) {
+    if kinds.len() == 0 { return (.None, .No) }
+    let kind = kinds[0].clone()
+    let need: Need = .No
+    for i in 1..kinds.len() {
+        let (k, n) = meeting(kind, kinds[i])
+        kind = k
+        if n == .Yes { need = .Yes } else if n == .Perhaps && need == .No { need = .Perhaps }
+    }
+    (kind, need)
+}
+
+/// The type of a function or an operator, and whether its arguments are cast.
+fn typed_call(name: str, kinds: Vec<Option<Type>>) -> (Option<Type>, Need) {
+    let first: Option<Type> = if kinds.len() > 0 { kinds[0].clone() } else { .None }
+    match name {
+        "and" | "or" | "not" | "!" | "isnull" | "isnotnull" => (.Some(.Bool), if all_are(kinds, .Bool) || name.starts_with("isn") { .No } else { .Perhaps }),
+        "\0exists" => (.Some(.Bool), .No),
+        "=" | "==" | "<" | ">" | "<=" | ">=" | "<=>" | "<>" | "!=" | "between" | "in" => { let (_, n) = all_met(kinds); (.Some(.Bool), n) },
+        "+" | "-" | "*" | "%" | "mod" => { if kinds.len() < 2 { return (first, if is_plain_number(first) { .No } else { .Perhaps }) }; let (k, n) = all_met(kinds); if is_plain_number(k) { (k, n) } else { (.None, .Perhaps) } },
+        "/" => { let whole = all_are_whole(kinds); let (k, n) = all_met(kinds); if whole { (.Some(.Double), .Yes) } else if k == .Some(.Double) { (k, n) } else { (.None, .Perhaps) } },
+        "div" => (.Some(.Long), if all_are(kinds, .Long) { .No } else if all_are_whole(kinds) { .Yes } else { .Perhaps }),
+        _ => typed_function(name, kinds, first.clone()),
+    }
+}
+
+priv fn typed_function(name: str, kinds: Vec<Option<Type>>, move first: Option<Type>) -> (Option<Type>, Need) {
+    let plain: Need = if is_plain_number(first) { .No } else { .Perhaps }
+    let text: Need = if all_are(kinds, .Text) { .No } else { .Perhaps }
+    match name {
+        "coalesce" | "greatest" | "least" | "nvl" | "ifnull" => all_met(kinds),
+        "array" => { let (k, n) = all_met(kinds); (match k { .Some(t) => .Some(.List { of: Box.new(t.clone()), nulls: true }), .None => .None }, n) },
+        "nullif" => { let (_, n) = all_met(kinds); (first, n) },
+        "abs" | "negative" | "positive" => (first, plain),
+        "min" | "max" | "first" | "last" | "any_value" | "first_value" | "last_value" => (first, if kinds.len() < 2 { .No } else { .Perhaps }),
+        "lag" | "lead" => (first, if kinds.len() < 2 || (kinds.len() == 2 && all_are_whole([kinds[1].clone()])) { .No } else { .Perhaps }),
+        "sum" => (if all_are_whole(kinds) { .Some(.Long) } else if first == .Some(.Double) { .Some(.Double) } else { .None }, plain),
+        "avg" | "mean" => (if is_plain_number(first) { .Some(.Double) } else { .None }, plain),
+        "count" | "count_if" => (.Some(.Long), .No),
+        "row_number" | "rank" | "dense_rank" => (.Some(.Int), .No),
+        "length" | "char_length" => (.Some(.Int), text),
+        "upper" | "lower" | "trim" | "ltrim" | "rtrim" | "concat" => (if text == .No { .Some(.Text) } else { .None }, text),
+        "size" | "cardinality" => (.Some(.Int), .No),
+        "explode" | "explode_outer" => (match first { .Some(.List { of, .. }) => .Some(of.view().to_owned()), _ => .None }, .No),
+        _ => (.None, .Perhaps),
+    }
+}
+priv fn is_plain_number(k: Option<Type>) -> bool { match k { .Some(t) => t.is_number() && !(t is .Decimal { .. }), .None => false } }
+priv fn all_are(kinds: Vec<Option<Type>>, t: Type) -> bool { for k in kinds { if k != .Some(t.clone()) { return false } }; true }
+priv fn all_are_whole(kinds: Vec<Option<Type>>) -> bool { for k in kinds { if k is .Some(t) { if !t.is_whole() { return false } } else { return false } }; true }
+
+/// All that has to be there before the call of them.
+fn timed_all(args: Vec<Timed>) -> Timed {
+    let out = Timed {}
+    for a in args {
+        out.done = out.done.with(a.done)
+        out.last = out.last.with(a.last)
+        out.sums = out.sums || a.sums
+        if a.lateral > out.lateral { out.lateral = a.lateral }
+        out.windows = out.windows || a.windows
+        out.makes = out.makes || a.makes
+    }
+    out
+}
+fn kinds_in(args: Vec<Timed>) -> Vec<Option<Type>> { let out: Vec<Option<Type>> = []; for a in args { out.push(a.kind.clone()) }; out }
+
+/// What follows from a cast that Spark puts in: it needs its turn, and in the next round it gets the time zone.
+fn Timed.cast_for(mut t: Timed, need: Need, below: Turn) {
+    if need == .No { return }
+    let done = t.done.with(below).then(CASTS)
+    let last = t.last.with(done.then(CAST_ZONES))
+    // A cast between a time and something else is not even resolved before it has the time zone.
+    t.done = if need == .Yes { done } else { t.done.or(last.vague(1)) }
+    t.last = if need == .Yes { last } else { t.last.or(last.vague(1)) }
+}
+
+/// A call. `written`: the parser of Spark makes the operation itself, where another call is a name that has to be looked up.
+fn called_timed(name: str, args: Vec<Timed>, written: bool, below: Turn) -> Timed {
+    let out = timed_all(args)
+    if !written { out.done = out.done.then(FUNCTIONS); out.last = out.last.with(out.done) }
+    let (kind, need) = typed_call(name, kinds_in(args))
+    out.kind = kind
+    out.cast_for(need, below)
+    out.sums = out.sums || is_aggregate(name)
+    out.makes = out.makes || is_generator(name)
+    out
+}
+
+/// CASE and `if`: conditions, and the values that should be of one type.
+fn chosen(tests: Vec<Timed>, values: Vec<Timed>, written: bool, below: Turn) -> Timed {
+    let all: Vec<Timed> = []
+    for t in tests { all.push(t.copied()) }
+    for v in values { all.push(v.copied()) }
+    let out = timed_all(all)
+    if !written { out.done = out.done.then(FUNCTIONS); out.last = out.last.with(out.done) }
+    let (kind, need) = all_met(kinds_in(values))
+    out.kind = kind
+    if !all_are(kinds_in(tests), .Bool) && need == .No { need = .Perhaps }
+    out.cast_for(need, below)
+    out
+}
+fn Timed.copied(t: Timed) -> Timed { Timed { done: t.done, last: t.last, kind: t.kind.clone(), named: t.named, lateral: t.lateral, sums: t.sums, windows: t.windows, makes: t.makes } }
+
+/// A cast that the user wrote gets its time zone in the first round, and one that depends on the zone is not resolved before that.
+fn cast_there_by(of: Timed, to: Type) -> Timed {
+    let zoned = START.then(CAST_ZONES)
+    let out = of.copied()
+    out.named = false
+    let certain = (is_plain_number(of.kind) || of.kind == .Some(.Bool)) && !(to is .Moment)
+    out.done = if certain { of.done } else { of.done.or(of.done.with(zoned)) }
+    out.last = of.last.with(zoned)
+    out.kind = .Some(to.clone())
+    out
+}
+
+/// OVER. `framed`: the frame is written.
+fn windowed(name: str, given: Timed, by: Vec<Timed>, framed: bool) -> Timed {
+    let call = given.copied()
+    if !framed { call.done = call.done.then(WINDOW_FRAMES); call.last = call.last.with(call.done) }
+    let all: Vec<Timed> = [call.copied()]
+    for b in by { all.push(b.copied()) }
+    let out = timed_all(all)
+    out.kind = call.kind.clone()
+    out.sums = false
+    for b in by { if b.sums { out.sums = true } }
+    out.windows = true
+    if name == "rank" || name == "dense_rank" || name == "percent_rank" { out.last = out.last.with(out.done.then(WINDOW_ORDERS)) }
+    out
+}
+
+/// What the arguments of a lambda are, where that is known.
+priv fn lambda_kinds(name: str, args: Vec<Timed>, names: u64) -> Vec<Option<Type>> {
+    let item: Option<Type> = .None
+    if args.len() > 0 { if args[0].kind is .Some(.List { of, .. }) { item = .Some(of.view().to_owned()) } }
+    let out: Vec<Option<Type>> = []
+    for i in 0..names { out.push(if (name == "aggregate" || name == "reduce") && args.len() > 1 { if i == 0 { args[1].kind.clone() } else { item.clone() } } else if i == 0 { item.clone() } else if name == "transform" || name == "filter" { .Some(.Int) } else { .None }) }
+    out
+}
+
+/// A function of lambdas, once its other arguments and the bodies are known.
+priv fn with_lambdas(name: str, args: Vec<Timed>, bodies: Vec<Timed>, bound: Turn, below: Turn) -> Timed {
+    let all: Vec<Timed> = []
+    for a in args { all.push(a.copied()) }
+    for b in bodies { all.push(b.copied()) }
+    let out = timed_all(all)
+    out.done = out.done.with(bound)
+    out.last = out.last.with(bound)
+    match name {
+        "transform" => { if bodies[0].kind is .Some(t) { out.kind = .Some(.List { of: Box.new(t.clone()), nulls: true }) } },
+        "filter" => out.kind = args[0].kind.clone(),
+        "exists" | "forall" => out.kind = .Some(.Bool),
+        "aggregate" | "reduce" => { out.kind = args[1].kind.clone(); if bodies.len() > 1 { out.kind = bodies[1].kind.clone() }; if bodies[0].kind is .None || bodies[0].kind != args[1].kind { out.cast_for(.Perhaps, below) } },
+        _ => out.cast_for(.Perhaps, below),
+    }
+    out
+}
+
+/// The moment a function with lambdas is found, and the one when they are bound to their arguments.
+priv fn bound_after(args: Vec<Timed>) -> Turn { timed_all(args).done.then(FUNCTIONS).then(LAMBDAS, false) }
+
+/// Where the body of a lambda stands.
+fn Place_in_plan.in_lambda(s: Place_in_plan, names: Vec<str>, kinds: Vec<Option<Type>>, bound: Turn) -> Place_in_plan {
+    let inner: Vec<Lambda_name> = []
+    for n in s.inner { inner.push(Lambda_name { name: n.name.clone(), at: n.at, kind: n.kind.clone() }) }
+    for i in 0..names.len() { inner.push(Lambda_name { name: names[i].clone(), at: bound, kind: kinds[i].clone() }) }
+    Place_in_plan { below: s.below, at: s.at.with(bound.then(REFERENCES)), columns: known_again(s.columns), open: s.open, inner, outer: known_again(s.outer), beside: s.copied().beside }
+}
+
+fn Place_in_plan.named(s: Place_in_plan, of: str, name: str) -> Timed {
+    let i = s.inner.len()
+    while i > 0 { i -= 1; if (of == "" || of == LAMBDA) && same_name(s.inner[i].name, name) { return Timed { done: s.inner[i].at, last: s.inner[i].at, kind: s.inner[i].kind.clone(), named: true } } }
+    if of == "" && !s.has(name) { for b in s.beside { if same_name(b.name, name) {
+        // An item that reads another one counts as resolved in the round after that.
+        let t = s.at.with(if b.deep > 0 { b.at.then(REFERENCES, false) } else { b.at }).then(REFERENCES)
+        // Nobody knows whether a column has the name too.
+        return Timed { done: if s.open { s.at.or(t) } else { t }, last: if s.open { s.at.or(t) } else { t }, kind: if s.open { .None } else { b.kind.clone() }, named: true, lateral: b.deep + 1 }
+    } } }
+    Timed { done: s.at, last: s.at, kind: s.kind_of(of, name), named: true }
+}
+
+// ── What SQL says ───────────────────────────────────────────────────────
+
+/// What the parser of Spark makes no call by name of.
+priv fn is_written(name: str) -> bool {
+    match name { "like" | "ilike" | "rlike" | "likeany" | "likeall" | "notlikeany" | "notlikeall" | "div" | "first" | "last" | "any_value" | "first_value" | "last_value" | "struct" | "named_struct" | "trim" | "substring" | "position" | "overlay" | "\0item" | "\0field" | "\0colon" | "current_date" | "current_timestamp" | "current_user" => true, _ => name.starts_with("\0") || !is_letter(name.byte(0)) }
+}
+
+fn Rounds.all_of(mut r: Rounds, list: Vec<Expr>, s: Place_in_plan, v: Vec<View>) -> Vec<Timed> needs { std.tasks.Tasks, Python } fails { SqlError } { let out: Vec<Timed> = []; for e in list { out.push(r.expr(e, s, v)?) }; out }
+
+/// An expression of SQL.
+fn Rounds.expr(mut r: Rounds, e: Expr, s: Place_in_plan, v: Vec<View>) -> Timed needs { std.tasks.Tasks, Python } fails { SqlError } {
+    match e {
+        .Literal { kind, .. } | .Known { kind, .. } => Timed { kind: .Some(kind.clone()) },
+        .Name { of, name } => s.named(of, name),
+        .Unary { op, of } => { let a = r.expr(of.view(), s, v)?; called_timed(op.lower(), [a], true, s.below) },
+        .Binary { op, left, right } => { let a = r.expr(left.view(), s, v)?; let b = r.expr(right.view(), s, v)?; called_timed(op.lower(), [a, b], true, s.below) },
+        .IsNull { of, .. } => { let a = r.expr(of.view(), s, v)?; called_timed("isnull", [a], true, s.below) },
+        .Call { name, args, .. } => r.call_said(name, args, s, v)?,
+        .Case { whens, other, style: .NullIf } => {
+            // One function, which has the comparison inside of it.
+            let all: Vec<Timed> = [r.expr(other.view(), s, v)?]
+            for w in whens { if w.on is .Binary { right, .. } { all.push(r.expr(right.view(), s, v)?) } }
+            called_timed("nullif", all, false, s.below)
+        },
+        .Case { whens, other, style } => {
+            let tests: Vec<Timed> = []
+            let values: Vec<Timed> = []
+            for w in whens { tests.push(r.expr(w.on, s, v)?); values.push(r.expr(w.then, s, v)?) }
+            if style != .Bare { values.push(r.expr(other.view(), s, v)?) }
+            chosen(tests, values, style == .Else || style == .Bare, s.below)
+        },
+        .Cast { of, to, .. } => { let a = r.expr(of.view(), s, v)?; cast_there_by(a, to) },
+        .In { of, list } if list.len() == 1 && list[0] is .Query { .. } => {
+            let a = r.expr(of.view(), s, v)?
+            let q = r.expr(list[0], s, v)?
+            // The query is looked at only once the value before it is resolved.
+            q.done = q.done.with(a.done.then(SUBQUERIES))
+            q.last = q.last.with(q.done)
+            let (_, need) = all_met([a.kind.clone(), q.kind.clone()])
+            let out = called_timed("in", [a, q], true, s.below)
+            if need != .No { out.last = out.last.vague(1) }
+            out
+        },
+        .In { of, list } => { let all: Vec<Timed> = [r.expr(of.view(), s, v)?]; for x in list { all.push(r.expr(x, s, v)?) }; called_timed("in", all, true, s.below) },
+        .Window { name, args, partition, order, frame } => {
+            let call = called_timed(name, r.all_of(args, s, v)?, is_written(name), s.below)
+            let by = r.all_of(partition, s, v)?
+            for o in order { by.push(r.expr(o.by, s, v)?) }
+            let out = windowed(name, call, by, !(frame is .None))
+            // The ends of a RANGE get the type of what it is ordered by.
+            if frame is .Some(f) { if !f.rows { out.cast_for(.Perhaps, s.below) } }
+            out
+        },
+        .Query { of, .. } => r.query_within(of.view(), s, v)?,
+        _ => { let out = Timed { done: s.at.vague(2), last: s.at.vague(3) }; out.done.low = 0; out.last.low = 0; out },
+    }
+}
+
+priv fn Rounds.call_said(mut r: Rounds, name: str, args: Vec<Expr>, s: Place_in_plan, v: Vec<View>) -> Timed needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let small = name.lower()
+    // The parser of Spark makes count(1) of it.
+    if small == "count" && args.len() == 1 && args[0] == .Star("") { return called_timed(small, [Timed { kind: .Some(.Int) }], false, s.below) }
+    // A mark that our own parser leaves, and no call.
+    if small == FOUND || small == MAYBE { return r.expr(args[0], s, v)? }
+    if small == "\0filter" { if args[0] is .Call { name, args: given, .. } {
+        // The condition is a part of the call.
+        let on = r.expr(args[1], s, v)?
+        let inner = r.all_of(if given.len() == 1 && given[0] == .Star("") { [] } else { given.clone() }, s, v)?
+        if inner.len() == 0 { inner.push(Timed { kind: .Some(.Int) }) }
+        inner[0].done = inner[0].done.with(on.done)
+        inner[0].last = inner[0].last.with(on.last)
+        return called_timed(name.lower(), inner, false, s.below)
+    } }
+    let plain: Vec<Timed> = []
+    let any = false
+    for a in args { if a is .Lambda { .. } { any = true } else { plain.push(r.expr(a, s, v)?) } }
+    if !any { return called_timed(small, plain, is_written(small), s.below) }
+    let bound = bound_after(plain)
+    let bodies: Vec<Timed> = []
+    for a in args { if a is .Lambda { names, body } { let t = r.expr(body.view(), s.in_lambda(names, lambda_kinds(small, plain, names.len()), bound), v)?; bodies.push(t) } }
+    with_lambdas(small, plain, bodies, bound, s.below)
+}
+
+/// A query in an expression. It is analyzed by itself once the plan below is resolved.
+priv fn Rounds.query_within(mut r: Rounds, q: Select, s: Place_in_plan, v: Vec<View>) -> Timed needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let around: Vec<Known_column> = []
+    for c in s.columns { around.push(Known_column { of: c.of.clone(), name: c.name.clone(), kind: c.kind.clone() }) }
+    for c in s.outer { around.push(Known_column { of: c.of.clone(), name: c.name.clone(), kind: c.kind.clone() }) }
+    let from = r.leaves.len()
+    let before = r.withs
+    r.withs = Withs { many: withs_in(q) > 1, outside: r.queries.len() }
+    let t = r.query(q, around, v)?
+    let own = t.last.with(r.numbered_anew(from))
+    // When it has to wait for a query of WITH, Spark has tried before, and what was done then is not done again.
+    if r.withs.read { own.low = 0 }
+    r.apart = r.apart.with(own)
+    let done = s.below.with(r.withs.needed).then(SUBQUERIES)
+    r.withs = before
+    r.numbered_apart(from, done)
+    Timed { done, last: done, kind: if t.columns.len() == 1 && !t.open { t.columns[0].kind.clone() } else { .None } }
+}
+
+test "when a rule comes to it" {
+    let first = START.then(REFERENCES)
+    // A rule that stands later works in the same round, and one that stands before it in the next.
+    assert first.then(FUNCTIONS).low == A_ROUND + FUNCTIONS && first.then(FUNCTIONS).then(REFERENCES).low == 2 * A_ROUND + REFERENCES
+    assert first.then(REFERENCES).low == first.low && first.then(REFERENCES, false).low == 2 * A_ROUND + REFERENCES
+    let either = first.or(first.then(FUNCTIONS).then(REFERENCES))
+    assert either.low == first.low && either.high > either.low && either.vague(1).high == either.high + A_ROUND
+}

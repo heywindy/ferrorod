@@ -1,0 +1,590 @@
+/// Lists and structs as columns.
+///
+/// The items of all lists stand behind each other in a column of their own, and a struct is a column for each field. So a copy
+/// is a copy of a few long pieces of memory, and a condition over the items is a loop over numbers. Rows that have the same
+/// list, as after a window, share it.
+namespace ferrorod
+
+/// Lists or structs in this form. `None`: they are not all of one kind.
+priv fn nested(values: Vec<Value>, first: Value) -> Option<Cells> {
+    match first {
+        .List(_) => {
+            let items: Vec<Value> = []
+            let ends: Vec<u64> = Vec.with_capacity(values.len())
+            for v in values {
+                match v { .List(x) => for i in x { items.push(i.clone()) }, .Null => (), _ => return .None }
+                ends.push(items.len())
+            }
+            .Some(.Lists { ends, items: Box.new(Col.of(items)) })
+        },
+        .Record(x) => {
+            let parts: Vec<Vec<Value>> = []
+            for _ in x { parts.push(Vec.with_capacity(values.len())) }
+            for v in values {
+                match v {
+                    .Record(own) => { if own.len() != parts.len() { return .None }; for k in 0..own.len() { parts[k].push(own[k].clone()) } },
+                    .Null => for k in 0..parts.len() { parts[k].push(.Null) },
+                    _ => return .None,
+                }
+            }
+            let fields: Vec<Col> = []
+            for p in move parts { fields.push(Col.of(p)) }
+            .Some(.Records { fields, count: values.len() })
+        },
+        _ => .None,
+    }
+}
+
+/// Where the list `i` begins.
+fn begin_of(ends: [u64], i: u64) -> u64 { if i == 0 { 0 } else { ends[i - 1] } }
+
+priv fn list_at(ends: [u64], items: Col, i: u64) -> Value {
+    let from = begin_of(ends, i)
+    let out: Vec<Value> = Vec.with_capacity(ends[i] - from)
+    for k in from..ends[i] { out.push(items.at(k)) }
+    .List(out)
+}
+
+priv fn record_at(fields: Vec<Col>, i: u64) -> Value { let out: Vec<Value> = Vec.with_capacity(fields.len()); for f in fields { out.push(f.at(i)) }; .Record(out) }
+
+priv fn lists_at(ends: [u64], items: Col, places: [u64]) -> Cells needs { std.tasks.Tasks } {
+    let to: Vec<u64> = Vec.with_capacity(places.len())
+    let from: Vec<u64> = []
+    for p in places { for k in begin_of(ends, p)..ends[p] { from.push(k) }; to.push(from.len()) }
+    .Lists { ends: to, items: Box.new(items.pick(from)) }
+}
+
+priv fn wide_places(of: [u32]) -> Vec<u64> { let out: Vec<u64> = Vec.with_capacity(of.len()); for x in of { out.push(x.to_u64()) }; out }
+
+priv fn brief_at(bytes: [u8], ends: [u32], i: u64) -> [u8] from { bytes } { bytes[(if i == 0 { 0u64 } else { ends[i - 1].to_u64() })..ends[i].to_u64()] }
+
+/// The same column in less room, for one that is only kept. See `Cells.Short`.
+fn Col.kept(move c: Col) -> Col {
+    let holes = c.holes
+    let cells: Cells = match move c.cells {
+        .Whole { of, tag } => {
+            let fits = true
+            for x in of { if x > 2147483647 || x < -2147483648 { fits = false; break } }
+            if fits { let out: Vec<i32> = Vec.with_capacity(of.len()); for x in of { out.push(x.to_i32()) }; .Short { of: out, tag } } else { .Whole { of, tag } }
+        },
+        .Text { bytes, ends } => if bytes.len() < 4294967296 { let out: Vec<u32> = Vec.with_capacity(ends.len()); for x in ends { out.push(x.to_u32()) }; .Brief { bytes, ends: out } } else { .Text { bytes, ends } },
+        .Lists { ends, items } => .Lists { ends, items: Box.new(items.take().kept()) },
+        .Records { fields, count } => { let out: Vec<Col> = Vec.with_capacity(fields.len()); for f in move fields { out.push(f.kept()) }; .Records { fields: out, count } },
+        other => other,
+    }
+    Col { cells, holes }
+}
+
+fn Col.kept_if_nested(move c: Col) -> Col { if c.cells is .Lists { .. } || c.cells is .Records { .. } { c.kept() } else { c } }
+
+/// Whether rows share its cells, or it takes less room than usual.
+fn Col.is_kept(c: Col) -> bool {
+    match c.cells {
+        .Same { .. } | .Short { .. } | .Brief { .. } => true,
+        .Lists { items, .. } => items.view().is_kept(),
+        .Records { fields, .. } => { for f in fields { if f.is_kept() { return true } }; false },
+        _ => false,
+    }
+}
+
+/// The same with a cell for each row, in the usual form.
+fn Col.apart(c: Col) -> Col needs { std.tasks.Tasks } {
+    if c.cells is .Same { of, each } { let out = each.view().pick(wide_places(of)); return Col { cells: out.cells, holes: c.holes.clone() } }
+    if c.is_kept() { c.pick(in_places(c.len())) } else { c.clone() }
+}
+
+/// The rows from `a` to `b` of columns that share cells. Rows that stand together share cells that stand together.
+priv fn cut_same(of: [u32], each: Col, a: u64, b: u64) -> Cells needs { std.tasks.Tasks } {
+    if a == b { return .Same { of: [], each: Box.new(each.pick([])) } }
+    let low = of[a]
+    let high = of[a]
+    for x in of[a..b] { if x < low { low = x }; if x > high { high = x } }
+    let now: Vec<u32> = Vec.with_capacity(b - a)
+    if (high - low).to_u64() <= (b - a) * 2 {
+        for x in of[a..b] { now.push(x - low) }
+        return .Same { of: now, each: Box.new(each.cut(low.to_u64(), high.to_u64() + 1)) }
+    }
+    each.pick(wide_places(of[a..b])).cells
+}
+
+/// Whether equal cells can be found without making values of them.
+fn Col.is_flat(c: Col) -> bool {
+    match c.cells {
+        .Any(v) => v.len() == 0,
+        .Unread(_) => false,
+        .Lists { items, .. } => items.view().is_flat(),
+        .Records { fields, .. } => { for f in fields { if !f.is_flat() { return false } }; true },
+        .Same { each, .. } => each.view().is_flat(),
+        _ => true,
+    }
+}
+
+/// Mixes a number for each cell into `hashes`.
+fn Col.hash_into(c: Col, mut hashes: Vec<u64>) {
+    let n = c.len()
+    let before: Vec<u64> = if c.holes.len() > 0 { hashes.clone() } else { [] }
+    match c.cells {
+        .Whole { of: v, .. } => for i in 0..n { hashes[i] = mixed(hashes[i], v[i].to_u64()) },
+        .Double(v) => for i in 0..n { hashes[i] = mixed(hashes[i], double_bits(v[i])) },
+        .Flag(v) => for i in 0..n { hashes[i] = mixed(hashes[i], if v[i] { 1 } else { 0 }) },
+        .Text { bytes, ends } | .Blob { bytes, ends } | .Form { bytes, ends } => for i in 0..n { hashes[i] = mixed(hashes[i], hash_bytes(text_at(bytes, ends, i))) },
+        .Short { of: v, .. } => for i in 0..n { hashes[i] = mixed(hashes[i], v[i].to_i64().to_u64()) },
+        .Brief { bytes, ends } => for i in 0..n { hashes[i] = mixed(hashes[i], hash_bytes(brief_at(bytes, ends, i))) },
+        .Records { fields, .. } => for f in fields { f.hash_into(mut hashes) },
+        .Lists { ends, items } => {
+            let own: Vec<u64> = Vec.filled(items.view().len(), 0)
+            items.view().hash_into(mut own)
+            for i in 0..n { let h = mixed(hashes[i], ends[i] - begin_of(ends, i)); for k in begin_of(ends, i)..ends[i] { h = mixed(h, own[k]) }; hashes[i] = h }
+        },
+        .Same { of, each } => {
+            let own: Vec<u64> = Vec.filled(each.view().len(), 0)
+            each.view().hash_into(mut own)
+            for i in 0..n { hashes[i] = mixed(hashes[i], own[of[i].to_u64()]) }
+        },
+        _ => (),
+    }
+    // What stands behind NULL must not count, but the columns before it must: without them all rows with a NULL here would be alike.
+    if c.holes.len() > 0 { for i in 0..n { if c.holes[i] { hashes[i] = mixed(before[i], 0xdeadbeefcafef00d) } } }
+}
+
+// ---- columns behind each other ----
+
+priv fn number_of_tag(tag: Tag) -> i64 { match tag { .Whole => 0, .Date => 1, .Moment => 2, .Units(scale) => 100 + scale } }
+
+/// The form of the cells, as a number: only cells of one form can stand behind each other as they are.
+priv fn form_number(c: Col) -> i64 {
+    match c.cells {
+        .Whole { tag, .. } => 1000 + number_of_tag(tag),
+        .Short { tag, .. } => 2000 + number_of_tag(tag),
+        .Double(_) => 1,
+        .Flag(_) => 2,
+        .Text { .. } => 3,
+        .Blob { .. } => 6,
+        .Form { .. } => 7,
+        .Brief { .. } => 4,
+        .Lists { .. } => 5,
+        .Records { fields, .. } => 10000 + fields.len().to_i64(),
+        _ => 0,
+    }
+}
+
+/// The parts in one form where that can be: a part in which everything is NULL has none of its own, shared cells come apart, and
+/// what takes less room than usual does so only if all do. What has no rows goes.
+priv fn in_one_form(move list: Vec<Col>) -> Vec<Col> needs { std.tasks.Tasks } {
+    let odd: Option<u64> = .None
+    let (empty, shared, small, wide) = (false, false, false, false)
+    for i in 0..list.len() {
+        if list[i].len() == 0 { continue }
+        if list[i].is_all_null() { empty = true; continue }
+        if list[i].cells is .Same { .. } { shared = true }
+        if list[i].is_kept() { small = true } else { wide = true }
+        if odd is .None { odd = .Some(i) }
+    }
+    let out: Vec<Col> = Vec.with_capacity(list.len())
+    let .Some(k) = odd else { return list }
+    if empty || shared || small && wide {
+        for c in list { if c.len() > 0 { out.push(if c.is_all_null() { list[k].nulls_like(c.len()).apart() } else { c.apart() }) } }
+    } else { for c in move list { if c.len() > 0 { out.push(c) } } }
+    out
+}
+
+priv fn holes_in_a_row(list: Vec<Col>) -> Vec<bool> {
+    let any = false
+    let n: u64 = 0
+    for c in list { n += c.len(); any = any || c.holes.len() > 0 }
+    if !any { return [] }
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for c in list { if c.holes.len() > 0 { out.append_copy(c.holes) } else { for _ in 0..c.len() { out.push(false) } } }
+    out
+}
+
+priv fn texts_one_by_one(list: Vec<Col>, n: u64) -> Cells {
+    let size: u64 = 0
+    for c in list { match c.cells { .Text { bytes, .. } | .Blob { bytes, .. } | .Form { bytes, .. } => size += bytes.len(), _ => () } }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let to: Vec<u64> = Vec.with_capacity(n)
+    for c in list { match c.cells { .Text { bytes, ends } | .Blob { bytes, ends } | .Form { bytes, ends } => { let from = out.len(); out.append_copy(bytes); for e in ends { to.push(from + e) } }, _ => () } }
+    if list.len() == 0 { .Text { bytes: out, ends: to } } else { list[0].cells.with_bytes(out, to) }
+}
+
+/// `None`: together they are too long for this form.
+priv fn briefs_one_by_one(list: Vec<Col>, n: u64) -> Option<Cells> {
+    let size: u64 = 0
+    for c in list { if c.cells is .Brief { bytes, .. } { size += bytes.len() } }
+    if size >= 4294967296 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let to: Vec<u32> = Vec.with_capacity(n)
+    for c in list { if c.cells is .Brief { bytes, ends } { let from = out.len().to_u32(); out.append_copy(bytes); for e in ends { to.push(from + e) } } }
+    .Some(.Brief { bytes: out, ends: to })
+}
+
+priv fn lists_one_by_one(move list: Vec<Col>, n: u64) -> Cells needs { std.tasks.Tasks } {
+    let to: Vec<u64> = Vec.with_capacity(n)
+    let parts: Vec<Col> = Vec.with_capacity(list.len())
+    let from: u64 = 0
+    for c in move list { if move c.cells is .Lists { ends, items } { for e in ends { to.push(from + e) }; let own = items.take(); from += own.len(); parts.push(own) } }
+    .Lists { ends: to, items: Box.new(joined(parts)) }
+}
+
+priv fn records_one_by_one(move list: Vec<Col>, n: u64) -> Cells needs { std.tasks.Tasks } {
+    let parts: Vec<Vec<Col>> = []
+    for c in move list { if move c.cells is .Records { fields, .. } {
+        let k: u64 = 0
+        for f in move fields { if parts.len() == k { parts.push([]) }; parts[k].push(f); k += 1 }
+    } }
+    let fields: Vec<Col> = Vec.with_capacity(parts.len())
+    for p in move parts { fields.push(joined(p)) }
+    .Records { fields, count: n }
+}
+
+/// The rows of all of them, or the columns again when they are not of one kind.
+priv fn tied(move list: Vec<Col>) -> std.Result<Col, Vec<Col>> needs { std.tasks.Tasks } {
+    let own = in_one_form(list)
+    if own.len() == 0 { return .Err(own) }
+    let form = form_number(own[0])
+    if form == 0 { return .Err(own) }
+    let n: u64 = 0
+    let alike = true
+    for c in own { alike = alike && form_number(c) == form; n += c.len() }
+    if !alike { return .Err(own) }
+    let holes = holes_in_a_row(own)
+    let cells: Cells = match own[0].cells {
+        .Whole { tag, .. } => { let out: Vec<i64> = Vec.with_capacity(n); for c in own { if c.cells is .Whole { of, .. } { out.append_copy(of) } }; .Whole { of: out, tag } },
+        .Short { tag, .. } => { let out: Vec<i32> = Vec.with_capacity(n); for c in own { if c.cells is .Short { of, .. } { out.append_copy(of) } }; .Short { of: out, tag } },
+        .Double(_) => { let out: Vec<f64> = Vec.with_capacity(n); for c in own { if c.cells is .Double(v) { out.append_copy(v) } }; .Double(out) },
+        .Flag(_) => { let out: Vec<bool> = Vec.with_capacity(n); for c in own { if c.cells is .Flag(v) { out.append_copy(v) } }; .Flag(out) },
+        .Text { .. } | .Blob { .. } | .Form { .. } => texts_one_by_one(own, n),
+        .Brief { .. } => match move briefs_one_by_one(own, n) { .Some(x) => x, .None => { let wide: Vec<Col> = []; for c in own { wide.push(c.apart()) }; texts_one_by_one(wide, n) } },
+        .Lists { .. } => lists_one_by_one(own, n),
+        _ => records_one_by_one(own, n),
+    }
+    .Ok(Col { cells, holes })
+}
+
+priv fn in_a_row(move list: Vec<Col>) -> Option<Col> needs { std.tasks.Tasks } { match move tied(list) { .Ok(c) => .Some(c), .Err(_) => .None } }
+
+/// The columns behind each other, in whatever form holds all of them.
+fn joined(move list: Vec<Col>) -> Col needs { std.tasks.Tasks } {
+    let own = list
+    if own.len() == 1 { return own.pop() ?? Col.of([]) }
+    let rest: Vec<Col> = match move tied(own) { .Ok(c) => return c, .Err(x) => x }
+    let all: Vec<Value> = []
+    for c in rest { for i in 0..c.len() { all.push(c.at(i)) } }
+    Col.of(all)
+}
+
+/// So many NULLs in the form of `c`.
+fn Col.nulls_like(c: Col, n: u64) -> Col needs { std.tasks.Tasks } { c.pick_or_null(Vec.filled(n, 0u64).view_of(), Vec.filled(n, false).view_of()) }
+
+fn Col.is_all_null(c: Col) -> bool { let .Any(v) = c.cells else { return false }; for x in v { if !(x is .Null) { return false } }; true }
+
+/// A field of a struct. `None`: these are no structs in columns.
+priv fn field_column(c: Col, k: u64) -> Option<Col> needs { std.tasks.Tasks } {
+    match c.cells {
+        .Records { fields, .. } => { let out = fields[k].apart(); if c.holes.len() > 0 && !(out.cells is .Any(_)) { out.holes = either_hole(c, fields[k]) } else if c.holes.len() > 0 { return .None }; .Some(out) },
+        .Same { of, each } => { let .Some(f) = field_column(each.view(), k) else { return .None }; .Some(f.pick(wide_places(of))) },
+        _ => .None,
+    }
+}
+
+/// How many items each list has. NULL for NULL.
+priv fn lengths_of(c: Col) -> Option<Col> {
+    let out: Vec<i64> = Vec.with_capacity(c.len())
+    match c.cells {
+        .Lists { ends, .. } => for i in 0..ends.len() { out.push((ends[i] - begin_of(ends, i)).to_i64()) },
+        .Same { of, each } => { let .Lists { ends, .. } = each.view().cells else { return .None }; for x in of { let i = x.to_u64(); out.push((ends[i] - begin_of(ends, i)).to_i64()) } },
+        _ => return .None,
+    }
+    .Some(Col { cells: .Whole { of: out, tag: .Whole }, holes: c.holes.clone() })
+}
+
+/// CASE for whole columns. Each branch is worked out for the rows that come to it and for no others, since only there it may fail.
+priv fn cases(whens: Vec<When>, other: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    let used: Vec<u64> = []
+    for w in whens { columns_in(w.on, mut used); columns_in(w.then, mut used) }
+    columns_in(other, mut used)
+    let left = in_places(n)
+    let made: Vec<Col> = []
+    let many: u64 = 0
+    // Where the value of each row is among those that were made.
+    let at: Vec<u64> = Vec.filled(n, 0)
+    let there: Vec<bool> = Vec.filled(n, false)
+    for k in 0..whens.len() + 1 {
+        if left.len() == 0 { break }
+        let rows = left.clone()
+        if k < whens.len() { let .Some(both) = split_rows(whens[k].on, cols, used, left, n, mut m) else { return .None }; rows = both.0.clone(); left = both.1.clone() } else { left = [] }
+        let then = if k < whens.len() { whens[k].then.clone() } else { other.clone() }
+        if rows.len() == 0 || written_value(then) is .Some(.Null) { continue }
+        let .Some(c) = operand_at(then, cols, used, rows, n, mut m) else { return .None }
+        if rows.len() == n { return .Some(c) }
+        for i in 0..rows.len() { at[rows[i]] = many + i; there[rows[i]] = true }
+        many += rows.len()
+        made.push(c)
+    }
+    if made.len() == 0 { return .Some(Col { cells: .Any(Vec.filled(n, .Null)), holes: [] }) }
+    let all = joined(made)
+    .Some(if there.contains(false) { all.pick_or_null(at, there) } else { all.pick(at) })
+}
+
+/// An expression for some of the rows.
+priv fn operand_at(e: Expr, cols: Vec<Col>, used: Vec<u64>, rows: [u64], n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } {
+    if rows.len() == n { operand(e, cols, n, mut m) } else { operand(e, read_at(cols, used, rows), rows.len(), mut m) }
+}
+
+/// Those of the rows for which the condition is true, and the others.
+priv fn split_rows(on: Expr, cols: Vec<Col>, used: Vec<u64>, rows: [u64], n: u64, mut m: Memory) -> Option<(Vec<u64>, Vec<u64>)> needs { std.tasks.Tasks } {
+    let .Some(c) = operand_at(on, cols, used, rows, n, mut m) else { return .None }
+    let yes: Vec<u64> = []
+    let no: Vec<u64> = []
+    for i in 0..rows.len() { if is_true(c, i) { yes.push(rows[i]) } else { no.push(rows[i]) } }
+    .Some((yes, no))
+}
+
+/// The columns that are used, at these rows.
+priv fn read_at(cols: Vec<Col>, used: Vec<u64>, rows: [u64]) -> Vec<Col> needs { std.tasks.Tasks } {
+    let out: Vec<Col> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() { out.push(if used.contains(i) { cols[i].pick(rows) } else { Col { cells: .Unread(rows.len()), holes: [] } }) }
+    out
+}
+
+/// A large column in pieces, on all cores. `None`: it is not worth it.
+priv fn in_pieces(e: Expr, cols: Vec<Col>, n: u64, mut m: Memory) -> Option<Col> needs { std.tasks.Tasks } fails { SqlError } {
+    if m.divided || n < beyond(MANY) || e is .At(_) || e is .Literal { .. } || e is .Ready { .. } { return .None }
+    let used: Vec<u64> = []
+    columns_in(e, mut used)
+    used.retain { u => u < cols.len() }
+    if used.len() == 0 { return .None }
+    let jobs: Vec<(u64, Memory)> = []
+    let piece = lot(PIECE, n)
+    for k in 0..(n - 1) / piece + 1 { jobs.push((k * piece, m.twin())) }
+    let shares: Vec<std.Result<Col, SqlError>> = std.tasks.par_map(jobs, |job| {
+        let own = job.1.twin()
+        own.divided = true
+        let to = if job.0 + piece > n { n } else { job.0 + piece }
+        let mine: Vec<Col> = Vec.with_capacity(cols.len())
+        for i in 0..cols.len() { mine.push(if used.contains(i) { cols[i].cut(job.0, to) } else { Col { cells: .Unread(to - job.0), holes: [] } }) }
+        try { .Ok(column(e, mine, to - job.0, mut own)?) } catch { x => .Err(x) }
+    })
+    let made: Vec<Col> = Vec.with_capacity(shares.len())
+    // The first row that fails is the one that would have failed without the others.
+    for s in move shares { match move s { .Ok(c) => made.push(c), .Err(x) => fail x } }
+    .Some(joined(made))
+}
+
+/// Items of the lists of some rows: the row of each, its place among all items, its number in its list, and where each list ends.
+priv struct Spread { from: Vec<u64>, places: Vec<u64>, numbers: Vec<i64>, stops: Vec<u64> }
+
+/// The lists from `row` on, as many as are looked at together. `of`: which list each row has, when rows share them.
+priv fn spread_from(row: u64, n: u64, lists: Col, of: [u32], ends: [u64]) -> Spread needs { std.tasks.Tasks } {
+    let together = batch(TOGETHER)
+    let s = Spread { from: [], places: [], numbers: [], stops: [] }
+    let r = row
+    while r < n && s.places.len() < together {
+        if !lists.is_hole(r) {
+            let k = if of.len() > 0 { of[r].to_u64() } else { r }
+            let begin = begin_of(ends, k)
+            for i in begin..ends[k] { s.from.push(r); s.places.push(i); s.numbers.push((i - begin).to_i64()) }
+        }
+        s.stops.push(s.places.len())
+        r += 1
+    }
+    s
+}
+
+/// What a lambda gives for these items.
+priv fn body_over(body: Expr, names: u64, cols: Vec<Col>, items: Col, s: Spread, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let count = s.places.len()
+    if count == 0 { return Col.of([]) }
+    let used: Vec<u64> = []
+    columns_in(body, mut used)
+    let wide = read_at(cols, used, s.from)
+    wide.push(if used.contains(cols.len()) { items.pick(s.places) } else { Col { cells: .Unread(count), holes: [] } })
+    if names == 2 { wide.push(Col { cells: .Whole { of: s.numbers.clone(), tag: .Whole }, holes: [] }) }
+    column(body, wide, count, mut m)?
+}
+
+/// `exists` and `forall` for the lists that end at `stops`.
+priv fn judged(ends: bool, c: Col, stops: Vec<u64>, mut flags: Vec<bool>, mut open: Vec<bool>) {
+    let at: u64 = 0
+    for stop in stops {
+        let v = Verdict { ends }
+        for i in at..stop { Verdict.sees(mut v, c, i) }
+        flags.push(if v.over { v.ends } else { !v.ends })
+        open.push(!v.over && v.unknown)
+        at = stop
+    }
+}
+
+/// What a lambda makes of lists in columns.
+priv fn over_places(name: str, names: u64, body: Expr, cols: Vec<Col>, n: u64, lists: Col, of: [u32], ends: [u64], items: Col, mut m: Memory) -> Lists needs { std.tasks.Tasks } fails { SqlError } {
+    let made: Vec<Col> = []
+    let kept: Vec<u64> = []
+    let to: Vec<u64> = []
+    let flags: Vec<bool> = []
+    let open: Vec<bool> = []
+    let many: u64 = 0
+    let row: u64 = 0
+    while row < n {
+        let s = spread_from(row, n, lists, of, ends)
+        let c = body_over(body, names, cols, items, s, mut m)?
+        match name {
+            "transform" => for stop in s.stops { to.push(many + stop) },
+            "filter" => { let at: u64 = 0; for stop in s.stops { for i in at..stop { if is_true(c, i) { kept.push(s.places[i]) } }; to.push(kept.len()); at = stop } },
+            _ => judged(name == "exists", c, s.stops, mut flags, mut open),
+        }
+        many += s.places.len()
+        row += s.stops.len()
+        if name == "transform" && c.len() > 0 { made.push(c) }
+    }
+    if open.len() == 0 { return Lists { col: Col { cells: .Lists { ends: to, items: Box.new(if name == "filter" { items.pick(kept) } else if made.len() == 0 { Col.of([]) } else { joined(made) }) }, holes: lists.holes.clone() }, of: .None } }
+    for i in 0..n { open[i] = open[i] || lists.is_hole(i) }
+    Lists { col: Col { cells: .Flag(flags), holes: if open.contains(true) { open } else { [] } }, of: .None }
+}
+
+// ---- windows without an order: one value for a whole partition ----
+
+/// Adds the row to those of its set that begin at `begin`, unless its value is there. `seen`: the first rows by their hashes, once there are many.
+priv fn add_once(c: Col, r: u64, hashes: [u64], begin: u64, hashed: u64, mut places: Vec<u64>, mut seen: Map<u64, u64>) {
+    let many = places.len() - begin
+    if many < hashed {
+        for k in begin..places.len() { if hashes[places[k]] == hashes[r] && same_cell(c, places[k], r) { return } }
+        places.push(r)
+        return
+    }
+    if seen.len() == 0 { for k in begin..places.len() { if !seen.contains(hashes[places[k]]) { let _ = seen.insert(hashes[places[k]], places[k]) } } }
+    let first = match seen.get_view(hashes[r]) { .Some(p) => p + 0, .None => EMPTY }
+    if first == EMPTY { let _ = seen.insert(hashes[r], r); places.push(r); return }
+    if same_cell(c, first, r) { return }
+    // Two values with one hash.
+    for k in begin..places.len() { if same_cell(c, places[k], r) { return } }
+    places.push(r)
+}
+
+/// The rows from `begin` on in the order of Spark's table.
+priv fn put_in_hash_order(c: Col, size: u64, kind: Type, begin: u64, mut places: Vec<u64>, mut room: Vec<u8>) fails { SqlError } {
+    let count = places.len() - begin
+    if count < 2 { return }
+    let marks: Vec<u32> = Vec.with_capacity(count)
+    for p in places[begin..places.len()] { if hash_of_cell(c, p, kind, mut room) is .Some(h) { marks.push(h) } else { break } }
+    let order: Vec<u64> = if marks.len() == count { order_of_hashes(marks, size) } else {
+        let own: Vec<Value> = []
+        for p in places[begin..places.len()] { own.push(c.at(p)) }
+        hashed_order(own, size, kind)?
+    }
+    let now: Vec<u64> = Vec.with_capacity(count)
+    for k in order { now.push(places[begin + k]) }
+    for k in 0..count { places[begin + k] = now[k] }
+}
+
+/// The sets or lists of the values of partitions whose rows stand together. `to`: where each partition ends.
+priv fn gathered_in(c: Col, to: Vec<u64>, once: bool, kind: Type) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let hashes: Vec<u64> = []
+    if once { hashes = Vec.filled(c.len(), 0); c.hash_into(mut hashes) }
+    let places: Vec<u64> = Vec.with_capacity(c.len())
+    let ends: Vec<u64> = Vec.with_capacity(to.len())
+    let room: Vec<u8> = []
+    let from: u64 = 0
+    for end in to {
+        let begin = places.len()
+        let size: u64 = 16
+        let seen: Map<u64, u64> = Map.new()
+        for r in from..end {
+            if c.is_hole(r) { continue }
+            if !once { places.push(r); continue }
+            // Spark's table grows before it looks whether the value is there already.
+            if (places.len() - begin + 1) * 4 >= size * 3 { size = size * 2 }
+            add_once(c, r, hashes, begin, beyond(HASHED), mut places, mut seen)
+        }
+        if once { put_in_hash_order(c, size, kind, begin, mut places, mut room)? }
+        ends.push(places.len())
+        from = end
+    }
+    Col { cells: .Lists { ends, items: Box.new(c.pick(places)) }, holes: [] }
+}
+
+/// The value of an aggregate for each partition of these rows, which stand together. `to`: where each partition ends.
+priv fn folded_rows(name: str, c: Col, to: Vec<u64>, s: Summed) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    if (name == "collect_set" || name == "collect_list") && c.is_flat() {
+        let kind = if s.kind is .List { of, .. } { of.view().to_owned() } else { s.kind.clone() }
+        return gathered_in(c, to, name == "collect_set", kind)?
+    }
+    let of: Vec<u64> = Vec.with_capacity(c.len())
+    for g in 0..to.len() { while of.len() < to[g] { of.push(g) } }
+    if totals(name, c, of, to.len(), s.kind) is .Some(t) { return t.clone() }
+    let out: Vec<Value> = Vec.with_capacity(to.len())
+    let from: u64 = 0
+    for end in to {
+        let t = Tally.new(s.old, s.loose)
+        for r in from..end { Tally.add(mut t, name, c.at(r))? }
+        out.push(Tally.result(t, name, s.kind)?)
+        from = end
+    }
+    Col.of(out)
+}
+
+/// The rows at `places` of what `used` names. Rows that stand together already are copied in one go.
+priv fn rows_for(cols: Vec<Col>, used: Vec<u64>, places: [u64]) -> Vec<Col> needs { std.tasks.Tasks } {
+    let still = true
+    for i in 1..places.len() { if places[i] != places[i - 1] + 1 { still = false; break } }
+    if !still || places.len() == 0 { return read_at(cols, used, places) }
+    let out: Vec<Col> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() { out.push(if used.contains(i) { cols[i].cut(places[0], places[0] + places.len()) } else { Col { cells: .Unread(places.len()), holes: [] } }) }
+    out
+}
+
+/// Parts of about `PIECE` rows that hold whole partitions.
+priv fn parts_of_line(whose: [u64]) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let n = whose.len()
+    let piece = if n < beyond(MANY) { n } else { lot(PIECE, n) }
+    let jobs: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < n {
+        let to = if from + piece >= n { n } else { from + piece }
+        while to < n && whose[to] == whose[to - 1] { to += 1 }
+        jobs.push((from, to))
+        from = to
+    }
+    jobs
+}
+
+/// An aggregate over whole partitions, many of them on each core. Each core works out for its own rows what the aggregate reads.
+priv fn sum_partitions(name: str, what: Expr, cols: Vec<Col>, l: Lined, s: Summed, mut m: Memory) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let n = l.places.len()
+    let used: Vec<u64> = []
+    columns_in(what, mut used)
+    used.retain { u => u < cols.len() }
+    let jobs: Vec<((u64, u64), Memory)> = []
+    for p in parts_of_line(l.whose) { jobs.push((p, m.twin())) }
+    let shares: Vec<std.Result<(Col, Vec<u64>), SqlError>> = std.tasks.par_map(jobs, |job| {
+        let (from, end) = job.0
+        let own = job.1.twin()
+        let to: Vec<u64> = []
+        for i in from + 1..end { if l.whose[i] != l.whose[i - 1] { to.push(i - from) } }
+        to.push(end - from)
+        try {
+            let c = column(what, rows_for(cols, used, l.places[from..end]), end - from, mut own)?
+            c.sound()?
+            .Ok((folded_rows(name, c, to, s)?.kept_if_nested(), to))
+        } catch { x => .Err(x) }
+    })
+    // Which row fails first is a question of their own order, not of that of the window.
+    for x in shares { if x is .Err(e) { column(what, cols, n, mut m)?.sound()?; fail e.clone() } }
+    let made: Vec<Col> = Vec.with_capacity(shares.len())
+    // Which partition each row belongs to, along the line.
+    let of: Vec<u32> = Vec.with_capacity(n)
+    let g: u32 = 0
+    for x in move shares {
+        match move x {
+            .Ok(both) => { let (c, to) = both; let done: u64 = 0; for end in to { for _ in done..end { of.push(g) }; done = end; g += 1 }; made.push(c) },
+            .Err(e) => fail e,
+        }
+    }
+    let each = joined(made)
+    if !l.stay { let there: Vec<u32> = Vec.filled(n, 0); for k in 0..n { there[l.places[k]] = of[k] }; of = there }
+    if each.cells is .Lists { .. } || each.cells is .Records { .. } {
+        let holes: Vec<bool> = []
+        if each.holes.len() > 0 { for x in of { holes.push(each.holes[x.to_u64()]) } }
+        return Col { cells: .Same { of, each: Box.new(each) }, holes }
+    }
+    each.pick(wide_places(of))
+}

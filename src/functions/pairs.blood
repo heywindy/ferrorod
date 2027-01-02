@@ -17,6 +17,12 @@ priv struct Pairs { n: f64, x: f64, y: f64, xy: f64, xx: f64, yy: f64, own_x: f6
 
 priv fn Pairs.none() -> Pairs { Pairs { n: 0.0, x: 0.0, y: 0.0, xy: 0.0, xx: 0.0, yy: 0.0, own_x: 0.0, own_y: 0.0, sum_x: 0.0, sum_y: 0.0 } }
 
+priv fn Pairs.of(pairs: [Value], turned: bool) -> Pairs {
+    let p = Pairs.none()
+    for x in pairs { if x is .Record(v) { p.add(as_double(v[if turned { 1 } else { 0 }]), as_double(v[if turned { 0 } else { 1 }])) } }
+    p
+}
+
 priv fn Pairs.add(mut p: Pairs, x: f64, y: f64) {
     p.sum_x += x
     p.sum_y += y
@@ -52,20 +58,12 @@ priv fn Pairs.merge(mut p: Pairs, q: Pairs) {
     p.n = all
 }
 
-/// `stops`: where a new partition begins. Spark adds up each partition and then what it has of them, which shows in the last digits.
-/// Without any there is only one sum, as in a window.
-fn pair_result(name: str, pairs: Vec<Value>, stops: Vec<u64>) -> Value {
+/// `stops`: where a new stretch of rows begins, and `deep`: what begins with each (`in_turns`). Spark adds up each and then what it has of them, which
+/// shows in the last digits. Without any there is only one sum, as in a window.
+fn pair_result(name: str, pairs: Vec<Value>, stops: Vec<u64>, deep: Vec<u8>) -> Value {
     // These two take their arguments the other way round.
     let turned = name.starts_with("regr") && name != "regr_sxy" && name != "regr_r2"
-    let all = Pairs.none()
-    let part = Pairs.none()
-    let next: u64 = 0
-    for i in 0..pairs.len() {
-        while next < stops.len() && stops[next] <= i { if stops[next] > 0 { all.merge(part); part = Pairs.none() }; next += 1 }
-        let .Record(v) = pairs[i] else { continue }
-        part.add(as_double(v[if turned { 1 } else { 0 }]), as_double(v[if turned { 0 } else { 1 }]))
-    }
-    if stops.len() > 0 { all.merge(part) } else { all = part }
+    let all = if stops.len() == 0 { Pairs.of(pairs, turned) } else { in_turns(deep[0..deep.len()], |k| if k == NOTHING { Pairs.none() } else { Pairs.of(pairs[stops[k]..stretch_end(stops, k, pairs.len())], turned) }, |move a, b| { a.merge(b); a }) }
     let n = all.n
     let ck = all.xy
     let xx = all.xx
@@ -89,6 +87,7 @@ fn pair_result(name: str, pairs: Vec<Value>, stops: Vec<u64>) -> Value {
 
 /// The value that is there most often. Which one it is among equals, Spark leaves open.
 fn most_frequent(list: Vec<Value>, least: bool, most: bool) -> Value needs { std.tasks.Tasks } fails { SqlError } {
+    if list.any(|v| has_minus_zero(v)) && list.any(|v| v == Value.Double(0.0) && !has_minus_zero(v)) { fail unsupported("mode of 0.0 and -0.0, which Spark counts as two values") }
     let g = groups_of([Col.of(list.clone())], list.len())
     let many: Vec<u64> = Vec.filled(g.first.len(), 0)
     for x in g.of { many[x] += 1 }
@@ -104,7 +103,27 @@ fn most_frequent(list: Vec<Value>, least: bool, most: bool) -> Value needs { std
     list[g.first[best]].clone()
 }
 
-fn is_folding(name: str) -> bool { name == "aggregate" || name == "reduce" || name == "zip_with" || name == "map_zip_with" || name == "array_sort" || name == "map_filter" || name == "transform_keys" || name == "transform_values" }
+/// What `aggregate` is called once it is known to add up whole numbers, so that the order of the items does not show (`sum_clears`).
+const ADDS_UP: str = "\0adds up"
+
+/// What a merge adds to the number so far, which is in column `so_far`. Nothing when it does anything else with it.
+fn added_by(merge: Expr, so_far: u64) -> Option<Expr> {
+    match merge {
+        .Ready { what, .. } => added_by(what.view(), so_far),
+        // The look whether a small number has room.
+        .Unary { op, of } if op == "INT" || op == "SMALLINT" || op == "TINYINT" => added_by(of.view(), so_far),
+        .Binary { op, left, right } if op == "+" => {
+            let (l, r) = (left.view(), right.view())
+            let other = if l == Expr.At(so_far) { r.to_owned() } else if r == Expr.At(so_far) { l.to_owned() } else { return .None }
+            let used: Vec<u64> = []
+            columns_in(other, mut used)
+            if used.contains(so_far) { .None } else { .Some(other) }
+        },
+        _ => .None,
+    }
+}
+
+fn is_folding(name: str) -> bool { name == ADDS_UP || name == "aggregate" || name == "reduce" || name == "zip_with" || name == "map_zip_with" || is_own_order(name) || name == "map_filter" || name == "transform_keys" || name == "transform_values" }
 
 /// The scope inside of a lambda. Its values stand behind those of the row, and behind those of the lambda around it.
 fn with_names(s: Scope, names: Vec<str>, kinds: Vec<(Type, bool)>) -> Scope fails { SqlError } {
@@ -113,31 +132,37 @@ fn with_names(s: Scope, names: Vec<str>, kinds: Vec<(Type, bool)>) -> Scope fail
     // The nearest lambda has the name.
     for c in mut columns { if c.of == LAMBDA { for n in names { if same_name(n, c.name) { c.name = "\0" } } } }
     for i in 0..names.len() { columns.push(Column { of: LAMBDA, name: names[i].clone(), kind: kinds[i].0.clone(), nullable: kinds[i].1 }) }
-    Scope { split: columns.len(), columns, old: s.old }
+    // A sort looks at what was chosen first, in a lambda as well.
+    Scope { split: if s.split < s.columns.len() { s.split } else { columns.len() }, columns, old: s.old, asks: s.asks.clone() }
+}
+
+/// `aggregate`, or `reduce`. `first`: the list.
+priv fn bind_aggregate(name: str, first: Bound, args: Vec<Expr>, s: Scope) -> Bound fails { SqlError } {
+    let bare = unsupported("$name with these arguments")
+    if args.len() < 3 || args.len() > 4 { fail bare }
+    let .List { of, nulls } = first.kind else { fail bare }
+    let zero = bind(args[1], s)?
+    let .Lambda { names, body } = args[2] else { fail bare }
+    let merge = bind(body.view(), with_names(s, names, [(zero.kind.clone(), true), (of.view().to_owned(), nulls)])?)?
+    // The names of fields do not count.
+    if !same_shape(named_like(merge.kind, zero.kind), zero.kind) { fail bare }
+    let adds = zero.kind.is_whole() && !(added_by(merge.what, s.columns.len()) is .None)
+    let list: Vec<Expr> = [first.what.clone(), zero.what, .Lambda { names: names.clone(), body: Box.new(merge.what) }]
+    let kind = zero.kind.clone()
+    if args.len() == 4 {
+        let .Lambda { names: last, body: end } = args[3] else { fail bare }
+        let f = bind(end.view(), with_names(s, last, [(zero.kind.clone(), true)])?)?
+        kind = f.kind
+        list.push(.Lambda { names: last.clone(), body: Box.new(f.what) })
+    }
+    Bound { what: call_of(if adds { ADDS_UP } else { name }, list), kind, nullable: true }
 }
 
 fn bind_folding(name: str, args: Vec<Expr>, s: Scope) -> Bound fails { SqlError } {
     let bare = unsupported("$name with these arguments")
     if args.len() < 2 { fail bare }
     let first = bind(args[0], s)?
-    if name == "aggregate" || name == "reduce" {
-        if args.len() < 3 || args.len() > 4 { fail bare }
-        let .List { of, nulls } = first.kind else { fail bare }
-        let zero = bind(args[1], s)?
-        let .Lambda { names, body } = args[2] else { fail bare }
-        let merge = bind(body.view(), with_names(s, names, [(zero.kind.clone(), true), (of.view().to_owned(), nulls)])?)?
-        // The names of fields do not count.
-        if !same_shape(named_like(merge.kind, zero.kind), zero.kind) { fail bare }
-        let list: Vec<Expr> = [first.what, zero.what, .Lambda { names: names.clone(), body: Box.new(merge.what) }]
-        let kind = zero.kind.clone()
-        if args.len() == 4 {
-            let .Lambda { names: last, body: end } = args[3] else { fail bare }
-            let f = bind(end.view(), with_names(s, last, [(zero.kind.clone(), true)])?)?
-            kind = f.kind
-            list.push(.Lambda { names: last.clone(), body: Box.new(f.what) })
-        }
-        return Bound { what: call_of(name, list), kind, nullable: true }
-    }
+    if name == "aggregate" || name == "reduce" { return bind_aggregate(name, first, args, s)? }
     if name == "array_sort" {
         let .List { of, nulls } = first.kind else { fail bare }
         let .Lambda { names, body } = args[1] else { fail bare }
@@ -176,21 +201,39 @@ fn bind_folding(name: str, args: Vec<Expr>, s: Scope) -> Bound fails { SqlError 
     Bound { what: call_of(name, [first.what, .Lambda { names: names.clone(), body: Box.new(b.what) }]), kind, nullable: first.nullable }
 }
 
+priv fn is_own_order(name: str) -> bool { name == "array_sort" || name == TOLD_APART }
+
+/// The items in the order of a comparison. `apart`: it must say of two neighbours that differ which one is the first, whichever of them it gets first.
+priv fn in_own_order(items: Vec<Value>, by: Expr, apart: bool, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
+    let .Lambda { body, .. } = by else { return .Null }
+    let line = merged(items, body.view(), row, mut m)?
+    if !apart { return .List(line) }
+    let wide = row.clone()
+    for i in 1..line.len() {
+        if same_bits(line[i - 1], line[i]) { continue }
+        for (a, b, want) in [(i - 1, i, -1i64), (i, i - 1, 1i64)] {
+            wide.truncate(row.len())
+            wide.push(line[a].clone())
+            wide.push(line[b].clone())
+            if whole_of(eval(body.view(), wide, mut m)?) * want <= 0 { fail unsupported(OPEN_ORDER) }
+        }
+    }
+    .Null
+}
+
 fn call_folding(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> Value fails { SqlError } {
     let first = eval(args[0], row, mut m)?
     if first is .Null { return .Null }
     let items = items_of(first)
-    if name == "aggregate" || name == "reduce" {
+    if name == "aggregate" || name == "reduce" || name == ADDS_UP {
         let so_far = eval(args[1], row, mut m)?
         let .Lambda { body, .. } = args[2] else { return .Null }
-        for x in items { let wide = row.clone(); wide.push(so_far.clone()); wide.push(x.clone()); so_far = eval(body.view(), wide, mut m)? }
-        if args.len() == 4 { if args[3] is .Lambda { body: end, .. } { let wide = row.clone(); wide.push(so_far.clone()); return eval(end.view(), wide, mut m)? } }
+        let wide = row.clone()
+        for x in items { wide.truncate(row.len()); wide.push(so_far.clone()); wide.push(x.clone()); so_far = eval(body.view(), wide, mut m)? }
+        if args.len() == 4 { if args[3] is .Lambda { body: end, .. } { wide.truncate(row.len()); wide.push(so_far.clone()); return eval(end.view(), wide, mut m)? } }
         return so_far
     }
-    if name == "array_sort" {
-        let .Lambda { body, .. } = args[1] else { return .Null }
-        return .List(merged(items, body.view(), row, mut m)?)
-    }
+    if is_own_order(name) { return in_own_order(items, args[1], name == TOLD_APART, row, mut m)? }
     if name == "map_zip_with" {
         let second = eval(args[1], row, mut m)?
         if second is .Null { return .Null }
@@ -199,8 +242,9 @@ fn call_folding(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> V
         let keys: Vec<Value> = []
         for list in [items.clone(), others.clone()] { for p in list { if p is .Record(x) { if !holds(keys, x[0]) { keys.push(x[0].clone()) } } } }
         let out: Vec<Value> = []
+        let wide = row.clone()
         for k in keys {
-            let wide = row.clone()
+            wide.truncate(row.len())
             wide.push(k.clone())
             for list in [items.clone(), others.clone()] {
                 let v: Value = .Null
@@ -217,8 +261,9 @@ fn call_folding(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> V
         let others = items_of(second)
         let .Lambda { body, .. } = args[2] else { return .Null }
         let out: Vec<Value> = []
+        let wide = row.clone()
         for i in 0..(if items.len() > others.len() { items.len() } else { others.len() }) {
-            let wide = row.clone()
+            wide.truncate(row.len())
             wide.push(if i < items.len() { items[i].clone() } else { .Null })
             wide.push(if i < others.len() { others[i].clone() } else { .Null })
             out.push(eval(body.view(), wide, mut m)?)
@@ -227,9 +272,10 @@ fn call_folding(name: str, args: Vec<Expr>, row: Vec<Value>, mut m: Memory) -> V
     }
     let .Lambda { body, .. } = args[1] else { return .Null }
     let out: Vec<Value> = []
+    let wide = row.clone()
     for p in items {
         let .Record(pair) = p else { continue }
-        let wide = row.clone()
+        wide.truncate(row.len())
         wide.push(pair[0].clone())
         wide.push(pair[1].clone())
         let v = eval(body.view(), wide, mut m)?
@@ -247,19 +293,20 @@ priv fn merged(items: Vec<Value>, by: Expr, row: Vec<Value>, mut m: Memory) -> V
     if items.len() > 31 { fail unsupported("array_sort with a lambda for more than 31 items") }
     let out: Vec<Value> = items.clone()
     if out.len() < 2 { return out }
+    let wide = row.clone()
     // Java looks for the run at the front first, and turns it when it falls.
     let run: u64 = 2
-    if order_by(out[1], out[0], by, row, mut m)? < 0 {
-        while run < out.len() { if order_by(out[run], out[run - 1], by, row, mut m)? < 0 { run += 1 } else { break } }
+    if order_by(out[1], out[0], by, mut wide, row.len(), mut m)? < 0 {
+        while run < out.len() { if order_by(out[run], out[run - 1], by, mut wide, row.len(), mut m)? < 0 { run += 1 } else { break } }
         let turned: Vec<Value> = []
         for i in 0..run { turned.push(out[run - 1 - i].clone()) }
         for i in 0..run { out[i] = turned[i].clone() }
-    } else { while run < out.len() { if order_by(out[run], out[run - 1], by, row, mut m)? >= 0 { run += 1 } else { break } } }
+    } else { while run < out.len() { if order_by(out[run], out[run - 1], by, mut wide, row.len(), mut m)? >= 0 { run += 1 } else { break } } }
     for at in run..out.len() {
         let pivot = out[at].clone()
         let left: u64 = 0
         let right = at
-        while left < right { let mid = (left + right) / 2; if order_by(pivot, out[mid], by, row, mut m)? < 0 { right = mid } else { left = mid + 1 } }
+        while left < right { let mid = (left + right) / 2; if order_by(pivot, out[mid], by, mut wide, row.len(), mut m)? < 0 { right = mid } else { left = mid + 1 } }
         let i = at
         while i > left { out[i] = out[i - 1].clone(); i -= 1 }
         out[left] = pivot
@@ -267,8 +314,9 @@ priv fn merged(items: Vec<Value>, by: Expr, row: Vec<Value>, mut m: Memory) -> V
     out
 }
 
-priv fn order_by(a: Value, b: Value, by: Expr, row: Vec<Value>, mut m: Memory) -> i64 fails { SqlError } {
-    let wide = row.clone()
+/// `wide`: the row around, of `width` values, and behind it what was compared before.
+priv fn order_by(a: Value, b: Value, by: Expr, mut wide: Vec<Value>, width: u64, mut m: Memory) -> i64 fails { SqlError } {
+    wide.truncate(width)
     wide.push(a.clone())
     wide.push(b.clone())
     match eval(by, wide, mut m)? { .Whole(n) => n, _ => fail SqlError { class: "COMPARATOR_RETURNS_NULL", message: "The comparator has returned a NULL for a comparison between ${written(a, "null")} and ${written(b, "null")}." } }

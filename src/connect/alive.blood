@@ -1,0 +1,185 @@
+/// Which columns of a step somebody above it reads, as Spark sees it: a column that nobody reads is not worked out, and its functions are not
+/// called. What cannot be told for certain is said to be so.
+namespace ferrorod
+
+/// `all`: every column but those in `but`. `names`: these for certain. `maybe`: perhaps these. `vague`: perhaps any other one too.
+/// `doubt`: a function in Python stands where Spark may do without it. All names are in small letters.
+struct Asked { all: bool = false, but: Vec<str> = [], names: Vec<str> = [], maybe: Vec<str> = [], vague: bool = false, doubt: bool = false }
+
+@derive(Eq, Copy)
+enum Life { Yes, No, Maybe }
+
+fn Asked.whole() -> Asked { Asked { all: true } }
+fn Asked.is_whole(a: Asked) -> bool { a.all && a.but.len() == 0 }
+fn Asked.is_nothing(a: Asked) -> bool { !a.all && a.names.len() == 0 && a.maybe.len() == 0 && !a.vague }
+
+/// Whether the column with this name is read. No name: only its step knows what it is called.
+fn Asked.life(a: Asked, name: Option<str>) -> Life {
+    if a.is_whole() { return .Yes }
+    let .Some(n) = name else { return if a.is_nothing() { .No } else { .Maybe } }
+    let low = n.lower()
+    if a.names.contains(low) || (a.all && !a.but.contains(low)) { return .Yes }
+    if a.vague || a.maybe.contains(low) { .Maybe } else { .No }
+}
+
+fn Asked.reads(mut a: Asked, name: str, sure: bool) { let low = name.lower(); if sure { a.names.push(low) } else { a.maybe.push(low) } }
+
+/// The same without a column that this step makes.
+fn Asked.without(a: Asked, name: str) -> Asked {
+    let low = name.lower()
+    let out = a.clone()
+    out.names.retain { x => x != low }
+    out.maybe.retain { x => x != low }
+    if out.all || out.vague { out.but.push(low) }
+    out
+}
+
+/// What is asked of the columns of a step with names that are not known here.
+fn Asked.unnamed(a: Asked) -> Asked { if a.is_whole() { Asked.whole() } else if a.is_nothing() { Asked {} } else { Asked { vague: true } } }
+
+/// `*` over the same columns. A name in `made` may be that of another item.
+fn Asked.star(mut a: Asked, above: Asked, made: Vec<str>) {
+    if above.all {
+        if a.all { let both: Vec<str> = []; for n in a.but { if above.but.contains(n) { both.push(n.clone()) } }; a.but = both } else { a.all = true; a.but = above.but.clone() }
+    }
+    for n in above.names { if made.contains(n) { a.maybe.push(n.clone()) } else { a.names.push(n.clone()) } }
+    for n in above.maybe { a.maybe.push(n.clone()) }
+    if above.vague { a.vague = true }
+}
+
+/// The rows that an expression is worked out over. `tables`: what they are called, if that is known. `folds`: some column below may be a fixed
+/// value, never NULL, or put together from others, so that Spark can work out more than this file sees.
+/// `once`: some rows below are there once for each key, so that Spark may leave out a `distinct` over them.
+struct Below { tables: Option<Vec<str>> = .None, folds: bool = true, once: bool = true }
+
+/// Whether an expression reads no column, so that Spark may work it out before and leave out what stands beside it.
+priv fn is_fixed(e: Expr) -> bool {
+    match e {
+        .Literal { .. } | .Known { .. } => true,
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => is_fixed(of.view()),
+        .Binary { left, right, .. } => is_fixed(left.view()) && is_fixed(right.view()),
+        .Call { name, args, .. } => { if is_opaque(name) { return false }; for a in args { if !is_fixed(a) { return false } }; true },
+        _ => false,
+    }
+}
+
+priv fn is_null(e: Expr) -> bool {
+    match e {
+        .Literal { value, .. } => value is .Null,
+        .Known { value, .. } => value is .Null,
+        .Cast { of, .. } => is_null(of.view()),
+        _ => false,
+    }
+}
+
+/// Whether Spark cannot look into this function: one in Python.
+priv fn is_opaque(name: str) -> bool { name == PYTHON || (!name.starts_with("\0") && !is_function(name.lower())) }
+
+priv fn is_word_of(name: str, list: str) -> bool { for w in list.split(" ") { if w == name { return true } }; false }
+
+/// Functions that need their first value, whatever it is: aggregates that Spark has no shorter way for.
+const NEEDS_VALUE: str = "sum avg mean max min first last collect_list collect_set stddev variance"
+/// Functions that put values together, from which Spark takes a part without the others.
+const PUTS_TOGETHER: str = "struct named_struct array map map_from_arrays map_from_entries create_map arrays_zip concat"
+
+/// Whether a column may be made so that Spark can tell something about it without its rows, or take it apart.
+fn may_fold(e: Expr) -> bool {
+    match e {
+        .Name { .. } | .Attr { .. } | .Star(_) => false,
+        .Unary { of, .. } | .Cast { of, .. } => is_fixed(e) || may_fold(of.view()),
+        .Binary { op, left, right } => op == "AND" || op == "OR" || op == "<=>" || is_fixed(e) || is_null(left.view()) || is_null(right.view()) || (!is_fixed(left.view()) && may_fold(left.view())) || (!is_fixed(right.view()) && may_fold(right.view())),
+        .Call { name, args, .. } => if is_opaque(name) { false } else if is_word_of(name.lower(), NEEDS_VALUE) { args.len() == 0 || may_fold(args[0]) } else { true },
+        _ => true,
+    }
+}
+
+/// Notes what an expression reads. It is `sure` only where Spark has no way around the value.
+fn Asked.add(mut a: Asked, e: Expr, sure: bool, rows: Below) {
+    let tight = sure && !rows.folds
+    match e {
+        .Literal { .. } | .Known { .. } => (),
+        .Name { of, name } => a.add_name(of, name, sure, rows),
+        .Attr { name, .. } => a.reads(name, sure),
+        .Cast { of, .. } => a.add(of.view(), sure, rows),
+        .Unary { of, .. } | .IsNull { of, .. } => a.add(of.view(), tight && !may_fold(of.view()), rows),
+        .Binary { op, left, right } => a.add_two(op, left.view(), right.view(), sure && !rows.folds, rows),
+        .Call { name, args, distinct } => a.add_call(name, args, distinct, sure, rows),
+        .Case { whens, other, .. } => {
+            let own = tight
+            for w in whens { if is_fixed(w.on) || may_fold(w.on) { own = false } }
+            for w in whens { a.add(w.on, own, rows); a.add(w.then, own, rows) }
+            a.add(other.view(), own, rows)
+        },
+        .In { of, list } => { a.add(of.view(), tight && list.len() > 0, rows); for x in list { a.add(x, tight, rows) } },
+        .Lambda { body, .. } => a.add(body.view(), false, rows),
+        .Window { args, partition, order, .. } => {
+            for x in args { a.add(x, sure && !may_fold(x), rows) }
+            for x in partition { a.add(x, sure, rows) }
+            for o in order { a.add(o.by, sure, rows) }
+        },
+        .Ready { .. } | .Star(_) | .At(_) | .Query { .. } => { a.vague = true },
+    }
+}
+
+priv fn Asked.add_name(mut a: Asked, of: str, name: str, sure: bool, rows: Below) {
+    if of == "" { a.reads(name, sure); return }
+    // `a.b` is a column of a table, or a field of a column.
+    let known = rows.tables ?? []
+    let parts = of.split("\0")
+    let table = known.contains(of.lower())
+    a.reads(name, sure && table)
+    for p in parts { a.reads(p, sure && !rows.folds && !table && parts.len() == 1 && rows.tables is .Some(_)) }
+}
+
+priv fn Asked.add_two(mut a: Asked, op: str, left: Expr, right: Expr, tight: bool, rows: Below) {
+    let logic = op == "AND" || op == "OR"
+    let own = tight && !is_null(left) && !is_null(right) && !(logic && (is_fixed(left) || is_fixed(right))) && left != right
+    a.add(left, own, rows)
+    a.add(right, own, rows)
+}
+
+priv fn Asked.add_call(mut a: Asked, name: str, args: Vec<Expr>, distinct: bool, sure: bool, rows: Below) {
+    let low = name.lower()
+    if low == "count" && !distinct && args.len() == 1 && args[0] == Expr.Star("") { return }
+    if is_opaque(name) { if !sure { a.doubt = true }; for x in args { a.add(x, sure, rows) }; return }
+    // The items of a list that is made here, each in its place.
+    if is_word_of(low, NEEDS_VALUE) || is_word_of(low, PUTS_TOGETHER) || is_generator(low) { for x in args { a.add(x, sure, rows) }; return }
+    let own = sure && !rows.folds
+    for x in args { if is_null(x) || (!is_fixed(x) && may_fold(x)) { own = false } }
+    if own && is_word_of(low, "coalesce ifnull nvl nvl2 if iff nullif decode") { for x in args { if is_fixed(x) { own = false } } }
+    for x in args { a.add(x, own, rows) }
+}
+
+/// The name of the column that an item makes, if the program gave it one.
+fn name_given(i: Item) -> Option<str> {
+    if i.name is .Some(n) { if !i.made_up { return .Some(n.clone()) } }
+    match i.what { .Name { name, .. } => .Some(name.clone()), .Attr { name, .. } => .Some(name.clone()), _ => .None }
+}
+
+/// Whether the column of an item is read.
+fn Asked.life_of(a: Asked, i: Item) -> Life { if makes_rows(i.what) { .Yes } else if i.more.len() > 0 { a.life(.None) } else { a.life(name_given(i)) } }
+
+/// Whether an item makes rows, which it does whether somebody reads them or not.
+fn makes_rows(e: Expr) -> bool { if e is .Call { name, .. } { is_generator(name.lower()) } else { false } }
+
+/// Whether it matters to an aggregate how often it sees the same row.
+fn minds_repeats(e: Expr) -> bool { if e is .Call { name, distinct, .. } { let n = name.lower(); !distinct && (n == "count" || n == "sum" || n == "avg" || n == "mean") } else { false } }
+
+test "a column that is made again is not asked for below" {
+    let a = Asked.whole().without("X")
+    assert a.life(.Some("x")) == Life.No
+    assert a.life(.Some("y")) == Life.Yes
+    assert a.life(.None) == Life.Maybe
+    let b = a.clone()
+    b.reads("x", true)
+    assert b.life(.Some("x")) == Life.Yes
+}
+
+test "what stands beside a fixed value may be left out" {
+    let a = Asked {}
+    let x: Expr = .Name { of: "", name: "x" }
+    a.add(.Call { name: "coalesce", args: [.Name { of: "", name: "y" }, .Literal { value: .Whole(1), kind: .Long }, x], distinct: false }, true, Below { folds: false })
+    assert a.life(.Some("y")) == Life.Maybe
+    assert a.life(.Some("x")) == Life.Maybe
+    assert a.life(.Some("z")) == Life.No
+}

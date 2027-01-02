@@ -1,0 +1,459 @@
+/// Rows that a program asked to keep in memory. Here nothing is kept that would not be there anyway, but a program can ask how many there are,
+/// to see that it let go of all: `getPersistentRDDs`.
+namespace ferrorod
+
+/// `id`: which call kept them. `of`: the plan without its number, or empty for the table `name`. `read`: somebody read it, and only from then on Spark has its rows.
+/// `made`: nobody has to make them whole any more. `gone`: it is let go of. `root`: the plan of the view that `of` or `name` is, as it was then. `text`: the query that this plan is.
+struct Held { id: u64 = 0, of: Vec<u8> = [], root: Vec<u8> = [], text: Option<(u64, str)> = .None, name: str = "", level: spark.connect.StorageLevel = spark.connect.StorageLevel {}, read: bool = false, part: bool = false, made: bool = false, gone: bool = false, by_name: bool = false, from: u64 = 0, to: u64 = 0 }
+
+/// In Spark a DataFrame that somebody collects itself keeps the plan that it had the first time: what is kept from then on, or no more, is nothing to it. A step above it is planned anew. So each has the
+/// turn of its first run (`Keeping.ran`), and is given what was kept at that turn. `turn` goes on with each beginning and each end.
+struct Runs {
+    now: u64 = 0,
+    ran: Map<i64, u64> = Map.new(),
+    /// The turn of the last first run: who was kept only after it is of no use to anybody when it ends.
+    last: Option<u64> = .None,
+    ended: Vec<Held> = [],
+    /// What the run before had or missed for that reason. The views that it worked out are not for others.
+    odd: Vec<Held> = [],
+}
+
+/// Who was kept at this turn.
+priv fn Held.was_there(h: Held, turn: u64) -> bool { h.from <= turn && (!h.gone || turn < h.to) }
+
+/// The turn at which a DataFrame that is collected has its plan.
+priv fn Keeping.turn_of(mut h: Keeping, r: Option<spark.connect.Relation>) -> u64 {
+    let .Some(x) = r else { return h.turns.now }
+    let .Some(id) = plan_number(x) else { return h.turns.now }
+    if h.turns.ran.get_view(id) is .Some(n) { return n + 0 }
+    if h.lent { return h.turns.now }
+    h.turns.ran.insert(id, h.turns.now)
+    h.turns.last = .Some(h.turns.now)
+    h.turns.now
+}
+
+/// The program has these DataFrames no more.
+fn Keeping.forget_runs(mut h: Keeping, gone: Vec<i64>) {
+    if h.lent { return }
+    for id in gone { let _ = h.turns.ran.remove(id) }
+    if h.turns.ran.len() == 0 { h.turns.last = .None; h.turns.ended = [] }
+}
+
+/// Lays what was kept when this DataFrame was first collected (`root`), or for all others what is kept now.
+fn Service.lay_kept(mut s: Service, root: Option<spark.connect.Relation>, plans: Vec<spark.connect.Relation>) {
+    for h in std.mem.replace(mut s.held.turns.odd, []) { s.make_readers_again(h) }
+    let turn = s.held.turn_of(if s.classic { root } else { .None })
+    let odd = s.held.other_at(turn)
+    if s.held.len() > 0 { s.lay_held(plans) }
+    if odd.len() == 0 { return }
+    for h in odd { s.make_readers_again(h); s.lay_as_then(h) }
+    s.held.turns.odd = odd
+}
+
+/// Those that are kept now and were not at that turn, and those that were and are no more.
+priv fn Keeping.other_at(h: Keeping, turn: u64) -> Vec<Held> {
+    if turn == h.turns.now { return [] }
+    let out = h.list.filter(|x| !x.gone && !x.was_there(turn))
+    for x in h.turns.ended { if x.was_there(turn) { out.push(x.clone()) } }
+    out
+}
+
+/// Lays one that is gone, and takes away one that came later, with the names of the views that are the same plan.
+priv fn Service.lay_as_then(mut s: Service, h: Held) {
+    let plans = h.plans()
+    let names: Vec<str> = []
+    for v in s.views { if v.home == "" && v.query == "" && v.made.len() > 0 && plans.contains(s.plan_named(v.name)) { names.push(v.name.lower()) } }
+    if h.gone {
+        s.lay_note(h)
+        if h.text is .Some(_) { let one = Kept_texts {}; one.hold(h); s.views.push(texts_held(one)) }
+        for n in names { if n != h.name { s.views.push(unread_held([], n)) } }
+        return
+    }
+    if h.name != "" { names.push(h.name.clone()) }
+    without_notes(mut s.views, plans, names)
+}
+
+priv fn Service.lay_note(mut s: Service, h: Held) {
+    s.views.push(unread_held(h.of, h.name))
+    if h.root.len() > 0 && h.root != h.of { s.views.push(unread_held(h.root, "")) }
+}
+
+/// What two DataFrames have in common when they are the same plan: everything but the numbers that a client gives to each step.
+fn known_by(r: spark.connect.Relation) -> Vec<u8> { without_numbers(r.encode()) }
+
+fn has_bytes(whole: [u8], part: [u8]) -> bool {
+    if part.len == 0 || part.len > whole.len { return false }
+    for at in 0..whole.len - part.len + 1 { if whole[at] == part[0] && std.bytes.eq(whole[at..at + part.len], part) { return true } }
+    false
+}
+
+/// What to remember of them. `of`: the plan. `name`: the view or the table that it is, if it is no more than that.
+fn unread_held(of: Vec<u8>, name: str) -> View { View { name: UNREAD_HELD.clone(), table: Table.of([], [], .Sure), made: of.clone(), query: name.clone() } }
+
+/// The note of all queries whose rows are kept.
+priv fn texts_held(all: Kept_texts) -> View { let v = unread_held([], ""); v.kept = all.clone(); v }
+
+priv fn sum_of_name(name: str) -> u64 { if name == "" { 0 } else { sum_of(std.bytes.of_str(name).view_of()) } }
+
+priv fn Kept_texts.hold(mut k: Kept_texts, h: Held) { if h.text is .Some((key, text)) { k.add(key, text, sum_of(if h.of.len() > 0 { h.of.view_of() } else { h.root.view_of() }), sum_of_name(h.name)) } }
+
+/// Takes away what is noted of these plans and names.
+fn without_notes(mut views: Vec<View>, plans: Vec<Vec<u8>>, names: Vec<str>) {
+    views.retain { v => v.name != UNREAD_HELD || v.kept.keys.len() > 0 || !(if v.made.len() > 0 { plans.contains(v.made) } else { names.contains(v.query) }) }
+    let (some, called) = (plans.map(|p| sum_of(p.view_of())), names.filter(|n| n != "").map(|n| sum_of_name(n)))
+    for v in mut views { if v.kept.keys.len() > 0 { v.kept.drop_these(some, called) } }
+}
+
+/// What is kept is known by the plan below the names: a view, the DataFrame that it was made from and another one with the same steps are one.
+fn Service.plan_through(s: Service, r: spark.connect.Relation) -> Vec<u8> {
+    let name = name_read(r)
+    if name == "" { known_by(r) } else { s.plan_named(name) }
+}
+
+/// The same for the name of a view of the session. Empty for a table.
+fn Service.plan_named(s: Service, name: str) -> Vec<u8> {
+    for v in s.views { if v.home == "" && v.query == "" && v.made.len() > 0 && same_name(v.name, name) {
+        let r = spark.connect.Relation.decode(v.made.view_of(), DEEP) catch { proto.Error { .. } => return [] }
+        return if same_name(name_read(r), name) { known_by(r) } else { s.plan_through(r) }
+    } }
+    []
+}
+
+/// A view whose rows are there was worked out as its plan stood then. When one of the plans that it reads is kept from now on, or no more, its rows stand in another order: they are worked out again for
+/// the next who asks, as after another setting (`read_with_these`).
+fn Service.make_readers_again(mut s: Service, h: Held) {
+    if s.held.lent { return }
+    s.unsettle()
+    s.lay_marked(MADE)
+    let plans = h.plans()
+    let found: Set<u64> = Set.new()
+    loop {
+        let more = false
+        for v in s.views {
+            if v.id == 0 || found.contains(v.id) || v.made.len() == 0 || !(v.home == "" || v.home == HIDDEN_VIEW) { continue }
+            let reads = h.name != "" && same_name(v.name, h.name) || v.sees.any(|n| found.contains(n))
+            if !reads { let own = bare_again(v.made); reads = plans.any(|p| has_bytes(own.view_of(), p.view_of())) || h.name != "" && mentions(lower_text(own.view_of()), h.name) }
+            if reads { let _ = found.insert(v.id + 0); more = true }
+        }
+        if !more { break }
+    }
+    for v in mut s.views {
+        if !found.contains(v.id) || !v.may_wait_again() { continue }
+        let gone = false
+        for n in v.sees { if !s.rest.has_mark("#$n") { gone = true } }
+        if !gone { v.wait_again() }
+    }
+    if !s.laid { s.put_back() }
+}
+
+/// The query that a plan is, if it is no more than a text, and what it is known by.
+priv fn text_of_plan(plan: Vec<u8>) -> Option<(u64, str)> needs { std.tasks.Tasks, Python } {
+    if plan.len() == 0 { return .None }
+    let r = spark.connect.Relation.decode(plan.view_of(), DEEP) catch { proto.Error { .. } => return .None }
+    let .Some(.Sql(q)) = r.rel_type else { return .None }
+    if q.args.len() + q.pos_args.len() + q.named_arguments.len() + q.pos_arguments.len() > 0 { return .None }
+    try { .Some((key_of(parse(q.query)?), q.query.clone())) } catch { SqlError { .. } => .None }
+}
+
+/// Nobody keeps the rows of this plan any more: after unpersist, uncacheTable, and where a view that is this plan goes.
+fn Service.keep_no_more(mut s: Service, plan: Vec<u8>) {
+    loop {
+        let .Some(i) = s.held.find(plan) else { break }
+        let one = s.held.list[i].clone()
+        s.make_readers_again(one)
+        let name = s.held.list[i].name.clone()
+        let by_name = s.held.list[i].by_name
+        s.held.let_go(i)
+        if s.held.lent { break }
+        if by_name { for v in mut s.views { if v.cached && same_name(v.name, name) { v.cached = false } } }
+    }
+    if plan.len() > 0 { without_notes(mut s.views, [plan.clone()], []) }
+}
+
+/// The same for what is kept by the name of a view, where another one takes that name. A DataFrame with the same steps that is kept for itself stays.
+fn Service.keep_no_more_by(mut s: Service, name: str) {
+    for i in s.held.tables.get(name.lower()) ?? [] {
+        let one = s.held.list[i].clone()
+        if one.gone { continue }
+        s.make_readers_again(one)
+        s.held.let_go(i)
+    }
+}
+
+/// A text with DataFrames makes a view of each for a moment, and drops it again. So their rows are kept no more.
+fn Service.drop_given(mut s: Service, r: spark.connect.Relation) {
+    if s.held.len() == 0 { return }
+    let .Some(.WithRelations(x)) = r.rel_type else { return }
+    for y in x.view().references { if y.rel_type is .Some(.SubqueryAlias(a)) { { let a_in = a.view(); if a_in.input is .Some(of) { s.keep_no_more(s.plan_through(of.view())) } } } }
+}
+
+/// The name of a view or table that a plan is.
+priv fn name_read(r: spark.connect.Relation) -> str {
+    if r.rel_type is .Some(.Read(x)) { if x.read_type is .Some(.NamedTable(n)) { let parts = name_parts(n.unparsed_identifier) catch { SqlError { .. } => return "" }; return parts[parts.len() - 1].lower() } }
+    ""
+}
+
+/// Whether this step is one whose rows are kept and not there yet.
+fn is_unread_held(r: spark.connect.Relation, views: Vec<View>) -> bool {
+    let any = false
+    for v in views { any = any || v.name == UNREAD_HELD && v.made.len() > 0 }
+    if !any { return false }
+    let of = known_by(r)
+    for v in views { if v.name == UNREAD_HELD && v.made == of { return true } }
+    false
+}
+
+/// `cache` and `persist`. Spark only warns when it has these rows already.
+fn Service.hold(mut s: Service, r: spark.connect.Relation, level: Option<spark.connect.StorageLevel>) needs { std.tasks.Tasks, Python } {
+    let (of, root) = (known_by(r), s.plan_through(r))
+    if !(s.held.find(of) is .None) || !(s.held.find(root) is .None) { return }
+    s.born += 1
+    let one = Held { name: name_read(r), id: s.born, of: of.clone(), text: text_of_plan(root), root, level: match level { .Some(l) => l.clone(), .None => spark.connect.StorageLevel { use_disk: true, use_memory: true, deserialized: true, replication: 1 } } }
+    s.make_readers_again(one)
+    s.held.add(one)
+}
+
+/// Notes which of them somebody reads with this plan, also through the views that it names.
+fn Service.note_read(mut s: Service, r: spark.connect.Relation) {
+    if s.held.unread == 0 { return }
+    // A plan that is kept is read only by who has the same steps. A view or table that is kept is read by its name.
+    for p in s.plans_below(r) { for i in s.held_in(p) { if s.held.list[i].by_name || s.held.list[i].of.len() > 0 && has_bytes(p.view_of(), s.held.list[i].of.view_of()) { s.held.was_read(i) } } }
+}
+
+/// Those that this plan reads itself.
+priv fn Service.held_in(s: Service, plan: Vec<u8>) -> Vec<u64> {
+    let out = s.held.in_plan(plan.view_of())
+    if s.held.tables.len() > 0 {
+        let text = lower_text(plan.view_of())
+        for v in s.views { let n = v.name.lower(); if s.held.tables.contains(n) && mentions(text, n) { for i in s.held.tables.get(n) ?? [] { out.push(i + 0) } } }
+    }
+    out
+}
+
+/// The same as `note_made`, if the last answer is no error. Else the next who reads them makes them again.
+fn Service.note_if_made(mut s: Service, r: spark.connect.Relation) {
+    let went = if s.last is .Some(k) { k.wrong is .None } else { false }
+    if went { s.note_made(r) }
+}
+
+/// Notes that the rows which this plan reads are there from now on.
+fn Service.note_made(mut s: Service, r: spark.connect.Relation) {
+    if s.held.unmade == 0 { return }
+    for p in s.plans_below(r) { for i in s.held_in(p) { s.held.was_made(i) } }
+}
+
+/// The plan and those of the views that it reads.
+priv fn Service.plans_below(mut s: Service, r: spark.connect.Relation) -> Vec<Vec<u8>> {
+    let plans: Vec<Vec<u8>> = [known_by(r)]
+    let done: Vec<u64> = []
+    let at: u64 = 0
+    while at < plans.len() {
+        let text = lower_text(plans[at].view_of())
+        s.lay_text(text, true)
+        for id in s.seen_by(text) { if !done.contains(id) { done.push(id + 0); for v in s.views { if v.id == id && v.made.len() > 0 { plans.push(bare_again(v.made)) } } } }
+        at += 1
+    }
+    plans
+}
+
+/// The numbers of those that Spark would have in memory now.
+fn Service.held_now(s: Service) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    for h in s.held.list { if h.gone { continue }; i += 1; if h.read { out.push("$i") } }
+    // A checkpoint on this computer keeps its rows too, until its DataFrame is gone.
+    for v in s.views { if v.home == KEPT_HOME && !v.said_far() { out.push("${1000 + v.id}") } }
+    for k in s.rest.with_mark("h$KEPT_HOME") { if s.rest.at.get_view(k) is .Some(v) { if !v.said_far() { out.push("${1000 + v.id}") } } }
+    std.text.join(out, " ")
+}
+
+/// Whether this is a checkpoint in a folder, which leaves nothing in memory.
+priv fn View.said_far(v: View) -> bool { !(v.said(FAR) is .None) }
+const FAR: str = "\0far"
+
+/// What is kept of a view that is gone, or is another one now, is not what the plans with its name read.
+fn Service.forget_unread(mut s: Service, name: str) {
+    if s.held.list.len() == 0 { return }
+    s.held.forget(name.lower())
+    s.views.retain { v => v.name != UNREAD_HELD }
+}
+
+/// All that programs asked to keep. A plan is looked up in it by its bytes: `of` has their hashes, `sizes` how many plans have so many bytes.
+/// `words`: what stands in them. `tables`: those that are no more than a view or a table, by its name. `unread`, `unmade`: how many are still to be read, and made.
+struct Keeping {
+    list: Vec<Held> = [],
+    dead: u64 = 0,
+    of: Map<u64, Vec<u64>> = Map.new(),
+    sizes: Map<u64, u64> = Map.new(),
+    words: Map<str, Vec<u64>> = Map.new(),
+    /// How many of them read each of these leaves. The leaves of a part are leaves of the whole (`a_part_has_its_leaves` in spec/Reads.lean): a plan without any of them needs no look at its steps.
+    leaves: Map<u64, u64> = Map.new(),
+    tables: Map<str, Vec<u64>> = Map.new(),
+    /// The queries among them that are no more than a text: another text may have them inside.
+    texts: Kept_texts = Kept_texts {},
+    unread: u64 = 0,
+    unmade: u64 = 0,
+    turns: Runs = Runs {},
+    /// The run for the report has it, and changes nothing.
+    lent: bool = false,
+}
+
+fn Keeping.len(h: Keeping) -> u64 { h.list.len() - h.dead }
+
+priv fn sum_of(data: [u8]) -> u64 { std.Hash.hash(data) }
+
+fn Keeping.add(mut h: Keeping, move one: Held) {
+    if h.lent { return }
+    if one.from == 0 { h.turns.now += 1; one.from = h.turns.now }
+    let i = h.list.len()
+    for of in one.plans() {
+        h.of.push_entry(sum_of(of.view_of()), i)
+        let n = (h.sizes.get(of.len()) ?? 0) + 1
+        h.sizes.insert(of.len(), n)
+        for w in words_in(lower_text(of.view_of())) { h.words.push_entry(w.clone(), i) }
+        for x in ends_of_plan(of) { h.leaves.insert(x, (h.leaves.get(x) ?? 0) + 1) }
+    }
+    // Also a plan that is no more than a view or a table: a text reads it by its name.
+    if one.name != "" { h.tables.push_entry(one.name.clone(), i) }
+    h.texts.hold(one)
+    h.unread += 1
+    h.unmade += 1
+    h.list.push(one)
+}
+
+/// The one with this plan.
+fn Keeping.find(h: Keeping, of: Vec<u8>) -> Option<u64> {
+    if of.len() == 0 || h.of.len() == 0 { return .None }
+    let .Some(all) = h.of.get_view(sum_of(of.view_of())) else { return .None }
+    for i in all { if h.list[i].of == of || h.list[i].root == of { return .Some(i + 0) } }
+    .None
+}
+
+/// Those whose plan is a part of this one. Each part of a plan stands behind the number of its bytes, so only parts of the right size are looked up.
+fn Keeping.in_plan(h: Keeping, plan: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if h.of.len() == 0 { return out }
+    for from in 0..plan.len + 1 {
+        let (at, size) = (0u64, plan.len + 0)
+        if from > 0 {
+            at = from - 1
+            size = varint(plan, mut at) catch { Broken { .. } => continue }
+            if size > plan.len - at { continue }
+        }
+        if !h.sizes.contains(size) { continue }
+        let part = plan[at..at + size]
+        let .Some(all) = h.of.get_view(sum_of(part)) else { continue }
+        for i in all { if (std.bytes.eq(h.list[i].of.view_of(), part) || std.bytes.eq(h.list[i].root.view_of(), part)) && !out.contains(i) { out.push(i + 0) } }
+    }
+    out
+}
+
+priv fn Keeping.was_read(mut h: Keeping, i: u64) { if !h.list[i].read && !h.lent { h.list[i].read = true; h.unread -= 1 } }
+priv fn Keeping.was_made(mut h: Keeping, i: u64) { if !h.list[i].made && !h.lent { h.list[i].made = true; h.unmade -= 1 } }
+
+priv fn Keeping.unlisted(mut h: Keeping, i: u64) {
+    if h.lent { return }
+    let plans = h.list[i].plans()
+    h.texts.drop_these(plans.map(|p| sum_of(p.view_of())), [])
+    h.list[i].of = []
+    h.list[i].root = []
+    for of in plans {
+        let _ = h.of.modify(sum_of(of.view_of()), |mut all| { all.retain { k => k != i } })
+        let n = (h.sizes.get(of.len()) ?? 1) - 1
+        if n == 0 { let _ = h.sizes.remove(of.len()) } else { h.sizes.insert(of.len(), n) }
+        for w in words_in(lower_text(of.view_of())) { let _ = h.words.modify(w, |mut all| { all.retain { k => k != i } }) }
+        for x in ends_of_plan(of) { let n = (h.leaves.get(x) ?? 1) - 1; if n == 0 { let _ = h.leaves.remove(x) } else { h.leaves.insert(x, n) } }
+    }
+}
+
+/// By which plans it is found.
+priv fn Held.plans(h: Held) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for of in [h.of.clone(), h.root.clone()] { if of.len() > 0 && !out.contains(of) { out.push(of.clone()) } }
+    out
+}
+
+/// Notes the turn at which it ends, where a DataFrame may have its plan from before.
+fn Keeping.end(mut h: Keeping, i: u64) {
+    h.turns.now += 1
+    let .Some(n) = h.turns.last else { return }
+    if n < h.list[i].from { return }
+    let one = h.list[i].clone()
+    one.gone = true
+    one.to = h.turns.now
+    h.turns.ended.push(one)
+}
+
+/// Nobody wants it kept any more.
+fn Keeping.let_go(mut h: Keeping, i: u64) {
+    if h.lent { return }
+    h.end(i)
+    h.unlisted(i)
+    let _ = h.tables.modify(h.list[i].name, |mut all| { all.retain { k => k != i } })
+    h.was_read(i)
+    h.was_made(i)
+    h.list[i].gone = true
+    h.dead += 1
+    if h.dead < 16 || h.dead * 2 < h.list.len() { return }
+    let left = Keeping { turns: std.mem.replace(mut h.turns, Runs {}) }
+    for x in std.mem.replace(mut h.list, []) { if !x.gone { let (read, made) = (x.read, x.made); left.add(x.clone()); let k = left.list.len() - 1; if read { left.was_read(k) }; if made { left.was_made(k) } } }
+    h = left
+}
+
+/// A view of this name is another one now. What was kept stays, but no plan is the same as that one any more: who keeps the new view keeps other rows.
+priv fn Keeping.forget(mut h: Keeping, own: str) {
+    let words = words_in(own)
+    let some: Vec<u64> = if words.len() > 0 { h.words.get(words[0]) ?? [] } else { in_places(h.list.len()) }
+    for i in some { if names_word(lower_text(h.list[i].of.view_of()), own) { h.unlisted(i); h.was_made(i) } }
+    for i in h.tables.get(own) ?? [] { h.was_made(i) }
+}
+
+/// Lays what is kept beside the views, where these plans or the views that are out read it, and the names of the views that are the same plan.
+fn Service.lay_held(mut s: Service, plans: Vec<spark.connect.Relation>) {
+    let found: Set<u64> = Set.new()
+    let names: Vec<(u64, str)> = []
+    let all: Vec<Vec<u8>> = []
+    for r in plans { let made = r.encode(); if ends_of_plan(made).any(|x| s.held.leaves.contains(x)) { all.append_move(plans_apart(made)) } }
+    for v in s.views {
+        if v.opens(false) { all.push(bare_again(v.made)) }
+        for i in s.held.tables.get(v.name.lower()) ?? [] { let _ = found.insert(i + 0) }
+        if v.home == "" && v.query == "" && v.made.len() > 0 { if s.held.find(s.plan_named(v.name)) is .Some(i) { let _ = found.insert(i); names.push((i, v.name.lower())) } }
+    }
+    for a in all { for i in s.held.in_plan(a.view_of()) { let _ = found.insert(i) } }
+    s.views.retain { v => v.name != UNREAD_HELD }
+    if s.held.texts.keys.len() > 0 { s.views.push(texts_held(s.held.texts)) }
+    for i in found.items() {
+        let h = s.held.list[i].clone()
+        s.lay_note(h)
+    }
+    for (i, name) in names { if s.held.list[i].name != name { s.views.push(unread_held([], name)) } }
+}
+
+/// The plan of a view without the numbers of its steps.
+fn bare_again(made: Vec<u8>) -> Vec<u8> { without_numbers(made) }
+
+/// Whether a text has this name as a word of its own.
+priv fn names_word(text: str, name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > text.len() { return false }
+    for at in 0..text.len() - n + 1 {
+        if text.byte(at) != name.byte(0) || text[at..at + n] != name { continue }
+        if (at == 0 || !is_word_byte(text.byte(at - 1))) && (at + n == text.len() || !is_word_byte(text.byte(at + n))) { return true }
+    }
+    false
+}
+
+priv fn is_word_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' }
+
+/// A view or a table is kept by its name from now on, or no more.
+fn Service.hold_named(mut s: Service, own: str, yes: bool) needs { std.tasks.Tasks, Python } {
+    for i in s.held.tables.get(own) ?? [] { s.held.was_made(i) }
+    for i in s.held.tables.get(own) ?? [] { if s.held.list[i].by_name { s.held.let_go(i); break } }
+    without_notes(mut s.views, [], [own.clone()])
+    let root = s.plan_named(own)
+    if !yes || !(s.held.find(root) is .None) { return }
+    let one = Held { name: own.clone(), by_name: true, text: text_of_plan(root), root }
+    s.make_readers_again(one)
+    s.held.add(one)
+    s.views.push(unread_held([], own))
+}

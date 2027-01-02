@@ -30,7 +30,7 @@ fn variables_of(known: Vec<Column>, views: Vec<View>) -> Option<Change> {
 }
 
 /// The query with the values of the row around it.
-fn with_outer(q: Select, known: Vec<Column>, views: Vec<View>) -> Option<Select> needs { std.tasks.Tasks } fails { SqlError } {
+fn with_outer(q: Select, known: Vec<Column>, views: Vec<View>) -> Option<Select> needs { std.tasks.Tasks, Python } fails { SqlError } {
     if outer_of(known, views) is .None { return .None }
     let items: Vec<Item> = []
     // The name of an earlier item goes before what is around.
@@ -55,13 +55,14 @@ fn with_outer(q: Select, known: Vec<Column>, views: Vec<View>) -> Option<Select>
 }
 
 /// The name of an unnamed item that uses variables, or None when it cannot be told.
-priv fn with_variables(e: Expr, c: Change) -> Option<str> needs { std.tasks.Tasks } {
+priv fn with_variables(e: Expr, c: Change) -> Option<str> needs { std.tasks.Tasks, Python } {
     let .Outer { known, columns, row } = c else { return .None }
     let all = known.clone()
     let others: Vec<Column> = []
     let cells: Vec<Value> = []
     for i in 0..columns.len() {
         if columns[i].of != VARIABLES { others.push(columns[i].clone()); cells.push(row[i].clone()); continue }
+        // A value that has no literal keeps the name of its variable out of the title.
         let text = try { literal_text(row[i], columns[i].kind)? } catch { SqlError { .. } => continue }
         all.push(Column { of: AS_VARIABLE, name: "variablereference(system.session.${columns[i].name}=$text)", kind: columns[i].kind.clone(), nullable: true })
     }
@@ -71,11 +72,12 @@ priv fn with_variables(e: Expr, c: Change) -> Option<str> needs { std.tasks.Task
         // What only the row around has is written in another way.
         if changed(what, .Outer { known: all.clone(), columns: others.clone(), row: cells.clone() })? != what { return .None }
         .Some(title(what, Scope.of(all, false))?)
+    // Only a title: without it the item has the name that it would have anyway.
     } catch { SqlError { .. } => .None }
 }
 
 /// A value as Spark writes it in SQL.
-priv fn literal_text(v: Value, t: Type) -> str fails { SqlError } {
+fn literal_text(v: Value, t: Type) -> str fails { SqlError } {
     if v is .Null { return "CAST(NULL AS ${sql_name(t)})" }
     match t {
         .Int => text_of(cast(v, .Text)?),
@@ -87,11 +89,11 @@ priv fn literal_text(v: Value, t: Type) -> str fails { SqlError } {
         .Date => "DATE '${text_of(cast(v, .Text)?)}'",
         .Text => "'${text_of(v).replace("\\", "\\\\").replace("'", "\\'")}'",
         .List { of, .. } => { let all: Vec<str> = []; for x in items_of(v) { all.push(literal_text(x, of.view())?) }; "ARRAY(${std.text.join(all, ", ")})" },
-        _ => fail unsupported("this item without an alias"),
+        _ => fail unsupported("this item without an alias (a value of the type ${sql_name(t)})"),
     }
 }
 
-fn sorted_outer(sorting: Vec<Order>, known: Vec<Column>, views: Vec<View>) -> Vec<Order> needs { std.tasks.Tasks } fails { SqlError } {
+fn sorted_outer(sorting: Vec<Order>, known: Vec<Column>, views: Vec<View>) -> Vec<Order> needs { std.tasks.Tasks, Python } fails { SqlError } {
     let c = outer_of(known, views)
     let out: Vec<Order> = []
     for o in sorting { out.push(Order { by: if c is .Some(x) { changed(o.by, x)? } else { o.by.clone() }, down: o.down, nulls_first: o.nulls_first }) }
@@ -114,8 +116,17 @@ priv fn around(views: Vec<View>, columns: Vec<Column>, row: Vec<Value>) -> Vec<V
             if !hidden { all.push(v.table.columns[i].clone()); cells.push(r[i].clone()) }
         }
     }
-    out.push(View { name: OUTER, table: Table.of(all, [cells], false), home: NEEDS_FILE })
+    out.push(View { name: OUTER, table: Table.of(all, [cells], .Sure), home: NEEDS_FILE })
     out
+}
+
+/// The same views for another row around the query. Only that row is new, since the views may hold all tables.
+priv fn turn_to(mut seen: Vec<View>, row: Vec<Value>) {
+    let last = seen.len() - 1
+    let cells = row.clone()
+    let old = seen[last].table.own_row(0)
+    for i in row.len()..old.len() { cells.push(old[i].clone()) }
+    seen[last].table = Table.of(seen[last].table.columns.clone(), [cells], .Sure)
 }
 
 /// The views for a query inside of this one, which sees the rows of this one but not what is around both.
@@ -127,7 +138,7 @@ fn nearest(views: Vec<View>) -> Vec<View> {
         let row: Vec<Value> = []
         let all = v.table.own_row(0)
         for i in 0..all.len() { if v.table.columns[i].of == VARIABLES { keep.push(v.table.columns[i].clone()); row.push(all[i].clone()) } }
-        if keep.len() > 0 { out.push(View { name: OUTER, table: Table.of(keep, [row], false), home: NEEDS_FILE }) }
+        if keep.len() > 0 { out.push(View { name: OUTER, table: Table.of(keep, [row], .Sure), home: NEEDS_FILE }) }
     }
     out
 }
@@ -146,7 +157,7 @@ priv fn without_variables(views: Vec<View>, columns: Vec<Column>) -> Vec<View> {
             if c.of == VARIABLES { for x in columns { if same_name(x.name, c.name) { hidden = true } } }
             if !hidden { keep.push(c); row.push(all[i].clone()) }
         }
-        if keep.len() > 0 { out.push(View { name: OUTER, table: Table.of(keep, [row], false), home: NEEDS_FILE }) }
+        if keep.len() > 0 { out.push(View { name: OUTER, table: Table.of(keep, [row], .Sure), home: NEEDS_FILE }) }
     }
     out
 }
@@ -172,11 +183,12 @@ priv fn is_missing(e: SqlError) -> bool { e.class.starts_with("UNRESOLVED_COLUMN
 
 /// `WHERE own = around` in a query that is asked for every row around it: the table that it reads, and for each row around it
 /// the rows of that table which can be good. The condition is still asked, so this only leaves out what it would.
-priv fn shared_out(q: Select, t: Table, columns: Vec<Column>, views: Vec<View>, mut m: Memory) -> Option<(Table, Vec<Vec<u64>>)> needs { std.tasks.Tasks } {
+priv fn shared_out(q: Select, t: Table, columns: Vec<Column>, views: Vec<View>, mut m: Memory) -> Option<(Table, Vec<Vec<u64>>)> needs { std.tasks.Tasks, Python } {
     let .Some(filter) = q.filter else { return .None }
     if q.with.len() > 0 || q.more.len() > 0 || q.order.len() > 0 || q.skip > 0 || !(q.limit is .None) || t.count < 8 || has_chance(filter) { return .None }
     // The order in a set depends on how many rows there were.
     for i in q.items { if tells_parts(i.what) { return .None } }
+    // Every arm here gives up a shorter way. The query is then asked for each row, and has the error itself.
     let own = try { load(q.source, views, Reads.everything())? } catch { SqlError { .. } => return .None }
     let pairs: Vec<(Expr, Expr)> = []
     equal_parts(filter, mut pairs)
@@ -184,12 +196,12 @@ priv fn shared_out(q: Select, t: Table, columns: Vec<Column>, views: Vec<View>, 
         for turn in 0u64..2 {
             let near = if turn == 0 { p.0.clone() } else { p.1.clone() }
             let far = if turn == 0 { p.1.clone() } else { p.0.clone() }
-            let a_there: Option<Bound> = try { .Some(bind(near, Scope.of(own.columns, m.zone.old))?) } catch { SqlError { .. } => .None }
+            let a_there: Option<Bound> = try { .Some(bind(near, Scope.of(own.columns, m.zone.old, m.zone.asks))?) } catch { SqlError { .. } => .None }
             let .Some(a) = a_there else { continue }
             // A name that the query itself has means its own.
-            let hidden = try { let _ = bind(far, Scope.of(own.columns, m.zone.old))?; true } catch { e => !is_missing(e) }
+            let hidden = try { let _ = bind(far, Scope.of(own.columns, m.zone.old, m.zone.asks))?; true } catch { e => !is_missing(e) }
             if hidden { continue }
-            let b_there: Option<Bound> = try { .Some(bind(far, Scope.of(columns, m.zone.old))?) } catch { SqlError { .. } => .None }
+            let b_there: Option<Bound> = try { .Some(bind(far, Scope.of(columns, m.zone.old, m.zone.asks))?) } catch { SqlError { .. } => .None }
             let .Some(b) = b_there else { continue }
             if a.kind != b.kind { continue }
             let x_there: Option<Col> = try { .Some(column(a.what, own.cols, own.count, mut m)?) } catch { SqlError { .. } => .None }
@@ -207,6 +219,101 @@ priv fn shared_out(q: Select, t: Table, columns: Vec<Column>, views: Vec<View>, 
         }
     }
     .None
+}
+
+/// Spark makes a join of a query that uses the row around it. What its WHERE says of its own columns alone is asked of all its rows before they meet, so a row that no row around it
+/// would have asked for can fail as well.
+priv fn fail_below(q: Select, t: Table, views: Vec<View>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(filter) = q.filter else { return }
+    if t.count == 0 || q.with.len() > 0 || q.more.len() > 0 { return }
+    let parts: Vec<Expr> = []
+    parts_in(filter, mut parts)
+    // It is looked at without a row before any is read.
+    let shape = load(q.source, without_rows(views, false), Reads.everything()) catch { SqlError { .. } => return }
+    let m = Memory.of(views)
+    let (own, risk): (Option<Expr>, bool) = (.None, false)
+    for e in parts {
+        if !may_be_early(e) || has_chance(e) { continue }
+        let x = bound_only(e, Scope.of(shape.columns, m.zone.old, m.zone.asks)) catch { SqlError { .. } => continue }
+        risk = risk || may_fail(x)
+        own = also(own, e)
+    }
+    if !risk { return }
+    let all = load(q.source, views, Reads.everything()) catch { SqlError { .. } => return }
+    let .Some(e) = own else { return }
+    let x = bound_only(e, Scope.of(all.columns, m.zone.old, m.zone.asks)) catch { SqlError { .. } => return }
+    let _ = kept_by(x, all.cols, all.count, mut m) catch { e => { fail_of_row(e)?; in_places(0) } }
+}
+
+/// What a positive EXISTS or IN asks only of the row around it goes below the join that it becomes, so it is asked of every row that the plain conditions leave.
+/// A list without rows is found first, and then no row is worked out.
+fn rows_around_fail(filter: Expr, t: Table, views: Vec<View>, mut m: Memory) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if t.count == 0 || is_dry(views) || !asks_inside(filter) { return }
+    let (parts, asked): (Vec<Expr>, Vec<Expr>) = ([], [])
+    parts_in(filter, mut parts)
+    let own: Option<Expr> = .None
+    let outer = Scope.of(t.columns, m.zone.old, m.zone.asks)
+    for e in parts {
+        let .Some(of) = query_joined(e) else { continue }
+        let .Some(f) = of.filter else { continue }
+        let shape = load(of.source, without_rows(views, false), Reads.everything()) catch { SqlError { .. } => continue }
+        for c in asked_around(f, Scope.of(shape.columns, m.zone.old, m.zone.asks), outer) { own = also(own, c) }
+        asked.push(e.clone())
+    }
+    let .Some(x) = own else { return }
+    if !may_fail(x) { return }
+    let .Some(sure) = asks_every_row(asked, t, views, mut m) else { return }
+    let _ = kept_by(x, t.cols, t.count, mut m) catch { e => {
+        if sure { fail_of_row(e)? } else if is_of_a_row(e) { m.told_open("a query in WHERE that asks the row around it what fails", "whether Spark asks it of every row")? }
+        in_places(0)
+    } }
+}
+
+/// Of the condition of a query inside: what reads the row around it alone, bound to that.
+priv fn asked_around(filter: Expr, inner: Scope, outer: Scope) -> Vec<Expr> {
+    let (parts, out): (Vec<Expr>, Vec<Expr>) = ([], [])
+    parts_in(filter, mut parts)
+    for c in parts {
+        if !may_be_early(c) || has_chance(c) || asks_inside(c) || (try { let _ = bind(c, inner)?; true } catch { x => !is_missing(x) }) { continue }
+        out.push(bound_only(c, outer) catch { SqlError { .. } => continue })
+    }
+    out
+}
+
+/// Whether Spark asks this of every row, or nobody knows. `None`: it asks no row, as a list is empty.
+priv fn asks_every_row(asked: Vec<Expr>, t: Table, views: Vec<View>, mut m: Memory) -> Option<bool> needs { std.tasks.Tasks, Python } {
+    let around = without_variables(views, t.columns)
+    let sure = true
+    for e in asked {
+        if e is .Binary { .. } { if query_joined(e) is .Some(of) { sure = sure && !is_never_null(of) && (load(of.source, views, Reads.everything()) catch { SqlError { .. } => return .None }).count > 0 } }
+        if list_joined(e, around) is .Some(list) { if (run(list, around, true) catch { SqlError { .. } => return .None }).count == 0 { return .None } }
+    }
+    .Some(sure)
+}
+
+/// A count is no NULL for a row that finds nothing, and who adds to what a query gives may also see to its NULL.
+priv fn is_never_null(of: Select) -> bool { of.items.any(|i| !is_null_of_nothing(i.what)) }
+
+priv fn is_null_of_nothing(e: Expr) -> bool {
+    match e {
+        .Call { name: "max" | "min" | "sum" | "avg", .. } => true,
+        .Binary { op: "+" | "-" | "*", left, right } => is_null_of_nothing(left.view()) && (right.view() is .Literal { .. }),
+        _ => false,
+    }
+}
+
+/// The query of a positive IN or EXISTS.
+priv fn query_joined(e: Expr) -> Option<Select> {
+    match e {
+        .In { list, .. } => if list.len() == 1 { if list[0] is .Query { of, .. } { .Some(of.view().to_owned()) } else { .None } } else { .None },
+        // A row for which the query gives NULL is gone too: see `is_never_null`.
+        .Binary { op: "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=", left, right } => {
+            let of = if left.view() is .Query { of, .. } { of.view().to_owned() } else if right.view() is .Query { of, .. } { of.view().to_owned() } else { return .None }
+            .Some(of)
+        },
+        .Call { name, args, .. } => if name == FOUND { query_joined(args[0]) } else if name == "\0exists" { if args[0] is .Query { of, .. } { .Some(of.view().to_owned()) } else { .None } } else { .None },
+        _ => .None,
+    }
 }
 
 priv fn equal_parts(e: Expr, mut out: Vec<(Expr, Expr)>) {
@@ -227,8 +334,58 @@ priv fn tells_parts(e: Expr) -> bool {
     }
 }
 
+/// Whether the answer of `a IN (...)` can be NULL because of `a`.
+priv fn is_open(asked: Expr, shape: Table, columns: Vec<Column>, views: Vec<View>) -> bool fails { SqlError } {
+    let .In { of, .. } = asked else { return false }
+    let here = Scope.of(columns, Memory.of(views).zone.old, Memory.of(views).zone.asks)
+    let b = bind(.In { of: Box.new(of.view().to_owned()), list: [.Known { value: .Null, kind: shape.columns[0].kind.clone(), nullable: true }] }, here)?
+    b.nullable && bind(of.view(), here)?.nullable
+}
+
+/// The answers of the query `of` in `q`, asked for each row by itself.
+priv fn one_by_one(q: Expr, of: Select, t: Table, views: Vec<View>, mut nullable: bool) -> Vec<Value> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let columns = t.columns.clone()
+    let values: Vec<Value> = []
+    let m = Memory.of(views)
+    let shares = shared_out(of, t, columns, views, mut m)
+    let one = own_select(of)
+    let seen = around(views, columns, { let none: Vec<Value> = []; for _ in columns { none.push(.Null) }; none })
+    for i in 0..t.count {
+        let row = t.row(i)?[0..columns.len()].to_vec()
+        if shares is .Some(x) { one.source = .Given(x.0.pick(x.1[i], x.0.stands)) }
+        turn_to(mut seen, row)
+        let got = run(if shares is .Some(_) { one } else { of }, seen)?
+        match q {
+            .Query { .. } => {
+                if got.count > 1 { fail SqlError { class: "SCALAR_SUBQUERY_TOO_MANY_ROWS", message: "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned by a subquery used as an expression." } }
+                values.push(if got.count == 0 { .Null } else { got.cols[0].at(0) })
+            },
+            .In { of: what, .. } => {
+                let list: Vec<Expr> = []
+                for v in got.cols[0].values()? { list.push(.Known { value: v.clone(), kind: got.columns[0].kind.clone(), nullable: true }) }
+                if list.len() == 0 { values.push(.Bool(false)); continue }
+                if got.columns.len() > 1 {
+                    let lines: Vec<Expr> = []
+                    for k in 0..got.count { lines.push(known_row(got, k)) }
+                    values.push(eval(bind(in_rows(what.view(), lines)?, Scope.of(columns, m.zone.old, m.zone.asks))?.what, row, mut m)?)
+                    nullable = true
+                    continue
+                }
+                let b = bind(.In { of: Box.new(what.view().to_owned()), list }, Scope.of(columns, m.zone.old, m.zone.asks))?
+                if b.nullable { let own = bind(what.view(), Scope.of(columns, m.zone.old, m.zone.asks))?; nullable = nullable || own.nullable }
+                values.push(eval(b.what, row, mut m)?)
+            },
+            _ => values.push(.Bool(got.count > 0)),
+        }
+    }
+    values
+}
+
 /// The expression with a column in place of every query that uses the row around it. The new columns are added to the table.
-fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } { let met: Vec<Groups_met> = []; answered_by(e, mut t, views, mark, mut met)? }
+
+/// `met`: takes in the groups that the rows were joined with, for the queries where that is so.
+fn answered_by(e: Expr, mut t: Table, views: Vec<View>, mark: str, mut met: Vec<Groups_met>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
     let found: Vec<Expr> = []
     queries_in(e, mut found)
     let out = e.clone()
@@ -242,12 +399,16 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr nee
             _ => continue,
         }
         // A column around the query goes before a variable, so that a query with the name of one is not alone.
-        let alone = try { let _ = run(of, without_variables(views, columns))?; true } catch { x => if is_missing(x) { false } else { fail x } }
+        // No rows are needed to see that.
+        let alone = try { let _ = run(of, without_rows(without_variables(views, columns), false))?; true } catch { x => if is_missing(x) { false } else { fail x } }
         if alone { continue }
+        // Nobody sees how the columns of such a query are called.
+        for i in 0..of.items.len() { if of.items[i].name is .None && of.items[i].more.len() == 0 && !(of.items[i].what is .Star(_)) { of.items[i].name = .Some("\0own$i") } }
+        refuse_first_rows(of, t, views)?
         // Once without values, to learn the type.
         let nothing: Vec<Value> = []
         for _ in columns { nothing.push(.Null) }
-        let shape = run(of, around(views, columns, nothing))?
+        let shape = run(of, without_rows(around(views, columns, nothing), false))?
         let kind: Type = .Bool
         let nullable = false
         if q is .Query { .. } {
@@ -255,38 +416,11 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr nee
             kind = shape.columns[0].kind.clone()
             nullable = true
         } else if q is .In { .. } { nullable = shape.columns[0].nullable }
-        let values: Vec<Value> = []
-        let m = Memory.of(views)
-        let shares = shared_out(of, t, columns, views, mut m)
-        let one = own_select(of)
-        for i in 0..count {
-            let row = t.row(i)?[0..columns.len()].to_vec()
-            if shares is .Some(x) { one.source = .Given(x.0.pick(x.1[i], x.0.loose)) }
-            let got = run(if shares is .Some(_) { one } else { of }, around(views, columns, row))?
-            match q {
-                .Query { .. } => {
-                    if got.count > 1 { fail SqlError { class: "SCALAR_SUBQUERY_TOO_MANY_ROWS", message: "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned by a subquery used as an expression." } }
-                    values.push(if got.count == 0 { .Null } else { got.cols[0].at(0) })
-                },
-                .In { of: what, .. } => {
-                    let list: Vec<Expr> = []
-                    for v in got.cols[0].values()? { list.push(.Known { value: v.clone(), kind: got.columns[0].kind.clone(), nullable: true }) }
-                    if list.len() == 0 { values.push(.Bool(false)); continue }
-                    if got.columns.len() > 1 {
-                        let lines: Vec<Expr> = []
-                        for k in 0..got.count { lines.push(known_row(got, k)) }
-                        values.push(eval(bind(in_rows(what.view(), lines)?, Scope.of(columns, m.zone.old))?.what, row, mut m)?)
-                        nullable = true
-                        continue
-                    }
-                    let b = bind(.In { of: Box.new(what.view().to_owned()), list }, Scope.of(columns, m.zone.old))?
-                    if b.nullable { let own = bind(what.view(), Scope.of(columns, m.zone.old))?; nullable = nullable || own.nullable }
-                    values.push(eval(b.what, row, mut m)?)
-                },
-                _ => values.push(.Bool(got.count > 0)),
-            }
-        }
+        let rows = Table { columns: columns.clone(), cols: t.cols[0..columns.len()].to_vec(), count, stands: t.stands.clone() }
+        fail_below(of, rows, views)?
+        let values = if together(q, of, rows, views, mut met)? is .Some(all) { nullable = nullable || is_open(q, shape, columns, views)?; all.clone() } else { one_by_one(q, of, rows, views, mut nullable)? }
         let at = t.columns.len()
+        name_last(mut met, "$mark$at")
         t.columns.push(Column { of: ASKED, name: "$mark$at", kind, nullable })
         t.cols.push(Col.of(values))
         out = changed(out, .Put { what: q.clone(), by: .Name { of: ASKED, name: "$mark$at" } })?
@@ -294,8 +428,11 @@ fn answered(e: Expr, mut t: Table, views: Vec<View>, mark: str = "") -> Expr nee
     out
 }
 
+/// The groups that came last gave this column, if they are of this query.
+priv fn name_last(mut met: Vec<Groups_met>, name: str) { if met.len() > 0 && met[met.len() - 1].answer == "" { met[met.len() - 1].answer = name.clone() } }
+
 /// The expression as names show it: a query with the column from around it that it uses, such as `scalarsubquery(a)`.
-fn with_users(e: Expr, columns: Vec<Column>, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+fn with_users(e: Expr, columns: Vec<Column>, views: Vec<View>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
     let found: Vec<Expr> = []
     queries_in(e, mut found)
     let out = e.clone()
@@ -337,7 +474,7 @@ priv fn nameless() -> SqlError { unsupported("this item without an alias") }
 /// often as it is there: ORDER BY, HAVING, GROUP BY, the items, WHERE, and then what the query reads.
 priv struct Users { columns: Vec<Column>, views: Vec<View>, names: Vec<str> = [] }
 
-priv fn Users.of_query(mut u: Users, q: Select) needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Users.of_query(mut u: Users, q: Select) needs { std.tasks.Tasks, Python } fails { SqlError } {
     if q.with.len() > 0 || !(q.qualify is .None) || q.sets.len() > 0 { fail nameless() }
     if q.more.len() > 0 {
         // Its order and limit are for all of it.
@@ -361,7 +498,7 @@ priv fn Users.of_query(mut u: Users, q: Select) needs { std.tasks.Tasks } fails 
     u.of_source(q.source)?
 }
 
-priv fn Users.of_source(mut u: Users, s: Source) needs { std.tasks.Tasks } fails { SqlError } {
+priv fn Users.of_source(mut u: Users, s: Source) needs { std.tasks.Tasks, Python } fails { SqlError } {
     match s {
         .Nothing | .Named { .. } | .Given(_) => (),
         .Query { of, .. } => u.of_query(of.view())?,
@@ -470,7 +607,7 @@ const TITLED: str = "\0titled"
 const ASKED: str = "\0asked"
 
 /// The queries in the condition of a join. Each may use the columns of one side.
-fn answered_on(e: Expr, mut a: Table, mut b: Table, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+fn answered_on(e: Expr, mut a: Table, mut b: Table, views: Vec<View>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
     if e is .Binary { op: "AND", left, right } {
         let l = answered_on(left.view(), mut a, mut b, views)?
         return .Binary { op: "AND", left: Box.new(l), right: Box.new(answered_on(right.view(), mut a, mut b, views)?) }
@@ -481,7 +618,7 @@ fn answered_on(e: Expr, mut a: Table, mut b: Table, views: Vec<View>) -> Expr ne
     // With the columns of both sides, to find what is wrong or could mean either.
     let columns = a.columns.clone()
     for c in b.columns { columns.push(c.clone()) }
-    let both = Table.of(columns, [], false)
+    let both = Table.of(columns, [], .Sure)
     let before = both.columns.len()
     let _ = answered(e, mut both, views)?
     if both.columns.len() == before { return e.clone() }
@@ -494,27 +631,129 @@ fn answered_on(e: Expr, mut a: Table, mut b: Table, views: Vec<View>) -> Expr ne
 /// Every row of the left with what the right makes of it.
 enum Side { Query(Source), Plan(spark.connect.Relation) }
 
-fn lateral_join(left: Table, right: Side, kind: Joining, on: Option<Expr>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn lateral_join(left: Table, right: Side, kind: Joining, on: Option<Expr>, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     if !(kind is .Inner || kind is .Left) { fail unsupported("this join with LATERAL") }
     let m = Memory.of(views)
     let nothing: Vec<Value> = []
     for _ in left.columns { nothing.push(.Null) }
     let all: Option<Table> = .None
     let rows: Vec<Vec<Value>> = []
-    let loose = left.loose
+    let stands = left.stands.clone()
+    let seen = around(views, left.columns, nothing)
     for i in 0..left.count + 1 {
         // The last turn has no row, and only says which columns there are.
         let last = i == left.count
-        let seen = around(views, left.columns, if last { nothing.clone() } else { left.row(i)? })
+        turn_to(mut seen, if last { nothing.clone() } else { left.row(i)? })
         let part = match right { .Query(s) => load(s, seen, Reads.everything())?, .Plan(r) => table_of(r, seen)? }
         let place: Vec<u64> = []
         if !last { place.push(i) }
-        let one = left.pick(place, left.loose)
+        let one = left.pick(place, left.stands)
         let joined = join(one, part, kind, on, [], Reads.everything(), mut m)?
         for r in joined.rows()? { rows.push(r.clone()) }
-        loose = loose || part.loose
+        stands = stands.and(part.stands)
+        // Spark joins all rows at once. Where it takes the right side for large it sends both by the key, and then they stand otherwise.
+        if last && left.count > 1 && may_be_large(part) { stands = stands.and(m.unknown(.Apart)) }
         if last { all = .Some(joined) }
     }
     let .Some(shape) = all else { fail unsupported("a join of nothing") }
-    Table.of(shape.columns, rows, loose)
+    let out = Table.of(shape.columns, rows, stands)
+    out.inside = left.inside.below([], left.columns.len())
+    out
+}
+
+/// Whether WHERE asks for a value in a list that has no rows. Spark looks at the list first, and then no row of `t` is worked out. `below`: see `joins_last`.
+fn keeps_nothing(q: Select, t: Table, below: Vec<Expr>, views: Vec<View>) -> bool needs { std.tasks.Tasks, Python } {
+    let .Some(f) = q.filter else { return false }
+    if t.count == 0 || is_dry(views) || !asks_inside(f) { return false }
+    let (parts, lists): (Vec<Expr>, Vec<Expr>) = ([], [])
+    parts_in(f, mut parts)
+    let fails = has_wrong(t) || below.any(|e| calls_something(e))
+    for e in parts { if asks_inside(e) { lists.push(e.clone()) } else { fails = fails || calls_something(e) } }
+    if !fails { return false }
+    // Spark sends all lists around before it reads a row of `t`, so one of them without rows is enough.
+    let (around, m, none) = (without_variables(views, t.columns), Memory.of(views), false)
+    for e in lists {
+        let .Some(of) = list_joined(e, around) else { return false }
+        let list = run(of, around, true) catch { SqlError { .. } => return false }
+        if has_wrong(list) || !ends_early(t, list, m) { return false }
+        none = none || list.count == 0
+    }
+    none
+}
+
+priv fn calls_something(e: Expr) -> bool {
+    match e {
+        .Call { .. } | .Cast { .. } => true,
+        .Unary { of, .. } | .IsNull { of, .. } => calls_something(of.view()),
+        .Binary { op, left, right } => op == "/" || op == "%" || calls_something(left.view()) || calls_something(right.view()),
+        _ => false,
+    }
+}
+
+/// The rows that a positive IN or EXISTS is joined with: without what compares them with the row around. `None`: it is not such a join.
+priv fn list_joined(e: Expr, views: Vec<View>) -> Option<Select> needs { std.tasks.Tasks, Python } {
+    if e is .Call { name, args, .. } { if name == FOUND { return list_joined(args[0], views) } }
+    let (of, must_use): (Select, bool) = match e {
+        .In { list, .. } => if list.len() == 1 { if list[0] is .Query { of, .. } { (of.view().to_owned(), false) } else { return .None } } else { return .None },
+        .Call { name: "\0exists", args, .. } => if args[0] is .Query { of, .. } { (of.view().to_owned(), true) } else { return .None },
+        _ => return .None,
+    }
+    let dry = without_rows(views, false)
+    if runs_alone(of, dry) { return if must_use { .None } else { .Some(of) } }
+    let .Some(f) = of.filter else { return .None }
+    if of.group.len() > 0 || of.distinct || !(of.limit is .None) || of.skip > 0 || of.more.len() > 0 || !(of.having is .None) { return .None }
+    for i in of.items { if aggregates_in(i.what) { return .None } }
+    let parts: Vec<Expr> = []
+    parts_in(f, mut parts)
+    let left: Option<Expr> = .None
+    for p in parts { let own = of.clone(); own.filter = .Some(p.clone()); if runs_alone(own, dry) { left = .Some(both_of(left, p)) } }
+    of.filter = left
+    if runs_alone(of, dry) { .Some(of) } else { .None }
+}
+
+priv fn runs_alone(q: Select, dry: Vec<View>) -> bool needs { std.tasks.Tasks, Python } { try { let _ = run(q, dry)?; true } catch { SqlError { .. } => false } }
+
+/// WHERE in the order in which Spark asks it. `IN (SELECT ..)`, and EXISTS or a single value of a query that uses the row around it, become joins,
+/// and everything else goes below these: also `below`, what the rows have to meet after this query. So a row can fail that no such query keeps.
+fn joins_last(q: Select, t: Table, below: Vec<Expr>, views: Vec<View>) -> Option<Select> needs { std.tasks.Tasks, Python } {
+    let .Some(f) = q.filter else { return .None }
+    if !asks_inside(f) { return .None }
+    let (parts, first, last): (Vec<Expr>, Vec<Expr>, Vec<Expr>) = ([], [], [])
+    parts_in(f, mut parts)
+    let turned = false
+    for e in parts {
+        if is_join_inside(e, t.columns, views) { last.push(e.clone()) } else { turned = turned || last.len() > 0; first.push(e.clone()) }
+    }
+    if last.len() == 0 { return .None }
+    let scope = Scope.of(t.columns, Memory.of(views).zone.old, Memory.of(views).zone.asks)
+    if q.group.len() == 0 { for e in below {
+        // What cannot be said of these rows is asked where it stands.
+        let b: Option<Bound> = try { .Some(bind(e, scope)?) } catch { SqlError { .. } => .None }
+        if b is .Some(_) && !asks_inside(e) && !first.contains(e) { first.push(e.clone()); turned = true }
+    } }
+    if !turned { return .None }
+    let all: Option<Expr> = .None
+    for e in first { all = .Some(both_of(all, e)) }
+    for e in last { all = .Some(both_of(all, e)) }
+    let out = own_select(q)
+    out.source = .Nothing
+    out.filter = all
+    .Some(out)
+}
+
+/// Whether Spark makes a join of a query in this condition.
+priv fn is_join_inside(e: Expr, columns: Vec<Column>, views: Vec<View>) -> bool needs { std.tasks.Tasks, Python } {
+    let found: Vec<Expr> = []
+    queries_in(e, mut found)
+    for x in found {
+        if x is .In { .. } { return true }
+        let of: Select = match x {
+            .Query { of, .. } => of.view().to_owned(),
+            .Call { args, .. } => if args[0] is .Query { of, .. } { of.view().to_owned() } else { continue },
+            _ => continue,
+        }
+        let alone = try { let _ = run(of, without_rows(without_variables(views, columns), false))?; true } catch { SqlError { .. } => false }
+        if !alone { return true }
+    }
+    false
 }

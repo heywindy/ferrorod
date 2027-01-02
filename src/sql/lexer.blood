@@ -16,66 +16,106 @@ pub enum Token {
 fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
 fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
-pub fn lex(sql: str) -> Vec<Token> fails { SqlError } {
+pub fn lex(sql: str) -> Vec<Token> fails { SqlError } { let places: Vec<(u64, u64)> = []; lex_with_places(sql, mut places)? }
+
+/// The word that a text begins with, in capitals, for who only asks what kind of text it is. Empty where no word stands there, or nobody can read it.
+fn first_word(sql: str) -> str {
     let out: Vec<Token> = []
-    let n = sql.len()
-    let i: u64 = 0
-    while i < n {
-        let c = sql.byte(i)
-        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { i += 1; continue }
-        if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
-            while i < n && sql.byte(i) != '\n' { i += 1 }
-            continue
-        }
-        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' { i = after_comment(sql, i)?; continue }
-        let from = i
-        if is_letter(c) {
-            while i < n && (is_letter(sql.byte(i)) || is_digit(sql.byte(i))) { i += 1 }
-            // r'...' keeps its backslashes.
-            if i == from + 1 && (c == 'r' || c == 'R') && i < n && (sql.byte(i) == '\'' || sql.byte(i) == '"') {
-                let quote = sql.byte(i)
-                let start = i + 1
-                i = start
-                while i < n && sql.byte(i) != quote { i += 1 }
-                if i == n { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${sql[start - 1..start]}'" } }
-                out.push(.Text(sql[start..i].clone()))
-                i += 1
-                continue
-            }
-            out.push(.Word(sql[from..i].clone()))
-        } else if is_digit(c) && name_from_digit(sql, i) is .Some(end) {
-            i = end + 0
-            out.push(.Word(sql[from..i].clone()))
-        } else if is_digit(c) || (c == '.' && i + 1 < n && is_digit(sql.byte(i + 1))) {
-            while i < n && (is_digit(sql.byte(i)) || sql.byte(i) == '.') { i += 1 }
-            if i < n && (sql.byte(i) == 'e' || sql.byte(i) == 'E') {
-                i += 1
-                if i < n && (sql.byte(i) == '-' || sql.byte(i) == '+') { i += 1 }
-                while i < n && is_digit(sql.byte(i)) { i += 1 }
-            }
-            if i + 1 < n && (sql.byte(i) == 'B' || sql.byte(i) == 'b') && (sql.byte(i + 1) == 'D' || sql.byte(i + 1) == 'd') { i += 1 }
-            if i < n && is_letter(sql.byte(i)) { i += 1 }
-            out.push(.Number(sql[from..i].clone()))
-        } else if c == '\'' || c == '"' {
-            i = lex_text(sql, i, mut out)?
-        } else if c == '`' {
-            i += 1
-            while i < n && sql.byte(i) != '`' { i += 1 }
-            if i == n { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "a name in backticks has no end" } }
-            out.push(.Name(sql[from + 1..i].clone()))
-            i += 1
-        } else {
-            if i + 2 < n && c == '<' && sql.byte(i + 1) == '=' && sql.byte(i + 2) == '>' { out.push(.Sign("<=>")); i += 3; continue }
-            let two = if i + 1 < n && sql.byte(i + 1) < 128 { sql[i..i + 2].clone() } else { "" }
-            if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "->" || two == "==" || two == "::" || two == "<<" || two == "|>" { out.push(.Sign(two.clone())); i += 2 }
-            else if two == "!>" { out.push(.Sign("<=")); i += 2 }
-            else if two == "!<" { out.push(.Sign(">=")); i += 2 }
-            else if "!()+-*/%,.<>=;[]:~&|^?".contains(sql[i..i + 1]) { out.push(.Sign(sql[i..i + 1].clone())); i += 1 }
-            else { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${sql[i..i + 1]}'" } }
-        }
+    let at = after_space(sql, 0) catch { SqlError { .. } => return "" }
+    if at == sql.len() || !is_letter(sql.byte(at)) { return "" }
+    let _ = next_token(sql, at, mut out) catch { SqlError { .. } => return "" }
+    if out.len() == 0 { return "" }
+    match out[0] { .Word(w) => w.upper(), _ => "" }
+}
+
+/// `places`: where each token but the last begins and ends.
+fn lex_with_places(sql: str, mut places: Vec<(u64, u64)>) -> Vec<Token> fails { SqlError } {
+    let out: Vec<Token> = []
+    let i = after_space(sql, 0)?
+    while i < sql.len() {
+        let end = next_token(sql, i, mut out)?
+        places.push((i + 0, end + 0))
+        i = after_space(sql, end)?
     }
     out.push(.End)
     out
+}
+
+/// Where the next token begins, behind spaces and comments.
+priv fn after_space(sql: str, from: u64) -> u64 fails { SqlError } {
+    let (i, n) = (from + 0, sql.len())
+    while i < n {
+        let c = sql.byte(i)
+        let next: u8 = if i + 1 < n { sql.byte(i + 1) } else { 0 }
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { i += 1 }
+        else if c == '-' && next == '-' { while i < n && sql.byte(i) != '\n' { i += 1 } }
+        else if c == '/' && next == '*' { i = after_comment(sql, i)? }
+        else { return i }
+    }
+    i
+}
+
+/// Reads the token that begins at `at`. Returns where it ends.
+priv fn next_token(sql: str, at: u64, mut out: Vec<Token>) -> u64 fails { SqlError } {
+    let c = sql.byte(at)
+    if is_letter(c) { return lex_word(sql, at, mut out)? }
+    if is_digit(c) { if name_from_digit(sql, at) is .Some(end) { out.push(.Word(sql[at..end].clone())); return end } }
+    if is_digit(c) || c == '.' && at + 1 < sql.len() && is_digit(sql.byte(at + 1)) {
+        let end = end_of_number(sql, at)
+        out.push(.Number(sql[at..end].clone()))
+        return end
+    }
+    if c == '\'' || c == '"' { return lex_text(sql, at, mut out)? }
+    if c == '`' {
+        let end = at + 1
+        while end < sql.len() && sql.byte(end) != '`' { end += 1 }
+        if end == sql.len() { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "a name in backticks has no end" } }
+        no_mark(sql[at + 1..end])?
+        out.push(.Name(sql[at + 1..end].clone()))
+        return end + 1
+    }
+    lex_sign(sql, at, mut out)?
+}
+
+/// A word, or a text such as `r'...'`, which keeps its backslashes.
+priv fn lex_word(sql: str, at: u64, mut out: Vec<Token>) -> u64 fails { SqlError } {
+    let (i, n) = (at + 0, sql.len())
+    while i < n && (is_letter(sql.byte(i)) || is_digit(sql.byte(i))) { i += 1 }
+    let raw = i == at + 1 && i < n && (sql.byte(at) == 'r' || sql.byte(at) == 'R') && (sql.byte(i) == '\'' || sql.byte(i) == '"')
+    if !raw { out.push(.Word(sql[at..i].clone())); return i }
+    let quote = sql.byte(i)
+    let start = i + 1
+    i = start + 0
+    while i < n && sql.byte(i) != quote { i += 1 }
+    if i == n { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${sql[start - 1..start]}'" } }
+    out.push(.Text(sql[start..i].clone()))
+    i + 1
+}
+
+/// Where a number ends, with its exponent and the letters that say of which kind it is.
+priv fn end_of_number(sql: str, at: u64) -> u64 {
+    let (i, n) = (at + 0, sql.len())
+    while i < n && (is_digit(sql.byte(i)) || sql.byte(i) == '.') { i += 1 }
+    if i < n && (sql.byte(i) == 'e' || sql.byte(i) == 'E') {
+        i += 1
+        if i < n && (sql.byte(i) == '-' || sql.byte(i) == '+') { i += 1 }
+        while i < n && is_digit(sql.byte(i)) { i += 1 }
+    }
+    if i + 1 < n && (sql.byte(i) == 'B' || sql.byte(i) == 'b') && (sql.byte(i + 1) == 'D' || sql.byte(i + 1) == 'd') { i += 1 }
+    // Only an ASCII letter says what kind of number this is. Any other one has more than one byte, and begins a name.
+    if i < n && sql.byte(i) < 128 && is_letter(sql.byte(i)) { i += 1 }
+    i
+}
+
+priv fn lex_sign(sql: str, i: u64, mut out: Vec<Token>) -> u64 fails { SqlError } {
+    let n = sql.len()
+    if i + 2 < n && sql.byte(i) == '<' && sql.byte(i + 1) == '=' && sql.byte(i + 2) == '>' { out.push(.Sign("<=>")); return i + 3 }
+    let two = if i + 1 < n && sql.byte(i + 1) < 128 { sql[i..i + 2].clone() } else { "" }
+    let long = match two { "<=" | ">=" | "<>" | "!=" | "||" | "->" | "==" | "::" | "<<" | "|>" => two.clone(), "!>" => "<=", "!<" => ">=", _ => "" }
+    if long != "" { out.push(.Sign(long)); return i + 2 }
+    if !"!()+-*/%,.<>=;[]:~&|^?".contains(sql[i..i + 1]) { fail SqlError { class: "PARSE_SYNTAX_ERROR", message: "Syntax error at or near '${sql[i..i + 1]}'" } }
+    out.push(.Sign(sql[i..i + 1].clone()))
+    i + 1
 }
 
 /// The number that `n` hexadecimal digits make.

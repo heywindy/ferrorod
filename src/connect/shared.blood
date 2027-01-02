@@ -1,0 +1,289 @@
+/// A plan as its shared parts. A client writes a DataFrame out wherever it stands, so one that uses the one before it twice doubles its
+/// bytes with each step, while only one step is new. Here the same part stands once, and after that only its number. All that works on a
+/// request comes after this, and so costs what the plan has of different steps, however often each is there.
+///
+/// A number alone is a relation that says nothing but its plan id. Two parts are the same when they have the same number and the same bytes:
+/// `df["x"]` means a DataFrame by its number, so equal steps with other numbers are not the same. What a part gives is the same wherever it
+/// stands, since nothing that works out a plan has an effect but Python, whose answers are kept for each request. Only accumulators count
+/// how often a function runs, and for them a plan is written out again: `written_out`.
+namespace ferrorod
+
+/// What stands from `from` to `to` becomes `by`.
+priv struct Edit { from: u64, to: u64, by: Vec<u8> }
+
+priv enum Sharing {
+    /// The numbers that stand alone go to `wanted`.
+    Find,
+    /// Every part but the first of its kind becomes its number, and a number that nothing in the request explains becomes the part that was kept.
+    Gather,
+    /// Every part that the client marked is kept, with numbers for the parts in it.
+    Keep,
+    /// The parts of which the number stands alone somewhere come out of the plan.
+    TakeApart,
+    /// Rows that the program gave become a name, and go to `rows`: see given.blood.
+    Name_rows,
+    /// Every number becomes its part again.
+    WriteOut,
+}
+
+/// `seen`: where the first of each kind stands, or nothing if it came from what was kept. `deep`: also in plans that stand by themselves. `inside`: in a plan already; each plan of a command
+/// stands by itself.
+/// `other`: numbers that have another meaning now.
+priv struct Folder_of_plan { how: Sharing, seen: Map<u64, (u64, u64)> = Map.new(), kept: Map<u64, Vec<u8>> = Map.new(), wanted: Map<u64, bool> = Map.new(), parts: Vec<(u64, Vec<u8>)> = [], missing: Vec<u64> = [], deep: bool = false, inside: bool = true, other: Vec<u64> = [], written: u64 = 0, rows: Vec<(str, Vec<u8>)> = [] }
+
+/// What a relation says of itself. `marked`: the client asks to keep it. `bare`: it has nothing but its number. From `from` to `to` it says so.
+priv struct Said_of_step { id: Option<u64> = .None, marked: bool = false, bare: bool = true, from: u64 = 0, to: u64 = 0 }
+
+/// How a client marks a part that it will only name from now on: this is the `source_info` of the relation.
+priv const KEEP: str = "ferrorod keep"
+
+/// The most that a plan may be when it is written out. PySpark sends no more either.
+const LARGEST_PLAN: u64 = 134217728
+
+priv fn end_within(data: [u8], tag: u64, at: u64, to: u64) -> u64 fails { Broken } { let end = end_of(data, tag, at)?; if end > to { fail Broken { what: "a field is cut off" } }; end }
+
+priv fn said_of_step(data: [u8], from: u64, to: u64) -> Said_of_step fails { Broken } {
+    let s = Said_of_step {}
+    let at = from
+    while at < to {
+        let tag = varint(data, mut at)?
+        let end = end_within(data, tag, at, to)?
+        if tag == 10 {
+            s.from = at
+            s.to = end
+            let _ = varint(data, mut at)?
+            while at < end {
+                let own = varint(data, mut at)?
+                let stop = end_within(data, own, at, end)?
+                if own == 16 { s.id = .Some(varint(data, mut at)?) }
+                if own == 10 { let _ = varint(data, mut at)?; s.marked = std.bytes.eq(data[at..stop], std.bytes.of_str(KEEP).view_of()) }
+                at = stop
+            }
+        } else { s.bare = false }
+        at = end
+    }
+    s
+}
+
+/// The bytes from `from` to `to` with these edits, which are in order.
+priv fn edited(data: [u8], from: u64, to: u64, edits: Vec<Edit>) -> Vec<u8> fails { Broken } {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let at = from
+    for e in edits {
+        if e.from < at || e.to > to { fail Broken { what: "the parts of a plan are out of order" } }
+        out.push_bytes(data[at..e.from])
+        out.push_bytes(e.by.view_of())
+        at = e.to
+    }
+    out.push_bytes(data[at..to])
+    out.into_vec()
+}
+
+priv fn common_of(id: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); put_varint(mut b, 16); put_varint(mut b, id); b.into_vec() }
+
+/// The number of a DataFrame as a relation.
+priv fn only_number(id: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); put_bytes(mut b, 1, common_of(id).view_of()); b.into_vec() }
+
+/// Whether this relation is only the number of one that stands elsewhere.
+fn is_number(r: spark.connect.Relation) -> bool { r.rel_type is .None && !(plan_number(r) is .None) }
+
+/// In these fields stands a plan that is worked out by itself: it has to say all that it needs.
+priv fn stands_alone(kind: u64, field: u64) -> bool { (kind == WITH_RELATIONS || kind == LATERAL_JOIN) && field == 2 }
+
+/// Goes through a message, notes the edits of the plans in it, and tells by how many bytes it grows. `own`: these are the bytes of the request.
+priv fn Folder_of_plan.message(mut f: Folder_of_plan, data: [u8], from: u64, to: u64, kind: u64, own: bool, mut edits: Vec<Edit>) -> i64 fails { Broken } {
+    let more: i64 = 0
+    let at = from
+    while at < to {
+        let tag = varint(data, mut at)?
+        let end = end_within(data, tag, at, to)?
+        if f.how is .Name_rows && kind == RELATION && tag == LOCAL * 8 + 2 {
+            let head = at
+            let _ = varint(data, mut at)?
+            if named_instead(data[at..end], mut f.rows)? is .Some(less) {
+                let whole = std.bytes.Bytes.new()
+                put_varint(mut whole, less.len())
+                whole.push_bytes(less.view_of())
+                let by = whole.into_vec()
+                more += grown(by, head, end)
+                edits.push(Edit { from: head, to: end, by })
+            }
+        } else if part_of(kind, tag >> 3) is .Inside(child) { if holds_plan(child) {
+            if tag & 7 != 2 { fail Broken { what: "a message is no message" } }
+            let head = at
+            let _ = varint(data, mut at)?
+            let slot = edits.len()
+            // How long the message is stands before it, and is known afterwards.
+            edits.push(Edit { from: head, to: at, by: [] })
+            let by = f.below(data, at, end, child, stands_alone(kind, tag >> 3), own, mut edits)?
+            if edits.len() == slot + 1 { edits.truncate(slot) } else {
+                let size = std.bytes.Bytes.new()
+                put_varint(mut size, ((end - at).to_i64() + by).to_u64())
+                more += by + size.len().to_i64() - (at - head).to_i64()
+                edits[slot].by = size.into_vec()
+            }
+        } }
+        at = end
+    }
+    more
+}
+
+priv fn Folder_of_plan.below(mut f: Folder_of_plan, data: [u8], from: u64, to: u64, kind: u64, alone: bool, own: bool, mut edits: Vec<Edit>) -> i64 fails { Broken } {
+    if kind != RELATION { return f.message(data, from, to, kind, own, mut edits)? }
+    if !alone && f.inside { return f.relation(data, from, to, own, mut edits)? }
+    let before = f.inside
+    f.inside = true
+    defer { f.inside = before }
+    match f.how {
+        .Gather | .WriteOut => {
+            let seen = std.mem.replace(mut f.seen, Map.new())
+            let by = f.relation(data, from, to, own, mut edits)?
+            f.seen = seen
+            by
+        },
+        .Keep | .Name_rows => f.relation(data, from, to, own, mut edits)?,
+        .Find if f.deep => f.relation(data, from, to, own, mut edits)?,
+        .Find | .TakeApart => 0,
+    }
+}
+
+priv fn grown(by: Vec<u8>, from: u64, to: u64) -> i64 { by.len().to_i64() - (to - from).to_i64() }
+
+priv fn Folder_of_plan.relation(mut f: Folder_of_plan, data: [u8], from: u64, to: u64, own: bool, mut edits: Vec<Edit>) -> i64 fails { Broken } {
+    let s = said_of_step(data, from, to)?
+    let .Some(id) = s.id else { return f.message(data, from, to, RELATION, own, mut edits)? }
+    match f.how {
+        .Find => { if s.bare { f.wanted.insert(id, true); return 0 }; f.message(data, from, to, RELATION, own, mut edits)? },
+        .Gather => f.gather(data, from, to, s, id, own, mut edits)?,
+        .Keep => {
+            if s.bare || !s.marked { return f.message(data, from, to, RELATION, own, mut edits)? }
+            let inner: Vec<Edit> = [without_mark(s, id)]
+            let _ = f.message(data, from, to, RELATION, own, mut inner)?
+            let part = edited(data, from, to, inner)?
+            if f.kept.get_view(id) is .Some(old) { if !std.bytes.eq(old.view_of(), part.view_of()) { f.other.push(id) } }
+            f.kept.insert(id, part)
+            let by = only_number(id)
+            let more = grown(by, from, to)
+            edits.push(Edit { from, to, by })
+            more
+        },
+        .TakeApart => {
+            if s.bare || !f.wanted.contains(id) || f.seen.contains(id) { return f.message(data, from, to, RELATION, own, mut edits)? }
+            f.seen.insert(id, (from, to))
+            let inner: Vec<Edit> = []
+            let _ = f.message(data, from, to, RELATION, own, mut inner)?
+            f.parts.push((id, edited(data, from, to, inner)?))
+            let by = only_number(id)
+            let more = grown(by, from, to)
+            edits.push(Edit { from, to, by })
+            more
+        },
+        .Name_rows => f.message(data, from, to, RELATION, own, mut edits)?,
+        .WriteOut => f.write_out(data, from, to, s, id, own, mut edits)?,
+    }
+}
+
+priv fn without_mark(s: Said_of_step, id: u64) -> Edit { let b = std.bytes.Bytes.new(); let own = common_of(id); put_varint(mut b, own.len()); b.push_bytes(own.view_of()); Edit { from: s.from, to: s.to, by: b.into_vec() } }
+
+priv fn Folder_of_plan.gather(mut f: Folder_of_plan, data: [u8], from: u64, to: u64, s: Said_of_step, id: u64, own: bool, mut edits: Vec<Edit>) -> i64 fails { Broken } {
+    let before: Option<(u64, u64)> = match f.seen.get_view(id) { .Some(x) => .Some((x.0 + 0, x.1 + 0)), .None => .None }
+    if s.bare {
+        if before is .Some(_) { return 0 }
+        let part = match f.kept.get_view(id) { .Some(p) => p.to_owned(), .None => { f.missing.push(id); return 0 } }
+        f.seen.insert(id, (0, 0))
+        let inner: Vec<Edit> = []
+        let _ = f.message(part.view_of(), 0, part.len(), RELATION, false, mut inner)?
+        let by = edited(part.view_of(), 0, part.len(), inner)?
+        let more = grown(by, from, to)
+        edits.push(Edit { from, to, by })
+        return more
+    }
+    if before is .Some((a, b)) { if own && b - a == to - from && b > 0 { if std.bytes.eq(data[a..b], data[from..to]) {
+        let by = only_number(id)
+        let more = grown(by, from, to)
+        edits.push(Edit { from, to, by })
+        return more
+    } } }
+    let more: i64 = 0
+    if s.marked { let e = without_mark(s, id); more = grown(e.by, e.from, e.to); edits.push(e) }
+    more += f.message(data, from, to, RELATION, own, mut edits)?
+    if before is .None { f.seen.insert(id, if own { (from, to) } else { (0, 0) }) }
+    more
+}
+
+priv fn Folder_of_plan.write_out(mut f: Folder_of_plan, data: [u8], from: u64, to: u64, s: Said_of_step, id: u64, own: bool, mut edits: Vec<Edit>) -> i64 fails { Broken } {
+    if s.bare {
+        let by: Vec<u8> = match f.kept.get_view(id) { .Some(p) => p.to_owned(), .None => return 0 }
+        f.written += by.len()
+        if f.written > LARGEST_PLAN { fail Broken { what: "a plan is too large to be written out" } }
+        let more = grown(by, from, to)
+        edits.push(Edit { from, to, by })
+        return more
+    }
+    if !f.wanted.contains(id) || f.kept.contains(id) { return f.message(data, from, to, RELATION, own, mut edits)? }
+    let inner: Vec<Edit> = []
+    let more = f.message(data, from, to, RELATION, own, mut inner)?
+    f.kept.insert(id, edited(data, from, to, inner)?)
+    for e in inner { edits.push(Edit { from: e.from, to: e.to, by: e.by.clone() }) }
+    more
+}
+
+/// The request with every part once, and whole: what it only names comes from `kept`. The numbers of parts that nobody knows go to `missing`.
+fn parts_once(request: [u8], kind: u64, mut kept: Map<u64, Vec<u8>>, mut missing: Vec<u64>) -> Vec<u8> fails { Broken } {
+    let f = Folder_of_plan { how: .Gather, inside: kind == RELATION, kept: std.mem.replace(mut kept, Map.new()) }
+    let edits: Vec<Edit> = []
+    let done: std.Result<i64, Broken> = try { .Ok(f.message(request, 0, request.len, kind, true, mut edits)?) } catch { e => .Err(e) }
+    kept = std.mem.replace(mut f.kept, Map.new())
+    missing = f.missing.clone()
+    if done is .Err(e) { fail e.clone() }
+    edited(request, 0, request.len, edits)?
+}
+
+/// The request with a name in the place of rows that came with it, which go to `rows`.
+fn rows_by_name(request: [u8], kind: u64, mut rows: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { Broken } {
+    let f = Folder_of_plan { how: .Name_rows }
+    let edits: Vec<Edit> = []
+    let _ = f.message(request, 0, request.len, kind, true, mut edits)?
+    rows = std.mem.replace(mut f.rows, [])
+    if rows.len() == 0 { return [] }
+    edited(request, 0, request.len, edits)?
+}
+
+/// Keeps the parts that are marked in a request. Gives the numbers that stood for something else before.
+fn keep_parts(request: [u8], kind: u64, mut kept: Map<u64, Vec<u8>>) -> Vec<u64> fails { Broken } {
+    let f = Folder_of_plan { how: .Keep, kept: std.mem.replace(mut kept, Map.new()) }
+    let edits: Vec<Edit> = []
+    let done: std.Result<i64, Broken> = try { .Ok(f.message(request, 0, request.len, kind, true, mut edits)?) } catch { e => .Err(e) }
+    kept = std.mem.replace(mut f.kept, Map.new())
+    if done is .Err(e) { fail e.clone() }
+    f.other.clone()
+}
+
+/// A plan and the parts that it only names, which name each other in turn. None: it names none.
+fn parts_named(plan: [u8]) -> Option<(Vec<u8>, Vec<(u64, Vec<u8>)>)> fails { Broken } {
+    let f = Folder_of_plan { how: .Find }
+    let edits: Vec<Edit> = []
+    let _ = f.message(plan, 0, plan.len, RELATION, true, mut edits)?
+    if f.wanted.len() == 0 { return .None }
+    f.how = .TakeApart
+    edits = []
+    let _ = f.message(plan, 0, plan.len, RELATION, true, mut edits)?
+    .Some((edited(plan, 0, plan.len, edits)?, f.parts.clone()))
+}
+
+/// The message with every part wherever it belongs, as a client of Spark sends it.
+fn written_out(data: [u8], kind: u64) -> Vec<u8> fails { Broken } {
+    let f = Folder_of_plan { how: .Find, deep: true }
+    let edits: Vec<Edit> = []
+    let _ = f.message(data, 0, data.len, kind, true, mut edits)?
+    f.how = .WriteOut
+    edits = []
+    let _ = f.message(data, 0, data.len, kind, true, mut edits)?
+    edited(data, 0, data.len, edits)?
+}
+
+/// The same for a plan.
+fn whole_plan(r: spark.connect.Relation) -> spark.connect.Relation fails { SqlError } {
+    let whole = written_out(r.encode().view_of(), RELATION) catch { Broken { what } => fail unsupported(what) }
+    spark.connect.Relation.decode(whole.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("a plan that is nested too deep") }
+}

@@ -1,4 +1,4 @@
-/// Functions on bytes, addresses, digests and formats, and those that only now take all of their arguments.
+/// Functions on bytes, addresses and formats, and those that only now take all of their arguments. AES is in aes.blood, and `hash` and `xxhash64` in hashes.blood.
 namespace ferrorod
 
 /// The functions of this file, whose types depend on their arguments.
@@ -73,15 +73,16 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
         "bitmap_count" => { if n != 1 || !(b[0].kind is .Binary) { fail bare }; Bound { what: call_of(name, whats), kind: .Long, nullable: any } },
         "url_encode" | "url_decode" | "try_url_decode" => {
             if n != 1 { fail wrong }
-            let what = call_of(name.replace("try_", ""), [given(b[0], .Text, name)?])
-            if name == "try_url_decode" { Bound { what: call_of("\0try", [what]), kind: .Text, nullable: true } } else { Bound { what, kind: .Text, nullable: true } }
+            let list: Vec<Expr> = [given(b[0], .Text, name)?]
+            let what = call_of(name.replace("try_", ""), list)
+            if name == "try_url_decode" { Bound { what: tried("url_decode", list), kind: .Text, nullable: true } } else { Bound { what, kind: .Text, nullable: true } }
         },
         "parse_url" | "try_parse_url" => {
             if n < 2 || n > 3 { fail wrong }
             let list: Vec<Expr> = []
             for x in b { list.push(given(x, .Text, name)?) }
             let what = call_of("parse_url", list)
-            Bound { what: if name == "parse_url" { what } else { call_of("\0try", [what]) }, kind: .Text, nullable: true }
+            Bound { what: if name == "parse_url" { what } else { tried("parse_url", list) }, kind: .Text, nullable: true }
         },
         "collation" => { if n != 1 || !(b[0].kind is .Text) { fail bare }; Bound { what: .Literal { value: .Text("SYSTEM.BUILTIN.UTF8_BINARY"), kind: .Text }, kind: .Text, nullable: false } },
         "hash" | "xxhash64" => {
@@ -96,7 +97,7 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
         },
         "conv" => {
             if n != 3 || !b[1].kind.is_whole() || !b[2].kind.is_whole() { fail bare }
-            Bound { what: call_of(name, [given(b[0], .Text, name)?, whats[1].clone(), whats[2].clone()]), kind: .Text, nullable: true }
+            Bound { what: call_of(name, [given(b[0], .Text, name)?, given(b[1], .Int, name)?, given(b[2], .Int, name)?]), kind: .Text, nullable: true }
         },
         "format_string" | "printf" => {
             let list: Vec<Expr> = [given(b[0], .Text, name)?]
@@ -108,7 +109,7 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
         },
         "bround" => {
             if n > 2 || !b[0].kind.is_number() { fail bare }
-            let digits = if n == 2 { number_of(args[1]) ?? (fail bare) } else { 0 }
+            let digits = digits_wanted(args, b)? ?? (fail bare)
             let kind = if b[0].kind is .Decimal { precision, scale } { scaled(precision, scale, digits) } else { b[0].kind.clone() }
             Bound { what: call_of("\0bround", [whats[0].clone(), .Literal { value: .Whole(digits), kind: .Int }]), kind, nullable: true }
         },
@@ -124,7 +125,8 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
                 _ => fail unsupported("$field of a date"),
             }
             if to != "second" { return bind(call_of(to, [args[1].clone()]), s)? }
-            Bound { what: call_of("\0seconds", [given(b[1], .Moment, name)?]), kind: .Decimal { precision: 8, scale: 6 }, nullable: any }
+            let what = if b[1].kind is .Local { call_of("\0plain", [call_of("\0seconds", [b[1].what.clone()])]) } else { call_of("\0seconds", [given(b[1], .Moment, name)?]) }
+            Bound { what, kind: .Decimal { precision: 8, scale: 6 }, nullable: any }
         },
         "width_bucket" => {
             if n != 4 { fail wrong }
@@ -135,16 +137,16 @@ fn bind_wire(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> 
         "bit_get" | "getbit" => {
             if n != 2 || !b[0].kind.is_whole() || !b[1].kind.is_whole() { fail bare }
             let size = match b[0].kind { .Tiny => 8, .Small => 16, .Int => 32, _ => 64 }
-            Bound { what: call_of(name, [whats[0].clone(), whats[1].clone(), .Literal { value: .Whole(size), kind: .Int }]), kind: .Tiny, nullable: any }
+            Bound { what: call_of(name, [whats[0].clone(), given(b[1], .Int, name)?, .Literal { value: .Whole(size), kind: .Int }]), kind: .Tiny, nullable: any }
         },
         "to_csv" => {
             let .Record(fields) = b[0].kind else { fail bare }
             for f in fields { if f.kind is .Binary || holds_local(f.kind) && !(f.kind is .Local) { fail unsupported("to_csv of ${sql_name(f.kind)}") } }
-            Bound { what: call_of(name, [whats[0].clone(), options_of(args, 1, name)?]), kind: .Text, nullable: true }
+            Bound { what: call_of(name, [whats[0].clone(), options_of(args, 1, name)?, .Literal { value: .Null, kind: b[0].kind.clone() }]), kind: .Text, nullable: true }
         },
         "from_csv" | "from_json" => {
             if n < 2 || n > 3 { fail wrong }
-            let kind = shape_in(args[1])?
+            let kind = shape_in(args[1], s.asks)?
             if name == "from_csv" && !(kind is .Record(_)) { fail bare }
             if !(kind is .Record(_) || kind is .List { .. } || kind is .Map { .. } || kind is .Variant) { fail SqlError { class: "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA", message: "Input schema \"${sql_name(kind)}\" must be a struct, an array, a map or a variant." } }
             Bound { what: call_of(name, [given(b[0], .Text, name)?, .Literal { value: .Null, kind: opened(kind) }, options_of(args, 2, name)?]), kind: opened(kind), nullable: any || name == "from_json" }
@@ -197,7 +199,7 @@ fn wanted_with(format: str, options: Value, zone: Zone) -> Wanted {
 }
 
 /// A schema as from_json takes it: `a INT, b STRING`, a type, JSON, or the answer of schema_of_json.
-fn shape_in(e: Expr) -> Type fails { SqlError } {
+fn shape_in(e: Expr, asks: Vec<Ask> = []) -> Type fails { SqlError } {
     if e is .Call { name, args, .. } { if (name == "schema_of_json" || name == "schema_of_csv") && args.len() > 0 {
         let t = is_text(args[0]) ?? (fail unsupported("this schema"))
         return if name == "schema_of_json" { json_type(t, pairs_in(args, 1, name)?)? } else { csv_type(t, pairs_in(args, 1, name)?)? }
@@ -205,9 +207,9 @@ fn shape_in(e: Expr) -> Type fails { SqlError } {
     let t = is_text(e) ?? (fail SqlError { class: "INVALID_SCHEMA.NON_STRING_LITERAL", message: "The input expression must be string literal and not null." })
     if t.trim().starts_with("{") { return type_of_json_text(t)? }
     let low = t.trim().lower()
-    if low.starts_with("struct<") || low.starts_with("array<") || low.starts_with("map<") || is_type_word(low) || low == "variant" { return parse_kind(t)? }
+    if low.starts_with("struct<") || low.starts_with("array<") || low.starts_with("map<") || is_type_word(low) || low == "variant" { return parse_kind(t, asks) catch { e => fail in_text(e) } }
     let fields: Vec<Field> = []
-    for c in columns_of(t)? { fields.push(Field { name: c.name.clone(), kind: c.kind.clone(), nullable: true }) }
+    for c in columns_of(t, asks) catch { e => fail in_text(e) } { fields.push(Field { name: c.name.clone(), kind: c.kind.clone(), nullable: true }) }
     .Record(fields)
 }
 priv fn is_type_word(t: str) -> bool { ["int", "integer", "bigint", "long", "double", "float", "string", "boolean", "date", "timestamp"].to_vec().contains(t) }
@@ -325,7 +327,6 @@ fn call_wire(name: str, a: Vec<Value>) -> Value fails { SqlError } {
             if at < 0 || at >= size { fail SqlError { class: "INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE", message: "The value of parameter(s) `pos` in `$name` is invalid: Expects an integer value in [0, $size), but got $at." } }
             .Whole((whole_of(a[0]) >> at) & 1)
         },
-        "to_csv" => csv_line(a[0], wanted_with("csv", a[1], Zone {}))?,
         "json_object_keys" => json_keys(text_of(a[0]))?,
         "\0jsonfield" => json_field(text_of(a[0]), text_of(a[1]))?,
         _ => fail unsupported("the function $name"),
@@ -358,6 +359,7 @@ priv fn mended(b: Vec<u8>) -> str {
 fn read_text(name: str, text: str, kind: Type, options: Value, zone: Zone) -> Value fails { SqlError } {
     let w = wanted_with(if name == "from_json" { "json" } else { "csv" }, options, zone)
     if kind is .Variant {
+        // What is no JSON is NULL.
         return call_variant("\0parsed", [.Text(text.clone())], .Variant, Zone {}) catch { SqlError { .. } => {
             // Only the mode FAILFAST says what is wrong.
             if text.trim() != "" { let _ = from_json(text, .Record([]), w)? }
@@ -464,96 +466,6 @@ priv fn part_of_url(url: str, part: str, key: Option<str>) -> Value fails { SqlE
     }
 }
 
-priv const M1: u32 = 0xcc9e2d51
-priv const M2: u32 = 0x1b873593
-priv fn turn32(x: u32, by: u32) -> u32 { (x << by) | (x >> (32 - by)) }
-@overflow(wrap)
-fn mix32(h: u32, k: u32) -> u32 { let x = h ^ (turn32(k * M1, 15) * M2); turn32(x, 13) * 5 + 0xe6546b64 }
-@overflow(wrap)
-fn mix_last(h: u32, k: u32) -> u32 { h ^ (turn32(k * M1, 15) * M2) }
-@overflow(wrap)
-fn last32(h: u32, long: u32) -> u32 { let x = h ^ long; x = (x ^ (x >> 16)) * 0x85ebca6b; x = (x ^ (x >> 13)) * 0xc2b2ae35; x ^ (x >> 16) }
-fn low32(n: u64) -> u32 { (n & 4294967295).to_u32() }
-
-/// The hash of a value as hash() chains it. Every type has its own way.
-fn murmur_of(v: Value, kind: str, h: u32) -> u32 fails { SqlError } {
-    match v {
-        .Null => h,
-        .Bool(b) => last32(mix32(h, if b { 1 } else { 0 }), 4),
-        .Date(n) => last32(mix32(h, low32(n.to_u64())), 4),
-        .Whole(n) => if kind == "BIGINT" { let x = n.to_u64(); last32(mix32(mix32(h, low32(x)), low32(x >> 32)), 8) } else { last32(mix32(h, low32(n.to_u64())), 4) },
-        .Moment(n) => { let x = n.to_u64(); last32(mix32(mix32(h, low32(x)), low32(x >> 32)), 8) },
-        .Decimal { units, .. } => { let x = units.to_u64(); last32(mix32(mix32(h, low32(x)), low32(x >> 32)), 8) },
-        .Double(d) => if kind == "FLOAT" { last32(mix32(h, (if d == 0.0 { 0.0f32 } else { d.to_f32() }).to_bits()), 4) } else { let x = (if d == 0.0 { 0.0 } else { d }).to_bits(); last32(mix32(mix32(h, low32(x)), low32(x >> 32)), 8) },
-        .Text(_) | .Bytes(_) => {
-            let b = bytes_in(v)
-            let i: u64 = 0
-            let x = h + 0
-            while i + 4 <= b.len() { x = mix32(x, b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)); i += 4 }
-            // What is left goes in byte by byte, each with its sign.
-            while i < b.len() { x = mix32(x, if b[i] > 127 { b[i].to_u32() | 0xffffff00 } else { b[i].to_u32() }); i += 1 }
-            last32(x, low32(b.len()))
-        },
-        .List(x) => { let .List { of, .. } = parse_kind(kind)? else { return h }; let r = h + 0; for i in x { r = murmur_of(i, sql_name(of.view()), r)? }; r },
-        .Record(x) => { let .Record(f) = parse_kind(kind)? else { return h }; let r = h + 0; for i in 0..x.len() { r = murmur_of(x[i], sql_name(f[i].kind), r)? }; r },
-        .Map(_) => fail unsupported("the hash of a map"),
-        .Span { .. } | .Calendar => fail unsupported("the hash of an interval"),
-        .Variant(_) => fail unsupported("the hash of a VARIANT"),
-        .Big { .. } => fail too_large(),
-    }
-}
-
-priv const P1: u64 = 0x9E3779B185EBCA87
-priv const P2: u64 = 0xC2B2AE3D27D4EB4F
-priv const P3: u64 = 0x165667B19E3779F9
-priv const P4: u64 = 0x85EBCA77C2B2AE63
-priv const P5: u64 = 0x27D4EB2F165667C5
-priv fn turn64(x: u64, by: u64) -> u64 { (x << by) | (x >> (64 - by)) }
-@overflow(wrap)
-priv fn last64(h: u64) -> u64 { let x = (h ^ (h >> 33)) * P2; x = (x ^ (x >> 29)) * P3; x ^ (x >> 32) }
-@overflow(wrap)
-priv fn xx_long(n: u64, seed: u64) -> u64 { let h = seed + P5 + 8; h = h ^ (turn64(n * P2, 31) * P1); last64(turn64(h, 27) * P1 + P4) }
-@overflow(wrap)
-priv fn xx_int(n: u64, seed: u64) -> u64 { let h = seed + P5 + 4; h = h ^ ((n & 4294967295) * P1); last64(turn64(h, 23) * P2 + P3) }
-priv fn word_at(b: Vec<u8>, at: u64, n: u64) -> u64 { let x: u64 = 0; for i in 0..n { x = x | (b[at + i].to_u64() << (8 * i)) }; x }
-
-@overflow(wrap)
-priv fn xx_bytes(b: Vec<u8>, seed: u64) -> u64 {
-    let n = b.len()
-    let i: u64 = 0
-    let h: u64 = seed + P5
-    if n >= 32 {
-        let v: [u64; 4] = [seed + P1 + P2, seed + P2, seed + 0, seed - P1]
-        while i + 32 <= n { for k in 0u64..4 { v[k] = turn64(v[k] + word_at(b, i + 8 * k, 8) * P2, 31) * P1 }; i += 32 }
-        h = turn64(v[0], 1) + turn64(v[1], 7) + turn64(v[2], 12) + turn64(v[3], 18)
-        for k in 0u64..4 { h = (h ^ (turn64(v[k] * P2, 31) * P1)) * P1 + P4 }
-    }
-    h = h + n
-    while i + 8 <= n { h = turn64(h ^ (turn64(word_at(b, i, 8) * P2, 31) * P1), 27) * P1 + P4; i += 8 }
-    if i + 4 <= n { h = turn64(h ^ (word_at(b, i, 4) * P1), 23) * P2 + P3; i += 4 }
-    while i < n { h = turn64(h ^ (b[i].to_u64() * P5), 11) * P1; i += 1 }
-    last64(h)
-}
-
-fn xx_of(v: Value, kind: str, h: u64) -> u64 fails { SqlError } {
-    match v {
-        .Null => h,
-        .Bool(b) => xx_int(if b { 1 } else { 0 }, h),
-        .Date(n) => xx_int(n.to_u64(), h),
-        .Whole(n) => if kind == "BIGINT" { xx_long(n.to_u64(), h) } else { xx_int(n.to_u64(), h) },
-        .Moment(n) => xx_long(n.to_u64(), h),
-        .Decimal { units, .. } => xx_long(units.to_u64(), h),
-        .Double(d) => if kind == "FLOAT" { xx_int((if d == 0.0 { 0.0f32 } else { d.to_f32() }).to_bits().to_u64(), h) } else { xx_long((if d == 0.0 { 0.0 } else { d }).to_bits(), h) },
-        .Text(_) | .Bytes(_) => xx_bytes(bytes_in(v), h),
-        .List(x) => { let .List { of, .. } = parse_kind(kind)? else { return h }; let r = h + 0; for i in x { r = xx_of(i, sql_name(of.view()), r)? }; r },
-        .Record(x) => { let .Record(f) = parse_kind(kind)? else { return h }; let r = h + 0; for i in 0..x.len() { r = xx_of(x[i], sql_name(f[i].kind), r)? }; r },
-        .Map(_) => fail unsupported("the hash of a map"),
-        .Span { .. } | .Calendar => fail unsupported("the hash of an interval"),
-        .Variant(_) => fail unsupported("the hash of a VARIANT"),
-        .Big { .. } => fail too_large(),
-    }
-}
-
 /// A number from one base to another, as if it had 64 bits without a sign.
 @overflow(wrap)
 priv fn converted(t: str, from: i64, to: i64) -> Value fails { SqlError } {
@@ -579,6 +491,20 @@ priv fn converted(t: str, from: i64, to: i64) -> Value fails { SqlError } {
     .Text(out.to_str() ?? "")
 }
 
+/// The second argument of `bround`, or 0.
+priv fn digits_wanted(args: Vec<Expr>, b: Vec<Bound>) -> Option<i64> fails { SqlError } {
+    if args.len() < 2 { return .Some(0) }
+    fits_int(b[1], args[1])?
+    number_of(args[1])
+}
+
+/// The number that stands at `i`, which goes on behind it. Java stops at the greatest INT.
+priv fn figure_at(form: str, mut i: u64) -> i64 fails { SqlError } {
+    let n: i64 = 0
+    while i < form.len() && is_digit(form.byte(i)) { n = n * 10 + (form.byte(i) - '0').to_i64(); i += 1; if n > 2147483647 { fail unsupported("the format '$form'") } }
+    n
+}
+
 /// java.util.Formatter, as far as it is understood here.
 priv fn filled_in(form: str, a: Vec<Value>) -> str fails { SqlError } {
     let out = std.bytes.Bytes.new()
@@ -591,12 +517,13 @@ priv fn filled_in(form: str, a: Vec<Value>) -> str fails { SqlError } {
         let width: u64 = 0
         let digits: i64 = -1
         let start = i
-        while i < form.len() && is_digit(form.byte(i)) { width = width * 10 + (form.byte(i) - '0').to_u64(); i += 1 }
+        width = figure_at(form, mut i)?.to_u64()
         let at = next
         if i < form.len() && form.byte(i) == '$' && i > start { at = width; width = 0; i += 1 } else { width = 0; i = start }
         while i < form.len() && "-+0, #(".contains(form[i..i + 1]) && form.byte(i) < 128 { flags.push(form[i..i + 1]); i += 1 }
-        while i < form.len() && is_digit(form.byte(i)) { width = width * 10 + (form.byte(i) - '0').to_u64(); i += 1 }
-        if i < form.len() && form.byte(i) == '.' { i += 1; digits = 0; while i < form.len() && is_digit(form.byte(i)) { digits = digits * 10 + (form.byte(i) - '0').to_i64(); i += 1 } }
+        width = figure_at(form, mut i)?.to_u64()
+        if i < form.len() && form.byte(i) == '.' { i += 1; digits = figure_at(form, mut i)? }
+        small_enough(width.to_i64(), 1)?
         if i >= form.len() { fail unsupported("the format '$form'") }
         let c = form.byte(i)
         i += 1
@@ -649,160 +576,6 @@ priv fn filled_in(form: str, a: Vec<Value>) -> str fails { SqlError } {
     out.to_str() ?? ""
 }
 priv fn call_more_char(n: i64) -> Value { if n < 0 || n > 1114111 { return .Null }; .Text(char_text(n.to_u64())) }
-
-priv fn bad_key(n: u64) -> SqlError { SqlError { class: "INVALID_PARAMETER_VALUE.AES_KEY_LENGTH", message: "The value of parameter(s) `key` in `aes_encrypt`/`aes_decrypt` is invalid: expects a binary value with 16, 24 or 32 bytes, but got $n bytes." } }
-priv fn aes_trouble(why: str) -> SqlError { SqlError { class: "INVALID_PARAMETER_VALUE.AES_CRYPTO_ERROR", message: "The value of parameter(s) `expr`, `key` in `aes_encrypt`/`aes_decrypt` is invalid: detail message: $why" } }
-
-priv fn check_mode(mode: str, padding: str) fails { SqlError } {
-    let ok = (mode == "GCM" && (padding == "NONE" || padding == "DEFAULT")) || ((mode == "ECB" || mode == "CBC") && (padding == "PKCS" || padding == "DEFAULT"))
-    if !ok { fail SqlError { class: "UNSUPPORTED_FEATURE.AES_MODE", message: "The feature is not supported: AES-$mode with the padding $padding by the `aes_encrypt`/`aes_decrypt` function." } }
-}
-
-priv fn sealed(plain: Vec<u8>, key: Vec<u8>, mode: str, padding: str, iv: Vec<u8>, aad: Vec<u8>) -> Vec<u8> fails { SqlError } {
-    if key.len() != 16 && key.len() != 24 && key.len() != 32 { fail bad_key(key.len()) }
-    check_mode(mode, padding)?
-    let start = iv.clone()
-    let want: u64 = match mode { "GCM" => 12, "CBC" => 16, _ => 0 }
-    if iv.len() > 0 && mode == "ECB" { fail SqlError { class: "UNSUPPORTED_FEATURE.AES_MODE_IV", message: "AES-ECB does not take an initialization vector" } }
-    if aad.len() > 0 && mode != "GCM" { fail SqlError { class: "UNSUPPORTED_FEATURE.AES_MODE_AAD", message: "AES-$mode does not take additional authenticated data" } }
-    if iv.len() == 0 && want > 0 {
-        // Spark takes a new one every time. This one depends on all that goes in, so that no two texts share one. The length says
-        // where the text ends: 'ab' with the additional data 'c' is not 'a' with 'bc'.
-        let all = std.bytes.Bytes.new()
-        all.push_bytes(key.view_of())
-        all.push_bytes(std.bytes.of_str("${plain.len()}:").view_of())
-        all.push_bytes(plain.view_of())
-        all.push_bytes(aad.view_of())
-        start = std.crypto.sha256(all.view_of())[0..want].to_vec()
-    }
-    if start.len() != want { fail SqlError { class: "INVALID_PARAMETER_VALUE.AES_IV_LENGTH", message: "supports 16-byte CBC IVs and 12-byte GCM IVs, but got ${start.len()} bytes for $mode." } }
-    let out = std.bytes.Bytes.new()
-    out.push_bytes(start.view_of())
-    if mode == "GCM" {
-        if key.len() == 24 { fail unsupported("AES-GCM with a key of 24 bytes") }
-        let k = std.crypto.AesGcmKey.new(key.view_of()) catch { _ => fail aes_trouble("the key") }
-        k.seal(start.view_of(), aad.view_of(), plain.view_of(), mut out) catch { _ => fail aes_trouble("the text") }
-        return out.into_vec()
-    }
-    let keys = round_keys(key)
-    let pad = 16 - plain.len() % 16
-    let data = plain.clone()
-    for _ in 0..pad { data.push(pad.to_u8()) }
-    let last = start.clone()
-    let i: u64 = 0
-    while i < data.len() {
-        let block: Vec<u8> = data[i..i + 16].to_vec()
-        if mode == "CBC" { for k in 0u64..16 { block[k] = block[k] ^ last[k] } }
-        last = one_block(block, keys)
-        out.push_bytes(last.view_of())
-        i += 16
-    }
-    out.into_vec()
-}
-
-priv fn opened_up(data: Vec<u8>, key: Vec<u8>, mode: str, padding: str, aad: Vec<u8>) -> Vec<u8> fails { SqlError } {
-    if key.len() != 16 && key.len() != 24 && key.len() != 32 { fail bad_key(key.len()) }
-    check_mode(mode, padding)?
-    if aad.len() > 0 && mode != "GCM" { fail SqlError { class: "UNSUPPORTED_FEATURE.AES_MODE_AAD", message: "AES-$mode does not take additional authenticated data" } }
-    if mode == "GCM" {
-        if data.len() < 28 { fail aes_trouble("the text is too short") }
-        if key.len() == 24 { fail unsupported("AES-GCM with a key of 24 bytes") }
-        let out = std.bytes.Bytes.new()
-        let k = std.crypto.AesGcmKey.new(key.view_of()) catch { _ => fail aes_trouble("the key") }
-        k.open(data[0..12], aad.view_of(), data[12..data.len()], mut out) catch { _ => fail aes_trouble("Tag mismatch") }
-        return out.into_vec()
-    }
-    let from: u64 = if mode == "CBC" { 16 } else { 0 }
-    if data.len() < from + 16 || data.len() % 16 != 0 { fail aes_trouble("Input length must be multiple of 16 when decrypting with padded cipher") }
-    let keys = round_keys(key)
-    let last = data[0..16].to_vec()
-    let out: Vec<u8> = []
-    let i = from
-    while i < data.len() {
-        let block = one_block_back(data[i..i + 16].to_vec(), keys)
-        if mode == "CBC" { for k in 0u64..16 { block[k] = block[k] ^ last[k] }; last = data[i..i + 16].to_vec() }
-        for x in block { out.push(x) }
-        i += 16
-    }
-    let pad = out[out.len() - 1].to_u64()
-    let good = pad > 0 && pad <= 16
-    if good { for k in 0..pad { if out[out.len() - 1 - k].to_u64() != pad { good = false } } }
-    if !good { fail aes_trouble("Given final block not properly padded. Such issues can arise if a bad key is used during decryption.") }
-    out.truncate(out.len() - pad)
-    out
-}
-
-priv fn doubled(x: u8) -> u8 { if x >= 128 { (x << 1) ^ 0x1b } else { x << 1 } }
-priv fn field_times(a: u8, b: u8) -> u8 { let r: u8 = 0; let x = a + 0; let y = b + 0; while y > 0 { if y & 1 == 1 { r = r ^ x }; x = doubled(x); y = y >> 1 }; r }
-
-/// The table of AES and its reverse, worked out instead of written down.
-priv fn boxes() -> (Vec<u8>, Vec<u8>) {
-    let to: Vec<u8> = Vec.filled(256, 0)
-    let back: Vec<u8> = Vec.filled(256, 0)
-    let p: u8 = 1
-    let q: u8 = 1
-    loop {
-        p = p ^ doubled(p)
-        q = q ^ (q << 1)
-        q = q ^ (q << 2)
-        q = q ^ (q << 4)
-        if q & 128 != 0 { q = q ^ 0x09 }
-        let x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4)) ^ 0x63
-        to[p.to_u64()] = x
-        if p == 1 { break }
-    }
-    to[0] = 0x63
-    for i in 0u64..256 { back[to[i].to_u64()] = i.to_u8() }
-    (to, back)
-}
-
-priv struct Keys { words: Vec<u8>, rounds: u64, to: Vec<u8>, back: Vec<u8> }
-
-priv fn round_keys(key: Vec<u8>) -> Keys {
-    let (to, back) = boxes()
-    let n = key.len() / 4
-    let rounds = n + 6
-    let w = key.clone()
-    let step: u8 = 1
-    for i in n..4 * (rounds + 1) {
-        let t: Vec<u8> = w[4 * i - 4..4 * i].to_vec()
-        if i % n == 0 {
-            t = [to[t[1].to_u64()] ^ step, to[t[2].to_u64()], to[t[3].to_u64()], to[t[0].to_u64()]]
-            step = doubled(step)
-        } else if n > 6 && i % n == 4 { t = [to[t[0].to_u64()], to[t[1].to_u64()], to[t[2].to_u64()], to[t[3].to_u64()]] }
-        for k in 0u64..4 { w.push(w[4 * (i - n) + k] ^ t[k]) }
-    }
-    Keys { words: w, rounds, to, back }
-}
-
-priv fn one_block(move s: Vec<u8>, k: Keys) -> Vec<u8> {
-    for i in 0u64..16 { s[i] = s[i] ^ k.words[i] }
-    for r in 1..k.rounds + 1 {
-        let t: Vec<u8> = []
-        for i in 0u64..16 { t.push(k.to[s[(i + 4 * (i % 4)) % 16].to_u64()]) }
-        if r < k.rounds { for c in 0u64..4 {
-            let a: Vec<u8> = t[4 * c..4 * c + 4].to_vec()
-            for i in 0u64..4 { t[4 * c + i] = doubled(a[i]) ^ doubled(a[(i + 1) % 4]) ^ a[(i + 1) % 4] ^ a[(i + 2) % 4] ^ a[(i + 3) % 4] }
-        } }
-        for i in 0u64..16 { s[i] = t[i] ^ k.words[16 * r + i] }
-    }
-    s
-}
-
-priv fn one_block_back(move s: Vec<u8>, k: Keys) -> Vec<u8> {
-    for i in 0u64..16 { s[i] = s[i] ^ k.words[16 * k.rounds + i] }
-    for back in 0..k.rounds {
-        let r = k.rounds - 1 - back
-        let t: Vec<u8> = Vec.filled(16, 0)
-        for i in 0u64..16 { t[(i + 4 * (i % 4)) % 16] = k.back[s[i].to_u64()] }
-        for i in 0u64..16 { s[i] = t[i] ^ k.words[16 * r + i] }
-        if r > 0 { for c in 0u64..4 {
-            let a: Vec<u8> = s[4 * c..4 * c + 4].to_vec()
-            for i in 0u64..4 { s[4 * c + i] = field_times(a[i], 14) ^ field_times(a[(i + 1) % 4], 11) ^ field_times(a[(i + 2) % 4], 13) ^ field_times(a[(i + 3) % 4], 9) }
-        } }
-    }
-    s
-}
 
 /// A number with so many zeros after it.
 fn scaled_up(x: i64, zeros: i64) -> i64 fails { SqlError } {

@@ -11,84 +11,121 @@ fn is_clock(name: str) -> bool {
     }
 }
 
+priv fn wrong_count(name: str, n: u64) -> SqlError { SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` does not take $n parameters" } }
+
+priv fn other_arguments(name: str) -> SqlError { unsupported("$name with these arguments") }
+
 fn bind_clock(name: str, args: Vec<Expr>, b: Vec<Bound>, any: bool, s: Scope) -> Bound fails { SqlError } {
-    let n = b.len()
-    let bare = unsupported("$name with these arguments")
-    let wrong = SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` does not take $n parameters" }
     let whats: Vec<Expr> = []
     for x in b { whats.push(x.what.clone()) }
     match name {
         // Only for the name of a column: grouping() is answered where the groups are made.
         "grouping" => Bound { what: call_of(name, whats), kind: .Tiny, nullable: false },
         "grouping_id" => Bound { what: call_of(name, whats), kind: .Long, nullable: false },
-        "window_time" => {
-            if n != 1 { fail wrong }
-            let .Record(fields) = b[0].kind else { fail bare }
-            if fields.len() != 2 || fields[1].name != "end" { fail bare }
-            Bound { what: call_of(name, whats), kind: fields[1].kind.clone(), nullable: true }
-        },
-        "current_timestamp" | "now" => { if n > 0 { fail wrong }; Bound { what: call_of("\0nowat", []), kind: .Moment, nullable: false } },
-        "localtimestamp" => { if n > 0 { fail wrong }; Bound { what: call_of("\0wall", []), kind: .Local, nullable: false } },
-        "current_date" | "curdate" => { if n > 0 { fail wrong }; Bound { what: call_of("\0today", []), kind: .Date, nullable: false } },
-        "current_timezone" => { if n > 0 { fail wrong }; Bound { what: call_of(name, []), kind: .Text, nullable: false } },
+        "window_time" => bind_window_time(name, b, whats)?,
+        "current_timestamp" | "now" | "localtimestamp" | "current_date" | "curdate" | "current_timezone" => bind_now(name, b.len())?,
+        "\0at" | "\0known" | "\0unknown" | "\0here" => bind_marked(name, b, whats)?,
+        "from_utc_timestamp" | "to_utc_timestamp" => bind_shifted(name, b, whats, any)?,
+        "convert_timezone" => bind_converted(name, args, b, whats, any, s)?,
+        "to_timestamp_ntz" | "to_timestamp_ltz" | "try_to_timestamp" | "try_to_date" => bind_read_moment(name, args, b, whats, any, s)?,
+        "unix_timestamp" | "to_unix_timestamp" => bind_unix(name, b, move whats, any)?,
+        _ => bind_made(name, b, whats, any)?,
+    }
+}
+
+priv fn bind_window_time(name: str, b: Vec<Bound>, whats: Vec<Expr>) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n != 1 { fail wrong_count(name, n) }
+    let .Record(fields) = b[0].kind else { fail other_arguments(name) }
+    if fields.len() != 2 || fields[1].name != "end" { fail other_arguments(name) }
+    Bound { what: call_of(name, whats), kind: fields[1].kind.clone(), nullable: true }
+}
+
+priv fn bind_now(name: str, n: u64) -> Bound fails { SqlError } {
+    if n > 0 { fail wrong_count(name, n) }
+    match name {
+        "current_timestamp" | "now" => Bound { what: call_of("\0nowat", []), kind: .Moment, nullable: false },
+        "localtimestamp" => Bound { what: call_of("\0wall", []), kind: .Local, nullable: false },
+        "current_date" | "curdate" => Bound { what: call_of("\0today", []), kind: .Date, nullable: false },
+        _ => Bound { what: call_of(name, []), kind: .Text, nullable: false },
+    }
+}
+
+/// What the program itself wrote into a query.
+priv fn bind_marked(name: str, b: Vec<Bound>, whats: Vec<Expr>) -> Bound fails { SqlError } {
+    let n = b.len()
+    match name {
         // A moment that was written out, as the clock on the wall shows it.
         "\0at" => if n == 1 { Bound { what: b[0].what.clone(), kind: b[0].kind.clone(), nullable: false } } else { Bound { what: call_of("to_utc_timestamp", whats), kind: .Moment, nullable: false } },
         "\0known" | "\0unknown" => {
             if !(b[0].kind is .Bool | .Null) { fail SqlError { class: "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", message: "The first parameter requires the \"BOOLEAN\" type, however it has the type \"${sql_name(b[0].kind)}\"." } }
             Bound { what: .IsNull { of: Box.new(whats[0].clone()), negated: name == "\0known" }, kind: .Bool, nullable: false }
         },
-        "\0here" => Bound { what: .Cast { of: Box.new(whats[0].clone()), to: .Moment, lenient: false }, kind: .Moment, nullable: false },
-        "from_utc_timestamp" | "to_utc_timestamp" => {
-            if n != 2 { fail wrong }
-            if !(b[1].kind is .Text) { fail bare }
-            Bound { what: call_of(name, [given(b[0], .Moment, name)?, whats[1].clone()]), kind: .Moment, nullable: any || b[0].kind is .Text }
-        },
-        "convert_timezone" => {
-            if n < 2 || n > 3 { fail wrong }
-            if n == 2 { return bind_clock(name, [call_of("current_timezone", []), args[0].clone(), args[1].clone()], [Bound { what: call_of("current_timezone", []), kind: .Text, nullable: false }, b[0].clone(), b[1].clone()], any, s)? }
-            if !(b[0].kind is .Text) || !(b[1].kind is .Text) { fail bare }
-            let at: Expr = if b[2].kind is .Local { whats[2].clone() } else { .Cast { of: Box.new(given(b[2], .Moment, name)?), to: .Local, lenient: false } }
-            // From a text or a date the way leads straight to a TIMESTAMP_NTZ.
-            if b[2].kind is .Text || b[2].kind is .Date { at = .Cast { of: Box.new(whats[2].clone()), to: .Local, lenient: false } }
-            Bound { what: call_of(name, [whats[0].clone(), whats[1].clone(), at]), kind: .Local, nullable: any || b[2].kind is .Text || b[2].kind is .Date }
-        },
-        "make_timestamp" | "make_timestamp_ltz" | "make_timestamp_ntz" | "try_make_timestamp" | "try_make_timestamp_ltz" | "try_make_timestamp_ntz" => {
-            let plain = name.ends_with("ntz")
-            if n != 6 && (n != 7 || plain) { fail bare }
-            let list: Vec<Expr> = []
-            for i in 0u64..5 { if !(b[i].kind.is_whole() || b[i].kind is .Null) { fail bare }; list.push(given(b[i], .Int, name)?) }
-            if !(b[5].kind.is_number() || b[5].kind is .Null) { fail bare }
-            let sec: Type = .Decimal { precision: 16, scale: 6 }
-            list.push(if b[5].kind == sec || b[5].kind is .Null { whats[5].clone() } else { .Cast { of: Box.new(whats[5].clone()), to: sec.clone(), lenient: false } })
-            if n == 7 { if !(b[6].kind is .Text || b[6].kind is .Null) { fail bare }; list.push(whats[6].clone()) }
-            if plain { list.push(.Literal { value: .Text(""), kind: .Text }) }
-            let what = call_of("\0made", list)
-            let soft = name.starts_with("try_")
-            Bound { what: if soft { call_of("\0try", [what]) } else { what }, kind: if plain { .Local } else { .Moment }, nullable: any || soft || may_lose(b[5].kind, sec) }
-        },
-        "to_timestamp_ntz" | "to_timestamp_ltz" | "try_to_timestamp" | "try_to_date" => {
-            if n < 1 || n > 2 { fail wrong }
-            let to: Type = match name { "to_timestamp_ntz" => .Local, "try_to_date" => .Date, _ => .Moment }
-            let soft = name.starts_with("try_")
-            if n == 2 && b[0].kind is .Text {
-                if !(b[1].kind is .Text) { fail bare }
-                let read = call_of(if to is .Moment { "\0read" } else if to is .Date { "\0readday" } else { "\0readplain" }, whats)
-                let what: Expr = if to is .Date { call_of("\0plain", [.Cast { of: Box.new(read), to: .Date, lenient: false }]) } else { read }
-                return Bound { what: if soft { call_of("\0try", [what]) } else { what }, kind: to, nullable: any || soft }
-            }
-            if !(b[0].kind is .Text || b[0].kind is .Date || b[0].kind is .Moment || b[0].kind is .Local) { fail bare }
-            bind(.Cast { of: Box.new(args[0].clone()), to, lenient: soft }, s)?
-        },
-        _ => {
-            if n > 2 { fail wrong }
-            if n == 0 { if name == "to_unix_timestamp" { fail wrong }; return Bound { what: .Cast { of: Box.new(call_of("\0nowat", [])), to: .Long, lenient: false }, kind: .Long, nullable: false } }
-            let read: Expr = if b[0].kind is .Text {
-                if n == 2 { if !(b[1].kind is .Text) { fail bare } } else { whats.push(.Literal { value: .Text("yyyy-MM-dd HH:mm:ss"), kind: .Text }) }
-                call_of("\0read", whats)
-            } else { given(b[0], .Moment, name)? }
-            Bound { what: .Cast { of: Box.new(read), to: .Long, lenient: false }, kind: .Long, nullable: any }
-        },
+        _ => Bound { what: .Cast { of: Box.new(whats[0].clone()), to: .Moment, lenient: false }, kind: .Moment, nullable: false },
     }
+}
+
+priv fn bind_shifted(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n != 2 { fail wrong_count(name, n) }
+    if !(b[1].kind is .Text) { fail other_arguments(name) }
+    Bound { what: call_of(name, [given(b[0], .Moment, name)?, whats[1].clone()]), kind: .Moment, nullable: any || b[0].kind is .Text }
+}
+
+priv fn bind_converted(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>, any: bool, s: Scope) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n < 2 || n > 3 { fail wrong_count(name, n) }
+    if n == 2 { return bind_clock(name, [call_of("current_timezone", []), args[0].clone(), args[1].clone()], [Bound { what: call_of("current_timezone", []), kind: .Text, nullable: false }, b[0].clone(), b[1].clone()], any, s)? }
+    if !(b[0].kind is .Text) || !(b[1].kind is .Text) { fail other_arguments(name) }
+    let at: Expr = if b[2].kind is .Local { whats[2].clone() } else { .Cast { of: Box.new(given(b[2], .Moment, name)?), to: .Local, lenient: false } }
+    // From a text or a date the way leads straight to a TIMESTAMP_NTZ.
+    if b[2].kind is .Text || b[2].kind is .Date { at = .Cast { of: Box.new(whats[2].clone()), to: .Local, lenient: false } }
+    Bound { what: call_of(name, [whats[0].clone(), whats[1].clone(), at]), kind: .Local, nullable: any || b[2].kind is .Text || b[2].kind is .Date }
+}
+
+/// A moment from its year, month, day, hour, minute and second.
+priv fn bind_made(name: str, b: Vec<Bound>, whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    let plain = name.ends_with("ntz")
+    if n != 6 && (n != 7 || plain) { fail other_arguments(name) }
+    let list: Vec<Expr> = []
+    for i in 0u64..5 { if !(b[i].kind.is_whole() || b[i].kind is .Null) { fail other_arguments(name) }; list.push(given(b[i], .Int, name)?) }
+    if !(b[5].kind.is_number() || b[5].kind is .Null) { fail other_arguments(name) }
+    let sec: Type = .Decimal { precision: 16, scale: 6 }
+    list.push(if b[5].kind == sec || b[5].kind is .Null { whats[5].clone() } else { .Cast { of: Box.new(whats[5].clone()), to: sec.clone(), lenient: false } })
+    if n == 7 { if !(b[6].kind is .Text || b[6].kind is .Null) { fail other_arguments(name) }; list.push(whats[6].clone()) }
+    if plain { list.push(.Literal { value: .Text(""), kind: .Text }) }
+    let what = call_of("\0made", list)
+    let soft = name.starts_with("try_")
+    Bound { what: if soft { tried("\0made", list) } else { what }, kind: if plain { .Local } else { .Moment }, nullable: any || soft || may_lose(b[5].kind, sec) }
+}
+
+priv fn bind_read_moment(name: str, args: Vec<Expr>, b: Vec<Bound>, whats: Vec<Expr>, any: bool, s: Scope) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n < 1 || n > 2 { fail wrong_count(name, n) }
+    let to: Type = match name { "to_timestamp_ntz" => .Local, "try_to_date" => .Date, _ => .Moment }
+    let soft = name.starts_with("try_")
+    if n == 2 && b[0].kind is .Text {
+        if !(b[1].kind is .Text) { fail other_arguments(name) }
+        let read = call_of(if to is .Moment { "\0read" } else if to is .Date { "\0readday" } else { "\0readplain" }, whats)
+        let what: Expr = if to is .Date { call_of("\0plain", [.Cast { of: Box.new(read), to: .Date, lenient: false }]) } else { read }
+        if soft && to is .Moment { return Bound { what: tried("\0read", whats), kind: to, nullable: true } }
+        return Bound { what: if soft { call_of("\0try", [what]) } else { what }, kind: to, nullable: any || soft }
+    }
+    if !(b[0].kind is .Text || b[0].kind is .Date || b[0].kind is .Moment || b[0].kind is .Local || (b[0].kind is .Null && to is .Date)) { fail other_arguments(name) }
+    bind(.Cast { of: Box.new(args[0].clone()), to, lenient: soft }, s)?
+}
+
+priv fn bind_unix(name: str, b: Vec<Bound>, move whats: Vec<Expr>, any: bool) -> Bound fails { SqlError } {
+    let n = b.len()
+    if n > 2 { fail wrong_count(name, n) }
+    if n == 0 { if name == "to_unix_timestamp" { fail wrong_count(name, n) }; return Bound { what: .Cast { of: Box.new(call_of("\0nowat", [])), to: .Long, lenient: false }, kind: .Long, nullable: false } }
+    let read: Expr = if b[0].kind is .Text {
+        if n == 2 { if !(b[1].kind is .Text) { fail other_arguments(name) } } else { whats.push(.Literal { value: .Text("yyyy-MM-dd HH:mm:ss"), kind: .Text }) }
+        call_of("\0read", whats)
+    // The clock of a TIMESTAMP_NTZ is taken for one in UTC.
+    } else if b[0].kind is .Local { whats[0].clone() } else { given(b[0], .Moment, name)? }
+    Bound { what: .Cast { of: Box.new(read), to: .Long, lenient: false }, kind: .Long, nullable: any }
 }
 
 /// How Spark writes these where they have no name.

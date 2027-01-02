@@ -1,0 +1,505 @@
+/// What the rows say where the question alone leaves something open (spec/Fixed.lean, Looking at the rows). If the rows of a step are fixed, then any answer shows what holds in all of them: whether rows
+/// that are equal in the keys differ in anything that is read, and where a LIMIT cuts. So nobody is told of equal rows that are not there.
+///
+/// It works steps out from the lowest one on. What it cannot work out is said to be open.
+namespace ferrorod
+
+/// `may`: whether anybody looks. `tables`: the steps that were worked out, and those that could not be. `ranks`: the places of the rows of a sort.
+struct Rows_seen { may: bool = false, views: Vec<View> = [], tables: Vec<(u64, Option<Table>)> = [], ranks: Vec<(u64, Vec<u64>, Table)> = [], around: Vec<(str, Expr)> = [] }
+
+/// The rows of step `n`, in some order.
+fn Law.table_of(mut p: Law, n: u64) -> Option<Table> needs { std.tasks.Tasks, Python } {
+    if !p.seen.may { return .None }
+    let free = p.seen.around.len() == 0 || !p.hangs_on_row(n)
+    if free { for t in p.seen.tables { if t.0 == n { return if t.1 is .Some(x) { .Some(copy_of(x)) } else { .None } } } }
+    let out: Option<Table> = try { .Some(p.worked(n)?) } catch { SqlError { .. } => p.worked_as_frame(n) }
+    if free { p.seen.tables.push((n, if out is .Some(x) { .Some(copy_of(x)) } else { .None })) }
+    out
+}
+
+/// Whether a step reads a row around the query that it is of.
+fn Law.hangs_on_row(p: Law, n: u64) -> bool {
+    let s = p.steps[n].clone()
+    s.what.any(|e| p.reads_around(e)) || s.order.any(|o| p.reads_around(o.by)) || s.below.any(|b| p.hangs_on_row(b))
+}
+fn Law.reads_around(p: Law, e: Expr) -> bool {
+    if e is .Call { name, args, .. } {
+        if name == OF_ROW_AROUND { return true }
+        if name == ASKS_STEP { if args[0] is .Literal { value: .Whole(k), .. } { if p.hangs_on_row(k.to_u64()) { return true } } }
+    }
+    inner_of(e).any(|x| p.reads_around(x))
+}
+
+fn Law.views_seen(p: Law) -> Vec<View> { p.seen.views.clone() }
+
+/// The rows of a step of a DataFrame, worked out with all that is below it.
+fn Law.worked_as_frame(mut p: Law, n: u64) -> Option<Table> needs { std.tasks.Tasks, Python } {
+    let .Some(r) = p.steps[n].frame else { return .None }
+    let views = p.views_seen()
+    let own = planner_for(views)
+    own.named = p.steps[n].parts.clone()
+    let width = p.steps[n].cols.len()
+    try { let t = own.table(r, views)?; t.stands = .Sure; if t.columns.len() == width { .Some(t) } else { .None } } catch { SqlError { .. } => .None }
+}
+
+/// The rows of the step below.
+fn Law.under_it(mut p: Law, n: u64) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } { let .Some(t) = p.table_of(n) else { fail no_law("rows that are not here") }; copy_of(t) }
+
+fn Law.worked(mut p: Law, n: u64) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let s = p.steps[n].clone()
+    let views = p.views_seen()
+    let out = match s.doing {
+        .Rows => if s.source is .Some(x) { load(x, views, Reads.everything())? } else if s.frame is .Some(r) { { let own = planner_for(views); own.table(r, views)? } } else { fail no_law("rows that are not here") },
+        .Loose => p.under_it(s.below[0])?,
+        .Sort => {
+            let t = p.under_it(s.below[0])?
+            let q = query(every_column(s.cols.len()), copy_of(t))
+            for o in s.order { q.order.push(Order { by: p.settled(o.by, t)?, down: o.down, nulls_first: o.nulls_first }) }
+            run(q, views)?
+        },
+        .Filter => {
+            let t = p.under_it(s.below[0])?
+            let q = query(every_column(s.cols.len()), copy_of(t))
+            q.filter = p.all_settled(s.what, t)?
+            run(q, views)?
+        },
+        .Make => { let t = p.under_it(s.below[0])?; p.made_of(s.what, t, views)? },
+        .Groups => {
+            let t = p.under_it(s.below[0])?
+            let items = p.items_settled(s.what.map(|e| any_of_them(e)), t)?
+            let q = query(items, t)
+            for i in 0..s.split { q.group.push(items[i].what.clone()) }
+            if s.sets { q.sets = s.lots.clone(); q.items.push(Item { what: .Call { name: "grouping_id", args: [], distinct: false }, name: .Some("_set") }) }
+            run(q, views)?
+        },
+        .Windows => {
+            let t = p.under_it(s.below[0])?
+            let items = every_column(s.cols.len() - s.what.len())
+            items.append_cloned(p.items_settled(s.what, t)?)
+            run(query(items, t), views)?
+        },
+        .Meet => {
+            let (a, b) = (p.under_it(s.below[0])?, p.under_it(s.below[1])?)
+            let on = p.all_settled(s.what, Table.of([], [], .Sure))?
+            joined_by_place(a, b, s.kind, on, s.cols.len(), views)?
+        },
+        .Distinct => { let t = p.under_it(s.below[0])?; let q = query(every_column(s.cols.len()), t); q.distinct = true; run(q, views)? },
+        .Add => p.both_worked(s, .Add, true)?,
+        .Apart => p.both_worked(s, s.how, s.all)?,
+        .Rises => {
+            let t = p.under_it(s.below[0])?
+            let call = p.settled(s.what[0], t)?
+            let q = query(every_column(s.cols.len()), Table.of([], [], .Sure))
+            q.source = .Lateral { of: Box.new(.Given(t)), call, outer: s.all, alias: "", names: [] }
+            run(q, views)?
+        },
+        .Cut => {
+            let t = p.under_it(s.below[0])?
+            let .Some(most) = s.most else { fail no_law("the last rows") }
+            let end = end_of_cut(s.skip, most, t.count)
+            let places: Vec<u64> = []
+            for i in s.skip..end { places.push(i) }
+            t.some_rows_of(places)
+        },
+        .Open | .First | .Each => fail no_law("a step that is made for each row"),
+    }
+    if out.columns.len() != s.cols.len() { fail no_law("other columns") }
+    // Where the order of the rows matters nobody trusts this answer, so any order will do.
+    out.stands = .Sure
+    out
+}
+
+/// Columns of each row. One that fails is NULL here: what hangs on it is told as an error.
+fn Law.made_of(mut p: Law, what: Vec<Expr>, t: Table, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let items = p.items_settled(what, t)?
+    run(query(items, copy_of(t)), views)? catch { e => {
+        if !is_of_a_row(e) { fail e }
+        for i in 0..items.len() { if p.fails_for(t, items[i].what, t.columns) == Option.Some(true) { let b = bind(items[i].what, Scope.of(t.columns, false))?; items[i].what = .Known { value: .Null, kind: b.kind.clone(), nullable: true } } }
+        run(query(items, copy_of(t)), views)?
+    } }
+}
+
+/// The smallest one is as good as the first one, and needs no order.
+priv fn any_of_them(e: Expr) -> Expr { if e is .Call { name: "first" | "last" | "any_value" | "first_value" | "last_value", args, distinct } { if args.len() == 1 { return .Call { name: "min", args: args.clone(), distinct } } }; e.clone() }
+
+/// A join whose condition speaks of the columns by their place among those of both sides. A side that is asked a part of it alone would take the place for one of its own, so each has a name here.
+fn joined_by_place(a: Table, b: Table, kind: Joining, on: Option<Expr>, width: u64, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let at: u64 = 0
+    let sides = [copy_of(a), copy_of(b)]
+    for t in mut sides { for c in mut t.columns { c = Column { of: "", name: "_side$at", kind: c.kind.clone(), nullable: c.nullable }; at += 1 } }
+    let q = query(in_places(width).map(|i| Item { what: side_column(i), name: .Some("_$i") }), Table.of([], [], .Sure))
+    q.source = .Join { left: Box.new(.Given(copy_of(sides[0]))), right: Box.new(.Given(copy_of(sides[1]))), kind, on: if on is .Some(e) { .Some(by_side_names(e)) } else { .None }, using: [] }
+    run(q, views)?
+}
+
+priv fn side_column(i: u64) -> Expr { .Name { of: "", name: "_side$i" } }
+priv fn by_side_names(e: Expr) -> Expr { if e is .At(i) { side_column(i + 0) } else { with_inner(e, inner_of(e).map(|x| by_side_names(x))) } }
+
+fn every_column(n: u64) -> Vec<Item> { in_places(n).map(|i| Item { what: .At(i), name: .Some("_$i") }) }
+
+fn Law.both_worked(mut p: Law, s: Law_step, how: Setting, all: bool) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if s.below.len() != 2 { fail no_law("a step that is made of all rows") }
+    let (a, b) = (p.under_it(s.below[0])?, p.under_it(s.below[1])?)
+    let q = query(every_column(s.cols.len()), a)
+    q.more.push(Union { of: query(every_column(s.cols.len()), b), how, all })
+    run(q, p.views_seen())?
+}
+
+/// So many different rows are asked what a query inside says of them. A limit, as each of them works it out again.
+priv const MOST_ROWS_AROUND: u64 = 1000
+
+/// The same with what queries inside say, for the rows `t`.
+fn Law.settled(mut p: Law, e: Expr, t: Table) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if is_by_chance(e) { fail no_law("a value that is drawn") }
+    if e is .Call { name, args, .. } {
+        if name == OF_ROW_AROUND {
+            if args[0] is .Literal { value: .Text(depth), .. } { return p.as_around(args[1], depth)? }
+            fail no_law("a row around")
+        }
+        if name == ASKS_STEP { return p.asked_inside(args, t)? }
+    }
+    let out: Vec<Expr> = []
+    for x in inner_of(e) { out.push(p.settled(x, t)?) }
+    with_inner(e, out)
+}
+
+/// The value of a column of the row around.
+fn Law.as_around(p: Law, e: Expr, depth: str) -> Expr fails { SqlError } {
+    if e is .Attr { id, name } { if name == OF_ROW_AROUND { for a in p.seen.around { if a.0 == "$depth:$id" { return a.1.clone() } }; fail no_law("a row around") } }
+    let out: Vec<Expr> = []
+    for x in inner_of(e) { out.push(p.as_around(x, depth)?) }
+    with_inner(e, out)
+}
+
+/// What a query inside reads of the rows around it, and each of the different rows.
+fn Law.rows_around(mut p: Law, args: Vec<Expr>, first: u64, t: Table) -> (Vec<Expr>, Table) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let items: Vec<Item> = []
+    let own: Vec<Expr> = []
+    for i in first..args.len() { let x = p.settled(args[i], t)?; items.push(Item { what: x.clone(), name: .Some("_$i") }); own.push(x) }
+    let q = query(items, copy_of(t))
+    q.distinct = true
+    let rows = run(q, p.views_seen())?
+    if rows.count > MOST_ROWS_AROUND { fail no_law("so many rows around") }
+    (own, rows)
+}
+
+/// What a query inside says: one value, or one for each of the different rows that ask it.
+fn Law.asked_inside(mut p: Law, args: Vec<Expr>, t: Table) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Literal { value: .Whole(k), .. } = args[0] else { fail no_law("a query inside") }
+    let .Literal { value: .Whole(how), .. } = args[1] else { fail no_law("a query inside") }
+    let .Literal { value: .Text(said), .. } = args[2] else { fail no_law("a query inside") }
+    let first: u64 = if how == 1 { 4 } else { 3 }
+    let of: Option<Expr> = if how == 1 { .Some(p.settled(args[3], t)?) } else { .None }
+    if args.len() == first { return p.said_inside(k.to_u64(), how, of)? }
+    let (own, rows) = p.rows_around(args, first, t)?
+    let words = said.split(" ")
+    let (depth, places) = (words[0].clone(), words[1].split(","))
+    let before = p.seen.around.clone()
+    defer { p.seen.around = before }
+    let whens: Vec<When> = []
+    for r in 0..rows.count {
+        let here = before.clone()
+        let same: Option<Expr> = .None
+        for c in 0..own.len() {
+            let value: Expr = .Known { value: rows.cols[c].at(r), kind: rows.columns[c].kind.clone(), nullable: true }
+            here.push(("$depth:${places[c]}", value.clone()))
+            let eq: Expr = .Binary { op: "<=>", left: Box.new(own[c].clone()), right: Box.new(value) }
+            same = if same is .Some(x) { .Some(.Binary { op: "AND", left: Box.new(x.clone()), right: Box.new(eq) }) } else { .Some(eq) }
+        }
+        p.seen.around = here
+        let then = p.said_inside(k.to_u64(), how, of)?
+        if same is .Some(x) { whens.push(When { on: x.clone(), then }) }
+    }
+    if whens.len() == 0 { return .Literal { value: .Null, kind: .Null } }
+    .Case { whens, other: Box.new(.Literal { value: .Null, kind: .Null }), style: .Bare }
+}
+
+fn Law.said_inside(mut p: Law, k: u64, how: i64, of: Option<Expr>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let t = p.under_it(k)?
+    if how == 0 { return .Literal { value: .Bool(t.count > 0), kind: .Bool } }
+    if how == 2 {
+        if t.count > 1 { fail no_law("more than one value") }
+        return .Known { value: if t.count == 0 { .Null } else { t.cols[0].at(0) }, kind: t.columns[0].kind.clone(), nullable: true }
+    }
+    let .Some(x) = of else { fail no_law("IN") }
+    if t.count == 0 { return .Literal { value: .Bool(false), kind: .Bool } }
+    .In { of: Box.new(x.clone()), list: in_places(t.count).map(|i| Expr.Known { value: t.cols[0].at(i), kind: t.columns[0].kind.clone(), nullable: true }) }
+}
+
+fn Law.items_settled(mut p: Law, what: Vec<Expr>, t: Table) -> Vec<Item> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out: Vec<Item> = []
+    for i in 0..what.len() { out.push(Item { what: p.settled(what[i], t)?, name: .Some("_$i") }) }
+    out
+}
+
+fn Law.all_settled(mut p: Law, what: Vec<Expr>, t: Table) -> Option<Expr> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out: Option<Expr> = .None
+    for e in what { let own = p.settled(e, t)?; out = if out is .Some(x) { .Some(.Binary { op: "AND", left: Box.new(x.clone()), right: Box.new(own) }) } else { .Some(own) } }
+    out
+}
+
+/// Whether the rows of step `n` are fixed in these expressions and columns, so that one look at them says it all.
+fn Law.may_look(mut p: Law, n: u64, by: Vec<Expr>, want: Vec<u64>) -> bool needs { std.tasks.Tasks, Python } {
+    if !p.seen.may { return false }
+    let all = want.clone()
+    for e in by { notes_read(e, WHOLE, mut all) }
+    // What opens a step below is told by who asks for its rows.
+    let (found, opened) = (p.found.clone(), p.opened + 0)
+    let fixed = p.rows(n, all)
+    p.found = found
+    p.opened = opened
+    fixed
+}
+
+/// Two rows that are equal in the first columns, and a column behind those in which they differ.
+struct Rows_apart { a: u64, b: u64, col: u64 }
+
+/// The first such two, where the first `keys` columns are what the rows are equal in. Who looks at a row sees the sign of a zero, though -0.0 = 0.0.
+fn apart_in(cols: Vec<Col>, keys: u64, n: u64) -> Option<Rows_apart> needs { std.tasks.Tasks } {
+    let all = cols.clone()
+    for c in cols[keys..cols.len()] { if c.is_flat() && !c.has_minus_zero() { continue }; let minus: Vec<bool> = []; for i in 0..n { minus.push(has_minus_zero(c.at(i))) }; if minus.any(|m| m) { all.push(Col { cells: .Flag(minus), holes: [] }) } }
+    let (equal, same_all) = (groups_of(cols[0..keys].to_vec().map(|c| c.plain()), n), groups_of(all, n))
+    if same_all.first.len() <= equal.first.len() { return .None }
+    for i in same_all.first {
+        let first = equal.first[equal.of[i]]
+        if first == i { continue }
+        for k in keys..cols.len() { if !same_bits(cols[k].at(first), cols[k].at(i)) { return .Some(Rows_apart { a: first + 0, b: i + 0, col: k }) } }
+    }
+    .None
+}
+
+/// How many different rows these are in the first `k` columns, where they stay in files.
+priv fn Law.different(p: Law, t: Table, k: u64) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if k == 0 { return 1 }
+    let q = query(every_column(k), copy_of(t))
+    q.distinct = true
+    run(q, p.views_seen())?.count
+}
+
+/// How many letters of a value a line shows. Only the look of it.
+priv const SHOWN_LETTERS: u64 = 40
+
+/// The cells of a row as Spark writes them.
+fn Law.written(p: Law, t: Table, row: u64, which: Vec<u64>) -> Vec<str> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let items = in_places(which.len()).map(|k| Item { what: .Cast { of: Box.new(.At(which[k] + 0)), to: .Text, lenient: false }, name: .Some("_$k") })
+    let made = run(query(items, t.pick([row], .Sure)), p.views_seen())?
+    let out: Vec<str> = []
+    for k in 0..made.cols.len() { let c = made.cols[k].clone(); let q = if t.columns[which[k]].kind is .Text { "'" } else { "" }; out.push(match c.at(0) { .Text(x) => { let l = letters(x); if l.len() > SHOWN_LETTERS { "${std.text.join(l[0..SHOWN_LETTERS].to_vec(), "")}…" } else { "$q$x$q" } }, _ => "NULL" }) }
+    out
+}
+
+/// Whether rows of `t` that are equal in the first `keys` columns are equal in the others. If not, what another order gives in one cell. `at`: where that is, if the keys do not say it.
+fn Law.rows_agree(mut p: Law, t: Table, keys: u64, names: Vec<str>, at: str) -> bool needs { std.tasks.Tasks, Python } fails { SqlError } {
+    p.other = ""
+    if !(t.far is .None) { return p.different(t, t.columns.len())? <= p.different(t, keys)? }
+    let whole = copy_of(t).sound()?
+    let .Some(x) = apart_in(whole.cols, keys, whole.count) else { return true }
+    let shown: Vec<u64> = in_places(keys)
+    shown.retain { k => names[k] != "" }
+    let one = p.written(whole, x.a, [x.col])?
+    let two = p.written(whole, x.b, [x.col])?
+    let here = p.written(whole, x.a, shown)?
+    let keys_said = std.text.join(in_places(shown.len()).map(|k| "${names[shown[k]]} = ${here[k]}"), " and ")
+    p.other = "${names[x.col]} is ${one[0]} or ${two[0]}${if keys_said != "" { " where $keys_said" } else { at }}"
+    false
+}
+
+priv fn wanted_in(want: Vec<u64>) -> Vec<Expr> { let out: Vec<Expr> = []; for i in 0..want.len() { if want[i] > 0 { out.push(.At(i)) } }; out }
+
+/// How the keys are called in a line; a literal says nothing.
+priv fn key_names(by: Vec<Expr>, cols: Vec<Column>) -> Vec<str> { by.map(|e| if e is .Literal { .. } || e is .IsNull { .. } { "" } else { word_of(e, cols) }) }
+
+/// Whether the rows of step `n` that are equal in `by` are equal in what is wanted (`tells_seen`).
+fn Law.tells_here(mut p: Law, n: u64, by: Vec<Expr>, want: Vec<u64>) -> bool needs { std.tasks.Tasks, Python } {
+    p.other = ""
+    if !p.may_look(n, by, want) { return false }
+    let (all, cols) = (by.clone(), p.steps[n].cols.clone())
+    let names = key_names(by, cols)
+    for e in wanted_in(want) { names.push(word_of(e, cols)); all.push(e.clone()) }
+    if all.len() == by.len() { return true }
+    try {
+        let below = p.under_it(n)?
+        let t = run(query(p.items_settled(all, below)?, copy_of(below)), p.views_seen())?
+        p.rows_agree(t, by.len(), names, " in the first row")?
+    } catch { SqlError { .. } => { p.other = ""; false } }
+}
+
+/// The same where the question alone says already which columns the keys do not tell. A DOUBLE that is a key tells itself but for the sign of a zero, and that is there or not.
+fn Law.told_by_keys(mut p: Law, left: Vec<str>, n: u64, by: Vec<Expr>, want: Vec<u64>) -> bool needs { std.tasks.Tasks, Python } {
+    if left.len() > 0 { return p.tells_here(n, by, want) }
+    let cols = p.steps[n].cols.clone()
+    if !by.any(|e| if e is .At(i) { want[i] > 0 && may_hold_zeros(cols[i].kind) } else { false }) { return true }
+    // Before anybody looked it is worth a look.
+    if !p.seen.may { return false }
+    if !p.may_look(n, by, want) { return true }
+    p.tells_here(n, by, want) || p.other == ""
+}
+
+priv fn may_hold_zeros(t: Type) -> bool { match t { .List { of, .. } => may_hold_zeros(of.view()), .Record(fields) => fields.any(|f| may_hold_zeros(f.kind)), _ => t.is_float() } }
+
+/// Whether what an aggregate takes is one value for each of its groups.
+fn Law.one_here(mut p: Law, args: Vec<Expr>, by: Vec<Expr>, n: u64) -> bool needs { std.tasks.Tasks, Python } {
+    let want: Vec<u64> = Vec.filled(p.steps[n].cols.len(), 0)
+    for a in args { notes_read(a, WHOLE, mut want) }
+    p.tells_here(n, by, want)
+}
+
+/// Whether the rows of a group that are best in the second argument are equal in the first one (`best_told`). `groups`: these are the rows of each group, and not of a frame that grows or of a set of keys.
+fn Law.best_here(mut p: Law, name: str, args: Vec<Expr>, by: Vec<Expr>, n: u64, groups: bool) -> bool needs { std.tasks.Tasks, Python } {
+    p.other = ""
+    if args.len() != 2 { return false }
+    let keys = by.clone()
+    keys.push(args[1].clone())
+    if !groups { return p.one_here([args[0].clone()], keys, n) }
+    let all = keys.clone()
+    all.push(args[0].clone())
+    if !p.may_look(n, all, Vec.filled(p.steps[n].cols.len(), 0)) { return false }
+    let names = key_names(all, p.steps[n].cols)
+    try {
+        let below = p.under_it(n)?
+        let t = run(query(p.items_settled(all, below)?, copy_of(below)), p.views_seen())?
+        if t.far is .None { t = t.pick(rows_at_best(copy_of(t).sound()?, by.len(), name == "min_by"), .Sure) }
+        p.rows_agree(t, keys.len(), names, "")?
+    } catch { SqlError { .. } => { p.other = ""; false } }
+}
+
+/// The rows with the best value of column `by` in each group of the columns before it. One without a value is never the best.
+priv fn rows_at_best(t: Table, by: u64, least: bool) -> Vec<u64> needs { std.tasks.Tasks } {
+    let g = groups_of(t.cols[0..by].to_vec().map(|c| c.plain()), t.count)
+    let best: Vec<Value> = Vec.filled(g.first.len(), .Null)
+    for i in 0..t.count {
+        let v = t.cols[by].at(i)
+        if v is .Null { continue }
+        let k = g.of[i]
+        if best[k] is .Null || (compare(v, best[k]) < 0) == least && compare(v, best[k]) != 0 { best[k] = v.clone() }
+    }
+    let out: Vec<u64> = []
+    for i in 0..t.count { let v = t.cols[by].at(i); if !(v is .Null) && same(v, best[g.of[i]]) { out.push(i) } }
+    out
+}
+
+/// Whether nothing is rounded, in whatever order the values are added (`exact_sums`), or there are two of them at most in each group (`two_added`). `by`: the groups, where it adds a whole one.
+fn Law.adds_exactly(mut p: Law, name: str, args: Vec<Expr>, n: u64, by: Option<Vec<Expr>>) -> bool needs { std.tasks.Tasks, Python } {
+    p.other = ""
+    let all = by ?? []
+    if !adds_up(name) || args.len() != 1 || !p.may_look(n, side_by(all, args), Vec.filled(p.steps[n].cols.len(), 0)) { return false }
+    try {
+        let below = p.under_it(n)?
+        let items: Vec<Item> = [Item { what: .Cast { of: Box.new(p.settled(args[0], below)?), to: .Double, lenient: false }, name: .Some("_v") }]
+        items.append_cloned(p.items_settled(all, below)?)
+        let t = run(query(items, copy_of(below)), p.views_seen())?
+        if !(t.far is .None) { t = t.with_cells(in_places(t.columns.len()), Memory.of(p.views_seen()))? }
+        let g = groups_of(t.cols[1..t.cols.len()].to_vec().map(|c| c.plain()), t.count)
+        let sure = exact_sums(t.cols[0], g.of, g.first.len())
+        if !(by is .None) { let many = how_many_added(t.cols[0], g); for k in 0..sure.len() { sure[k] = sure[k] || many[k] <= 2 } }
+        let .Some(k) = in_places(sure.len()).find(|i| !sure[i]) else { return true }
+        if !(by is .None) && !all.any(|e| e is .Literal { .. }) { p.other = p.other_digits(name, t, g, sure, key_names(all, p.steps[n].cols))? }
+        let _ = k
+        false
+    } catch { SqlError { .. } => { p.other = ""; false } }
+}
+
+priv fn side_by(a: Vec<Expr>, b: Vec<Expr>) -> Vec<Expr> { let out = a.clone(); out.append_cloned(b); out }
+priv fn how_many_added(c: Col, g: Groups) -> Vec<u64> { let out: Vec<u64> = Vec.filled(g.first.len(), 0); for i in 0..g.of.len() { if !(c.at(i) is .Null) { out[g.of[i]] += 1 } }; out }
+
+/// What a sum is from the first value on, from the last one on, and from the smallest one on, where two of these differ. Else only that rounding allows it.
+priv fn Law.other_digits(p: Law, name: str, t: Table, g: Groups, sure: Vec<bool>, names: Vec<str>) -> str needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let of: Vec<Vec<f64>> = Vec.filled(g.first.len(), [])
+    for i in 0..t.count { if t.cols[0].at(i) is .Double(d) { if !sure[g.of[i]] { of[g.of[i]].push(d + 0.0) } } }
+    for k in 0..of.len() {
+        if sure[k] { continue }
+        let (there, back, small): (Vec<f64>, Vec<f64>, Vec<f64>) = (of[k].clone(), of[k].clone(), of[k].clone())
+        back.reverse()
+        small.sort_by(|a, b| { let (x, y) = (if a < 0.0 { 0.0 - a } else { a + 0.0 }, if b < 0.0 { 0.0 - b } else { b + 0.0 }); if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+        let one = added_in_turn(there, name)
+        for way in [back, small] {
+            let two = added_in_turn(way, name)
+            if same_bits(.Double(one), .Double(two)) { continue }
+            let here = p.written(t, g.first[k], in_places(names.len()).map(|i| i + 1))?
+            let said = std.text.join(in_places(names.len()).map(|i| "${names[i]} = ${here[i]}"), " and ")
+            let both = p.written(Table.of([Column { of: "", name: "a", kind: .Double, nullable: false }, Column { of: "", name: "b", kind: .Double, nullable: false }], [[.Double(one), .Double(two)]], .Sure), 0, [0, 1])?
+            return "it is ${both[0]} or ${both[1]}${if said == "" { "" } else { " where $said" }}"
+        }
+    }
+    "no other digits in the orders that were tried, but rounding can reach them"
+}
+
+priv fn added_in_turn(all: Vec<f64>, name: str) -> f64 { let sum = 0.0; for x in all { sum += x }; if name == "sum" || name == "try_sum" { sum } else { sum / all.len().to_f64() } }
+
+/// Whether a LIMIT takes every row that there is (`cut_all`).
+fn Law.takes_all(mut p: Law, s: Law_step, want: Vec<u64>) -> bool needs { std.tasks.Tasks, Python } {
+    let .Some(most) = s.most else { return false }
+    if s.skip > 0 || !p.may_look(s.below[0], [], want) { return false }
+    let .Some(t) = p.table_of(s.below[0]) else { return false }
+    t.count <= most
+}
+
+/// The ORDER BY below a LIMIT, with only what makes columns of each row between them: its step, and what is wanted of the rows there.
+fn Law.sort_below(p: Law, n: u64, want: Vec<u64>) -> Option<(u64, Vec<u64>)> {
+    let s = p.steps[n].clone()
+    if s.doing is .Sort { return .Some((n, want.clone())) }
+    if !(s.doing is .Make) { return .None }
+    let own: Vec<u64> = Vec.filled(p.steps[s.below[0]].cols.len(), 0)
+    for i in 0..s.what.len() { if want[i] > 0 { notes_read(s.what[i], want[i], mut own) } }
+    p.sort_below(s.below[0], own)
+}
+
+/// The rows below a LIMIT over ORDER BY: `all` has for each the place that equal rows share and what is wanted of it, and `first` has the places of the first `end` rows and of one more, in their order.
+struct Places_in_cut { all: Table, first: Table, end: u64, names: Vec<str> }
+
+fn Law.ranks_below(mut p: Law, s: Law_step, want: Vec<u64>) -> Option<Places_in_cut> needs { std.tasks.Tasks, Python } {
+    let .Some(most) = s.most else { return .None }
+    if !p.seen.may { return .None }
+    let .Some((k, own)) = p.sort_below(s.below[0], want) else { return .None }
+    let sort = p.steps[k].clone()
+    if !p.may_look(sort.below[0], by_of(sort.order), own) { return .None }
+    let made: Option<Table> = .None
+    for r in p.seen.ranks { if r.0 == k && r.1 == own { made = .Some(copy_of(r.2)) } }
+    try {
+        let all: Table = if made is .Some(t) { copy_of(t) } else {
+            let items: Vec<Item> = [Item { what: .Window { name: "dense_rank", args: [], partition: [], order: sort.order.map(|o| Order { by: o.by.clone(), down: o.down, nulls_first: o.nulls_first }), frame: .None }, name: .Some("_r") }]
+            for i in 0..own.len() { if own[i] > 0 { items.push(Item { what: .At(i), name: .Some("_$i") }) } }
+            let t = run(query(items, p.under_it(sort.below[0])?), p.views_seen())?
+            t.stands = .Sure
+            if p.seen.around.len() == 0 { p.seen.ranks.push((k, own.clone(), copy_of(t))) }
+            t
+        }
+        let end = end_of_cut(s.skip, most, all.count)
+        let q = query([Item { what: .At(0), name: .Some("_r") }], copy_of(all))
+        q.order = [Order { by: .At(0), down: false, nulls_first: true }]
+        q.limit = .Some(end + 1)
+        let names: Vec<str> = [""]
+        for i in 0..own.len() { if own[i] > 0 { names.push(p.steps[sort.below[0]].cols[i].name.clone()) } }
+        .Some(Places_in_cut { first: run(q, p.views_seen())?, all, end, names })
+    } catch { SqlError { .. } => .None }
+}
+
+priv fn Places_in_cut.at(r: Places_in_cut, i: u64) -> i64 { if r.first.cols[0].at(i) is .Whole(n) { n + 0 } else { 0 } }
+
+/// Whether the rows of these places are equal in what is wanted, wherever their places are.
+fn Law.one_in(mut p: Law, r: Places_in_cut, from: i64, to: i64, at: str) -> bool needs { std.tasks.Tasks, Python } {
+    try {
+        let q = query(every_column(r.all.columns.len()), copy_of(r.all))
+        let side: fn(str, i64) -> Expr = { op, n => .Binary { op: op.clone(), left: Box.new(.At(0)), right: Box.new(.Literal { value: .Whole(n), kind: .Int }) } }
+        q.filter = .Some(.Binary { op: "AND", left: Box.new(side(">=", from)), right: Box.new(side("<=", to)) })
+        p.rows_agree(run(q, p.views_seen())?, 1, r.names, at)?
+    } catch { SqlError { .. } => { p.other = ""; false } }
+}
+
+priv fn end_of_cut(skip: u64, most: u64, count: u64) -> u64 { if skip >= count || most >= count - skip { count + 0 } else { skip + most } }
+
+/// Whether a LIMIT over ORDER BY cuts only between rows that are not equal, or are the same (`cut_between`).
+fn Law.cuts_between(mut p: Law, s: Law_step, want: Vec<u64>) -> bool needs { std.tasks.Tasks, Python } {
+    let .Some(r) = p.ranks_below(s, want) else { return false }
+    for at in [s.skip, r.end] {
+        if at == 0 || at >= r.all.count || r.at(at - 1) != r.at(at) { continue }
+        if !p.one_in(r, r.at(at), r.at(at), " in row ${if at == s.skip { at + 1 } else { at + 0 }}") { return false }
+    }
+    true
+}
+
+/// Whether the rows that a LIMIT leaves stand in one order: no two of them are equal in ORDER BY and differ.
+fn Law.stands_in_cut(mut p: Law, s: Law_step, want: Vec<u64>) -> bool needs { std.tasks.Tasks, Python } {
+    let .Some(r) = p.ranks_below(s, want) else { return false }
+    s.skip >= r.end || p.one_in(r, r.at(s.skip), r.at(r.end - 1), " among the rows that are left")
+}

@@ -1,0 +1,114 @@
+/// The rows that a program made itself, as with createDataFrame. They come inside of the plan, as a table of Arrow, and a plan is read, searched
+/// for names, compared and written anew many times for one question. None of that asks for the rows. So they come out of a request before anything
+/// else looks at it, and in their place stands a name that is made from them: equal rows have one name, and nothing else has it. They are read
+/// once, when the first question asks for them, and each question takes the columns that it reads.
+///
+/// Who has the name keeps the rows: a DataFrame that the program still has, a view, or what cache() was called for (`Session.sweep_given`).
+namespace ferrorod
+
+/// Before the name. A stream of Arrow begins in another way.
+priv const GIVEN: str = "\0ferrorod rows "
+
+/// How many letters stand behind it.
+priv const GIVEN_NAME: u64 = 64
+
+/// Where the rows of a `LocalRelation` are in a relation, and where its data and its schema are in it.
+priv const LOCAL: u64 = 11
+priv const LOCAL_ROWS: u64 = 1
+
+/// The rows of one name: as they came, until somebody asks for them, and as a table from then on.
+struct Given { bytes: Vec<u8> = [], table: Option<Table> = .None }
+
+priv fn Given.held(g: Given) -> u64 { g.bytes.len() + (match g.table { .Some(t) => t.held(), .None => 0 }) }
+
+/// `most`: what was held at most by those whose name somebody had. `read`: how many bytes the last search for names looked at.
+///
+/// Letting go costs a search through all that may have a name. It comes when the rows would take more than they ever had to, by more than this
+/// search reads. So all searches together read no more than the bytes that came, and rows that nobody has take no room that was not needed before.
+struct Rows_sent { of: Map<str, Given> = Map.new(), held: u64 = 0, most: u64 = 0, read: u64 = 0 }
+
+priv fn name_of_rows(data: [u8]) -> Option<str> {
+    let n = GIVEN.len()
+    if data.len != n + GIVEN_NAME || !std.bytes.eq(data[0..n], std.bytes.of_str(GIVEN).view_of()) { return .None }
+    .Some(std.bytes.to_str(data[n..data.len]) ?? (return .None))
+}
+
+/// The message of a `LocalRelation` with a name instead of its rows. None: it has none, or has the name already.
+priv fn named_instead(local: [u8], mut rows: Vec<(str, Vec<u8>)>) -> Option<Vec<u8>> fails { Broken } {
+    let data = inside(local, LOCAL_ROWS)?
+    if data.len == 0 || name_of_rows(data) is .Some(_) { return .None }
+    let name = std.text.to_hex(std.hash.blake3(data).to_vec())
+    let out = std.bytes.Bytes.new()
+    put_bytes(mut out, LOCAL_ROWS, std.bytes.of_str("$GIVEN$name").view_of())
+    out.push_bytes(without(local, [LOCAL_ROWS])?.view_of())
+    rows.push((name, data.to_vec()))
+    .Some(out.into_vec())
+}
+
+/// Notes the names in all plans that may be worked out again. Gives how many bytes these have.
+priv fn Service.names_given(s: Service, mut found: Set<str>) -> u64 {
+    let read: u64 = 0
+    for v in s.rest.at.values_view() { names_given_in(v.made.view_of(), mut found); read += v.made.len() }
+    for v in s.views { names_given_in(v.made.view_of(), mut found); read += v.made.len() }
+    for list in [s.held.list.view_of(), s.held.turns.ended.view_of(), s.held.turns.odd.view_of()] { for h in list { for of in [h.of.view_of(), h.root.view_of()] { names_given_in(of, mut found); read += of.len } } }
+    read
+}
+
+/// Notes the names in these bytes.
+priv fn names_given_in(data: [u8], mut found: Set<str>) {
+    let mark = std.bytes.of_str(GIVEN)
+    let n = mark.len()
+    let at: u64 = 0
+    while at + n + GIVEN_NAME <= data.len {
+        if data[at] != 0 || !std.bytes.eq(data[at..at + n], mark.view_of()) { at += 1; continue }
+        let _ = found.insert((std.bytes.to_str(data[at + n..at + n + GIVEN_NAME]) ?? "").clone())
+        at += n + GIVEN_NAME
+    }
+}
+
+/// Whether somebody should look who still has a name, before `more` bytes come.
+priv fn Rows_sent.is_due(g: Rows_sent, more: u64) -> bool { g.of.len() > 0 && g.held + more > g.most + g.read }
+
+priv fn Rows_sent.keep(mut g: Rows_sent, found: Set<str>, read: u64) {
+    for name in g.of.keys() { if !found.contains(name) { let _ = g.of.remove(name) } }
+    g.held = 0
+    for x in g.of.values_view() { g.held += x.held() }
+    if g.held > g.most { g.most = g.held }
+    g.read = read
+}
+
+priv fn Rows_sent.add(mut g: Rows_sent, move name: str, move bytes: Vec<u8>) { if g.of.contains(name) { return }; g.held += bytes.len(); g.of.insert(name, Given { bytes }) }
+
+/// The table with this name, with the cells of the columns that somebody reads.
+fn Rows_sent.table(mut g: Rows_sent, name: str, r: Reads) -> Table fails { SqlError } {
+    let .Some(one) = g.of.get_view(name) else { fail unsupported("rows of createDataFrame that have gone") }
+    if one.table is .Some(t) { return t.only(t.columns, r) }
+    let (t, before) = (from_arrow(one.bytes.view_of())?, one.held())
+    let out = t.only(t.columns, r)
+    g.held = g.held - before + t.held()
+    g.of.insert(name.clone(), Given { table: .Some(t) })
+    out
+}
+
+/// The request with a name wherever rows came with it. Nothing changes where they are needed as they came: for a recording, or for a real Spark.
+fn Session.names_for_rows(mut s: Session, request: [u8], kind: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } {
+    if s.is_recorded() { return .None }
+    let rows: Vec<(str, Vec<u8>)> = []
+    let out = rows_by_name(request, kind, mut rows)?
+    if rows.len() == 0 { return .None }
+    let more: u64 = 0
+    for (_, bytes) in rows { more += bytes.len() }
+    s.sweep_given(more)
+    std.sync.Shared.with_mutex(s.python) { mut own => for (name, bytes) in rows { own.given.add(name.clone(), bytes.clone()) } }
+    .Some(out)
+}
+
+/// Lets go of the rows whose name nobody has any more, if it is time. Between two requests all names stand in the plans that are kept.
+priv fn Session.sweep_given(mut s: Session, more: u64) {
+    let due = std.sync.Shared.with_mutex(s.python) { mut own => own.given.is_due(more) }
+    if !due { return }
+    let found: Set<str> = Set.new()
+    let read = s.engine.names_given(mut found)
+    for part in s.parts.values_view() { names_given_in(part.view_of(), mut found); read += part.len() }
+    std.sync.Shared.with_mutex(s.python) { mut own => own.given.keep(found, read) }
+}

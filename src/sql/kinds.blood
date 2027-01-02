@@ -35,73 +35,72 @@ priv fn not_for(op: str, t: Type) -> SqlError { SqlError { class: "DATATYPE_MISM
 priv fn null_as(kind: Type) -> Bound { Bound { what: .Literal { value: .Null, kind: kind.clone() }, kind: kind.clone(), nullable: true } }
 
 /// A STRING that is read as this type.
-priv fn read_for(b: Bound, kind: Type) -> Bound { Bound { what: .Cast { of: Box.new(b.what.clone()), to: kind.clone(), lenient: false }, kind: kind.clone(), nullable: true } }
+priv fn read_for(move b: Bound, kind: Type) -> Bound { Bound { what: .Cast { of: Box.new(b.what), to: kind.clone(), lenient: false }, kind: kind.clone(), nullable: true } }
 
 /// Both sides as they take part, where Spark turns one into the type that the other one asks for. Fails as Spark does when they do not go
 /// together. What this does not know stays as it is, and is looked at later.
-fn sides_of(op: str, a: Bound, b: Bound, old: bool) -> (Bound, Bound) fails { SqlError } {
+fn sides_of(op: str, move a: Bound, move b: Bound, old: bool) -> (Bound, Bound) fails { SqlError } {
     let x = a.kind.clone()
     let y = b.kind.clone()
-    let same = (a.clone(), b.clone())
-    if x is .Variant || y is .Variant || x is .Calendar || y is .Calendar { return same }
+    if x is .Variant || y is .Variant || x is .Calendar || y is .Calendar { return (a, b) }
     if old && (x is .Text || y is .Text) && !(is_span(x) || is_span(y)) { return sides_of_text(op, a, b)? }
     if op == "AND" || op == "OR" {
-        if (is_logic(x) && is_logic(y)) || (x is .Bool && y is .Text) || (x is .Text && y is .Bool) { return same }
-        fail not_together(op, x, y) ?? (return same)
+        if (is_logic(x) && is_logic(y)) || (x is .Bool && y is .Text) || (x is .Text && y is .Bool) { return (a, b) }
+        fail not_together(op, x, y) ?? (return (a, b))
     }
     if op == "=" || op == "<=>" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=" {
-        if x is .Null && is_span(y) { return (null_as(y), b.clone()) }
-        if y is .Null && is_span(x) { return (a.clone(), null_as(x)) }
+        if x is .Null && is_span(y) { return (null_as(y), b) }
+        if y is .Null && is_span(x) { return (a, null_as(x)) }
         if (x is .Text && (is_nested(y) || is_span(y))) || (y is .Text && (is_nested(x) || is_span(x))) { fail differing(x, y) }
-        if is_nested(x) && is_nested(y) { if nested_apart(x, y) { fail differing(x, y) }; return same }
+        if is_nested(x) && is_nested(y) { if nested_apart(x, y) { fail differing(x, y) }; return (a, b) }
         // Numbers go with numbers, times with times, and a BOOLEAN with a number is looked at where it is worked out.
         let alike = x == y || x is .Null || y is .Null || x is .Text || y is .Text || (is_time(x) && is_time(y)) || (is_span(x) && is_span(y))
-        if alike || ((x.is_number() || x is .Bool) && (y.is_number() || y is .Bool)) { return same }
+        if alike || ((x.is_number() || x is .Bool) && (y.is_number() || y is .Bool)) { return (a, b) }
         fail differing(x, y)
     }
     if op == "-" && (is_time(x) || is_time(y)) {
-        if is_time(x) && (is_time(y) || is_span(y)) { return same }
-        if x is .Text { return (read_for(a, y), b.clone()) }
-        if y is .Text { return (a.clone(), read_for(b, x)) }
-        if x is .Null { return (null_as(y), b.clone()) }
-        if y is .Null { return (a.clone(), null_as(if x is .Date { .Int } else { x })) }
-        if x is .Date && is_small(y) { return same }
+        if is_time(x) && (is_time(y) || is_span(y)) { return (a, b) }
+        if x is .Text { return (read_for(a, y), b) }
+        if y is .Text { return (a, read_for(b, x)) }
+        if x is .Null { return (null_as(y), b) }
+        if y is .Null { return (a, null_as(if x is .Date { .Int } else { x })) }
+        if x is .Date && is_small(y) { return (a, b) }
         fail no_difference(x, y)
     }
     if op == "+" && (x is .Date || y is .Date) {
         let other = if x is .Date { y.clone() } else { x.clone() }
-        if other is .Null { return if x is .Date { (a.clone(), null_as(.Int)) } else { (null_as(.Int), b.clone()) } }
-        if other is .Text || is_time(other) || is_span(other) || is_small(other) { return same }
+        if other is .Null { return if x is .Date { (a, null_as(.Int)) } else { (null_as(.Int), b) } }
+        if other is .Text || is_time(other) || is_span(other) || is_small(other) { return (a, b) }
         fail unexpected("second", DAYS_TO_ADD, other)
     }
     if is_span(x) || is_span(y) {
-        if (op == "+" || op == "-") && (is_time(x) || is_time(y)) { return same }
+        if (op == "+" || op == "-") && (is_time(x) || is_time(y)) { return (a, b) }
         match op {
             "+" | "-" => {
-                if x is .Null { return (null_as(y), b.clone()) }
-                if y is .Null { return (a.clone(), null_as(x)) }
-                if x is .Text && is_days(y) { return same }
-                if y is .Text && is_days(x) && op == "+" { return same }
-                if is_span(x) && is_span(y) && is_days(x) == is_days(y) { return same }
+                if x is .Null { return (null_as(y), b) }
+                if y is .Null { return (a, null_as(x)) }
+                if x is .Text && is_days(y) { return (a, b) }
+                if y is .Text && is_days(x) && op == "+" { return (a, b) }
+                if is_span(x) && is_span(y) && is_days(x) == is_days(y) { return (a, b) }
                 if is_days(y) || (op == "+" && is_days(x)) { fail unexpected("first", A_MOMENT, if is_days(y) { x } else { y }) }
                 fail differing(x, y)
             },
             "*" | "/" => {
                 if op == "/" && !is_span(x) { fail differing(x, y) }
-                let other = if is_span(x) { b.clone() } else { a.clone() }
-                let made = if other.kind is .Null { null_as(.Double) } else if other.kind is .Text { read_for(other, .Double) } else if other.kind.is_number() { other.clone() } else { fail unexpected("second", "\"NUMERIC\"", other.kind) }
-                return if is_span(x) { (a.clone(), made) } else { (made, b.clone()) }
+                let (own, other) = if is_span(x) { (a, b) } else { (b, a) }
+                let made = if other.kind is .Null { null_as(.Double) } else if other.kind is .Text { read_for(other, .Double) } else if other.kind.is_number() { other } else { fail unexpected("second", "\"NUMERIC\"", other.kind) }
+                return if is_span(x) { (own, made) } else { (made, own) }
             },
             _ => fail if x == y { not_for(op, x) } else { differing(x, y) },
         }
     }
     if x is .Null && y is .Null { return (null_as(.Double), null_as(.Double)) }
-    if op == "/" && x is .Null && y is .Decimal { .. } { return (null_as(.Double), b.clone()) }
-    fail not_together(op, x, y) ?? (return same)
+    if op == "/" && x is .Null && y is .Decimal { .. } { return (null_as(.Double), b) }
+    fail not_together(op, x, y) ?? (return (a, b))
 }
 
 /// The same without ANSI when one side is a STRING, which then is a number in arithmetic and is not read as anything else.
-priv fn sides_of_text(op: str, a: Bound, b: Bound) -> (Bound, Bound) fails { SqlError } {
+priv fn sides_of_text(op: str, move a: Bound, move b: Bound) -> (Bound, Bound) fails { SqlError } {
     let x = a.kind.clone()
     let y = b.kind.clone()
     let other = if x is .Text { y.clone() } else { x.clone() }
@@ -109,14 +108,14 @@ priv fn sides_of_text(op: str, a: Bound, b: Bound) -> (Bound, Bound) fails { Sql
         "AND" | "OR" => { if other is .Text { fail not_for(op, x) } },
         "=" | "<=>" | "<>" | "<" | "<=" | ">" | ">=" => { if is_nested(other) { fail differing(x, y) } },
         _ => {
-            if other.is_number() || other is .Text { return (a.clone(), b.clone()) }
+            if other.is_number() || other is .Text { return (a, b) }
             if other is .Null { return if x is .Text { (read_for(a, .Double), null_as(.Double)) } else { (null_as(.Double), read_for(b, .Double)) } }
             if op == "+" && other is .Date { fail unexpected("second", DAYS_TO_ADD, .Text) }
             if op == "-" && is_time(other) { fail if x is .Text && other is .Date { unsupported("a STRING minus a DATE without ANSI") } else { unexpected("second", DAYS_TO_ADD, .Text) } }
             fail differing(x, y)
         },
     }
-    (a.clone(), b.clone())
+    (a, b)
 }
 
 /// Lists of texts and of something else, or a list and a map.

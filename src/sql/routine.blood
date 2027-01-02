@@ -11,7 +11,7 @@ struct Parameter { name: str, kind: Type, usual: Option<Expr> }
 struct Routine { parameters: Vec<Parameter>, returns: Option<Type>, body: Expr }
 
 /// What follows the name of the function.
-fn Parser.routine(mut p: Parser, name: str) -> Routine needs { std.tasks.Tasks } fails { SqlError } {
+fn Parser.routine(mut p: Parser, name: str) -> Routine needs { std.tasks.Tasks, Python } fails { SqlError } {
     let parameters: Vec<Parameter> = []
     p.need_sign("(")?
     if !p.sign(")") {
@@ -50,13 +50,13 @@ fn Parser.routine(mut p: Parser, name: str) -> Routine needs { std.tasks.Tasks }
 }
 
 /// The same from what a view keeps, which is the text from the parameters on.
-priv fn routine_in(name: str, text: str, how: str) -> Routine needs { std.tasks.Tasks } fails { SqlError } {
+priv fn routine_in(name: str, text: str, how: str) -> Routine needs { std.tasks.Tasks, Python } fails { SqlError } {
     let p = Parser { tokens: lex(text)?, at: 0, there: how == SQL_TEXT_IN_ZONE }
     p.routine(name)?
 }
 
 /// A call of the function. `views`: the functions that its text may name.
-fn called_routine(name: str, text: str, how: str, args: Vec<Expr>, views: Vec<View>) -> Expr needs { std.tasks.Tasks } fails { SqlError } {
+fn called_routine(name: str, text: str, how: str, args: Vec<Expr>, views: Vec<View>) -> Expr needs { std.tasks.Tasks, Python } fails { SqlError } {
     let r = routine_in(name, text, how)?
     let names: Vec<str> = []
     let values: Vec<Expr> = []
@@ -110,11 +110,11 @@ fn called_routine(name: str, text: str, how: str, args: Vec<Expr>, views: Vec<Vi
     // Without RETURNS the type is that of the text, where a field has the name of its parameter.
     let own: Vec<Column> = []
     for x in r.parameters { own.push(Column { of: last_name(name), name: x.name.clone(), kind: x.kind.clone(), nullable: true }) }
-    let to = bind(inside, Scope.of(own, Memory.of(views).zone.old))?.kind
+    let to = bind(inside, Scope.of(own, Memory.of(views).zone.old, Memory.of(views).zone.asks))?.kind
     if to is .Record(_) || to is .List { .. } || to is .Map { .. } { .Cast { of: Box.new(body), to, lenient: false } } else { body }
 }
 
-priv fn last_name(name: str) -> str { let parts = name.split("\0"); parts[parts.len() - 1].clone() }
+fn last_name(name: str) -> str { let parts = name.split("\0"); parts[parts.len() - 1].clone() }
 
 priv fn unknown_calls(e: Expr, mut out: Vec<str>) {
     match e {
@@ -128,12 +128,12 @@ priv fn unknown_calls(e: Expr, mut out: Vec<str>) {
 }
 
 /// Fails when the function cannot be made.
-fn check_routine(name: str, r: Routine, text: str, how: str, views: Vec<View>) needs { std.tasks.Tasks } fails { SqlError } {
+fn check_routine(name: str, r: Routine, text: str, how: str, views: Vec<View>) needs { std.tasks.Tasks, Python } fails { SqlError } {
     for x in r.parameters { if x.usual is .Some(e) {
         let asks: Vec<Expr> = []
         queries_in(e, mut asks)
         if asks.len() > 0 { fail SqlError { class: "USER_DEFINED_FUNCTIONS.NOT_A_VALID_DEFAULT_EXPRESSION", message: "User defined function is invalid: The DEFAULT expression of `${last_name(name)}`.`${x.name}` is not supported because it contains a subquery." } }
-        let _ = bind(.Cast { of: Box.new(e.clone()), to: x.kind.clone(), lenient: false }, Scope.of([], Memory.of(views).zone.old))?
+        let _ = bind(.Cast { of: Box.new(e.clone()), to: x.kind.clone(), lenient: false }, Scope.of([], Memory.of(views).zone.old, Memory.of(views).zone.asks))?
     } }
     let columns: Vec<Column> = []
     for x in r.parameters { columns.push(Column { of: "", name: x.name.clone(), kind: x.kind.clone(), nullable: true }) }
@@ -146,13 +146,13 @@ fn check_routine(name: str, r: Routine, text: str, how: str, views: Vec<View>) n
     let windows: Vec<Win> = []
     let _ = take_windows(what, mut windows)?
     if aggregates_in(what) || windows.len() > 0 { fail SqlError { class: "USER_DEFINED_FUNCTIONS.CANNOT_CONTAIN_COMPLEX_FUNCTIONS", message: "User defined function is invalid: SQL scalar function cannot contain aggregate/window/generate functions" } }
-    let _ = bind(what, Scope.of(columns, Memory.of(views).zone.old))?
+    let _ = bind(what, Scope.of(columns, Memory.of(views).zone.old, Memory.of(views).zone.asks))?
 }
 
 fn already_there(name: str) -> SqlError { SqlError { class: "ROUTINE_ALREADY_EXISTS", message: "Cannot create the routine `$name` because a routine of that name already exists. Choose a different name, drop or replace the existing routine." } }
 
 /// A call with its arguments in the order of the parameters, or None when it is in order.
-fn arranged(e: Expr, views: Vec<View>) -> Option<Expr> needs { std.tasks.Tasks } fails { SqlError } {
+fn arranged(e: Expr, views: Vec<View>) -> Option<Expr> needs { std.tasks.Tasks, Python } fails { SqlError } {
     let .Call { name: called, args, distinct } = e else { return .None }
     let any = false
     for a in args { if a is .Call { name: "\0labelled", .. } { any = true } }

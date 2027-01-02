@@ -1,0 +1,43 @@
+/// The names of what a client can ask for and ferrorod cannot do, as somebody wrote it in PySpark. docs/support.md has them all.
+namespace ferrorod
+
+/// A step of a DataFrame.
+fn no_step(r: spark.connect.Relation) -> SqlError {
+    unsupported(match r.rel_type {
+        .Some(.FreqItems(_)) => "freqItems",
+        .Some(.WithWatermark(_)) => "withWatermark, which is for streams",
+        .Some(.ApplyInPandasWithState(_)) => "applyInPandasWithState, which is for streams",
+        .Some(.CoGroupMap(_)) => "cogroup",
+        .Some(.HtmlString(_)) => "a DataFrame as HTML (spark.sql.repl.eagerEval.enabled)",
+        .Some(.CommonInlineUserDefinedTableFunction(_)) => "a table function in Python (udtf)",
+        .Some(.CommonInlineUserDefinedDataSource(_)) => "a data source in Python",
+        .Some(.AsOfJoin(_)) => "an as-of join (merge_asof of pandas)",
+        .Some(.Parse(_)) => "spark.read.csv or json of a DataFrame",
+        .Some(.MlRelation(_)) => "pyspark.ml",
+        .Some(.Catalog(_)) => "this question to spark.catalog as a step of a DataFrame",
+        .Some(.Unknown(_)) | .None => "a step of a DataFrame that says nothing",
+        .Some(_) => "this step of a DataFrame here",
+    })
+}
+
+/// A question about a plan.
+fn no_analysis(what: spark.connect.AnalyzePlanRequest_Analyze) -> SqlError {
+    unsupported(match what { .SemanticHash(_) => "semanticHash", .SameSemantics(_) => "sameSemantics", _ => "this question about a plan" })
+}
+
+/// A command.
+fn no_command(what: spark.connect.Command_CommandType) -> SqlError {
+    unsupported(match what {
+        .WriteOperationV2(_) => "writeTo",
+        .WriteStreamOperationStart(_) => "writeStream",
+        .StreamingQueryCommand(_) | .StreamingQueryManagerCommand(_) | .StreamingQueryListenerBusCommand(_) => "queries of streams",
+        .GetResourcesCommand(_) => "which GPUs a SparkContext has",
+        .RegisterTableFunction(_) => "spark.udtf.register",
+        .RegisterDataSource(_) => "spark.dataSource.register",
+        .CreateResourceProfileCommand(_) => "resource profiles",
+        .MergeIntoTableCommand(_) => "mergeInto",
+        .MlCommand(_) => "pyspark.ml",
+        .ExecuteExternalCommand(_) => "a command of another program (executeCommand)",
+        _ => "this command",
+    })
+}

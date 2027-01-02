@@ -1,0 +1,98 @@
+/// A DataFrame that is asked for its rows a second time. Asked of Spark 4.0.1 in tests/suite/test_asked_again.py.
+///
+/// With a JVM a DataFrame makes its way to the rows once, for collect(), tail(), toPandas() and whoever else asks for the rows themselves, and keeps it. So it reads
+/// what its tables held then: of a table of Delta that version, of any other the files that were there. Rows that were added since are not among them, and files that
+/// are gone are an error, unless a step kept their rows on the way, which is refused here. count(), show(), take(), a write and every DataFrame made from it make a way of their own.
+/// A Spark Connect client has no such thing: there each question makes its way anew.
+namespace ferrorod
+
+/// What one table held when a DataFrame was first asked. `version`: of a table of Delta. `first`: what it was, without its rows, once some were added: as many of them as it had are still its first ones. `lost`: they are not.
+struct Pin { key: u64, version: Option<u64> = .None, first: Option<Table> = .None, lost: bool = false }
+
+/// `of`: for each DataFrame that was asked. `by`: for each table those who asked, as a change looks only at them.
+struct Pins { of: Map<i64, Vec<Pin>> = Map.new(), by: Map<u64, Set<i64>> = Map.new() }
+
+priv const OVERWRITTEN: str = "a DataFrame that is asked for its rows again after the files of its table have gone"
+
+/// The DataFrame whose rows a question asks for. tail() asks for those of the one below.
+priv fn asked_itself(r: spark.connect.Relation) -> Option<i64> { if r.rel_type is .Some(.Tail(x)) { { let x_in = x.view(); if x_in.input is .Some(below) { return number_of_plan(below.view()) } } }; number_of_plan(r) }
+
+priv fn Table.without_cells(t: Table) -> Table { Table { columns: t.columns.clone(), cols: [], count: t.count, stands: t.stands.clone(), parts: t.parts.clone(), bytes: t.bytes.clone(), inside: t.inside.clone() } }
+
+/// The table that it was, with its rows from one that has more behind them (`shared` in spec/Holds.lean).
+fn Table.with_first_of(t: Table, now: Table) -> Table needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = []
+    for i in 0..t.count { rows.push(i) }
+    let all = now.pick(rows, .Sure)
+    Table { columns: t.columns.clone(), cols: std.mem.replace(mut all.cols, []), count: t.count, stands: t.stands.clone(), parts: t.parts.clone(), bytes: t.bytes.clone(), inside: t.inside.clone() }
+}
+
+fn Pins.forget(mut p: Pins, id: i64) {
+    let all: Vec<Pin> = match move p.of.remove(id) { .Some(x) => x, .None => return }
+    for x in all {
+        let left: u64 = 1
+        let _ = p.by.modify(x.key, |mut ids| { let _ = ids.remove(id); left = ids.len() })
+        if left == 0 { let _ = p.by.remove(x.key) }
+    }
+}
+
+/// A table is another one from now on. `adds`: its rows are still there, and more behind them.
+fn Pins.changed(mut p: Pins, old: View, new: View, adds: bool) {
+    let ids: Vec<i64> = match p.by.get_view(old.key) { .Some(all) => all.items(), .None => return }
+    // A version says what it held, for as long as the table is the same one.
+    if old.versions.len() > 0 && new.versions.len() > 0 { return }
+    let same = !adds && old.said(PLACE) is .None && old.table.count == new.table.count && old.table.cols == new.table.cols
+    if same { return }
+    for id in ids { let _ = p.of.modify(id, |mut all| { for x in mut all { if x.key == old.key { if !adds { x.lost = true } else if x.first is .None { x.first = .Some(old.table.without_cells()) } } } }) }
+}
+
+/// The tables that this plan reads, itself or through views.
+priv fn Service.tables_asked(mut s: Service, r: spark.connect.Relation) -> Vec<u64> {
+    let text = lower_text(r.encode().view_of())
+    let names = s.tables_below(text)
+    let out: Vec<u64> = []
+    for n in names {
+        if n == "/" || n == "*" { continue }
+        s.lay_named(n)
+        for v in s.views { if v.key > 0 && v.home != "" && v.home != "global_temp" && v.home != FOLDER && !v.home.starts_with("\0") && v.query == "" && v.name.lower() == n { out.push(v.key + 0) } }
+    }
+    out
+}
+
+/// Notes what the tables of this DataFrame hold, if it is asked for the first time.
+fn Service.pin(mut s: Service, r: spark.connect.Relation) {
+    if !s.classic || s.rest.lent { return }
+    let .Some(id) = asked_itself(r) else { return }
+    if s.rest.pins.of.contains(id) { return }
+    let keys = s.tables_asked(r)
+    if keys.len() == 0 { return }
+    let all: Vec<Pin> = []
+    for v in s.views { if v.key > 0 && keys.contains(v.key) { all.push(Pin { key: v.key + 0, version: if v.versions.len() > 0 { .Some(v.version_now()) } else { .None } }) } }
+    for x in all { let _ = s.rest.pins.by.update_or_insert(x.key + 0, || set_of_one(id), |mut ids| { let _ = ids.insert(id + 0) }) }
+    s.rest.pins.of.insert(id + 0, all)
+}
+
+/// The views as this DataFrame saw them when it was first asked. None: nothing has changed since.
+fn Service.as_first_asked(mut s: Service, r: spark.connect.Relation) -> Option<Vec<View>> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if !s.classic || s.rest.pins.of.len() == 0 { return .None }
+    let .Some(id) = asked_itself(r) else { return .None }
+    let pins = s.rest.pins.of.get(id) catch { std.NotFound => return .None }
+    let _ = s.tables_asked(r)
+    let others: Vec<(u64, Table)> = []
+    let names: Vec<str> = []
+    for x in pins {
+        let at: Option<u64> = .None
+        for i in 0..s.views.len() { if s.views[i].key == x.key { at = .Some(i) } }
+        let .Some(i) = at else { fail unsupported(OVERWRITTEN) }
+        if x.lost { fail unsupported(OVERWRITTEN) }
+        if x.version is .Some(n) { if n != s.views[i].version_now() { s.views[i].whole_history()?; others.push((i, s.views[i].version_kept(n)?)); names.push(s.views[i].name.lower()) } }
+        if x.first is .Some(t) { others.push((i, t.with_first_of(s.views[i].table))); names.push(s.views[i].name.lower()) }
+    }
+    if others.len() == 0 { return .None }
+    for i in 0..s.views.len() { if s.views[i].home == "" && names.any(|n| s.views[i].reads_from(n)) { s.lay_below(i) } }
+    let out = copies(s.views)
+    for (i, t) in others { out[i].table = copy_of(t) }
+    // What a view holds now was made of the rows that are there now.
+    for v in mut out { if v.made.len() > 0 && v.query == "" && !v.home.starts_with("\0function") && names.any(|n| v.reads_from(n)) { v.wait_again(); v.waits = false; v.through = true } }
+    .Some(out)
+}

@@ -1,0 +1,609 @@
+/// Steps whose rows stay in files: a table goes from one step to the next as the places of its columns, not as cells.
+///
+/// A column that is only passed on is the same bytes, so it is the same place in the same file. A filter and a window change which rows there
+/// are and in which order, not what is in them: `Far.line` says where row `i` stands, and each row stands there once at the most. A new column
+/// is worked out group by group from the columns that it reads, and gets files of its own. So what has to be in memory at once is what a window
+/// or a condition reads, and one batch of groups, and not the table.
+///
+/// The operators are those for tables in memory. What does not go like this (`ALL_AT_ONCE`) is done with all rows in memory, as if there were no files.
+namespace ferrorod
+
+/// The step has to have all its rows in memory: something in them is wrong, or the disk took no more.
+const ALL_AT_ONCE: str = "\0at once"
+/// The codec of a column that nobody asked for, and that was not worked out.
+const UNMADE: i64 = -2
+/// Never less than this is read at once, however little memory there is.
+const LEAST: u64 = 33554432
+/// So many groups give enough work for all cores.
+priv const AT_ONCE: u64 = 64
+
+fn no_way_apart() -> SqlError { SqlError { class: ALL_AT_ONCE, message: "" } }
+
+/// What lies in the files that somebody made: `files`, and for each column the chunk that it became.
+struct InFiles { files: Vec<str>, chunks: Vec<Chunk> }
+
+/// Which rows of each group are among those that are wanted. `places`: where each wanted row stands among all that are read, when they do not rise.
+priv struct Lots { kept: Vec<Vec<u64>>, all: Vec<bool>, places: Vec<u64> = [] }
+
+fn Far.rows(f: Far) -> u64 { let n: u64 = 0; for g in f.groups { n += g.rows }; n }
+
+/// The rows `a` to `b` of the table.
+priv fn Far.lots(f: Far, a: u64, b: u64) -> Lots {
+    let base = f.rows()
+    let kept: Vec<Vec<u64>> = []
+    let all: Vec<bool> = []
+    if !f.lined && a == 0 && b == base { for _ in f.groups { kept.push([]); all.push(true) }; return Lots { kept, all } }
+    let there: Vec<bool> = Vec.filled(base, false)
+    let rising = true
+    let last: u64 = 0
+    // A row that is wanted twice is read once.
+    for i in a..b { let r = if f.lined { f.line[i] } else { i }; there[r] = true; if r < last || (r == last && i > a) { rising = false }; last = r }
+    let rank: Vec<u64> = if rising { [] } else { Vec.filled(base, 0) }
+    let (from, n): (u64, u64) = (0, 0)
+    for g in f.groups {
+        let own: Vec<u64> = []
+        for r in 0..g.rows { if there[from + r] { if !rising { rank[from + r] = n }; n += 1; own.push(r) } }
+        from += g.rows
+        let whole = own.len() == g.rows
+        all.push(whole)
+        kept.push(if whole { [] } else { own })
+    }
+    let places: Vec<u64> = []
+    if !rising { places = Vec.with_capacity(b - a); for i in a..b { places.push(rank[if f.lined { f.line[i] } else { i }]) } }
+    Lots { kept, all, places }
+}
+
+/// How many bytes the files have of these columns in the groups `a` to `b`.
+fn Far.size(f: Far, which: Vec<u64>, a: u64, b: u64) -> u64 { let n: u64 = 0; for g in a..b { for i in which { n += f.groups[g].chunks[i].size } }; n }
+
+fn Far.whole_size(f: Far) -> u64 { let n: u64 = 0; for g in f.groups { for c in g.chunks { n += c.size } }; n }
+
+/// How many bytes may be read at once. Cells take about as much in memory as in the files, and what is made of them stands beside them.
+fn at_once(m: Memory) -> u64 { if m.way() == AS_LARGE { return 1 }; if m.way() == AS_SMALL { return NEVER }; let n = m.for_work() / 8; if n < LEAST { LEAST } else { n } }
+
+/// How many of `count` rows of the column `i` may be in memory together, in whole pages.
+fn Far.rows_at_once(f: Far, i: u64, count: u64, m: Memory) -> u64 needs { std.tasks.Tasks } {
+    let page = lot(PAGE_ROWS, count)
+    let size = f.size([i], 0, f.groups.len())
+    let most = at_once(m)
+    if size <= most { return if count == 0 { 1 } else { count } }
+    let n = (f.rows().to_f64() * most.to_f64() / size.to_f64()).to_u64() / page * page
+    if n == 0 { page } else { n }
+}
+
+/// Where the batch ends that begins with group `a`.
+priv fn Far.batch(f: Far, which: Vec<u64>, a: u64, m: Memory) -> u64 {
+    let most = at_once(m)
+    let b = a + 1
+    while b < f.groups.len() && b - a < AT_ONCE && f.size(which, a, b + 1) <= most { b += 1 }
+    b
+}
+
+/// The cells of the columns `which` in the rows `a` to `b`, one after another when there is not enough memory for more.
+/// `asks`: whether nobody has seen to it yet that they fit.
+fn Far.taken(f: Far, which: Vec<u64>, a: u64, b: u64, m: Memory, asks: bool = true) -> Vec<Col> needs { std.tasks.Tasks, Python } fails { SqlError } { f.taken_in_pieces(which, a, b, [0, b - a], m, asks)? }
+
+/// The same with each column in pieces that begin at `cuts`, the last of which is their end: they are gathered side by side.
+fn Far.taken_in_pieces(f: Far, which: Vec<u64>, a: u64, b: u64, cuts: Vec<u64>, m: Memory, asks: bool) -> Vec<Col> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let lots = f.lots(a, b)
+    let groups = f.groups.len()
+    // Where none of the rows stands nothing is read.
+    let live: Vec<u64> = []
+    for g in 0..groups { if lots.all[g] || lots.kept[g].len() > 0 { live.push(g) } }
+    let out: Vec<Col> = []
+    let k: u64 = 0
+    while k < which.len() {
+        let now: Vec<u64> = [which[k]]
+        k += 1
+        while k < which.len() { let more = now.clone(); more.push(which[k]); if f.size(more, 0, groups) > at_once(m) { break }; now = more; k += 1 }
+        // What is wanted of them, and once more in the order of the rows.
+        if asks { m.need("columns that are kept in files", (f.size(now, 0, groups).to_f64() * (b - a).to_f64() / (if f.rows() == 0 { 1.0 } else { f.rows().to_f64() })).to_u64() * (if lots.places.len() > 0 { 2 } else { 1 }))? }
+        let jobs: Vec<FarJob> = []
+        for i in now { for g in live { jobs.push(FarJob { group: g, leaf: i, all: lots.all[g], kept: lots.kept[g].clone() }) } }
+        let rest = Python.columns_of(f, jobs)?
+        let made = gathered_in_pieces(move rest, now.len(), live.len(), b - a, cuts, lots.places)
+        for c in move made { out.push(c) }
+    }
+    out
+}
+
+/// Columns of which each came in `lots` pieces, in the order of `places` and cut anew.
+priv fn gathered_in_pieces(move rest: Vec<Col>, many: u64, lots: u64, count: u64, cuts: Vec<u64>, places: Vec<u64>) -> Vec<Col> needs { std.tasks.Tasks } {
+    let cols: Vec<Col> = std.tasks.par_map(in_places(many), |i| {
+        let own: Vec<u64> = []
+        for g in 0..lots { own.push(i * lots + g) }
+        let c = all_behind(rest, own)
+        if c.len() == 0 && count > 0 { Col { cells: .Unread(count), holes: [] } } else { c }
+    })
+    rest = []
+    if cuts.len() == 2 && places.len() == 0 { return cols }
+    let each = cuts.len() - 1
+    std.tasks.par_map(in_places(many * each), |k| {
+        let (from, to) = (cuts[k % each], cuts[k % each + 1])
+        let c = cols[k / each]
+        if c.cells is .Unread(_) { Col { cells: .Unread(to - from), holes: [] } } else if places.len() == 0 { c.cut(from, to) } else { c.pick(places[from..to]) }
+    })
+}
+
+/// Cells that are still in their files. Who reads them without asking for them first is told so.
+fn still_apart(n: u64, many: u64) -> Vec<Col> {
+    let e = unsupported("cells that are still in a file")
+    let out: Vec<Col> = []
+    for _ in 0..many { out.push(Col { cells: .Unread(n), holes: [], wrong: if n > 0 { [Wrong { row: 0, class: e.class.clone(), message: e.message.clone() }] } else { [] } }) }
+    out
+}
+
+/// The table with the cells of the columns `which`, and nothing of the others.
+fn Table.with_cells(t: Table, which: Vec<u64>, m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(far) = t.far else { return copy_of(t) }
+    let cols: Vec<Col> = []
+    for _ in t.columns { cols.push(Col { cells: .Unread(t.count), holes: [] }) }
+    let got = far.taken(which, 0, t.count, m)?
+    for k in 0..which.len() { cols[which[k]] = std.mem.replace(mut got[k], Col { cells: .Unread(0), holes: [] }) }
+    Table { columns: t.columns.clone(), cols, count: t.count, stands: t.stands.clone(), parts: t.parts.clone(), bytes: t.bytes.clone(), files: t.files.clone(), inside: t.inside.clone() }
+}
+
+/// What `r` reads of a table whose rows have another order than its files, or are fewer.
+fn lined_rows(t: Table, columns: Vec<Column>, r: Reads, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let which: Vec<u64> = []
+    for i in 0..columns.len() { if r.has(columns[i].name) { which.push(i) } }
+    let out = t.with_cells(which, Memory.of(views))?
+    out.columns = columns.clone()
+    out
+}
+
+/// The same table for a step that knows only cells.
+fn all_cells(move t: Table, r: Option<Reads>, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if t.far is .None { return t }
+    let out = read_back(t, (r ?? Reads.everything()).unsifted(), views)?
+    out.behind = t.behind.clone()
+    out.behind_cols = t.behind_cols.clone()
+    out
+}
+
+/// The columns `which` in the groups `a` to `b`: for each group a list with a column for each of the table.
+priv fn Table.groups_read(t: Table, far: Far, lots: Lots, a: u64, b: u64, which: Vec<u64>, m: Memory) -> Vec<Vec<Col>> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    m.need("the columns that a step reads", far.size(which, a, b))?
+    let jobs: Vec<FarJob> = []
+    for g in a..b { for i in which { jobs.push(FarJob { group: g, leaf: i, all: lots.all[g], kept: lots.kept[g].clone() }) } }
+    let got: Vec<Col> = if jobs.len() > 0 { Python.columns_of(far, jobs)? } else { [] }
+    let out: Vec<Vec<Col>> = []
+    for g in a..b {
+        let n = if lots.all[g] { far.groups[g].rows } else { lots.kept[g].len() }
+        let cols: Vec<Col> = []
+        for _ in 0..far.groups[g].chunks.len() { cols.push(Col { cells: .Unread(n), holes: [] }) }
+        for k in 0..which.len() { cols[which[k]] = std.mem.replace(mut got[(g - a) * which.len() + k], Col { cells: .Unread(0), holes: [] }) }
+        out.push(cols)
+    }
+    out
+}
+
+/// The rows for which `what` is true.
+fn kept_apart(what: Expr, t: Table, m: Memory) -> Vec<u64> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(far) = t.far else { fail no_way_apart() }
+    let which: Vec<u64> = []
+    real_columns_in(what, t.columns.len(), mut which)
+    let lots = far.lots(0, t.count)
+    let good: Vec<bool> = Vec.filled(far.rows(), false)
+    let (a, from): (u64, u64) = (0, 0)
+    while a < far.groups.len() {
+        let b = far.batch(which, a, m)
+        let read = t.groups_read(far, lots, a, b, which, m)?
+        let found: Vec<std.Result<Vec<u64>, SqlError>> = std.tasks.par_map(in_places(b - a), |k| {
+            let own = m.twin()
+            let n = if lots.all[a + k] { far.groups[a + k].rows } else { lots.kept[a + k].len() }
+            try {
+                let kept = kept_by_filter(what, t, read[k], n, mut own)?
+                if zeros_count(what, read[k], [], t.bytes.zeros) { zeros_told(what, read[k], n, kept, Weight { zeros: Zeros { ends: [], ..t.bytes.zeros.clone() }, holds: t.bytes.holds.clone() }, mut own)? }
+                .Ok(kept)
+            } catch { x => .Err(x) }
+        })
+        for k in 0..found.len() {
+            match found[k] {
+                .Ok(rows) => for r in rows { good[from + (if lots.all[a + k] { r } else { lots.kept[a + k][r] })] = true },
+                .Err(x) => fail if x.class.starts_with("\0") || tells_of_zeros(x) { x.clone() } else { no_way_apart() },
+            }
+            from += far.groups[a + k].rows
+        }
+        a = b
+    }
+    let out: Vec<u64> = []
+    for i in 0..t.count { if good[if far.lined { far.line[i] } else { i }] { out.push(i) } }
+    out
+}
+
+/// The rows at `kept`, each of them once at the most.
+fn Table.thinned(move t: Table, kept: Vec<u64>) -> Table {
+    let out = t
+    if out.far is .Some(far) {
+        let next = far.clone()
+        if far.lined { let line: Vec<u64> = Vec.with_capacity(kept.len()); for i in kept { line.push(far.line[i]) }; next.line = line } else { next.line = kept.clone() }
+        next.lined = true
+        out.far = .Some(next)
+    }
+    out.count = kept.len()
+    out.cols = still_apart(kept.len(), out.columns.len())
+    out.inside = out.inside.left(kept, [])
+    out
+}
+
+/// How many places for rows there are, which of `count` rows stands in each, and whether one does.
+fn Far.rows_there(f: Far, count: u64) -> (u64, Vec<u64>, Vec<bool>) {
+    let base = f.rows()
+    let from: Vec<u64> = Vec.filled(base, 0)
+    let there: Vec<bool> = Vec.filled(base, false)
+    for i in 0..count { let r = if f.lined { f.line[i] } else { i }; from[r] = i; there[r] = true }
+    (base, from, there)
+}
+
+/// Puts cells in the order of the rows beside the others. The caller names the columns.
+fn Table.lay(mut t: Table, cols: Vec<Col>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(old) = t.far else { fail no_way_apart() }
+    if cols.len() == 0 { return }
+    let far = old.clone()
+    let (base, from, there) = far.rows_there(t.count)
+    let pieces: Vec<Col> = []
+    for c in cols {
+        if c.any_wrong() { fail no_way_apart() }
+        let at: u64 = 0
+        for g in far.groups { pieces.push(piece_for(c, from[at..at + g.rows], there[at..at + g.rows], t.count == base)); at += g.rows }
+    }
+    let .Some(laid) = Python.laid(pieces) else { fail no_way_apart() }
+    let many = far.groups.len()
+    let first = far.files.len()
+    for f in laid.files { far.files.push(FarFile { path: f.clone(), size: 0, time: OURS }) }
+    for k in 0..cols.len() { for g in 0..many { let c = laid.chunks[k * many + g]; c.file += first; far.groups[g].chunks.push(c) }; far.leaves.push(own_leaf()) }
+    t.far = .Some(far)
+    for c in still_apart(t.count, cols.len()) { t.cols.push(c.clone()) }
+}
+
+/// One more column, where the others are.
+fn Table.put_beside(mut t: Table, move c: Col) needs { std.tasks.Tasks, Python } fails { SqlError } { if t.is_at_rest() { t.lay([c])? } else { t.cols.push(c) } }
+
+/// The cells for one group. Where no row stands, there is nothing.
+priv fn piece_for(c: Col, from: [u64], there: [bool], whole: bool) -> Col needs { std.tasks.Tasks } { if whole { c.pick(from) } else { c.pick_or_null(from, there) } }
+
+fn own_leaf() -> Leaf { Leaf { path: "", physical: 0, length: 0, kind: .Null, defined: 0, repeated: 0, unit: 0 } }
+
+/// The table with one column for each of `made`: the same place for one that is passed on, and a new one in files for the others.
+/// `idle`: nobody wants those.
+fn Table.made_apart(t: Table, made: Vec<Expr>, idle: Vec<bool>, m: Memory) -> Far needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(far) = t.far else { fail no_way_apart() }
+    let width = far.leaves.len()
+    let own: Vec<u64> = []
+    let which: Vec<u64> = []
+    for i in 0..made.len() {
+        if made[i] is .At(k) { if k < width { continue } }
+        if idle[i] { continue }
+        own.push(i)
+        real_columns_in(made[i], width, mut which)
+    }
+    let out = Far { request: "", files: far.files.clone(), leaves: [], groups: [], line: far.line.clone(), lined: far.lined }
+    for _ in made { out.leaves.push(own_leaf()) }
+    let new: Vec<Vec<Chunk>> = if own.len() > 0 { t.worked_out(far, made, own, which, mut out.files, m)? } else { [] }
+    for g in 0..far.groups.len() { out.groups.push(FarGroup { file: 0, rows: far.groups[g].rows, chunks: chunks_of(made, idle, far.groups[g], if own.len() > 0 { new[g].clone() } else { [] }) }) }
+    out
+}
+
+/// The columns `own` of `made`, batch by batch: for each group their places in new files.
+priv fn Table.worked_out(t: Table, far: Far, made: Vec<Expr>, own: Vec<u64>, which: Vec<u64>, mut files: Vec<FarFile>, m: Memory) -> Vec<Vec<Chunk>> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let new: Vec<Vec<Chunk>> = []
+    let lots = far.lots(0, t.count)
+    let a: u64 = 0
+    while a < far.groups.len() {
+        let b = far.batch(which, a, m)
+        let read = t.groups_read(far, lots, a, b, which, m)?
+        let jobs: Vec<(u64, u64)> = []
+        for g in a..b { for i in own { jobs.push((g, i)) } }
+        let got: Vec<std.Result<Col, SqlError>> = std.tasks.par_map_dynamic(jobs, 1, |job| {
+            let mine = m.twin()
+            let (rows, all) = (far.groups[job.0].rows, lots.all[job.0])
+            try { .Ok(spread_over(column_late(made[job.1], read[job.0 - a], if all { rows } else { lots.kept[job.0].len() }, mut mine)?, lots.kept[job.0], rows, all)) } catch { x => .Err(x) }
+        })
+        read = []
+        let cols: Vec<Col> = []
+        for x in move got { match move x { .Ok(c) => { if c.any_wrong() { fail no_way_apart() }; cols.push(c) }, .Err(x) => fail if x.class.starts_with("\0") { x } else { no_way_apart() } } }
+        let .Some(laid) = Python.laid(cols) else { fail no_way_apart() }
+        let first = files.len()
+        for f in laid.files { files.push(FarFile { path: f.clone(), size: 0, time: OURS }) }
+        for g in a..b { let mine: Vec<Chunk> = []; for k in 0..own.len() { let c = laid.chunks[(g - a) * own.len() + k]; c.file += first; mine.push(c) }; new.push(mine) }
+        a = b
+    }
+    new
+}
+
+/// The places of all columns in one group. `new`: of those that were worked out.
+priv fn chunks_of(made: Vec<Expr>, idle: Vec<bool>, old: FarGroup, new: Vec<Chunk>) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    let k: u64 = 0
+    for i in 0..made.len() {
+        if made[i] is .At(j) { if j < old.chunks.len() { out.push(old.chunks[j]); continue } }
+        if idle[i] { out.push(Chunk { codec: UNMADE, values: old.rows, from: 0, size: 0 }) } else { out.push(new[k]); k += 1 }
+    }
+    out
+}
+
+/// The columns `which` with other types, as a UNION gives them.
+fn Far.with_changed(f: Far, which: Vec<u64>, m: Memory, from: Vec<Column>, to: Vec<Column>) -> Far needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out = f.clone()
+    let zone = m.zone.clone()
+    for i in which {
+        let a: u64 = 0
+        while a < f.groups.len() {
+            let b = f.batch([i], a, m)
+            let jobs: Vec<FarJob> = []
+            for g in a..b { jobs.push(FarJob { group: g, leaf: i, all: true, kept: [] }) }
+            let got = Python.columns_of(f, jobs)?
+            let changed: Vec<std.Result<Col, SqlError>> = std.tasks.par_map(in_places(b - a), |k| try { .Ok(tied_as([got[k].clone()], [from[i].kind.clone()], [to[i].kind.clone()], zone)?) } catch { x => .Err(x) })
+            let cols: Vec<Col> = []
+            for x in move changed { match move x { .Ok(c) => { if c.any_wrong() { fail no_way_apart() }; cols.push(c) }, .Err(_) => fail no_way_apart() } }
+            let .Some(laid) = Python.laid(cols) else { fail no_way_apart() }
+            let first = out.files.len()
+            for x in laid.files { out.files.push(FarFile { path: x.clone(), size: 0, time: OURS }) }
+            for g in a..b { let c = laid.chunks[g - a]; c.file += first; out.groups[g].chunks[i] = c }
+            a = b
+        }
+    }
+    out
+}
+
+/// The rows of `f` and then those of `g`.
+fn Far.behind(f: Far, g: Far) -> Far {
+    let out = f.clone()
+    let (files, base) = (f.files.len(), f.rows())
+    for x in g.files { out.files.push(x.clone()) }
+    for x in g.groups { let own = x.clone(); for c in mut own.chunks { if c.codec != UNMADE { c.file += files } }; out.groups.push(own) }
+    if f.lined || g.lined {
+        if !f.lined { out.line = in_places(base) }
+        if g.lined { for r in g.line { out.line.push(base + r) } } else { for r in 0..g.rows() { out.line.push(base + r) } }
+        out.lined = true
+    }
+    out
+}
+
+/// A table in memory, in files however small it is.
+fn Table.in_new_files(t: Table) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out = copy_of(t)
+    let size = lot(LOT_ANEW, t.count)
+    let many = (t.count + size - 1) / size
+    for c in t.cols { if c.any_wrong() { fail no_way_apart() } }
+    let .Some(laid) = Python.laid(in_lots(t.cols, t.count)) else { fail no_way_apart() }
+    let far = Far { request: "", files: [], leaves: [], groups: [] }
+    for f in laid.files { far.files.push(FarFile { path: f.clone(), size: 0, time: OURS }) }
+    for _ in t.cols { far.leaves.push(own_leaf()) }
+    for g in 0..many {
+        let chunks: Vec<Chunk> = []
+        for i in 0..t.cols.len() { chunks.push(laid.chunks[i * many + g]) }
+        far.groups.push(FarGroup { file: 0, rows: if (g + 1) * size < t.count { size } else { t.count - g * size }, chunks })
+    }
+    out.cols = still_apart(t.count, t.columns.len())
+    out.far = .Some(far)
+    out
+}
+
+/// The cells of the rows at `kept`, with nothing for the others of the group.
+priv fn spread_over(move c: Col, kept: Vec<u64>, rows: u64, all: bool) -> Col needs { std.tasks.Tasks } {
+    if all { return c }
+    let from: Vec<u64> = Vec.filled(rows, 0)
+    let there: Vec<bool> = Vec.filled(rows, false)
+    for i in 0..kept.len() { from[kept[i]] = i; there[kept[i]] = true }
+    // Nothing was read, so nothing is wrong with it.
+    c.pick_or_null(from, there)
+}
+
+/// The name of the column that says which row it was. No query can write it.
+const WHICH_ROW: str = "\0row"
+
+/// The table with the cells of `which` alone, and with the number of each row as one more column. An operator that only chooses rows and puts them
+/// in order works on this as on the whole table, and the numbers say what it did.
+fn Table.thin(t: Table, which: Vec<u64>, m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out = t.with_cells(which, m)?
+    let rows: Vec<i64> = Vec.with_capacity(t.count)
+    for i in 0..t.count { rows.push(i.to_i64()) }
+    out.columns.push(Column { of: "", name: WHICH_ROW, kind: .Long, nullable: false })
+    out.cols.push(Col { cells: .Whole { of: rows, tag: .Whole }, holes: [] })
+    out
+}
+
+/// The table for a step that can leave it in files: a large one goes there.
+fn rather_apart(move t: Table) -> Table needs { Python } { if t.far is .None && !(t.parts is .Local) { Python.at_rest(t, true) } else { t } }
+
+/// The same for a step that has no use for the cells soon: only what takes much of the room goes.
+fn large_apart(move t: Table, m: Memory) -> Table needs { Python } { if t.held() > at_once(m) { rather_apart(t) } else { t } }
+
+/// The columns that somebody asked for.
+priv fn Far.made_ones(f: Far) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..f.leaves.len() { if f.groups.len() == 0 || f.groups[0].chunks[i].codec != UNMADE { out.push(i) } }; out }
+
+/// For a table that is kept: without the files that none of its columns is in, and written anew when most rows in the files are gone.
+fn Table.kept_apart(move t: Table, m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let .Some(far) = t.far else { return t }
+    let out = Far { request: "", files: [], leaves: far.leaves.clone(), groups: far.groups.clone(), line: far.line.clone(), lined: far.lined }
+    if far.lined && t.count < far.rows() / 2 { if t.written_anew(far, far.made_ones(), m)? is .Some(next) { out = next.clone() } }
+    let files: Vec<FarFile> = if out.files.len() > 0 { out.files.clone() } else { far.files.clone() }
+    let now: Vec<Option<u64>> = Vec.filled(files.len(), .None)
+    out.files = []
+    for g in mut out.groups { for c in mut g.chunks {
+        if c.codec == UNMADE { c.file = 0; continue }
+        if now[c.file] is .None { now[c.file] = .Some(out.files.len()); out.files.push(files[c.file].clone()) }
+        c.file = now[c.file] ?? 0
+    } }
+    let mine = t
+    if out.files.len() == 0 { return mine.with_cells(in_places(mine.columns.len()), m)? }
+    mine.far = .Some(out)
+    mine
+}
+
+/// Bytes for each row of the columns, by the first of them. Files can hold a value once that many rows have.
+priv fn Far.weights(f: Far, which: Vec<u64>, count: u64, m: Memory) -> Vec<u64> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let size = lot(LOT_ANEW, count)
+    let n = if count < size { count } else { size }
+    let out: Vec<u64> = []
+    if n == 0 { return Vec.filled(which.len(), 1) }
+    for c in f.taken(which, 0, n, m)? { out.push(c.held() / n + 1) }
+    out
+}
+
+/// The columns `which` in files that hold the rows of the table alone and in their order. `None`: the disk took no more.
+priv fn Table.written_anew(t: Table, far: Far, which: Vec<u64>, m: Memory) -> Option<Far> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out = Far.empty(t.count, far.leaves.len())
+    if out.add_from(far, which, which, [], t.count, m)? { .Some(out) } else { .None }
+}
+
+/// So many rows and columns, and nobody has asked for one of them yet.
+fn Far.empty(count: u64, many: u64) -> Far needs { std.tasks.Tasks } {
+    let size = lot(LOT_ANEW, count)
+    let out = Far { request: "", files: [], leaves: [], groups: [] }
+    let a: u64 = 0
+    while a < count { let b = if a + size < count { a + size } else { count }; out.groups.push(FarGroup { file: 0, rows: b - a, chunks: [] }); a = b }
+    for g in mut out.groups { for _ in 0..many { g.chunks.push(Chunk { codec: UNMADE, values: g.rows, from: 0, size: 0 }) } }
+    for _ in 0..many { out.leaves.push(own_leaf()) }
+    out
+}
+
+/// Writes the columns `which` of `far` as the columns `to`. `there`: which rows there are, or nothing if all. False: the disk took no more.
+fn Far.add_from(mut out: Far, far: Far, which: Vec<u64>, to: Vec<u64>, there: Vec<bool>, count: u64, m: Memory) -> bool needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let made = far.made_ones()
+    let (some, places): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..which.len() { if made.contains(which[i]) { some.push(which[i]); places.push(to[i]) } }
+    out.add_made(far, some, places, there, count, m)?
+}
+
+priv fn Far.add_made(mut out: Far, far: Far, which: Vec<u64>, to: Vec<u64>, there: Vec<bool>, count: u64, m: Memory) -> bool needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let weights = far.weights(which, count, m)?
+    let k: u64 = 0
+    while k < which.len() {
+        // As many columns as fit, or some rows of one that does not.
+        let now: Vec<u64> = [which[k]]
+        let first = k
+        let wide = weights[k]
+        k += 1
+        while k < which.len() && (wide + weights[k]) * count <= at_once(m) { now.push(which[k]); wide += weights[k]; k += 1 }
+        let size = lot(LOT_ANEW, count)
+        let lots = at_once(m) / wide / size
+        let step = (if lots == 0 { 1 } else { lots }) * size
+        let a: u64 = 0
+        let (near, passing) = far.dealt(now, wide * count, count, step, m)?
+        defer { if passing.len() > 0 { Python.done_with(passing) } }
+        while a < count {
+            let b = if a + step < count { a + step } else { count }
+            let cuts: Vec<u64> = [0]
+            while cuts[cuts.len() - 1] < b - a { let next = cuts[cuts.len() - 1] + size; cuts.push(if next < b - a { next } else { b - a }) }
+            let pieces = near.taken_in_pieces(now, a, b, cuts, m, false)?
+            if there.len() > 0 {
+                let many = cuts.len() - 1
+                pieces = std.tasks.par_map(in_places(pieces.len()), |x| { let from = cuts[x % many]; let n = cuts[x % many + 1] - from; pieces[x].pick_or_null(in_places(n), there[a + from..a + from + n]) })
+            }
+            if !out.put_rows(pieces, to[first..k].to_vec(), a / size)? { return false }
+            a = b
+        }
+    }
+    true
+}
+
+/// Reading a table again this many times over costs more than writing it once more in another order.
+priv const TOO_OFTEN: u64 = 4
+
+/// `far`, or other files with the columns `which`, for who reads `step` rows at a time. When the rows stand anywhere, each time would read all files,
+/// and four times the rows would take sixteen times the work. So the rows go once to pieces by the time when they are wanted. `size`: what the
+/// rows take. Beside it the files that are only there for this.
+fn Far.dealt(far: Far, which: Vec<u64>, size: u64, count: u64, step: u64, m: Memory) -> (Far, Vec<str>) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let base = far.size(which, 0, far.groups.len())
+    let times = (count + step - 1) / step
+    if !far.lined || times < 3 || times * base <= TOO_OFTEN * (if size > base { size } else { base }) || far.is_rising() { return (far.clone(), []) }
+    let out = Far { request: "", files: [], leaves: far.leaves.clone(), groups: [], line: Vec.filled(count, 0), lined: true }
+    let from: u64 = 0
+    let done: u64 = 0
+    let g: u64 = 0
+    while g < far.groups.len() {
+        let (a, low) = (g, from)
+        while g < far.groups.len() && (g == a || far.size(which, a, g + 1) <= at_once(m)) { from += far.groups[g].rows; g += 1 }
+        // A row that is wanted often can make more of a part than was read.
+        let wanted: Vec<u64> = []
+        for i in 0..count { if far.line[i] >= low && far.line[i] < from { wanted.push(i) } }
+        let k: u64 = 0
+        while k < wanted.len() {
+            let end = if k + step < wanted.len() { k + step } else { wanted.len() }
+            for i in wanted[k..end] { out.line[i] = done; done += 1 }
+            if !out.put_dealt(far, which, wanted[k..end].to_vec(), step, m)? { Python.done_with(out.paths()); return (far.clone(), []) }
+            k = end
+        }
+    }
+    let mine = out.paths()
+    (out, mine)
+}
+
+priv fn Far.paths(f: Far) -> Vec<str> { let out: Vec<str> = []; for x in f.files { out.push(x.path.clone()) }; out }
+
+/// The rows `wanted` of `far` as further groups, one for each time when some of them are wanted. False: the disk took no more.
+priv fn Far.put_dealt(mut f: Far, far: Far, which: Vec<u64>, wanted: Vec<u64>, step: u64, m: Memory) -> bool needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let cuts: Vec<u64> = [0]
+    for i in 1..wanted.len() { if wanted[i] / step != wanted[i - 1] / step { cuts.push(i) } }
+    cuts.push(wanted.len())
+    let pieces = far.at_rows(wanted).taken_in_pieces(which, 0, wanted.len(), cuts, m, false)?
+    let first = f.groups.len()
+    for x in 1..cuts.len() {
+        let own = FarGroup { file: 0, rows: cuts[x] - cuts[x - 1], chunks: [] }
+        for _ in far.leaves { own.chunks.push(Chunk { codec: UNMADE, values: own.rows, from: 0, size: 0 }) }
+        f.groups.push(own)
+    }
+    f.put_rows(pieces, which, first)?
+}
+
+/// Whether the rows stand in the files in their order.
+priv fn Far.is_rising(f: Far) -> bool { for i in 1..f.line.len() { if f.line[i] < f.line[i - 1] { return false } }; true }
+
+/// Whole columns from memory.
+fn Far.put_columns(mut f: Far, cols: Vec<Col>, to: Vec<u64>, count: u64) -> bool needs { std.tasks.Tasks, Python } fails { SqlError } { for c in cols { if c.any_wrong() { fail no_way_apart() } }; if cols.len() == 0 { true } else { f.put_rows(in_lots(cols, count), to, 0)? } }
+
+/// Pieces of the columns `to`, from the group `first` on.
+priv fn Far.put_rows(mut f: Far, pieces: Vec<Col>, to: Vec<u64>, first: u64) -> bool needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let many = pieces.len() / to.len()
+    let .Some(laid) = Python.laid(pieces) else { return false }
+    let before = f.files.len()
+    for x in laid.files { f.files.push(FarFile { path: x.clone(), size: 0, time: OURS }) }
+    for i in 0..to.len() { for g in 0..many { let x = laid.chunks[i * many + g]; x.file += before; f.groups[first + g].chunks[to[i]] = x } }
+    true
+}
+
+/// Each column cut into groups of rows.
+priv fn in_lots(cols: Vec<Col>, count: u64) -> Vec<Col> needs { std.tasks.Tasks } {
+    let out: Vec<Col> = []
+    let size = lot(LOT_ANEW, count)
+    for c in cols { let a: u64 = 0; while a < count { let b = if a + size < count { a + size } else { count }; out.push(c.cut(a, b)); a = b } }
+    out
+}
+
+/// What `r` reads of files of somebody else, as files of this server, when it is much. `None`: it is not, or the disk took no more.
+fn brought_apart(t: Table, far: Far, columns: Vec<Column>, r: Reads, views: Vec<View>) -> Option<Table> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = Memory.of(views)
+    let which: Vec<u64> = []
+    for i in 0..columns.len() { if r.has(columns[i].name) { which.push(i) } }
+    if !r.rests || which.len() == 0 || t.count == 0 || t.behind.len() > 0 || far.size(which, 0, far.groups.len()) <= at_once(m) { return .None }
+    let .Some(own) = t.written_anew(far, which, m)? else { return .None }
+    let out = copy_of(t)
+    out.columns = columns.clone()
+    out.cols = still_apart(t.count, columns.len())
+    out.far = .Some(own)
+    out.files = t.files.clone()
+    .Some(out)
+}
+
+/// `of` with new columns in files, one for each of `what`, which are bound to its columns.
+fn Table.with_made(of: Table, what: Vec<Expr>, as_columns: Vec<Column>, m: Memory) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let made: Vec<Expr> = []
+    for i in 0..of.columns.len() { made.push(.At(i)) }
+    for e in what { made.push(e.clone()) }
+    let out = copy_of(of)
+    for c in as_columns { out.columns.push(c.clone()) }
+    out.far = .Some(of.made_apart(made, Vec.filled(made.len(), false), m)?)
+    out.cols = still_apart(of.count, out.columns.len())
+    out
+}
+
+/// Whether the columns that `r` reads are more than should be in memory at once.
+fn Table.is_much(t: Table, r: Reads, m: Memory) -> bool {
+    let .Some(far) = t.far else { return false }
+    let which: Vec<u64> = []
+    for i in 0..t.columns.len() { if r.has(t.columns[i].name) { which.push(i) } }
+    far.size(which, 0, far.groups.len()) > at_once(m)
+}

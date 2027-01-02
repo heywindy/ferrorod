@@ -1,0 +1,242 @@
+/// `_metadata`: the column that a DataFrame from files has, although nobody sees it before it is asked for. As in Spark, a plan that
+/// asks for it is written anew: the reader gives the column, every step up to the one that asks lets it through, and then it goes.
+namespace ferrorod
+
+const FILES_COLUMN: str = "_metadata"
+
+/// The function that gives a part of it, and what stands for it once the column is there.
+const FILE_NAME: str = "input_file_name"
+const FILE_OF_ROW: str = "\0file of a row"
+
+/// The option with which a reader gives this column.
+pub const WITH_FILES: str = "\0with files"
+priv const WITH_FILES_LOWER: str = " with files"
+
+/// A plan and whether what it calls `_metadata` is a column that the user can see.
+priv struct With_files { plan: spark.connect.Relation, seen: bool = false }
+
+/// Whether a plan speaks of the column anywhere.
+fn speaks_of_files(r: spark.connect.Relation) -> bool {
+    let text = lower_text(r.encode().view_of())
+    if text.contains(FILE_NAME) { return true }
+    let parts = text.split(FILES_COLUMN)
+    for i in 1..parts.len() {
+        // `my_metadata` is another name.
+        let before = if parts[i - 1].len() == 0 { ' ' } else { parts[i - 1].byte(parts[i - 1].len() - 1) }
+        if !(before == '_' || is_digit(before) || (before >= 'a' && before <= 'z')) { return true }
+    }
+    false
+}
+
+/// Does this with each input of a step, where it stands. A walk down a plan that takes a copy of what is below at each level costs the square of its depth.
+fn on_inputs(r: spark.connect.Relation, f: view spark.connect.Relation -> ()) {
+    match r.rel_type {
+        .Some(.Project(x)) => with_box(x.view().input, f),
+        .Some(.Filter(x)) => with_box(x.view().input, f),
+        .Some(.Sort(x)) => with_box(x.view().input, f),
+        .Some(.Limit(x)) => with_box(x.view().input, f),
+        .Some(.Offset(x)) => with_box(x.view().input, f),
+        .Some(.Tail(x)) => with_box(x.view().input, f),
+        .Some(.Aggregate(x)) => with_box(x.view().input, f),
+        .Some(.Deduplicate(x)) => with_box(x.view().input, f),
+        .Some(.WithColumns(x)) => with_box(x.view().input, f),
+        .Some(.WithColumnsRenamed(x)) => with_box(x.view().input, f),
+        .Some(.Drop(x)) => with_box(x.view().input, f),
+        .Some(.Repartition(x)) => with_box(x.view().input, f),
+        .Some(.RepartitionByExpression(x)) => with_box(x.view().input, f),
+        .Some(.SubqueryAlias(x)) => with_box(x.view().input, f),
+        .Some(.Hint(x)) => with_box(x.view().input, f),
+        .Some(.Sample(x)) => with_box(x.view().input, f),
+        .Some(.CollectMetrics(x)) => with_box(x.view().input, f),
+        .Some(.ToDf(x)) => with_box(x.view().input, f),
+        .Some(.ToSchema(x)) => with_box(x.view().input, f),
+        .Some(.FillNa(x)) => with_box(x.view().input, f),
+        .Some(.DropNa(x)) => with_box(x.view().input, f),
+        .Some(.ShowString(x)) => with_box(x.view().input, f),
+        .Some(.HtmlString(x)) => with_box(x.view().input, f),
+        .Some(.MapPartitions(x)) => with_box(x.view().input, f),
+        .Some(.GroupMap(x)) => with_box(x.view().input, f),
+        .Some(.Join(x)) => { with_box(x.view().left, f); with_box(x.view().right, f) },
+        .Some(.SetOp(x)) => { with_box(x.view().left_input, f); with_box(x.view().right_input, f) },
+        _ => (),
+    }
+}
+
+priv fn with_box(x: Option<Box<spark.connect.Relation>>, f: view spark.connect.Relation -> ()) { if x is .Some(b) { f(b.view()) } }
+
+/// The one input of a step.
+fn input_of(r: spark.connect.Relation) -> Option<spark.connect.Relation> {
+    let input: Option<Box<spark.connect.Relation>> = match r.rel_type {
+        .Some(.Project(x)) => x.view().input.clone(),
+        .Some(.Filter(x)) => x.view().input.clone(),
+        .Some(.Sort(x)) => x.view().input.clone(),
+        .Some(.Limit(x)) => x.view().input.clone(),
+        .Some(.Offset(x)) => x.view().input.clone(),
+        .Some(.Tail(x)) => x.view().input.clone(),
+        .Some(.Aggregate(x)) => x.view().input.clone(),
+        .Some(.Deduplicate(x)) => x.view().input.clone(),
+        .Some(.WithColumns(x)) => x.view().input.clone(),
+        .Some(.WithColumnsRenamed(x)) => x.view().input.clone(),
+        .Some(.Drop(x)) => x.view().input.clone(),
+        .Some(.Repartition(x)) => x.view().input.clone(),
+        .Some(.RepartitionByExpression(x)) => x.view().input.clone(),
+        .Some(.SubqueryAlias(x)) => x.view().input.clone(),
+        .Some(.Hint(x)) => x.view().input.clone(),
+        .Some(.Sample(x)) => x.view().input.clone(),
+        .Some(.CollectMetrics(x)) => x.view().input.clone(),
+        _ => .None,
+    }
+    match move input { .Some(x) => .Some(x.into_inner()), .None => .None }
+}
+
+/// The same step on another input.
+fn on_input(r: spark.connect.Relation, move input: spark.connect.Relation) -> spark.connect.Relation {
+    let on: Option<Box<spark.connect.Relation>> = .Some(Box.new(input))
+    let out = r.clone()
+    let .Some(kind) = r.rel_type else { return out }
+    out.rel_type = .Some(match kind {
+        .Project(x) => { let y = x.view().to_owned(); y.input = on; .Project(Box.new(y)) },
+        .Filter(x) => { let y = x.view().to_owned(); y.input = on; .Filter(Box.new(y)) },
+        .Sort(x) => { let y = x.view().to_owned(); y.input = on; .Sort(Box.new(y)) },
+        .Limit(x) => { let y = x.view().to_owned(); y.input = on; .Limit(Box.new(y)) },
+        .Offset(x) => { let y = x.view().to_owned(); y.input = on; .Offset(Box.new(y)) },
+        .Tail(x) => { let y = x.view().to_owned(); y.input = on; .Tail(Box.new(y)) },
+        .Aggregate(x) => { let y = x.view().to_owned(); y.input = on; .Aggregate(Box.new(y)) },
+        .Deduplicate(x) => { let y = x.view().to_owned(); y.input = on; .Deduplicate(Box.new(y)) },
+        .WithColumns(x) => { let y = x.view().to_owned(); y.input = on; .WithColumns(Box.new(y)) },
+        .WithColumnsRenamed(x) => { let y = x.view().to_owned(); y.input = on; .WithColumnsRenamed(Box.new(y)) },
+        .Drop(x) => { let y = x.view().to_owned(); y.input = on; .Drop(Box.new(y)) },
+        .Repartition(x) => { let y = x.view().to_owned(); y.input = on; .Repartition(Box.new(y)) },
+        .RepartitionByExpression(x) => { let y = x.view().to_owned(); y.input = on; .RepartitionByExpression(Box.new(y)) },
+        .SubqueryAlias(x) => { let y = x.view().to_owned(); y.input = on; .SubqueryAlias(Box.new(y)) },
+        .Hint(x) => { let y = x.view().to_owned(); y.input = on; .Hint(Box.new(y)) },
+        .Sample(x) => { let y = x.view().to_owned(); y.input = on; .Sample(Box.new(y)) },
+        .CollectMetrics(x) => { let y = x.view().to_owned(); y.input = on; .CollectMetrics(Box.new(y)) },
+        other => other.clone(),
+    })
+    out
+}
+
+priv fn is_files_name(e: spark.connect.Expression) -> bool {
+    if e.expr_type is .Some(.UnresolvedAttribute(a)) { same_name(a.unparsed_identifier.replace("`", ""), FILES_COLUMN) } else { false }
+}
+
+/// Whether a step makes a column of this name itself.
+priv fn makes_files_name(r: spark.connect.Relation) -> bool {
+    if r.rel_type is .Some(.WithColumns(x)) { for a in x.view().aliases { for n in a.name { if same_name(n, FILES_COLUMN) { return true } } } }
+    if r.rel_type is .Some(.Project(x)) { for e in x.view().expressions { if e.expr_type is .Some(.Alias(a)) { for n in a.view().name { if same_name(n, FILES_COLUMN) { return true } } } } }
+    false
+}
+
+/// A step whose `*` leaves the column out, and which gives it as the last one if `on`.
+priv fn past_star(r: spark.connect.Relation, on: bool) -> spark.connect.Relation {
+    let .Some(.Project(x)) = r.rel_type else { return r.clone() }
+    let y = x.view().to_owned()
+    for e in mut y.expressions {
+        if e.expr_type is .Some(.UnresolvedStar(s)) {
+            // `_metadata.*` are its fields.
+            if s.plan_id is .None && !(s.unparsed_target ?? "").replace("`", "").lower().ends_with("$FILES_COLUMN.*") { e.expr_type = .Some(.ExpressionString(spark.connect.Expression_ExpressionString { expression: "${s.unparsed_target ?? "*"} EXCEPT ($FILES_COLUMN)" })) }
+        }
+    }
+    if on { y.expressions.push(spark.connect.Expression { expr_type: .Some(.UnresolvedAttribute(spark.connect.Expression_UnresolvedAttribute { unparsed_identifier: FILES_COLUMN })) }) }
+    spark.connect.Relation { common: r.common.clone(), rel_type: .Some(.Project(Box.new(y))) }
+}
+
+/// The plan with the column among its own. None: it has none, or there is no need. `near`: only if nothing between moves rows. `vague`: becomes true when nobody can say.
+priv fn files_opened(r: spark.connect.Relation, near: bool, mut vague: bool) -> Option<With_files> fails { SqlError } {
+    match r.rel_type {
+        .Some(.Read(x)) => {
+            let .Some(.DataSource(f)) = x.read_type else { vague = true; return .None }
+            if lower_text(f.encode().view_of()).contains(WITH_FILES_LOWER) { return .None }
+            if (f.format ?? "").lower() == "delta" { vague = true; return .None }
+            let own = f.clone()
+            own.options.push(spark.connect.Read_DataSource_OptionsEntry { key: WITH_FILES, value: "" })
+            return .Some(With_files { plan: spark.connect.Relation { common: r.common.clone(), rel_type: .Some(.Read(spark.connect.Read { is_streaming: x.is_streaming, read_type: .Some(.DataSource(own)) })) } })
+        },
+        .Some(.Sql(_)) | .Some(.Extension(_)) | .Some(.CachedRemoteRelation(_)) | .Some(.WithRelations(_)) => { vague = true; return .None },
+        .Some(.Join(x)) => {
+            if near { vague = true; return .None }
+            let x_in = x.view(); let .Some(a) = x_in.left else { return .None }
+            let x_in = x.view(); let .Some(b) = x_in.right else { return .None }
+            let left = files_opened(a.view(), near, mut vague)?
+            let half = x.view().join_type is .LeftSemi || x.view().join_type is .LeftAnti
+            let right: Option<With_files> = if half { .None } else { files_opened(b.view(), near, mut vague)? }
+            let y = x.view().to_owned()
+            if left is .Some(l) {
+                if right is .Some(_) { vague = true; return .None }
+                y.left = .Some(Box.new(l.plan.clone()))
+            } else if right is .Some(o) { y.right = .Some(Box.new(o.plan.clone())) } else { return .None }
+            return .Some(With_files { plan: spark.connect.Relation { common: r.common.clone(), rel_type: .Some(.Join(Box.new(y))) } })
+        },
+        .Some(.Aggregate(_)) => return .None,
+        _ => {},
+    }
+    let .Some(input) = input_of(r) else { return .None }
+    if makes_files_name(r) { return .None }
+    // Behind a shuffle Spark does not know any more which file it reads.
+    if near && !(r.rel_type is .Some(.Project(_)) || r.rel_type is .Some(.Filter(_)) || r.rel_type is .Some(.WithColumns(_)) || r.rel_type is .Some(.WithColumnsRenamed(_)) || r.rel_type is .Some(.Drop(_)) || r.rel_type is .Some(.SubqueryAlias(_))) { vague = true; return .None }
+    let .Some(below) = files_opened(input, near, mut vague)? else { return .None }
+    if r.rel_type is .Some(.Deduplicate(x)) { if x.view().all_columns_as_keys ?? false { vague = true; return .None } }
+    let seen = below.seen
+    if r.rel_type is .Some(.Project(x)) {
+        if seen { return .Some(With_files { plan: on_input(r, below.plan.clone()), seen: true }) }
+        for e in x.view().expressions { if is_files_name(e) { seen = true } }
+        return .Some(With_files { plan: past_star(on_input(r, below.plan.clone()), !seen), seen })
+    }
+    .Some(With_files { plan: on_input(r, below.plan.clone()), seen })
+}
+
+/// The inputs of a step that `input_of` does not know, because it has two or is asked for no file.
+fn other_inputs(r: spark.connect.Relation) -> Vec<spark.connect.Relation> {
+    let all: Vec<Option<Box<spark.connect.Relation>>> = match r.rel_type {
+        .Some(.Join(x)) => [x.view().left.clone(), x.view().right.clone()],
+        .Some(.SetOp(x)) => [x.view().left_input.clone(), x.view().right_input.clone()],
+        .Some(.ToDf(x)) => [x.view().input.clone()],
+        .Some(.ToSchema(x)) => [x.view().input.clone()],
+        .Some(.FillNa(x)) => [x.view().input.clone()],
+        .Some(.DropNa(x)) => [x.view().input.clone()],
+        .Some(.ShowString(x)) => [x.view().input.clone()],
+        .Some(.HtmlString(x)) => [x.view().input.clone()],
+        .Some(.MapPartitions(x)) => [x.view().input.clone()],
+        .Some(.GroupMap(x)) => [x.view().input.clone()],
+        _ => [],
+    }
+    let out: Vec<spark.connect.Relation> = []
+    for x in move all { match move x { .Some(b) => out.push(b.into_inner()), .None => () } }
+    out
+}
+
+/// The same step on other inputs, in the order of `other_inputs`.
+fn on_other_inputs(r: spark.connect.Relation, sides: Vec<spark.connect.Relation>) -> spark.connect.Relation {
+    let out = r.clone()
+    out.rel_type = .Some(match r.rel_type {
+        .Some(.Join(x)) => { let y = x.view().to_owned(); y.left = boxed(sides, 0); y.right = boxed(sides, 1); .Join(Box.new(y)) },
+        .Some(.SetOp(x)) => { let y = x.view().to_owned(); y.left_input = boxed(sides, 0); y.right_input = boxed(sides, 1); .SetOp(Box.new(y)) },
+        .Some(.ToDf(x)) => { let y = x.view().to_owned(); y.input = boxed(sides, 0); .ToDf(Box.new(y)) },
+        .Some(.ToSchema(x)) => { let y = x.view().to_owned(); y.input = boxed(sides, 0); .ToSchema(Box.new(y)) },
+        .Some(.FillNa(x)) => { let y = x.view().to_owned(); y.input = boxed(sides, 0); .FillNa(Box.new(y)) },
+        .Some(.DropNa(x)) => { let y = x.view().to_owned(); y.input = boxed(sides, 0); .DropNa(Box.new(y)) },
+        .Some(.ShowString(x)) => { let y = x.view().to_owned(); y.input = boxed(sides, 0); .ShowString(Box.new(y)) },
+        .Some(.HtmlString(x)) => { let y = x.view().to_owned(); y.input = boxed(sides, 0); .HtmlString(Box.new(y)) },
+        .Some(.MapPartitions(x)) => { let y = x.view().to_owned(); y.input = boxed(sides, 0); .MapPartitions(Box.new(y)) },
+        .Some(.GroupMap(x)) => { let y = x.view().to_owned(); y.input = boxed(sides, 0); .GroupMap(Box.new(y)) },
+        _ => return out,
+    })
+    out
+}
+
+priv fn boxed(sides: Vec<spark.connect.Relation>, at: u64) -> Option<Box<spark.connect.Relation>> { if at < sides.len() { .Some(Box.new(sides[at].clone())) } else { .None } }
+
+/// A step that asks for the column itself, on an input that gives it. None: it does not ask, or there is none.
+fn with_files_column(r: spark.connect.Relation, mut vague: bool) -> Option<spark.connect.Relation> fails { SqlError } {
+    let .Some(input) = input_of(r) else { return .None }
+    let own = on_input(r, spark.connect.Relation {})
+    if !speaks_of_files(own) { return .None }
+    let near = lower_text(own.encode().view_of()).contains(FILE_NAME)
+    let .Some(below) = files_opened(input, near, mut vague)? else { if near { vague = true }; return .None }
+    let out = on_input(r, below.plan.clone())
+    if below.seen || makes_files_name(r) || r.rel_type is .Some(.Aggregate(_)) { return .Some(out) }
+    if r.rel_type is .Some(.Project(_)) { return .Some(past_star(out, false)) }
+    if r.rel_type is .Some(.Deduplicate(_)) { return .None }
+    .Some(spark.connect.Relation { rel_type: .Some(.Drop(Box.new(spark.connect.Drop { input: .Some(Box.new(out)), column_names: [FILES_COLUMN] }))) })
+}

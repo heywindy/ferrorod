@@ -1,10 +1,16 @@
 /// Tables of Delta in a folder: files of Parquet, and a log that says which of them count.
 namespace ferrorod
 
-priv struct LogFile { path: str, parts: str }
+struct LogFile { path: str, parts: str, size: u64 }
+
+/// How a column is called in the files, and its number, when Delta keeps these names apart.
+struct In_file { name: str, file: str, id: i64 }
 
 /// What a log says about one version.
-priv struct Log { last: i64, columns: Vec<Column>, schema: str, by: Vec<str>, pieces: Vec<LogFile>, id: str }
+struct Log {
+    last: i64, columns: Vec<Column>, schema: str, by: Vec<str>, pieces: Vec<LogFile>, id: str, about: Vec<(str, str)>, said: Option<str>, born: i64,
+    reader: i64, writer: i64, features: Vec<str>, deeds: Vec<(i64, Doing)>, own: Vec<In_file>, most: i64, gone: Vec<(str, i64)>,
+}
 
 priv fn no_log(what: str) -> SqlError { unsupported("a table of Delta with $what") }
 
@@ -12,6 +18,95 @@ priv fn no_log(what: str) -> SqlError { unsupported("a table of Delta with $what
 priv fn log_name(path: str, n: i64) -> str { let d = "$n"; "$path/_delta_log/${"00000000000000000000"[d.len()..20]}$d.json" }
 
 priv fn on_disk(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The fields of an object of JSON: texts, and anything else as it stands there.
+priv fn fields_told(v: Value) -> Vec<(str, Option<str>)> fails { SqlError } {
+    let .Text(text) = v else { return [] }
+    let out: Vec<(str, Option<str>)> = []
+    for (k, _) in parts_of(text.trim())? { out.push((k.clone(), match json_field(text, k)? { .Null => .None, x => .Some(text_of(x)) })) }
+    out
+}
+
+/// A list of texts.
+priv fn texts_told(v: Value) -> Vec<str> fails { SqlError } {
+    let .Text(text) = v else { return [] }
+    let list = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail no_log("a log that cannot be read") }
+    let out: Vec<str> = []
+    if list is .List { items } { for i in 0..items.len() { out.push(items[i].as_str() ?? "") } }
+    out
+}
+
+priv fn number_told(v: Value) -> i64 { match v { .Text(t) => std.num.parse_i64(t) ?? 0, _ => 0 } }
+
+priv const MAPPING: str = "delta.columnMapping."
+
+/// Notes without what Delta itself keeps there.
+priv fn notes_of_the_user(notes: str) -> str fails { SqlError } {
+    if !notes.contains(MAPPING) { return notes.clone() }
+    let rest: Vec<str> = []
+    for (k, v) in parts_of(notes)? { if !k.starts_with(MAPPING) { rest.push("${quoted(k)}:$v") } }
+    if rest.len() == 0 { "" } else { "{${std.text.join(rest, ",")}}" }
+}
+
+priv fn has_fields(t: Type) -> bool {
+    match t { .Record(_) => true, .List { of, .. } => has_fields(of.view()), .Map { key, value, .. } => has_fields(key.view()) || has_fields(value.view()), _ => false }
+}
+
+priv fn Log.learn_table(mut log: Log, m: str) fails { SqlError } {
+    log.schema = text_of(json_field(m, "schemaString")?)
+    log.columns = columns_of_json(log.schema)?
+    log.id = text_of(json_field(m, "id")?)
+    log.by = texts_told(json_field(m, "partitionColumns")?)?
+    log.born = number_told(json_field(m, "createdTime")?)
+    log.said = match json_field(m, "description")? { .Text(x) => .Some(x), _ => .None }
+    log.about = []
+    for (k, v) in fields_told(json_field(m, "configuration")?)? { if k == "${MAPPING}maxColumnId" { log.most = std.num.parse_i64(v ?? "") ?? 0 } else { let x: str = match v { .Some(x) => x.clone(), .None => "" }; log.about.push((k.clone(), x)) } }
+    log.own = []
+    let mapped = false
+    for (k, v) in log.about { if k == NAMES_KEPT && v.lower() != "none" { mapped = true; if v.lower() != "name" { fail no_log("this mode of the names of columns") } } }
+    for c in mut log.columns {
+        if mapped {
+            if has_fields(c.kind) { fail no_log("names of their own for the fields of structs in its files") }
+            log.own.push(In_file { name: c.name.clone(), file: text_of(json_field(c.notes, "${MAPPING}physicalName")?), id: number_told(json_field(c.notes, "${MAPPING}id")?) })
+        }
+        c.notes = notes_of_the_user(c.notes)?
+    }
+}
+
+priv fn Log.learn_protocol(mut log: Log, p: str) fails { SqlError } {
+    log.reader = number_told(json_field(p, "minReaderVersion")?)
+    log.writer = number_told(json_field(p, "minWriterVersion")?)
+    if log.reader > 3 || log.writer > 7 { fail no_log("a newer protocol") }
+    log.features = if log.writer == 7 { texts_told(json_field(p, "writerFeatures")?)? } else { implied(log.reader, log.writer) }
+    log.features.sort()
+    for f in log.features { if !["appendOnly", "invariants", "checkConstraints", "changeDataFeed", "generatedColumns", "identityColumns", "columnMapping", "timestampNtz", "deletionVectors", "vacuumProtocolCheck"].to_vec().contains(f) { fail no_log("the feature $f") } }
+}
+
+/// What DESCRIBE HISTORY tells about a version.
+priv fn deed_in_log(c: str) -> (i64, Doing) fails { SqlError } {
+    let counts: Vec<(str, u64)> = []
+    for (k, v) in fields_told(json_field(c, "operationMetrics")?)? { if v is .Some(x) { let n = std.num.parse_i64(x) ?? -1; if n >= 0 { counts.push((k.clone(), n.to_u64())) } } }
+    let blind: Option<bool> = match json_field(c, "isBlindAppend")? { .Text(x) => .Some(x == "true"), _ => .None }
+    let by = match json_field(c, "engineInfo")? { .Text(x) => x, _ => "" }
+    (number_told(json_field(c, "timestamp")?) * 1000, Doing { name: text_of(json_field(c, "operation")?), words: fields_told(json_field(c, "operationParameters")?)?, counts, blind, by })
+}
+
+priv fn Log.learn(mut log: Log, line: str) fails { SqlError } {
+    if json_field(line, "remove")? is .Text(r) {
+        let gone = text_of(json_field(r, "path")?)
+        log.pieces.retain { p => p.path != gone }
+        log.gone.push((gone, number_told(json_field(r, "deletionTimestamp")?)))
+    }
+    if json_field(line, "add")? is .Text(a) {
+        if !(json_field(a, "deletionVector")? is .Null) { fail no_log("deletion vectors") }
+        let file = text_of(json_field(a, "path")?)
+        log.pieces.retain { p => p.path != file }
+        log.gone.retain { g => g.0 != file }
+        log.pieces.push(LogFile { path: file, parts: text_of(json_field(a, "partitionValues")?), size: number_told(json_field(a, "size")?).to_u64() })
+    }
+    if json_field(line, "protocol")? is .Text(p) { log.learn_protocol(p)? }
+    if json_field(line, "metaData")? is .Text(m) { log.learn_table(m)? }
+}
 
 /// Reads the log up to a version. `None`: no table of Delta.
 priv fn read_log(path: str, version: Option<i64>) -> Option<Log> needs { std.sys.Fs } fails { SqlError } {
@@ -22,66 +117,60 @@ priv fn read_log(path: str, version: Option<i64>) -> Option<Log> needs { std.sys
     while on_disk(log_name(path, last + 1)) { last += 1 }
     let upto = version ?? last
     if upto < 0 || upto > last { fail SqlError { class: DELTA, message: "Cannot time travel Delta table to version $upto. Available versions: [0, $last]." } }
-    let log = Log { last, columns: [], schema: "", by: [], pieces: [], id: "" }
+    let log = Log { last, columns: [], schema: "", by: [], pieces: [], id: "", about: [], said: .None, born: 0, reader: 1, writer: 2, features: [], deeds: [], own: [], most: 0, gone: [] }
     for n in 0..upto.to_u64() + 1 {
         let name = log_name(path, n.to_i64())
         let text = std.sys.Fs.read_text(name) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail no_log("a log that cannot be read") }
+        let deed: (i64, Doing) = (0, Doing { name: "", blind: .None })
         for line in text.split("\n") {
             if line.trim() == "" { continue }
-            if json_field(line, "remove")? is .Text(r) {
-                let gone = text_of(json_field(r, "path")?)
-                log.pieces.retain { p => p.path != gone }
-            }
-            if json_field(line, "add")? is .Text(a) {
-                if !(json_field(a, "deletionVector")? is .Null) { fail no_log("deletion vectors") }
-                let file = text_of(json_field(a, "path")?)
-                log.pieces.retain { p => p.path != file }
-                log.pieces.push(LogFile { path: file, parts: text_of(json_field(a, "partitionValues")?) })
-            }
-            if json_field(line, "protocol")? is .Text(p) { if json_field(p, "minReaderVersion")? != Value.Text("1") { fail no_log("a newer protocol") } }
-            if json_field(line, "metaData")? is .Text(m) {
-                log.schema = text_of(json_field(m, "schemaString")?)
-                log.columns = columns_of_json(log.schema)?
-                log.id = text_of(json_field(m, "id")?)
-                log.by = []
-                let names = text_of(json_field(m, "partitionColumns")?)
-                let list = std.json.Value.parse(names) catch { std.json.Bad { .. } => fail no_log("a log that cannot be read") }
-                if list is .List { items } { for i in 0..items.len() { log.by.push(items[i].as_str() ?? "") } }
-            }
+            if json_field(line, "commitInfo")? is .Text(c) { deed = deed_in_log(c)? } else { log.learn(line)? }
         }
+        log.deeds.push(deed)
     }
     .Some(log)
 }
 
+fn Log.in_files(log: Log, name: str) -> str { for o in log.own { if o.name == name { return o.file.clone() } }; name.clone() }
+
 /// The rows that a log says are there.
-priv fn rows_of_log(path: str, log: Log) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
+priv fn rows_of_log(path: str, log: Log, known: Known_files) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } { rows_in(path, log, log.pieces, known)? }
+
+/// The rows in some of its files. Spark reads the largest one first, as it does everywhere.
+priv fn rows_in(path: str, log: Log, unsorted: Vec<LogFile>, known: Known_files) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
+    let files: Vec<LogFile> = []
+    for p in unsorted { files.push(LogFile { path: p.path.clone(), parts: p.parts.clone(), size: p.size }) }
+    files.sort_by(|a, b| if a.size > b.size { .Less } else if a.size == b.size { .Equal } else { .Greater })
+    let opened: Vec<Opened> = []
     let inner: Vec<Column> = []
-    for c in log.columns { if !log.by.contains(c.name) { inner.push(c.clone()) } }
-    let all = Table.of(log.columns, [], false)
-    for p in log.pieces {
+    for c in log.columns { if !log.by.contains(c.name) { let x = c.clone(); x.name = log.in_files(c.name); inner.push(x) } }
+    let all = Table.of(log.columns, [], .Sure)
+    for p in files {
         // The path is written as in an address.
         if p.path.contains("%") || p.path.contains(":") { fail no_log("files with such names") }
         let whole = "$path/${p.path}"
         let data = std.sys.Fs.read(whole) catch { std.sys.IoError { kind, path: at } => fail trouble(std.sys.IoError { kind, path: at }, whole) }
         let t = from_parquet(data, .Some(inner.clone()))?
+        opened.push(known.opened_file(whole, p.size, t.count, is_packed_here(data.view_of())))
         let from: u64 = 0
         for i in 0..log.columns.len() {
             let c = log.columns[i]
             if !log.by.contains(c.name) { all.cols[i] = all.cols[i].followed_by(t.cols[from]); from += 1; continue }
-            let text = json_field(p.parts, c.name)?
+            let text = json_field(p.parts, log.in_files(c.name))?
             let m = Memory.new()
             let one = column(.Cast { of: Box.new(.At(0)), to: c.kind.clone(), lenient: false }, [Col.of(Vec.filled(t.count, text))], t.count, mut m)?
             all.cols[i] = all.cols[i].followed_by(one)
         }
         all.count += t.count
     }
-    all.loose = all.count > 1
+    all.of_files(opened, known.m)
     all
 }
 
 /// `spark.read.format("delta").load(path)`.
-fn delta_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
+fn delta_on_disk(w: Wanted, known: Known_files) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
     if w.columns is .Some(_) { fail SqlError { class: "_LEGACY_ERROR_TEMP_2242", message: "DeltaDataSource source does not support user-specified schema." } }
+    if w.paths.len() == 0 { fail SqlError { class: ILLEGAL, message: "'path' is not specified" } }
     if w.paths.len() != 1 { fail unsupported("several paths of Delta") }
     let version: Option<i64> = .None
     for (k, v) in w.options {
@@ -91,14 +180,48 @@ fn delta_on_disk(w: Wanted) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails
     let path = bare_path(w.paths[0])?
     if !on_disk(path) { fail SqlError { class: "PATH_NOT_FOUND", message: "Path does not exist: $path. SQLSTATE: 42K03" } }
     let .Some(log) = read_log(path, version)? else { fail SqlError { class: "DELTA_TABLE_NOT_FOUND", message: "Delta table `$path` doesn't exist." } }
-    rows_of_log(path, log)?
+    let t = rows_of_log(path, log, known)?
+    t.files = []
+    for p in log.pieces { t.files.push("file:$path/${p.path}") }
+    t
+}
+
+/// A folder as a table, for as long as one command needs it. `rows`: with what is in it, and not only what is said about it.
+fn folder_as_table(path: str, rows: bool, known: Known_files) -> View needs { std.sys.Fs, std.tasks.Tasks } fails { SqlError } {
+    if !path.starts_with("/") { fail unsupported("a folder of Delta at a relative path, because this server has another folder than the client") }
+    let v = View { name: path.clone(), table: Table.of([], [], .Sure), home: FOLDER, waits: !rows }
+    let .Some(log) = read_log(path, .None)? else {
+        v.lost = true
+        if on_disk(path) { v.wrong = .Some((if (std.sys.Fs.list(path) catch { std.sys.IoError { .. } => [] }).len() > 0 { "full" } else { "empty" }, "")) }
+        return v
+    }
+    v.parts = log.by.clone()
+    v.about = log.about.clone()
+    if log.said is .Some(x) { v.about.push((REMARK, x.clone())) }
+    v.mapped = log.own.len() > 0
+    v.features = log.features.clone()
+    v.ids = log.most
+    v.born = log.born * 1000
+    v.about.push((ID, log.id.clone()))
+    let size: u64 = 0
+    for p in log.pieces { size += p.size }
+    v.about.push((FILES, "${log.pieces.len()} $size"))
+    v.about.push((PIECES, files_in_words(log)?))
+    // Files that nobody needs any more, unless somebody took them away already.
+    let oldest: Option<i64> = .None
+    for (file, at) in log.gone { if at < (oldest ?? at + 1) && on_disk("$path/$file") { oldest = .Some(at + 0) } }
+    if oldest is .Some(at) { v.about.push((LEFT, "$at")) }
+    v.table = if rows { rows_of_log(path, log, known)? } else { Table.of(log.columns, [], .Sure) }
+    v.olds = [log.deeds.len(), v.table.count]
+    for (at, deed) in log.deeds { v.versions.push(Version { at: at + 0, table: Table.of(log.columns, [], .Sure), deed: deed.again() }) }
+    v
 }
 
 priv fn json_of_type(t: Type) -> str {
     match t {
         .List { of, nulls } => "{\"type\":\"array\",\"elementType\":${json_of_type(of.view())},\"containsNull\":$nulls}",
         .Map { key, value, nulls } => "{\"type\":\"map\",\"keyType\":${json_of_type(key.view())},\"valueType\":${json_of_type(value.view())},\"valueContainsNull\":$nulls}",
-        .Record(fields) => { let all: Vec<Column> = []; for f in fields { all.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable }) }; json_of_columns(all) },
+        .Record(fields) => { let all: Vec<Column> = []; for f in fields { all.push(Column { of: "", name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable, notes: f.notes.clone() }) }; json_of_columns(all) },
         .Int => "\"integer\"", .Long => "\"long\"", .Small => "\"short\"", .Tiny => "\"byte\"",
         _ => quoted(simple_name(t)),
     }
@@ -111,116 +234,223 @@ fn json_of_columns(columns: Vec<Column>) -> str {
 }
 
 priv fn new_id() -> str needs { std.sys.Random } fails { SqlError } {
-    let h = std.text.to_hex(std.sys.Random.bytes(16) catch { _ => fail unsupported("writing without random numbers") })
+    let h = std.text.to_hex(std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail unsupported("writing without random numbers") })
     "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
 }
 
-/// `df.write.format("delta").save(path)`.
-fn put_delta(x: Writing) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SqlError } {
-    let path = bare_path(x.to)?
-    if !path.starts_with("/") { fail unsupported("writing to a relative path, because this server has another folder than the client") }
-    let merge = false
-    let fresh = false
-    for (k, v) in x.what.options { match k.lower() { "mergeschema" => { merge = v.lower() == "true" }, "overwriteschema" => { fresh = v.lower() == "true" }, _ => fail unsupported("the option $k for Delta") } }
-    let old = read_log(path, .None)?
-    if old is .Some(_) && x.how == NEW { fail SqlError { class: "DELTA_PATH_EXISTS", message: "Cannot write to already existent path file:$path without setting OVERWRITE = 'true'." } }
-    if old is .Some(_) && x.how == SKIP { return }
-    let over = x.how == REPLACE
-    for c in x.table.columns {
-        if c.kind is .Null || has_variant(c.kind) { fail unsupported("a file of Delta with ${sql_name(c.kind)}") }
-        for k in 0..c.name.len() { let b = c.name.byte(k); if b <= ' ' || b == ',' || b == ';' || b == '{' || b == '}' || b == '(' || b == ')' || b == '=' { fail SqlError { class: "DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES", message: "Found invalid character(s) in the column names of your schema." } } }
+/// What changes nothing but what is said about a table.
+priv fn only_says(deed: str) -> bool { ["CREATE TABLE", "ADD COLUMNS", "SET TBLPROPERTIES", "UNSET TBLPROPERTIES", "ADD CONSTRAINT", "DROP CONSTRAINT", "CHANGE COLUMN", "RENAME COLUMN", "DROP COLUMNS", "VACUUM START", "VACUUM END"].to_vec().contains(deed) }
+
+/// The names in the files after this deed. Who gets a new name keeps the old one there.
+priv fn names_after(v: View, deed: Doing, columns: Vec<Column>, old: Option<Log>, mut most: i64) -> Vec<In_file> needs { std.sys.Random } fails { SqlError } {
+    if !v.mapped { return [] }
+    let known: Vec<In_file> = []
+    if old is .Some(log) { if log.born == v.born.div_floor(1000) {
+        most = log.most
+        for o in log.own { known.push(In_file { name: o.name.clone(), file: o.file.clone(), id: o.id }) }
+        if log.own.len() == 0 { for c in log.columns { most += 1; known.push(In_file { name: c.name.clone(), file: c.name.clone(), id: most + 0 }) } }
+    } else { most = log.most } }
+    if deed.name == "RENAME COLUMN" { let from = deed.words[0].1 ?? ""; let to = deed.words[1].1 ?? ""; for o in mut known { if same_name(o.name, from) { o.name = to.clone() } } }
+    let out: Vec<In_file> = []
+    for c in columns {
+        if has_fields(c.kind) { fail no_log("names of their own for the fields of structs in its files") }
+        let found = false
+        for o in known { if o.name == c.name && !found { found = true; out.push(In_file { name: o.name.clone(), file: o.file.clone(), id: o.id }) } }
+        if !found { most += 1; out.push(In_file { name: c.name.clone(), file: "col-${new_id()?}", id: most + 0 }) }
     }
-    let rows = copy_of(x.table)
-    for c in mut rows.columns { c.of = ""; c.kind = opened(c.kind); c.nullable = true; c.notes = kept_notes(c.notes) }
-    let columns = rows.columns.clone()
-    let by: Vec<str> = []
-    for p in x.parts { for c in columns { if same_name(c.name, p) { by.push(c.name.clone()) } } }
-    if by.len() != x.parts.len() || by.len() >= columns.len() { fail unsupported("these partitions of Delta") }
-    let id = ""
-    if old is .Some(log) {
-        if by.len() > 0 && by != log.by { fail unsupported("other partitions than the table has") }
-        by = log.by.clone()
-        id = log.id.clone()
-        if !(over && fresh) {
-            // Columns go by their names, and new ones to the end.
-            let own = log.columns.clone()
-            let cols: Vec<Col> = []
-            let used: Vec<str> = []
-            for c in log.columns {
-                if !c.nullable { fail unsupported("writing to a folder of Delta with NOT NULL") }
-                let found: Option<u64> = .None
-                for i in 0..columns.len() { if same_name(columns[i].name, c.name) { found = .Some(i) } }
-                let .Some(i) = found else { cols.push(Col.of(Vec.filled(rows.count, .Null))); continue }
-                if !shaped(columns[i].kind, c.kind) {
-                    if columns[i].kind.is_number() && c.kind.is_number() { fail unsupported("adding ${sql_name(columns[i].kind)} to a column of ${sql_name(c.kind)}") }
-                    fail SqlError { class: "DELTA_FAILED_TO_MERGE_FIELDS", message: "Failed to merge fields '${c.name}' and '${columns[i].name}'" }
-                }
-                used.push(c.name.lower())
-                cols.push(rows.cols[i].clone())
-            }
-            for i in 0..columns.len() { if !used.contains(columns[i].name.lower()) { own.push(columns[i].clone()); cols.push(rows.cols[i].clone()) } }
-            if own.len() > log.columns.len() && !merge { fail other_schema() }
-            rows = Table { columns: own.clone(), cols, count: rows.count }
-            columns = own
-        }
-        for b in by { let there = false; for c in columns { if c.name == b { there = true } }; if !there { fail unsupported("a new schema without a partition") } }
-    }
-    let now = std.sys.Clock.wall().ns.div_floor(1000000)
-    let lines: Vec<str> = []
+    out
+}
+
+/// The columns as the log has them.
+priv fn columns_in_log(columns: Vec<Column>, own: Vec<In_file>) -> str {
+    let out = columns.clone()
+    for c in mut out { for o in own { if o.name == c.name {
+        let more = "${quoted("${MAPPING}id")}:${o.id},${quoted("${MAPPING}physicalName")}:${quoted(o.file)}"
+        c.notes = if c.notes == "" { "{$more}" } else { "{$more,${c.notes[1..c.notes.len()]}" }
+    } } }
+    json_of_columns(out)
+}
+
+priv fn names_in_log(names: Vec<str>) -> str { let out: Vec<str> = []; for n in names { out.push(quoted(n)) }; "[${std.text.join(out, ",")}]" }
+
+/// What a log says about the table itself: its name for everybody, its columns and its properties.
+priv fn table_in_log(v: View, columns: Vec<Column>, own: Vec<In_file>, most: i64, id: str) -> str {
+    let about: Vec<str> = []
+    let said = ""
+    for (k, x) in v.about { if k == REMARK { said = "\"description\":${quoted(x)}," } else if !k.starts_with("\0") { about.push("${quoted(k)}:${quoted(x)}") } }
+    if v.mapped { about.push("${quoted("${MAPPING}maxColumnId")}:\"$most\"") }
+    about.sort()
+    "{\"metaData\":{\"id\":\"$id\",$said\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":${quoted(columns_in_log(columns, own))},\"partitionColumns\":${names_in_log(v.parts)},\"configuration\":{${std.text.join(about, ",")}},\"createdTime\":${v.born.div_floor(1000)}}}"
+}
+
+priv fn protocol_in_log(v: View) -> str {
+    let (reader, writer) = v.versions_needed()
+    let lists = if writer == 7 { ",\"writerFeatures\":${names_in_log(v.features)}" } else { "" }
+    if reader == 3 { let read: Vec<str> = []; for f in v.features { if ["columnMapping", "deletionVectors", "timestampNtz", "typeWidening"].to_vec().contains(f) { read.push(f.clone()) } }; lists = ",\"readerFeatures\":${names_in_log(read)}$lists" }
+    "{\"protocol\":{\"minReaderVersion\":$reader,\"minWriterVersion\":$writer$lists}}"
+}
+
+/// The view that a log gives, to compare what is said about the table.
+fn Log.said_before(log: Log) -> (str, str) {
+    let v = View { name: "", table: Table.of([], [], .Sure), parts: log.by.clone(), about: log.about.clone(), mapped: log.own.len() > 0, features: log.features.clone(), born: log.born * 1000 }
+    if log.said is .Some(x) { v.about.push((REMARK, x.clone())) }
+    (table_in_log(v, log.columns, log.own, log.most, log.id), protocol_in_log(v))
+}
+
+/// The places of the rows that go into one file each.
+priv fn rows_apart(keys: Vec<Col>, count: u64) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    let sets: Vec<Vec<u64>> = []
+    if keys.len() == 0 { let every: Vec<u64> = []; for i in 0..count { every.push(i) }; if count > 0 { sets.push(every) }; return sets }
+    let g = groups_of(keys, count)
+    for _ in g.first { sets.push([]) }
+    for r in 0..count { sets[g.of[r]].push(r) }
+    sets
+}
+
+/// The value of a partition as the name of a folder, if it needs no signs for other letters.
+priv fn plain_folder(v: Value) -> str fails { SqlError } {
+    let text = folder_text(v)?
+    for k in 0..text.len() { let c = text.byte(k); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { fail unsupported("a partition with such letters") } }
+    text
+}
+
+/// Files for rows: one for each combination of the partitions. `lines` gets what the log says about them. `changes`: the rows were not there before.
+priv fn files_for(rows: Table, by: Vec<str>, own: Vec<In_file>, now: i64, mut lines: Vec<str>, mut pieces: Vec<LogFile>, changes: bool = true) -> Vec<(str, Vec<u8>)> needs { std.tasks.Tasks, std.sys.Random } fails { SqlError } {
     let files: Vec<(str, Vec<u8>)> = []
-    let mode = if over { "Overwrite" } else if x.how == ADD { "Append" } else if x.how == SKIP { "Ignore" } else { "ErrorIfExists" }
-    let names: Vec<str> = []
-    for b in by { names.push(quoted(b)) }
-    let list = "[${std.text.join(names, ",")}]"
-    lines.push("{\"commitInfo\":{\"timestamp\":$now,\"operation\":\"WRITE\",\"operationParameters\":{\"mode\":\"$mode\",\"partitionBy\":${quoted(list)}},\"isolationLevel\":\"Serializable\",\"isBlindAppend\":${!over},\"engineInfo\":\"ferrorod/$VERSION\",\"txnId\":\"${new_id()?}\"}}")
-    let schema = json_of_columns(columns)
-    let same = if old is .Some(log) { json_of_columns(log.columns) == schema } else { false }
-    if !same {
-        if id == "" { id = new_id()?; lines.push("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}") }
-        lines.push("{\"metaData\":{\"id\":\"$id\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":${quoted(schema)},\"partitionColumns\":$list,\"configuration\":{},\"createdTime\":$now}}")
-    }
-    if over { if old is .Some(log) { for p in log.pieces { lines.push("{\"remove\":{\"path\":${quoted(p.path)},\"deletionTimestamp\":$now,\"dataChange\":true}}") } } }
-    // One file for each combination of the partitions.
     let keys: Vec<Col> = []
     let inside: Vec<u64> = []
     let outside: Vec<u64> = []
-    for i in 0..columns.len() { if by.contains(columns[i].name) { outside.push(i) } else { inside.push(i) } }
+    for i in 0..rows.columns.len() { let part = false; for b in by { if same_name(b, rows.columns[i].name) { part = true } }; if part { outside.push(i) } else { inside.push(i) } }
+    if inside.len() == 0 { fail unsupported("these partitions of Delta") }
     for i in outside { keys.push(rows.cols[i].clone()) }
-    let sets: Vec<Vec<u64>> = []
-    if by.len() == 0 { let every: Vec<u64> = []; for i in 0..rows.count { every.push(i) }; if every.len() > 0 { sets.push(every) } } else {
-        let g = groups_of(keys, rows.count)
-        for _ in g.first { sets.push([]) }
-        for r in 0..rows.count { sets[g.of[r]].push(r) }
-    }
-    for places in sets {
+    for places in rows_apart(keys, rows.count) {
         let folder = ""
         let values: Vec<str> = []
-        for b in by { for i in outside { if columns[i].name == b {
+        for b in by { for i in outside { if same_name(rows.columns[i].name, b) {
             let v = rows.cols[i].at(places[0])
-            let text = if v is .Null { "__HIVE_DEFAULT_PARTITION__" } else { folder_text(v)? }
-            for k in 0..text.len() { let c = text.byte(k); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { fail unsupported("a partition with such letters") } }
-            folder.push("$b=$text/")
-            values.push("${quoted(b)}:${if v is .Null { "null" } else { quoted(text) }}")
+            let text = if v is .Null { "__HIVE_DEFAULT_PARTITION__" } else { plain_folder(v)? }
+            let file = file_name_of(own, rows.columns[i].name)
+            folder.push("$file=$text/")
+            values.push("${quoted(file)}:${if v is .Null { "null" } else { quoted(text) }}")
         } } }
         let some: Vec<Column> = []
         let cols: Vec<Col> = []
-        for i in inside { some.push(columns[i].clone()); cols.push(rows.cols[i].pick(places)) }
-        let data = to_parquet(Table { columns: some, cols, count: places.len() })?
+        for i in inside { let c = rows.columns[i].clone(); c.name = file_name_of(own, c.name); c.nullable = true; some.push(c); cols.push(rows.cols[i].pick(places)) }
+        let data = to_parquet(Table { columns: some, cols, stands: .Sure, count: places.len() })?
         let name = "${folder}part-00000-${new_id()?}-c000.parquet"
-        lines.push("{\"add\":{\"path\":${quoted(name)},\"partitionValues\":{${std.text.join(values, ",")}},\"size\":${data.len()},\"modificationTime\":$now,\"dataChange\":true}}")
+        let parts = "{${std.text.join(values, ",")}}"
+        lines.push("{\"add\":{\"path\":${quoted(name)},\"partitionValues\":$parts,\"size\":${data.len()},\"modificationTime\":$now,\"dataChange\":$changes}}")
+        pieces.push(LogFile { path: name.clone(), parts, size: data.len() })
         files.push((name, data))
     }
-    let nothing_new = files.len() == 0 && x.how == ADD && same
-    if nothing_new { return }
-    let next: i64 = if old is .Some(log) { log.last + 1 } else { 0 }
-    files.push(("_delta_log/.new-${new_id()?}", std.bytes.of_str("${std.text.join(lines, "\n")}\n")))
-    for i in 0..files.len() {
-        let whole = "$path/${files[i].0}"
+    files
+}
+
+priv fn file_name_of(own: Vec<In_file>, name: str) -> str { for o in own { if same_name(o.name, name) { return o.file.clone() } }; name.clone() }
+
+/// What a program of Delta could not write down here.
+priv fn can_be_in_files(columns: Vec<Column>, mapped: bool) fails { SqlError } {
+    for c in columns {
+        if c.kind is .Null || has_variant(c.kind) { fail unsupported("a file of Delta with ${sql_name(c.kind)}") }
+        if c.notes.contains("delta.generationExpression") || c.notes.contains("delta.identity") || c.notes.contains("delta.invariants") { fail no_log("a column that has rules of its own") }
+        if !mapped { for k in 0..c.name.len() { let b = c.name.byte(k); if b <= ' ' || b == ',' || b == ';' || b == '{' || b == '}' || b == '(' || b == ')' || b == '=' { fail SqlError { class: "DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES", message: "Found invalid character(s) in the column names of your schema." } } } }
+    }
+}
+
+/// The first line of a version: who made it, and how.
+priv fn deed_for_log(v: View, n: u64, more: Vec<(str, u64)>) -> str needs { std.sys.Random } fails { SqlError } { deed_line(v.versions[n].deed, v.versions[n].at.div_floor(1000), n, more)? }
+
+priv fn deed_line(d: Doing, at: i64, n: u64, more: Vec<(str, u64)>) -> str needs { std.sys.Random } fails { SqlError } {
+    let words: Vec<str> = []
+    // `auto` is a truth value in the log, and a text in the history.
+    for (k, x) in d.words { words.push("${quoted(k)}:${match x { .Some(t) => if k == "auto" { t.clone() } else { quoted(t) }, .None => "null" }}") }
+    let counts: Vec<str> = []
+    for (k, x) in d.counts { counts.push("${quoted(k)}:\"$x\"") }
+    for (k, x) in more { counts.push("${quoted(k)}:\"$x\"") }
+    let read = if n > 0 { "\"readVersion\":${n - 1}," } else { "" }
+    let blind = match d.blind { .Some(b) => "\"isBlindAppend\":$b,", .None => "" }
+    "{\"commitInfo\":{\"timestamp\":$at,\"operation\":${quoted(d.name)},\"operationParameters\":{${std.text.join(words, ",")}},$read\"isolationLevel\":\"${isolation_of(d)}\",$blind\"operationMetrics\":{${std.text.join(counts, ",")}},\"engineInfo\":\"ferrorod/$VERSION\",\"txnId\":\"${new_id()?}\"}}"
+}
+
+/// The files and the lines of one version. `before`: how many rows were there.
+priv fn version_for_log(v: View, n: u64, before: u64, own: Vec<In_file>, mut pieces: Vec<LogFile>, mut lines: Vec<str>) -> (str, Vec<(str, Vec<u8>)>) needs { std.tasks.Tasks, std.sys.Random } fails { SqlError } {
+    let deed = v.versions[n].deed
+    if only_says(deed.name) && !(deed.name == "CREATE TABLE" && pieces.len() > 0) { return (deed_for_log(v, n, [])?, []) }
+    let now = v.versions[n].at.div_floor(1000)
+    let t = v.versions[n].table
+    let adds = deed.name == "WRITE" && deed.words.len() > 0 && deed.words[0].1 == .Some("Append")
+    if !adds && v.is_on("delta.enableChangeDataFeed") && pieces.len() > 0 { fail unsupported("changing rows in a folder of Delta with a feed of its changes") }
+    let gone: u64 = pieces.len()
+    let weight: u64 = 0
+    for p in pieces { weight += p.size }
+    if !adds {
+        for p in pieces { lines.push("{\"remove\":{\"path\":${quoted(p.path)},\"deletionTimestamp\":$now,\"dataChange\":true}}") }
+        pieces.clear()
+    }
+    let places: Vec<u64> = []
+    if adds { for i in before..t.count { places.push(i) } }
+    let files = files_for(if adds && before > 0 { t.pick(places, t.stands) } else { copy_of(t) }, v.parts, own, now, mut lines, mut pieces)?
+    let more: Vec<(str, u64)> = []
+    if deed.name == "WRITE" || deed.name.ends_with("AS SELECT") {
+        let size: u64 = 0
+        for (_, data) in files { size += data.len() }
+        more = [("numFiles", files.len()), ("numOutputBytes", size)]
+        if !adds && gone > 0 { more.push(("numRemovedFiles", gone)); more.push(("numRemovedBytes", weight)) }
+    }
+    (deed_for_log(v, n, more)?, files)
+}
+
+priv fn write_out(path: str, files: Vec<(str, Vec<u8>)>, text: str, n: u64) needs { std.sys.Fs, std.sys.Random } fails { SqlError } {
+    let all: Vec<(str, Vec<u8>)> = []
+    for (name, data) in files { all.push((name.clone(), data.clone())) }
+    all.push(("_delta_log/.new-${new_id()?}", std.bytes.of_str("${text.trim()}\n")))
+    for i in 0..all.len() {
+        let whole = "$path/${all[i].0}"
         let parts = whole.split("/")
         let folder = std.text.join(parts[0..parts.len() - 1].to_vec(), "/")
-        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, folder) }
-        std.sys.Fs.write(whole, files[i].1.clone()) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, whole) }
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, path: p } => fail unwritten(std.sys.IoError { kind, path: p }, folder) }
+        std.sys.Fs.write(whole, all[i].1.clone()) catch { std.sys.IoError { kind, path: p } => fail unwritten(std.sys.IoError { kind, path: p }, whole) }
         // The version is there from the moment its log has its name.
-        if i == files.len() - 1 { let to = log_name(path, next); std.sys.Fs.rename(whole, to) catch { std.sys.IoError { kind, path: p } => fail trouble(std.sys.IoError { kind, path: p }, to) } }
+        if i == all.len() - 1 { let to = log_name(path, n.to_i64()); std.sys.Fs.rename(whole, to) catch { std.sys.IoError { kind, path: p } => fail unwritten(std.sys.IoError { kind, path: p }, to) } }
     }
+}
+
+/// Writes down the versions that a command has added to a folder, and says what nobody knows of their files. `None`: there are none.
+/// `asks`: see `Zone`.
+fn put_folder(v: View, asks: Vec<Ask>) -> Option<Vec<(str, Doubt)>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random } fails { SqlError } {
+    let path = v.name.clone()
+    let known: u64 = if v.olds.len() > 0 { v.olds[0] + 0 } else { 0 }
+    if v.lost || v.versions.len() <= known { return .None }
+    let doubts: Vec<(str, Doubt)> = []
+    if v.table.count > 0 { ask_for_parquet(v.table, asks, true)? }
+    let old = read_log(path, .None)?
+    let next: u64 = if old is .Some(log) { (log.last + 1).to_u64() } else { 0 }
+    if next != known { fail unsupported("a folder of Delta that another program changed at the same time") }
+    let columns = v.table.columns.clone()
+    for c in mut columns { c.of = ""; c.notes = kept_notes(c.notes) }
+    can_be_in_files(columns, v.mapped)?
+    let most: i64 = 0
+    let own = names_after(v, v.versions[next].deed, columns, old, mut most)?
+    let pieces: Vec<LogFile> = []
+    let id = ""
+    let (table_was, protocol_was) = if old is .Some(log) {
+        for p in log.pieces { pieces.push(LogFile { path: p.path.clone(), parts: p.parts.clone(), size: p.size }) }
+        if log.born == v.born.div_floor(1000) { id = log.id.clone() }
+        log.said_before()
+    } else { ("", "") }
+    if id == "" { id = new_id()? }
+    let before: u64 = if v.olds.len() > 1 { v.olds[1] + 0 } else { 0 }
+    for n in next..v.versions.len() {
+        let lines: Vec<str> = []
+        if n == next {
+            let (table_now, protocol_now) = (table_in_log(v, columns, own, if v.ids > most { v.ids } else { most }, id), protocol_in_log(v))
+            if protocol_now != protocol_was { lines.push(protocol_now) }
+            if table_now != table_was { lines.push(table_now) }
+        }
+        let (first, files) = version_for_log(v, n, before, own, mut pieces, mut lines)?
+        write_out(path, files, "$first\n${std.text.join(lines, "\n")}", n)?
+        for (name, _) in files { let parts = name.split("/"); doubts.push((mark_in_name(parts[parts.len() - 1]), doubt_of_rows(v.versions[n].table))) }
+        before = v.versions[n].table.count
+    }
+    .Some(doubts)
 }

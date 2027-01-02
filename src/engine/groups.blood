@@ -41,8 +41,10 @@ fn select_of(items: Vec<Item>, move of: Table, group: Vec<Expr>) -> Select {
 /// Called where the columns of an answer are made from rows.
 fn needs_rows(views: Vec<View>) fails { SqlError } { if is_dry(views) { fail SqlError { class: NEEDS_ROWS, message: "" } } }
 
-fn pivoted(t: Table, keys: Vec<Item>, by: Expr, values: Option<Vec<Turned>>, sums: Vec<Item>, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn pivoted(t: Table, keys: Vec<Item>, by: Expr, values: Option<Vec<Turned>>, sums: Vec<Item>, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     if sums.len() == 0 { fail unsupported("PIVOT without an aggregate") }
+    // Its values become names.
+    asked(Memory.of(views).zone.asks, .Letters)?
     let k = keys.len()
     let items: Vec<Item> = []
     let group: Vec<Expr> = []
@@ -58,11 +60,12 @@ fn pivoted(t: Table, keys: Vec<Item>, by: Expr, values: Option<Vec<Turned>>, sum
         q.distinct = true
         let q2 = select_of([Item { what: .At(0), name: .None }], run_one(q, views, [], .None)?, [])
         let sorted = run_one(q2, views, [Order { by: .At(0), down: false, nulls_first: true }], .None)?
+        asked_over(sorted.count, Memory.of(views).zone.asks, .PivotValues)?
         if sorted.count > 10000 { fail SqlError { class: "_LEGACY_ERROR_TEMP_1324", message: "The pivot column has more than 10000 distinct values" } }
         let kind = sorted.columns[0].kind.clone()
         for i in 0..sorted.count {
             let v = sorted.cols[0].at(i)
-            let shown = cast_at(v, .Text, Memory.of(views).zone)?
+            let shown = cast_from(v, kind, .Text, Memory.of(views).zone)?
             turned.push(Turned { name: if shown is .Text(x) { x.clone() } else { "null" }, what: .Known { value: v, kind: kind.clone(), nullable: true } })
         }
     }
@@ -103,7 +106,7 @@ priv fn only_when(e: Expr, by: Expr, value: Expr) -> Expr fails { SqlError } {
 }
 
 /// PIVOT in SQL: what is not named in it makes the groups.
-fn pivoted_table(t: Table, sums: Vec<Item>, by: Expr, values: Vec<Item>, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn pivoted_table(t: Table, sums: Vec<Item>, by: Expr, values: Vec<Item>, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let seen = Reads {}
     seen.add(by)
     for s in sums { seen.add(s.what) }
@@ -113,7 +116,7 @@ fn pivoted_table(t: Table, sums: Vec<Item>, by: Expr, values: Vec<Item>, alias: 
     let m = Memory.of(views)
     for v in values {
         let name: str = match v.name { .Some(n) => n.clone(), .None => {
-            let b = bind(.Cast { of: Box.new(v.what.clone()), to: .Text, lenient: false }, Scope.of([], m.zone.old)) catch { SqlError { .. } => fail SqlError { class: "NON_LITERAL_PIVOT_VALUES", message: "Literal expressions required for pivot values" } }
+            let b = bind(.Cast { of: Box.new(v.what.clone()), to: .Text, lenient: false }, Scope.of([], m.zone.old, m.zone.asks)) catch { e => fail or_ours(e, SqlError { class: "NON_LITERAL_PIVOT_VALUES", message: "Literal expressions required for pivot values" }) }
             if eval(b.what, [], mut m)? is .Text(x) { x.clone() } else { "null" }
         } }
         list.push(Turned { what: v.what.clone(), name })
@@ -124,7 +127,7 @@ fn pivoted_table(t: Table, sums: Vec<Item>, by: Expr, values: Vec<Item>, alias: 
 }
 
 /// One row for each of the values: the names are the last but one column. A set of values can be several columns.
-fn unpivoted(t: Table, ids: Vec<Item>, sets: Vec<Vec<Expr>>, called: Vec<Option<str>>, key: str, names: Vec<str>, keep: bool, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn unpivoted(t: Table, ids: Vec<Item>, sets: Vec<Vec<Expr>>, called: Vec<Option<str>>, key: str, names: Vec<str>, keep: bool, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let wide = names.len()
     if sets.len() == 0 { fail SqlError { class: "UNPIVOT_REQUIRES_VALUE_COLUMNS", message: "At least one value column needs to be specified for UNPIVOT, all columns specified as ids." } }
     let items: Vec<Item> = []
@@ -145,7 +148,7 @@ fn unpivoted(t: Table, ids: Vec<Item>, sets: Vec<Vec<Expr>>, called: Vec<Option<
             let c = got.columns[k + i * wide + j]
             let other = c.kind.clone()
             if (kind is .Text) != (other is .Text) && !(kind is .Null || other is .Null) { fail SqlError { class: "UNPIVOT_VALUE_DATA_TYPE_MISMATCH", message: "Unpivot value columns must share a least common type, some types do not" } }
-            kind = wider(kind, other) catch { SqlError { .. } => fail SqlError { class: "UNPIVOT_VALUE_DATA_TYPE_MISMATCH", message: "Unpivot value columns must share a least common type, some types do not" } }
+            kind = wider_or(kind, other, false, SqlError { class: "UNPIVOT_VALUE_DATA_TYPE_MISMATCH", message: "Unpivot value columns must share a least common type, some types do not" })?
             nullable = nullable || c.nullable
         }
         columns.push(Column { of: alias.clone(), name: names[j].clone(), kind, nullable })
@@ -171,11 +174,14 @@ fn unpivoted(t: Table, ids: Vec<Item>, sets: Vec<Vec<Expr>>, called: Vec<Option<
             if any { rows.push(row) }
         }
     }
-    Table.of(columns, rows, got.loose)
+    let (out, asked): (Table, Vec<u64>) = (Table.of(columns, rows, got.stands), [])
+    for i in k..got.columns.len() { asked.push(i) }
+    out.inside = got.inside.below(asked, k)
+    out
 }
 
 /// UNPIVOT in SQL: what is not named in it stays.
-fn unpivoted_table(t: Table, sets: Vec<Vec<Expr>>, called: Vec<Option<str>>, key: str, names: Vec<str>, keep: bool, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+fn unpivoted_table(t: Table, sets: Vec<Vec<Expr>>, called: Vec<Option<str>>, key: str, names: Vec<str>, keep: bool, alias: str, views: Vec<View>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
     let used: Vec<u64> = []
     for s in sets { for e in s { if bound_only(e, Scope.of(t.columns, false))? is .At(i) { used.push(i + 0) } else { fail SqlError { class: "UNPIVOT_REQUIRES_ATTRIBUTES", message: "UNPIVOT requires all given value expressions to be columns" } } } }
     let ids: Vec<Item> = []
@@ -208,6 +214,8 @@ fn span_of(text: str) -> i64 fails { SqlError } {
 }
 
 /// The windows of time that an expression names.
+fn has_time_window(e: Expr) -> bool { let out: Vec<Expr> = []; times_in(e, mut out); out.len() > 0 }
+
 priv fn times_in(e: Expr, mut out: Vec<Expr>) {
     match e {
         .Call { name, args, .. } => {
@@ -223,7 +231,7 @@ priv fn times_in(e: Expr, mut out: Vec<Expr>) {
 }
 
 /// The same query over a table that has the window of each row as a column. None when it names no window.
-fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Option<(Select, Vec<Order>)> needs { std.tasks.Tasks } fails { SqlError } {
+fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Option<(Select, Vec<Order>)> needs { std.tasks.Tasks, Python } fails { SqlError } {
     let found: Vec<Expr> = []
     for i in q.items { times_in(i.what, mut found) }
     for e in q.group { times_in(e, mut found) }
@@ -233,7 +241,7 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
     if found.len() > 1 { fail SqlError { class: "_LEGACY_ERROR_TEMP_1039", message: "Multiple time/session window expressions would result in a cartesian product of rows, therefore they are currently not supported." } }
     let .Call { name, args, .. } = found[0] else { return .None }
     for i in q.items { if i.what is .Star(_) { fail unsupported("$name next to *") } }
-    let scope = Scope.of(input.columns, m.zone.old)
+    let scope = Scope.of(input.columns, m.zone.old, m.zone.asks)
     if args.len() == 0 { fail SqlError { class: "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", message: "The `$name` requires parameters but the actual number is 0." } }
     let time = bind(args[0], scope)?
     let kind = time.kind.clone()
@@ -293,7 +301,7 @@ fn over_times(q: Select, input: Table, sorting: Vec<Order>, mut m: Memory) -> Op
             i = n
         }
     }
-    let wide = input.pick(places, input.loose)
+    let wide = input.pick(places, input.stands)
     let shape: Type = .Record([Field { name: "start", kind: kind.clone(), nullable: true }, Field { name: "end", kind: kind.clone(), nullable: true }])
     wide.columns.push(Column { of: "\0times", name: name.clone(), kind: shape, nullable: args.len() > 2 && name == "window" && slides, notes: if name == "window" { "{\"spark.timeWindow\":true}" } else { "{\"spark.sessionWindow\":true}" } })
     wide.cols.push(Col.of(made))

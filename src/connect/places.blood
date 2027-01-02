@@ -1,0 +1,93 @@
+/// Which views look for files at a place where somebody wrote. Spark keeps the files of a view as they were, and only a write to its own place changes that.
+namespace ferrorod
+
+/// What the disk says of a path. `real`: without links, as far as it exists. `there`: all of it does. `chain`: each folder from the top down to it.
+priv struct Spot { real: str, there: bool, chain: Vec<std.sys.FileId> }
+
+/// The places where each view looks for its files, itself or through the views that it sees. A view is not among them when that is not sure.
+fn Service.folders_of_views(mut s: Service) -> Vec<(u64, Vec<str>)> needs { std.tasks.Tasks, Python } {
+    let out: Vec<(u64, Vec<str>)> = []
+    s.lay_marked(OF_FILES)
+    s.lay_marked("r/")
+    s.lay_marked("r*")
+    let many = s.views.len()
+    for i in 0..many {
+        s.lay_below(i)
+        let v = s.views[i]
+        if v.id == 0 || v.made.len() == 0 || v.query != "" || !(v.home == "" || v.home == HIDDEN_VIEW || v.home == PAST) { continue }
+        let id = v.id + 0
+        let views = s.views_of(v)
+        let of = v.made.clone()
+        let before = std.mem.replace(mut s.views, views)
+        let found: Option<Vec<str>> = try { .Some(s.folders_of_plan(of)?) } catch { SqlError { .. } => .None }
+        s.views = before
+        if found is .Some(f) { out.push((id, f.clone())) }
+    }
+    out
+}
+
+/// Fails when the plan may have files that this does not see.
+priv fn Service.folders_of_plan(s: Service, made: Vec<u8>) -> Vec<str> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let r = whole_plan(spark.connect.Relation.decode(made.view_of(), DEEP) catch { proto.Error { .. } => fail unsupported("a view that is gone") })?
+    let told: u64 = 0
+    selects_told(r, mut told)
+    // A text in F.expr() has a query, and may read files there.
+    if selects_said(lower_text(made.view_of())) > told { fail unsupported("a query in an expression") }
+    let out: Vec<str> = []
+    s.files_below(r, Search { places: true }, mut out)?
+    out
+}
+
+/// How often the texts of SQL in a plan say SELECT. Each of them is read by the one who looks for the files.
+priv fn selects_told(r: spark.connect.Relation, mut told: u64) {
+    if r.rel_type is .Some(.Sql(q)) { told += selects_said(q.query.lower()) }
+    on_inputs(r) { x => selects_told(x, mut told) }
+}
+
+/// For each view whether it looks for files at `place`, above it or below it. Nothing for those of which nobody can say.
+fn met_by(views: Vec<(u64, Vec<str>)>, place: str) -> Map<u64, bool> needs { std.sys.Fs } {
+    let out: Map<u64, bool> = Map.new()
+    let .Some(at) = spot_of(place) else { return out }
+    let known: Map<str, Option<bool>> = Map.new()
+    for (id, paths) in views {
+        let met: Option<bool> = .Some(false)
+        for p in paths {
+            if !known.contains(p) { known.insert(p.clone(), if spot_of(p) is .Some(x) { .Some(meets(at, x)) } else { .None }) }
+            let one: Option<bool> = known.get(p) ?? .None
+            if one is .None && met != .Some(true) { met = .None }
+            if one == .Some(true) { met = one }
+        }
+        if met is .Some(m) { out.insert(id + 0, m) }
+    }
+    out
+}
+
+/// The place of a path. What has signs for several names stands for the folder above the first of them. `None`: nobody can say.
+priv fn spot_of(path: str) -> Option<Spot> needs { std.sys.Fs } {
+    if path.starts_with("\0") { return .None }
+    let bare = bare_path(path) catch { SqlError { .. } => return .None }
+    let parts: Vec<str> = []
+    for p in bare.split("/") { if p.contains("*") || p.contains("?") || p.contains("[") || p.contains("{") || p.contains("\\") { break }; parts.push(p.clone()) }
+    let plain = std.text.join(parts, "/")
+    let real = std.sys.Fs.resolve(if plain == "" { if bare.starts_with("/") { "/" } else { "." } } else { plain }) catch { std.sys.IoError { .. } => return .None }
+    let out = Spot { real: real.clone(), there: true, chain: [] }
+    let so_far = ""
+    for p in real.split("/") {
+        if p != "" { so_far = "$so_far/$p" }
+        let stat = std.sys.Fs.stat(if so_far == "" { "/" } else { so_far }) catch { std.sys.IoError { .. } => { out.there = false; break } }
+        let .Some(id) = stat.file_id() else { out.there = false; break }
+        out.chain.push(id)
+    }
+    .Some(out)
+}
+
+priv fn steps_of(real: str) -> Vec<str> { let out = real.split("/"); out.retain { p => p != "" }; out }
+
+/// Whether one is the other, or lies in it. Of two that exist the disk knows it. Else their names say it, where capital letters and the forms
+/// of other letters do not count: taking two places for one only refuses more.
+priv fn meets(a: Spot, b: Spot) -> bool {
+    if a.there && b.there { return a.chain.contains(b.chain[b.chain.len() - 1]) || b.chain.contains(a.chain[a.chain.len() - 1]) }
+    let (x, y) = (steps_of(a.real), steps_of(b.real))
+    for i in 0..if x.len() < y.len() { x.len() } else { y.len() } { if x[i] != y[i] && x[i].is_ascii() && y[i].is_ascii() && x[i].lower() != y[i].lower() { return false } }
+    true
+}

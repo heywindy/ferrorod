@@ -1,0 +1,386 @@
+/// Whether what a program asked is fixed by its question, or left to luck: the steps of a DataFrame as those of `fixed.blood`, and what is told of them (docs/ties.md).
+/// It is asked once a query was answered, and only where FERROROD_TIES_LUCK says so. The plan is taken apart without any rows.
+namespace ferrorod
+
+/// What is open in a question, by these views. It fails where something is not known yet, as the columns of a file.
+/// First by the question alone. Only if that leaves something open the rows are looked at: whether there are equal ones, and whether anything fails.
+fn lucks_of(r: spark.connect.Relation, views: Vec<View>, pasts: Vec<(u64, Vec<View>)>) -> Vec<Luck> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let u = Unfold { views: views.clone(), dry: without_rows(views, false), pasts: pasts.clone(), zone: Memory.of(views).zone.clone() }
+    let n = u.plan(r)?
+    let out = u.law.opens(n)
+    if out.len() == 0 && !u.law.may_fail_somewhere() { return out }
+    u.law.found = []
+    u.law.done = []
+    u.law.seen = Rows_seen { may: true, views: views.clone() }
+    u.law.opens(n)
+}
+
+/// A whole plan, with the parts that it names.
+fn Unfold.plan(mut u: Unfold, r: spark.connect.Relation) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let p = planner_for(u.dry)
+    let whole = p.adopt(r)?
+    u.parts = p.named.clone()
+    if whole is .Some(own) { u.relation(own, [])? } else { u.relation(r, [])? }
+}
+
+fn Unfold.planner(u: Unfold) -> Planner { let p = planner_for(u.dry); p.named = u.parts.clone(); p }
+
+/// `names`: the DataFrames that a text may name.
+fn Unfold.relation(mut u: Unfold, r: spark.connect.Relation, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let n = u.relation_steps(r, names)?
+    // Where a step of its own cannot be worked out, the whole of it can.
+    let whole = match r.rel_type { .Some(.Unpivot(_)) | .Some(.Deduplicate(_)) | .Some(.Crosstab(_)) | .Some(.Transpose(_)) | .Some(.FillNa(_)) | .Some(.Replace(_)) | .Some(.ToSchema(_)) | .Some(.DropNa(_)) => true, _ => false }
+    if whole && names.len() == 0 && u.open.len() == 0 && !(u.law.steps[n].doing is .Rows) { u.law.steps[n].frame = .Some(r.clone()); u.law.steps[n].parts = u.parts.clone() }
+    n
+}
+
+priv fn Unfold.relation_steps(mut u: Unfold, r: spark.connect.Relation, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if is_number(r) { return u.numbered(plan_number(r) ?? UNNUMBERED, names)? }
+    let .Some(kind) = r.rel_type else { fail no_law("an empty plan") }
+    match kind {
+        .Sql(q) => { let p = u.planner(); let given = p.given_in(q)?; u.select(parse(q.query, u.zone.steps.len() > 0, given, outer_of([], u.views), u.zone.tongue())?, Seen_law { names: names.clone() })? },
+        .Read(x) => if x.read_type is .Some(.NamedTable(t)) { u.source(.Named { name: t.unparsed_identifier.replace(".", "\0").replace("`", ""), alias: "" }, Seen_law { names: names.clone() })? } else { u.bare(r)? },
+        .LocalRelation(_) | .CachedLocalRelation(_) | .Range(_) | .UnresolvedTableValuedFunction(_) => u.bare(r)?,
+        .SubqueryAlias(x) => { let n = u.below(x.view().input, names)?; let cols = u.cols(n); called_as(mut cols, x.view().alias); u.same(n, cols) },
+        .Hint(x) => u.below(x.view().input, names)?,
+        .CollectMetrics(x) => u.below(x.view().input, names)?,
+        .Repartition(_) | .RepartitionByExpression(_) | .Limit(_) | .Offset(_) | .Tail(_) | .ShowString(_) | .HtmlString(_) => u.same_columns(kind, names)?,
+        .Project(x) => u.projected(x.view(), names)?,
+        .Filter(x) => {
+            let (n, p, t) = u.seen(x.view().input, names)?
+            let .Some(e) = x.view().condition else { fail no_law("a filter without a condition") }
+            let q = query([Item { what: .Star(""), name: .None }], t)
+            q.filter = .Some(p.expr(e)?)
+            u.over(n, q)?
+        },
+        .Sort(x) => {
+            let (n, p, _) = u.seen(x.view().input, names)?
+            if !(x.view().is_global ?? true) { return u.put(Law_step { doing: .Loose, below: [n], cols: u.cols(n) }) }
+            let order: Vec<Order> = []
+            for o in x.view().order { let own = p.order(o)?; order.push(Order { by: u.placed(own.by, n, Seen_law {}, [], false)?, down: own.down, nulls_first: own.nulls_first }) }
+            u.put(Law_step { doing: .Sort, below: [n], cols: u.cols(n), order })
+        },
+        .Aggregate(x) => u.gathered(r, x.view(), names)?,
+        .Join(x) => u.join_of(x.view(), names)?,
+        .SetOp(x) => u.sets_joined(x.view(), names)?,
+        .Deduplicate(x) => {
+            let (n, p, t) = u.seen(x.view().input, names)?
+            let by = if x.view().all_columns_as_keys ?? false { in_places(t.columns.len()) } else { p.keys_dropped_by(x.view(), t)? }
+            if by.len() == t.columns.len() { return u.put(Law_step { doing: .Distinct, below: [n], cols: t.columns.clone() }) }
+            u.put(Law_step { doing: .First, below: [n], cols: t.columns.clone(), what: by.map(|i| Expr.At(i)) })
+        },
+        .WithColumns(x) => u.with_new(x.view(), names)?,
+        .WithColumnsRenamed(x) => u.renamed(r, x.view().input, names)?,
+        .ToDf(x) => u.renamed(r, x.view().input, names)?,
+        .Drop(x) => u.without_some(x.view(), names)?,
+        .WithRelations(x) => u.with_relations(x.view(), names)?,
+        _ => u.rarer(r, kind, names)?,
+    }
+}
+
+/// A part of a plan that is read by several is taken apart once.
+priv fn Unfold.numbered(mut u: Unfold, id: i64, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    for k in u.known { if k.0 == id { return k.1 + 0 } }
+    for k in 0..u.parts.len() { if u.parts[k].0 == id { let of = u.parts[k].1.clone(); let n = u.relation(of, names)?; u.known.push((id, n)); return n } }
+    fail no_law("a part of a plan")
+}
+
+/// The columns of `select`.
+priv fn Unfold.projected(mut u: Unfold, x: spark.connect.Project, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if x.input is .None { let p = u.planner(); let items: Vec<Item> = []; for e in x.expressions { items.push(p.item(e)?) }; return u.select(query(items, Table.of([], [], .Sure)), Seen_law { names: names.clone() })? }
+    let (n, p, t) = u.seen(x.input, names)?
+    let items: Vec<Item> = []
+    for e in x.expressions {
+        if e.expr_type is .Some(.UnresolvedRegex(r)) { for i in p.fitting(t, without_ticks(r.col_name))? { items.push(Item { what: .At(i), name: .None }) }; continue }
+        if e.expr_type is .Some(.UnresolvedStar(s)) { if s.plan_id is .Some(plan) { if s.unparsed_target is .None { for i in p.star_of_plan(plan)? { items.push(i.clone()) }; continue } } }
+        items.push(p.item(e)?)
+    }
+    u.over(n, query(items, t))?
+}
+
+/// The columns that `drop` leaves.
+priv fn Unfold.without_some(mut u: Unfold, x: spark.connect.Drop, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (n, p, t) = u.seen(x.input, names)?
+    let gone: Vec<u64> = []
+    for c in x.column_names { for i in 0..t.columns.len() { if same_name(t.columns[i].name, c) { gone.push(i) } } }
+    for e in x.columns { let what = p.dropped(e)?; if place_of_column(what, t) is .Some(i) { gone.push(i + 0) } }
+    let left = in_places(t.columns.len())
+    left.retain { i => !gone.contains(i) }
+    u.put(Law_step { doing: .Make, below: [n], cols: left.map(|i| t.columns[i].clone()), what: left.map(|i| Expr.At(i)) })
+}
+
+/// A plan that names others.
+priv fn Unfold.with_relations(mut u: Unfold, x: spark.connect.WithRelations, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let all = names.clone()
+    for of in x.references { if of.rel_type is .Some(.SubqueryAlias(a)) { all.push(Named_law { name: a.view().alias.clone(), frame: .Some(of.clone()), upto: all.len() }) } else if plan_number(of) is .Some(id) { u.parts.push((id, of.clone())) } }
+    u.below(x.root, all)?
+}
+
+/// Rows sent around, which have no order then, and some of the rows.
+priv fn Unfold.same_columns(mut u: Unfold, kind: spark.connect.Relation_RelType, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (input, skip, most, cuts): (Option<Box<spark.connect.Relation>>, u64, Option<u64>, bool) = match kind {
+        .Limit(x) => (x.view().input.clone(), 0, .Some(x.view().limit.to_u64()), true),
+        .Offset(x) => (x.view().input.clone(), x.view().offset.to_u64(), .Some(EVERY_ROW), true),
+        .Tail(x) => (x.view().input.clone(), 0, .None, true),
+        .ShowString(x) => (x.view().input.clone(), 0, .Some(x.view().num_rows.to_u64()), true),
+        .HtmlString(x) => (x.view().input.clone(), 0, .Some(x.view().num_rows.to_u64()), true),
+        .Repartition(x) => (x.view().input.clone(), 0, .None, false),
+        .RepartitionByExpression(x) => (x.view().input.clone(), 0, .None, false),
+        _ => (.None, 0, .None, false),
+    }
+    let n = u.below(input, names)?
+    u.put(Law_step { doing: if cuts { .Cut } else { .Loose }, below: [n], cols: u.cols(n), skip, most })
+}
+
+/// What few programs do.
+priv fn Unfold.rarer(mut u: Unfold, r: spark.connect.Relation, kind: spark.connect.Relation_RelType, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    match kind {
+        // Each column is made of itself, and each row stays or goes by itself.
+        .FillNa(x) => u.by_itself(r, x.view().input, names)?,
+        .Replace(x) => u.by_itself(r, x.view().input, names)?,
+        .ToSchema(x) => u.by_itself(r, x.view().input, names)?,
+        .DropNa(x) => { let n = u.below(x.view().input, names)?; u.put(Law_step { doing: .Filter, below: [n], cols: u.cols(n), what: in_places(u.cols(n).len()).map(|i| Expr.IsNull { of: Box.new(.Call { name: "\0value", args: [.At(i)], distinct: false }), negated: true }) }) },
+        .CachedRemoteRelation(_) => u.bare(r)?,
+        .Unpivot(x) => {
+            let (n, p, t) = u.seen(x.view().input, names)?
+            let ids: Vec<Expr> = []
+            for e in x.view().ids { ids.push(u.placed(p.expr(e)?, n, Seen_law {}, [], false)?) }
+            u.by_rows(r, n, ids, in_places(t.columns.len()), names)?
+        },
+        .Sample(x) => { let n = u.below(x.view().input, names)?; u.opened(n, u.cols(n), OTHER_ROWS, "sample(), which draws for the place of a row", "") },
+        .SampleBy(x) => { let n = u.below(x.view().input, names)?; u.opened(n, u.cols(n), OTHER_ROWS, "sampleBy(), which draws for the place of a row", "") },
+        .MapPartitions(x) => u.in_python(r, x.view().input, "mapInPandas() or mapInArrow(), which takes the rows in pieces", names)?,
+        .GroupMap(x) => u.in_python(r, x.view().input, "applyInPandas(), which sees in which order the rows of a group come", names)?,
+        .Summary(x) => u.measured(r, x.view().input, "summary()", names)?,
+        .Describe(x) => u.measured(r, x.view().input, "describe()", names)?,
+        .Cov(x) => u.measured(r, x.view().input, "cov()", names)?,
+        .Corr(x) => u.measured(r, x.view().input, "corr()", names)?,
+        .Crosstab(x) => u.of_all(r, x.view().input, names)?,
+        .Transpose(x) => u.of_all(r, x.view().input, names)?,
+        .ApproxQuantile(x) => u.of_all(r, x.view().input, names)?,
+        .LateralJoin(_) => fail no_law("lateralJoin()"),
+        .Parse(_) => fail no_law("spark.read of a DataFrame"),
+        .CoGroupMap(_) => fail no_law("cogroup()"),
+        .Catalog(_) => fail no_law("a question to spark.catalog"),
+        _ => fail no_law("this step of a DataFrame"),
+    }
+}
+
+priv fn Unfold.below(mut u: Unfold, r: Option<Box<spark.connect.Relation>>, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } { let .Some(x) = r else { fail no_law("a step without what it is a step of") }; u.relation(x.view(), names)? }
+
+/// What step `r` has for columns.
+fn Unfold.columns_of(mut u: Unfold, r: spark.connect.Relation, names: Vec<Named_law>) -> Vec<Column> needs { std.tasks.Tasks, Python } fails { SqlError } { let p = u.planner(); let t = p.table(r, u.dry_with(names)?)?; t.columns.clone() }
+
+fn Unfold.opened(mut u: Unfold, n: u64, cols: Vec<Column>, kind: str, by: str, close: str) -> u64 { u.put(Law_step { doing: .Open, below: [n], cols: cols.clone(), why: Luck { kind: kind.clone(), by: by.clone(), close: close.clone() } }) }
+
+fn Unfold.in_python(mut u: Unfold, r: spark.connect.Relation, input: Option<Box<spark.connect.Relation>>, by: str, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } { let n = u.below(input, names)?; let cols = u.columns_of(r, names)?; u.opened(n, cols, NO_LAW, by, "") }
+
+/// Statistics of all rows, with sums of DOUBLE in them.
+fn Unfold.measured(mut u: Unfold, r: spark.connect.Relation, input: Option<Box<spark.connect.Relation>>, by: str, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } { let n = u.below(input, names)?; let cols = u.columns_of(r, names)?; u.opened(n, cols, LAST_DIGITS, by, "round() the result") }
+
+/// What is made of the rows as they are, in whatever order.
+fn Unfold.of_all(mut u: Unfold, r: spark.connect.Relation, input: Option<Box<spark.connect.Relation>>, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } { let n = u.below(input, names)?; let cols = u.columns_of(r, names)?; u.put(Law_step { doing: .Apart, below: [n], cols }) }
+
+/// Several rows of each row: these columns of it, and others that are made of `of`.
+fn Unfold.by_rows(mut u: Unfold, r: spark.connect.Relation, n: u64, keep: Vec<Expr>, of: Vec<u64>, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let cols = u.columns_of(r, names)?
+    let (below, width) = (u.cols(n), u.cols(n).len())
+    for c in cols[keep.len()..cols.len()] { below.push(c.clone()) }
+    let k = u.put(Law_step { doing: .Rises, below: [n], cols: below, what: [.Call { name: "\0value", args: of.map(|i| Expr.At(i)), distinct: false }], split: cols.len() - keep.len() })
+    let what = keep.clone()
+    for i in 0..cols.len() - keep.len() { what.push(.At(width + i)) }
+    u.put(Law_step { doing: .Make, below: [k], cols, what })
+}
+
+/// Which column this is. One that is not there is nothing to take away.
+priv fn place_of_column(e: Expr, t: Table) -> Option<u64> { let what = bound_only(e, Scope.of(t.columns, false)) ?? e.clone(); if what is .At(i) { .Some(i + 0) } else { .None } }
+
+/// The same rows with other names.
+priv fn Unfold.same(mut u: Unfold, n: u64, cols: Vec<Column>) -> u64 { u.put(Law_step { doing: .Make, below: [n], cols: cols.clone(), what: in_places(cols.len()).map(|i| Expr.At(i)) }) }
+
+/// A step that reads its rows from somewhere.
+priv fn Unfold.bare(mut u: Unfold, r: spark.connect.Relation) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } { let p = u.planner(); let t = p.table(r, u.dry)?; let n = u.rows_of(t.columns); u.law.steps[n].frame = .Some(r.clone()); n }
+
+/// The step below, with who reads the expressions over it, and the table without rows that they are read by.
+priv fn Unfold.seen(mut u: Unfold, r: Option<Box<spark.connect.Relation>>, names: Vec<Named_law>) -> (u64, Planner, Table) needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let n = u.below(r, names)?
+    let p = u.planner()
+    let t = p.named_input(r, u.dry_with(names)?)?
+    (u.shown(n, t.columns)?, p, t)
+}
+
+/// The views without rows, and the DataFrames that a text names.
+priv fn Unfold.dry_with(mut u: Unfold, names: Vec<Named_law>) -> Vec<View> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let out = copies(u.dry)
+    for k in names { if k.frame is .Some(r) { let p = u.planner(); let t = p.table(r, out)?; out.push(View { name: k.name.clone(), table: t }) } }
+    out
+}
+
+/// A query over step `n`, which keeps the order of its rows.
+priv fn Unfold.over(mut u: Unfold, n: u64, q: Select) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } { let own = own_select(q); own.source = .Named { name: "$STEP_NAME$n", alias: "" }; u.select(own, Seen_law {})? }
+
+priv fn Unfold.gathered(mut u: Unfold, r: spark.connect.Relation, x: spark.connect.Aggregate, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if x.pivot is .Some(turn) { return u.pivoted_rows(r, x, turn, names)? }
+    let (n, p, t) = u.seen(x.input, names)?
+    u.over(n, p.grouped_query(x, t)?)?
+}
+
+/// Each column of a pivot is an aggregate of the rows with one value.
+fn Unfold.pivoted_rows(mut u: Unfold, r: spark.connect.Relation, x: spark.connect.Aggregate, turn: spark.connect.Aggregate_Pivot, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (n, p, _) = u.seen(x.input, names)?
+    let .Some(col) = turn.col else { fail no_law("a pivot without a column") }
+    if turn.values.len() == 0 || x.aggregate_expressions.len() == 0 { fail no_law("a pivot that finds its values itself: name them, as in pivot(column, [values])") }
+    let by = u.placed(p.expr(col)?, n, Seen_law {}, [], false)?
+    let what: Vec<Expr> = []
+    for e in x.grouping_expressions { what.push(u.placed(p.item(e)?.what, n, Seen_law {}, [], false)?) }
+    let split = what.len()
+    let cols = u.columns_of(r, names)?
+    for i in split..cols.len() {
+        let call = u.placed(p.item(x.aggregate_expressions[(i - split) % x.aggregate_expressions.len()])?.what, n, Seen_law {}, [], false)?
+        what.push(.Call { name: "\0filter", args: [call, by.clone()], distinct: false })
+    }
+    u.put(Law_step { doing: .Groups, below: [n], cols, what, split })
+}
+
+priv fn Unfold.with_new(mut u: Unfold, x: spark.connect.WithColumns, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (n, p, t) = u.seen(x.input, names)?
+    let new: Vec<Item> = []
+    for a in x.aliases { let .Some(e) = a.expr else { fail no_law("an empty column") }; if a.name.len() != 1 { fail no_law("withColumn") }; new.push(Item { what: p.expr(e.view())?, name: .Some(a.name[0].clone()) }) }
+    let (items, used): (Vec<Item>, Vec<u64>) = ([], [])
+    for i in 0..t.columns.len() {
+        let at: Option<u64> = .None
+        for k in 0..new.len() { if same_name(new[k].name ?? "", t.columns[i].name) { at = .Some(k) } }
+        if at is .Some(k) { used.push(k + 0); items.push(Item { what: new[k].what.clone(), name: .Some(t.columns[i].name.clone()) }) } else { items.push(Item { what: .At(i), name: .Some(t.columns[i].name.clone()) }) }
+    }
+    for k in 0..new.len() { if !used.contains(k) { items.push(Item { what: new[k].what.clone(), name: new[k].name.clone() }) } }
+    u.over(n, query(items, t))?
+}
+
+priv fn Unfold.renamed(mut u: Unfold, r: spark.connect.Relation, input: Option<Box<spark.connect.Relation>>, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let n = u.below(input, names)?
+    let p = u.planner()
+    let t = p.table(r, u.dry_with(names)?)?
+    u.shown(n, t.columns)?
+}
+
+/// The same rows as these columns, without the keys that a join with USING keeps for itself.
+fn Unfold.shown(mut u: Unfold, n: u64, cols: Vec<Column>) -> u64 fails { SqlError } {
+    let own = u.cols(n)
+    if own.len() == cols.len() { return u.same(n, cols) }
+    let left = in_places(own.len())
+    left.retain { i => !own[i].of.starts_with(BEHIND) }
+    if left.len() != cols.len() { fail no_law("a step with other columns") }
+    u.put(Law_step { doing: .Make, below: [n], cols: cols.clone(), what: left.map(|i| Expr.At(i)) })
+}
+
+priv fn Unfold.by_itself(mut u: Unfold, r: spark.connect.Relation, input: Option<Box<spark.connect.Relation>>, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let n = u.renamed(r, input, names)?
+    for i in 0..u.law.steps[n].what.len() { u.law.steps[n].what[i] = .Call { name: "\0value", args: [.At(i)], distinct: false } }
+    n
+}
+
+priv fn Unfold.join_of(mut u: Unfold, x: spark.connect.Join, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (l, r) = (u.below(x.left, names)?, u.below(x.right, names)?)
+    let p = u.planner()
+    let dry = u.dry_with(names)?
+    let first = p.here.len()
+    let a = p.named_input(x.left, dry)?
+    let start = p.under.start
+    let b = p.named_input(x.right, dry)?
+    p.under.start = start
+    p.under.own = first
+    p.under.seen = []
+    p.under.fresh = []
+    if p.twice.len() > 0 && p.twice[p.twice.len() - 1] { for c in a.columns { p.under.seen.push(c.id) }; for c in b.columns { p.under.seen.push(c.id); p.under.fresh.push(c.id) } }
+    let on: Option<Expr> = match x.join_condition { .Some(e) => .Some(p.condition(e, a.columns, b.columns)?), .None => .None }
+    let how: Joining = match x.join_type { .Inner | .Cross => .Inner, .FullOuter => .Full, .LeftOuter => .Left, .RightOuter => .Right, .LeftAnti => .Anti, .LeftSemi => .Semi, _ => fail no_law("this kind of join") }
+    let (left, right) = (u.shown(l, a.columns)?, u.shown(r, b.columns)?)
+    u.meet(left, right, how, on, x.using_columns, Seen_law {})?
+}
+
+priv fn Unfold.sets_joined(mut u: Unfold, x: spark.connect.SetOperation, names: Vec<Named_law>) -> u64 needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let (a, b) = (u.below(x.left_input, names)?, u.below(x.right_input, names)?)
+    if x.by_name ?? false {
+        let (l, r) = (u.cols(a), u.cols(b))
+        let what: Vec<Expr> = []
+        for c in l { let at: Option<u64> = .None; for i in 0..r.len() { if same_name(r[i].name, c.name) { at = .Some(i) } }; what.push(if at is .Some(i) { .At(i) } else { fail no_law("unionByName with columns that are missing") }) }
+        if l.len() != r.len() { fail no_law("unionByName with columns that are missing") }
+        b = u.put(Law_step { doing: .Make, below: [b], cols: l, what })
+    }
+    let how: Setting = match x.set_op_type { .Union => .Add, .Except => .Without, .Intersect => .Both, _ => fail no_law("this set operation") }
+    u.beside(a, b, how, x.is_all ?? false)?
+}
+
+/// What each view sees that was made from a DataFrame.
+fn Service.pasts_of_views(s: Service) -> Vec<(u64, Vec<View>)> {
+    let out: Vec<(u64, Vec<View>)> = []
+    for v in s.views {
+        if v.made.len() == 0 || out.any(|p| p.0 == v.id) { continue }
+        let sees = s.views_of(v)
+        for k in s.views { if k.home == KEPT_HOME && !sees.any(|x| x.name == k.name) { sees.push(k.again()) } }
+        out.push((v.id + 0, sees))
+    }
+    out
+}
+
+/// What FERROROD_TIES_LUCK says: nothing, or the kinds of luck that are told. `1` is all of them. `None`: no such word.
+pub fn luck_asked(said: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for w in said.split(",") {
+        let word = w.trim().lower()
+        if word == "" || word == "0" { continue }
+        if word == "1" || word == "true" || word == "all" { return .Some([ORDER_ALONE, OTHER_ROWS, LAST_DIGITS, OR_ERROR, NO_LAW].to_vec().map(|k| k.clone())) }
+        let kind = "luck-$word"
+        if ![ORDER_ALONE, OTHER_ROWS, LAST_DIGITS, OR_ERROR, NO_LAW].to_vec().any(|k| k == kind) { return .None }
+        if !out.contains(kind) { out.push(kind) }
+    }
+    .Some(out)
+}
+
+/// Looks for what is open in a question that was answered. A command that only names or registers something has no answer.
+fn Session.look_for_luck(mut s: Session, req: spark.connect.ExecutePlanRequest, mut rows: Vec<Vec<Value>>) -> Vec<Luck> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    if s.place.luck.len() == 0 || s.place.ties == "" { return [] }
+    let .Some(plan) = req.plan else { return [] }
+    let (asked, keeps_order): (Option<spark.connect.Relation>, bool) = match plan.op_type {
+        .Some(.Root(r)) => if r.rel_type is .Some(.Catalog(_)) || r.rel_type is .Some(.Extension(_)) { (.None, true) } else { (.Some(r.clone()), true) },
+        .Some(.Command(c)) => match c.command_type { .Some(.WriteOperation(_)) | .Some(.WriteOperationV2(_)) | .Some(.CheckpointCommand(_)) => (root_of(req), false), _ => (.None, true) },
+        _ => (.None, true),
+    }
+    let .Some(r) = asked else { return [] }
+    // Who answers for a function of Python here has its answers of before.
+    std.sync.Shared.with_mutex(s.python) { mut own => own.looking = true }
+    defer { std.sync.Shared.with_mutex(s.python) { mut own => own.looking = false; own.missed = false } }
+    let out: Vec<Luck> = []
+    let needed: Vec<str> = []
+    let below = false
+    loop {
+        out = provide { LivePython(s.python.share(), s.place.python.clone(), s.engine.zone.clone(), false) } { lucks_of(r, s.engine.views, s.engine.pasts_of_views())? } catch { e => {
+            let there = if e.class == NEEDS_FILE && !needed.contains(e.message) { needed.push(e.message.clone()); try { s.provide(e, mut rows, true, .Some(r.clone()))?; true } catch { SqlError { .. } => false } } else { false }
+            if there { continue }
+            // A view that has its rows was brought for this question without what it was made from.
+            if e.class == "\0law" && !below { below = true; s.engine.lay_whole_views(); continue }
+            [Luck { kind: NO_LAW.clone(), by: if e.class == "\0law" { e.message.clone() } else { "a step that is not understood here (${e.class} ${e.message})" } }]
+        } }
+        break
+    }
+    out.retain { l => s.place.luck.contains(l.kind) && (keeps_order || l.kind != ORDER_ALONE) }
+    out
+}
+
+/// A line for each. `ruled`: the other look found a rule of Spark for all that the answer hangs on.
+fn Session.tell_luck(s: Session, all: Vec<Luck>, ruled: bool, client: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let at = asked_at(client)
+    for l in all {
+        let spark = if ruled { "the answer follows a rule of Spark that is known here" } else { "no rule of Spark is known here for all of it" }
+        if s.place.ties == "-" { std.sys.Stdio.eprintln("ferrorod: ${l.kind}: ${l.by}${if l.close == "" { "" } else { "; ${l.close}" }}${if l.other == "" { "" } else { "; ${l.other}" }}; $spark${if at == "" { "" } else { " ($at)" }}") } else {
+            add_line(s.place.ties, as_json([("level", l.kind.clone()), ("step", l.by.clone()), ("close", l.close.clone()), ("other", l.other.clone()), ("spark", if ruled { "known" } else { "open" }), ("test", test_of(client)), ("line", at.clone())]))
+        }
+    }
+}
+
+/// The same for a question that ended with an error: another order might have given rows. An order of rows says nothing then.
+fn Session.tell_luck_of_error(mut s: Session, req: spark.connect.ExecutePlanRequest, mut rows: Vec<Vec<Value>>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let out = s.look_for_luck(req, mut rows)
+    out.retain { l => l.kind != ORDER_ALONE }
+    s.looked.luck = out
+}

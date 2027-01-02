@@ -1,0 +1,216 @@
+/// What a program needs to be able to do for a table of Delta. Older versions of the protocol are fixed sets of such features, and Delta
+/// writes the version where the table needs one of these sets, and the names of the features otherwise.
+namespace ferrorod
+
+/// The properties of Delta that are known, as Delta writes them. Their names are the same in any case.
+priv const KNOWN_TO_DELTA: str = "delta.appendOnly delta.autoOptimize.autoCompact delta.autoOptimize.optimizeWrite delta.checkpoint.writeStatsAsJson delta.checkpoint.writeStatsAsStruct delta.checkpointInterval delta.columnMapping.mode delta.dataSkippingNumIndexedCols delta.dataSkippingStatsColumns delta.deletedFileRetentionDuration delta.enableChangeDataFeed delta.enableDeletionVectors delta.enableTypeWidening delta.logRetentionDuration delta.minReaderVersion delta.minWriterVersion"
+
+priv const STATS: str = "delta.dataSkippingStatsColumns"
+
+const NAMES_KEPT: str = "delta.columnMapping.mode"
+
+/// The name of a property as Delta writes it.
+fn as_delta_writes(key: str) -> str {
+    for k in KNOWN_TO_DELTA.split(" ") { if k.lower() == key.lower() { return k.clone() } }
+    key.clone()
+}
+
+/// Notes a property of a table. Gives what it says about the names of the columns, when it does.
+fn property_kept(mut about: Vec<(str, str)>, said: str, value: str) -> Option<str> fails { SqlError } {
+    let key = as_delta_writes(said)
+    let low = key.lower()
+    if low == "comment" { about.retain { a => a.0 != REMARK }; about.push((REMARK, value.clone())); return .None }
+    for own in ["location", "provider", "owner", "external", "is_managed_location"] { if low == own { fail unsupported("the property $key") } }
+    if is_rule(key) && low == key { about.retain { a => a.0 != key }; about.push((key.clone(), value.clone())); return .None }
+    if low.starts_with("delta.") && !KNOWN_TO_DELTA.split(" ").contains(key) { fail unsupported("the property $key") }
+    let odd = unsupported("the property $key = $value")
+    let word = value.lower()
+    if low == "delta.appendonly" || low == "delta.enablechangedatafeed" { if word != "true" && word != "false" { fail odd } }
+    if low == "delta.dataskippingnumindexedcols" { if (std.num.parse_i64(value) catch { std.Malformed => fail odd, std.Overflow => fail odd }) < -1 { fail odd } }
+    if key == NAMES_KEPT && word != "name" && word != "none" { fail odd }
+    about.retain { a => a.0 != key }
+    about.push((key.clone(), value.clone()))
+    if key == NAMES_KEPT { .Some(word) } else { .None }
+}
+
+/// Gives a new table a property that a setting has for all of them, unless it has its own. Tells whether its columns have names of their own in files then.
+fn usual_property(mut about: Vec<(str, str)>, a: Ask) -> bool fails { SqlError } {
+    let parts = a.said[DEFAULTS.len()..a.said.len()].clone().split(" = ")
+    let key = as_delta_writes("delta.${parts[0]}")
+    for (k, _) in about { if k.lower() == key.lower() { return false } }
+    if key.ends_with("erVersion") { asked([a.clone()], .NewTable)? }
+    let names = property_kept(mut about, key, parts[1])?
+    names is .Some("name")
+}
+
+/// What a new table says of itself with all of these settings, and whether its columns have names of their own in files.
+fn with_properties(about: Vec<(str, str)>, mapped: bool, asks: Vec<Ask>) -> (Vec<(str, str)>, bool) fails { SqlError } {
+    let (out, names) = (about.clone(), mapped)
+    for a in asks { if a.use_ == Use.NewTable { if usual_property(mut out, a)? { names = true } } }
+    (out, names)
+}
+
+/// How the settings begin that are properties of every new table.
+priv const DEFAULTS: str = "spark.databricks.delta.properties.defaults."
+
+fn View.is_on(v: View, key: str) -> bool { (v.said(key) ?? "").lower() == "true" }
+
+/// The features that these versions stand for.
+fn implied(reader: i64, writer: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    if writer >= 2 { out.push("appendOnly"); out.push("invariants") }
+    if writer >= 3 { out.push("checkConstraints") }
+    if writer >= 4 { out.push("changeDataFeed"); out.push("generatedColumns") }
+    if writer >= 5 && reader >= 2 { out.push("columnMapping") }
+    if writer >= 6 { out.push("identityColumns") }
+    out.sort()
+    out
+}
+
+/// The versions for reading and for writing.
+fn View.versions_needed(v: View) -> (i64, i64) {
+    let old: Vec<(i64, i64)> = [(1, 1), (1, 2), (1, 3), (1, 4), (2, 5), (2, 6)]
+    for (r, w) in old { if v.features == implied(r, w) { return (r + 0, w + 0) } }
+    for f in ["deletionVectors", "typeWidening", "timestampNtz"] { if v.features.contains(f) { return (3, 7) } }
+    (if v.features.contains("columnMapping") { 2 } else { 1 }, 7)
+}
+
+priv fn has_local(k: Type) -> bool {
+    match k {
+        .Local => true,
+        .List { of, .. } => has_local(of.view()),
+        .Map { key, value, .. } => has_local(key.view()) || has_local(value.view()),
+        .Record(fields) => { for f in fields { if has_local(f.kind) { return true } }; false },
+        _ => false,
+    }
+}
+
+/// What the properties and the columns ask for.
+priv fn View.asked_features(v: View) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_on("delta.appendOnly") { out.push("appendOnly") }
+    if has_rules(v.about) { out.push("checkConstraints") }
+    if v.is_on("delta.enableChangeDataFeed") { out.push("changeDataFeed") }
+    if v.is_on("delta.enableDeletionVectors") { out.push("deletionVectors") }
+    if v.is_on("delta.enableTypeWidening") { out.push("typeWidening") }
+    if v.mapped { out.push("columnMapping") }
+    if v.said(CLUSTERED) is .Some(_) { out.push("clustering"); out.push("domainMetadata") }
+    for c in v.table.columns { if !c.nullable { out.push("invariants") }; if has_local(c.kind) { out.push("timestampNtz") } }
+    out
+}
+
+/// Takes what was said about versions out of the properties.
+priv fn View.taken_versions(mut v: View) -> (i64, i64) fails { SqlError } {
+    let said: Vec<i64> = [0, 0]
+    for (k, x) in v.about { for i in 0..2 { if k == ["delta.minReaderVersion", "delta.minWriterVersion"][i] {
+        said[i] = std.num.parse_i64(x) catch { std.Malformed => fail unsupported("the property $k = $x"), std.Overflow => fail unsupported("the property $k = $x") }
+    } } }
+    v.about.retain { a => a.0 != "delta.minReaderVersion" && a.0 != "delta.minWriterVersion" }
+    (said[0] + 0, said[1] + 0)
+}
+
+/// Works out from the properties and the columns which features the table needs now. `fresh`: it is a new one.
+fn settle_features(mut v: View, fresh: bool) fails { SqlError } {
+    let (reader, writer) = v.taken_versions()?
+    if v.said(NAMES_KEPT) is .Some(x) { v.mapped = x.lower() == "name" }
+    let all = if fresh { [] } else { v.features.clone() }
+    if reader > 3 || writer > 7 || reader < 0 || writer < 0 { fail unsupported("such a version of the protocol of Delta") }
+    if fresh && reader + writer == 0 { all = implied(1, 2) }
+    // Without names of features, the newest versions ask for none.
+    else if reader < 3 && writer < 7 && reader + writer > 0 {
+        let w = if writer == 0 { 2 } else { writer }
+        if (reader == 2) != (w >= 5) { fail unsupported("such versions of the protocol of Delta") }
+        for f in implied(if reader == 0 { 1 } else { reader }, w) { if !all.contains(f) { all.push(f.clone()) } }
+    }
+    for f in v.asked_features() { if !all.contains(f) {
+        if !fresh && f == "timestampNtz" { fail unsupported("TIMESTAMP_NTZ in a table of Delta that was made without it") }
+        all.push(f.clone())
+    } }
+    all.sort()
+    v.features = all
+    if v.is_on("delta.enableChangeDataFeed") { free_for_feed(v.table.columns)? }
+    v.checked_stats()?
+}
+
+/// A feed of the changes has columns of its own.
+priv fn free_for_feed(columns: Vec<Column>) fails { SqlError } {
+    for c in columns { for own in ["_change_type", "_commit_version", "_commit_timestamp"] { if same_name(c.name, own) { fail unsupported("the column $own in a table with a feed of its changes") } } }
+}
+
+/// The columns about which Delta keeps the smallest and the largest value have to be there, and of a type that has these.
+priv fn View.checked_stats(v: View) fails { SqlError } {
+    let seen: Vec<str> = []
+    for names in stats_columns(v.about)? {
+        let name = std.text.join(names, ".")
+        for p in v.parts { if same_name(p, name) { fail SqlError { class: "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_PARTITIONED_COLUMN", message: "Data skipping is not supported for partition column '$name'." } } }
+        let .Some((_, kind)) = field_at(v.table.columns, names) else { fail SqlError { class: "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA", message: "Couldn't find column $name in:" } }
+        match kind {
+            .Bool | .Binary | .List { .. } | .Map { .. } => fail SqlError { class: "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE", message: "Data skipping is not supported for column '$name' of type ${sql_name(kind)}." },
+            .Record(_) => fail unsupported("$STATS with a whole struct"),
+            _ => {},
+        }
+        if seen.contains(name.lower()) { fail SqlError { class: "DELTA_DUPLICATE_DATA_SKIPPING_COLUMNS", message: "Duplicated data skipping columns found: $name." } }
+        seen.push(name.lower())
+    }
+}
+
+priv fn stats_columns(about: Vec<(str, str)>) -> Vec<Vec<str>> fails { SqlError } {
+    let out: Vec<Vec<str>> = []
+    for (k, x) in about { if k == STATS && x.trim() != "" {
+        for part in x.split(",") {
+            if part.trim() == "" { fail unsupported("the property $k = $x") }
+            out.push(name_parts(part.trim().clone())?)
+        }
+    } }
+    out
+}
+
+/// The same property after a column got another name, or went away.
+fn follow_stats(mut about: Vec<(str, str)>, from: str, to: Option<str>) fails { SqlError } {
+    let left: Vec<str> = []
+    for names in stats_columns(about)? {
+        let own = names.clone()
+        if same_name(own[0], from) { if to is .Some(t) { own[0] = t.clone() } else { continue } }
+        for n in own { for i in 0..n.len() { let c = n.byte(i); if !is_letter(c) && !is_digit(c) { fail unsupported("$STATS with such a name") } } }
+        left.push(std.text.join(own, "."))
+    }
+    for a in mut about { if a.0 == STATS { a.1 = std.text.join(left, ",") } }
+}
+
+/// How many numbers a column takes when names are kept apart from those in the files: one for itself and one for each field inside.
+priv fn ids_in(k: Type) -> i64 {
+    match k {
+        .List { of, .. } => ids_in(of.view()),
+        .Map { key, value, .. } => ids_in(key.view()) + ids_in(value.view()),
+        .Record(fields) => { let n: i64 = 0; for f in fields { n += 1 + ids_in(f.kind) }; n },
+        _ => 0,
+    }
+}
+
+/// The number of the last column after a table with the columns `old` gets the columns `new`. Nobody knows it when it is less than 0.
+/// `anew`: another table takes the place, so that all its columns get new numbers.
+fn View.last_id(v: View, new: Vec<Column>, anew: bool) -> i64 {
+    if v.ids < 0 { return -1 }
+    if !v.mapped { return if v.ids == 0 { 0 } else if anew || new.len() != v.table.columns.len() { -1 } else { v.ids } }
+    let n = v.ids + 0
+    for c in new {
+        let there = false
+        if !anew && v.ids > 0 { for o in v.table.columns { if same_name(o.name, c.name) { there = true; if ids_in(o.kind) != ids_in(c.kind) { return -1 } } } }
+        if !there { n += 1 + ids_in(c.kind) }
+    }
+    n
+}
+
+/// The properties of a table of Delta, with the number of the last column.
+fn View.with_last_id(v: View) -> Vec<(str, str)> fails { SqlError } {
+    let out: Vec<(str, str)> = v.about.clone()
+    if !v.mapped { return out }
+    if v.ids < 0 { fail unsupported("the properties of a table of Delta whose columns were replaced") }
+    out.push(("delta.columnMapping.maxColumnId", "${v.ids}"))
+    out
+}
+
+/// Rows of a table that only grows cannot be changed.
+fn View.may_change(v: View) fails { SqlError } {
+    if v.is_on("delta.appendOnly") { fail SqlError { class: "DELTA_CANNOT_MODIFY_APPEND_ONLY", message: "This table is configured to only allow appends. If you would like to permit updates or deletes, use 'ALTER TABLE null SET TBLPROPERTIES (delta.appendOnly=false)'." } }
+}

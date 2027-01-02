@@ -1,0 +1,896 @@
+/// Conditions that every row of a table meets, as Spark notes them while it plans. A join asks the other side for the same where its key is
+/// equal, before that side works anything out. So they decide whether a row without a match can fail.
+namespace ferrorod
+
+/// `e` with other places for its columns. Fails where one of them has none.
+fn at_places(e: Expr, to: Vec<Option<u64>>) -> Expr fails { SqlError } {
+    match e {
+        .At(i) => { if i < to.len() { if to[i] is .Some(k) { return .At(k + 0) } }; fail unsupported("a column that is gone") },
+        .Literal { .. } | .Known { .. } => e.clone(),
+        .Unary { op, of } => .Unary { op: op.clone(), of: Box.new(at_places(of.view(), to)?) },
+        .IsNull { of, negated } => .IsNull { of: Box.new(at_places(of.view(), to)?), negated },
+        .Cast { of, to: kind, lenient } => .Cast { of: Box.new(at_places(of.view(), to)?), to: kind.clone(), lenient },
+        .Binary { op, left, right } => .Binary { op: op.clone(), left: Box.new(at_places(left.view(), to)?), right: Box.new(at_places(right.view(), to)?) },
+        .Call { name, args, distinct } => .Call { name: name.clone(), args: all_at_places(args, to)?, distinct },
+        .In { of, list } => .In { of: Box.new(at_places(of.view(), to)?), list: all_at_places(list, to)? },
+        .Case { whens, other, style } => {
+            let out: Vec<When> = []
+            for w in whens { out.push(When { on: at_places(w.on, to)?, then: at_places(w.then, to)? }) }
+            .Case { whens: out, other: Box.new(at_places(other.view(), to)?), style }
+        },
+        _ => fail unsupported("an expression that stays where it is"),
+    }
+}
+
+/// For a report: no value of the data, and none of the program.
+fn without_values(e: Expr) -> Expr {
+    match e {
+        .Literal { .. } | .Known { .. } => .Literal { value: .Text("?"), kind: .Text },
+        .Unary { op, of } => .Unary { op: op.clone(), of: Box.new(without_values(of.view())) },
+        .IsNull { of, negated } => .IsNull { of: Box.new(without_values(of.view())), negated },
+        .Cast { of, to, lenient } => .Cast { of: Box.new(without_values(of.view())), to: to.clone(), lenient },
+        .Binary { op, left, right } => .Binary { op: op.clone(), left: Box.new(without_values(left.view())), right: Box.new(without_values(right.view())) },
+        .Call { name, args, distinct } => .Call { name: name.clone(), args: args.map({ x => without_values(x) }), distinct },
+        .In { of, list } => .In { of: Box.new(without_values(of.view())), list: list.map({ x => without_values(x) }) },
+        .Ready { what, .. } => without_values(what.view()),
+        .Case { whens, other, style } => .Case { whens: Vec.from_fn(whens.len(), { i => When { on: without_values(whens[i].on), then: without_values(whens[i].then) } }), other: Box.new(without_values(other.view())), style },
+        _ => e.clone(),
+    }
+}
+
+priv fn all_at_places(list: Vec<Expr>, to: Vec<Option<u64>>) -> Vec<Expr> fails { SqlError } { let out: Vec<Expr> = []; for e in list { out.push(at_places(e, to)?) }; out }
+
+/// Those of the conditions that can still be said when the columns are at `to`.
+priv fn still_said(holds: Vec<Expr>, to: Vec<Option<u64>>) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for h in holds { let e: Option<Expr> = try { .Some(at_places(h, to)?) } catch { SqlError { .. } => .None }; if e is .Some(x) { out.push(x.clone()) } }
+    out
+}
+
+/// `count` columns that start at `from` now.
+priv fn from_place(from: u64, count: u64) -> Vec<Option<u64>> { let out: Vec<Option<u64>> = []; for i in 0..count { out.push(.Some(from + i)) }; out }
+
+/// After a WHERE.
+fn Weight.asked(w: Weight, what: Expr) -> Weight {
+    let out = w.clone()
+    out.steps = steps_asked(w.steps, what)
+    if out.holds is .Some(list) {
+        let (all, parts): (Vec<Expr>, Vec<Expr>) = (list.clone(), [])
+        parts_in(what, mut parts)
+        // Said twice it says no more, and every step above would carry it along.
+        for e in parts { if may_wait(e) && !has_chance(e) && !all.contains(e) { all.push(e.clone()) } }
+        out.holds = .Some(all)
+    }
+    out
+}
+
+/// For a table whose columns are `made` of the old ones.
+/// The same groups when only these columns are made of them. `None`: a key is not among them. An item that nobody reads is a constant by now.
+priv fn Sent_groups.shown(s: Sent_groups, made: Vec<Expr>) -> Option<Sent_groups> {
+    let keys: Vec<u64> = []
+    for k in s.keys {
+        let at = made.find_index(|e| e == Expr.At(k)) ?? (return .None)
+        keys.push(at)
+    }
+    .Some(Sent_groups { keys, rows: if made.all(|e| e is .At(_) || e is .Literal { .. } || e is .Known { .. }) { s.rows } else { .None } })
+}
+
+/// What is known of how the rows were sent, as `b` says it: a step above that sent them once more is left out.
+fn Weight.as_sent(mut w: Weight, b: Weight) { w.divided = b.divided.clone(); w.grouped = b.grouped.clone(); w.staged = b.staged; w.arrives = b.arrives; w.rises = b.rises }
+
+fn Weight.made_of(w: Weight, made: Vec<Expr>, width: u64) -> Weight {
+    let out = Weight { low: w.low, high: w.high, sent: w.sent, sorted: w.sorted, likely: w.likely, bound: w.bound, gates: gates_after(w.gates, made, width), staged: w.staged, arrives: w.arrives,
+        grouped: if w.grouped is .Some(g) { g.shown(made) } else { .None }, came: w.came, divided: w.divided.shown(made), zeros: w.zeros.clone(), gone: w.gone, early: w.early, one: w.one, met: w.met.clone(), steps: steps_after(w.steps, made, width) }
+    if w.outer.len() > 0 { for i in 0..made.len() { let used: Vec<u64> = []; real_columns_in(made[i], width, mut used); if used.any(|u| w.outer.contains(u)) { out.outer.push(i) } } }
+    if w.rises is .Some(k) { for i in 0..made.len() { if made[i] == Expr.At(k) { out.rises = .Some(i); break } } }
+    if w.holds is .Some(list) {
+        let to: Vec<Option<u64>> = Vec.filled(width, .None)
+        let all: Vec<Expr> = []
+        for i in 0..made.len() { match made[i] {
+            .At(k) => if k < width { if to[k] is .None { to[k] = .Some(i) } },
+            .Literal { value, .. } => if !(value is .Null) { all.push(.Binary { op: "=", left: Box.new(.At(i)), right: Box.new(made[i].clone()) }) },
+            _ => (),
+        } }
+        for e in still_said(list, to) { all.push(e.clone()) }
+        out.holds = .Some(all)
+    }
+    out
+}
+
+/// The only column of a condition.
+priv fn only_column(e: Expr) -> Option<u64> { let used: Vec<u64> = []; columns_in(e, mut used); if used.len() == 1 { .Some(used[0]) } else { .None } }
+
+/// UNION: what both sides say stays, and of one column what this side or that one says.
+fn held_by_either(a: Weight, b: Weight) -> Option<Vec<Expr>> {
+    let (.Some(x), .Some(y)) = (a.holds.clone(), b.holds.clone()) else { return .None }
+    let out: Vec<Expr> = []
+    for e in x { if y.contains(e) { out.push(e.clone()) } }
+    let seen: Vec<u64> = []
+    for e in x { if only_column(e) is .Some(i) { if !out.contains(e) && !seen.contains(i) { seen.push(i) } } }
+    for i in seen {
+        let (l, r): (Option<Expr>, Option<Expr>) = (.None, .None)
+        for e in x { if only_column(e) == .Some(i) && !out.contains(e) { l = .Some(both_of(l, e)) } }
+        for e in y { if only_column(e) == .Some(i) && !out.contains(e) { r = .Some(both_of(r, e)) } }
+        if l is .Some(p) { if r is .Some(q) { out.push(.Binary { op: "OR", left: Box.new(p.clone()), right: Box.new(q.clone()) }) } }
+    }
+    .Some(out)
+}
+
+/// Spark leaves out a 0 that is added to a column.
+priv fn without_zero(e: Expr) -> Expr {
+    // Around it stands that the sum has to fit.
+    if e is .Unary { op: "INT" | "SMALLINT" | "TINYINT", of } { let x = without_zero(of.view()); return if x is .At(_) { x } else { e.clone() } }
+    if e is .Binary { op: "+", left, right } { if left.view() is .At(_) { if right.view() is .Literal { value: .Whole(0), .. } { return left.view().to_owned() } } }
+    e.clone()
+}
+
+/// The columns of both sides that have to be equal in every pair: `a.k = b.id`.
+priv fn equal_columns(check: Vec<Expr>, split: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for e in check { if e is .Binary { op: "=", left, right } { if without_zero(left.view()) is .At(l) { if without_zero(right.view()) is .At(r) {
+        if l < split && r >= split { out.push((l + 0, r + 0)) } else if r < split && l >= split { out.push((r + 0, l + 0)) }
+    } } } }
+    out
+}
+
+/// Whether the sides meet by a key.
+fn meets_by_key(check: Vec<Expr>, split: u64, all: u64) -> bool {
+    for e in check { if e is .Binary { op, left, right } { if op == "=" || op == "<=>" {
+        let (l, r) = (left.view(), right.view())
+        if is_within(l, 0, split) && is_within(r, split, all) || is_within(r, 0, split) && is_within(l, split, all) { return true }
+    } } }
+    false
+}
+
+/// What is known of a pair, with the places that the columns have in it. `None`: something is said of a side, and nobody knows what.
+priv fn said_of_pairs(a: Table, b: Table, check: Vec<Expr>) -> Option<Vec<Expr>> {
+    let split = a.columns.len()
+    let (.Some(x), .Some(y)) = (a.bytes.holds.clone(), b.bytes.holds.clone()) else { return .None }
+    let out = x.clone()
+    for e in still_said(y, from_place(split, b.columns.len())) { out.push(e.clone()) }
+    for e in check { if may_wait(e) && !has_chance(e) { out.push(e.clone()) } }
+    .Some(out)
+}
+
+/// The same for the columns on the other side that are equal.
+priv fn said_across(said: Vec<Expr>, equal: Vec<(u64, u64)>, all: u64) -> Vec<Expr> {
+    let to = from_place(0, all)
+    for (l, r) in equal { to[l] = .Some(r + 0); to[r] = .Some(l + 0) }
+    still_said(said, to)
+}
+
+/// For what a join gives.
+fn held_by_join(a: Table, b: Table, kind: Joining, check: Option<Expr>) -> Option<Vec<Expr>> {
+    let (split, all) = (a.columns.len(), a.columns.len() + b.columns.len())
+    let parts: Vec<Expr> = []
+    if check is .Some(e) { parts_in(e, mut parts) }
+    match kind {
+        .Full => .Some([]),
+        .Left | .Anti => a.bytes.holds.clone(),
+        .Right => if b.bytes.holds is .Some(y) { .Some(still_said(y, from_place(split, b.columns.len()))) } else { .None },
+        _ => {
+            let .Some(said) = said_of_pairs(a, b, parts) else { return .None }
+            let out = said.clone()
+            for e in said_across(said, equal_columns(parts, split), all) { if !out.contains(e) { out.push(e.clone()) } }
+            if kind is .Semi { out.retain { e => is_within(e, 0, split) } }
+            .Some(out)
+        },
+    }
+}
+
+/// Which sides of a join Spark works out before it knows which rows meet: the one that it sends to where the other is, or both when it
+/// deals them out by the key. `None`: that depends on a size which nobody knows here.
+priv fn worked_out_first(kind: Joining, by_key: bool, left: Weight, right: Weight) -> Option<(bool, bool)> {
+    if kind is .Full && by_key { return .Some((true, true)) }
+    if (left.sent is .Some(_) || right.sent is .Some(_)) && hinted(kind, by_key, left, right) is .Some(sides) { return .Some(sides) }
+    if !by_key && !(kind is .Inner || kind is .Full) { return .Some((kind is .Right, !(kind is .Right))) }
+    let (fits_left, fits_right) = (fits_to_send(left), fits_to_send(right))
+    if kind is .Right { return if fits_left is .Some(yes) { .Some((true, !yes)) } else { .None } }
+    if !(kind is .Inner || kind is .Full) { return if fits_right is .Some(yes) { .Some((!yes, true)) } else { .None } }
+    if left.high <= 0.0 || right.high <= 0.0 { return .None }
+    // The smaller side goes if it can.
+    let first: Option<bool> = if right.high <= left.low { .Some(true) } else if right.low > left.high { .Some(false) } else { .None }
+    let .Some(is_right) = first else { return .None }
+    let fits = if is_right { fits_right } else { fits_left }
+    // Neither can go: rows are dealt out by a key, and without one every pair is made alone.
+    if fits is .Some(yes) { .Some(if yes { (!is_right, is_right) } else { (by_key, by_key) }) } else { .None }
+}
+
+/// The same where a hint says it.
+priv fn hinted(kind: Joining, by_key: bool, left: Weight, right: Weight) -> Option<(bool, bool)> {
+    let (l, r) = (left.sent == .Some(true) && (kind is .Inner || kind is .Right), right.sent == .Some(true) && !(kind is .Right || kind is .Full))
+    if l && r { return if right.high <= left.low { .Some((false, true)) } else if right.low > left.high { .Some((true, false)) } else { .None } }
+    if l || r { return .Some((l, r)) }
+    if by_key && (left.sent == .Some(false) || right.sent == .Some(false)) { .Some((true, true)) } else { .None }
+}
+
+/// For rows of files whose size nobody said: a few are small in any case.
+priv fn likely_size(w: Weight, t: Table) -> Weight {
+    let out = w.clone()
+    if w.high <= 0.0 && t.bytes.holds is .Some(_) { out.low = 1.0; out.high = (t.count.to_f64() * row_width(t.columns) + 10000.0) * 8.0 }
+    out
+}
+
+/// Whether Spark sends so many bytes.
+fn fits_to_send(w: Weight) -> Option<bool> { if w.high <= 0.0 { .None } else if w.high <= w.bound { .Some(true) } else if w.low > w.bound { .Some(false) } else { .None } }
+
+/// Whether Spark sees that `list` has no rows before it works out anything of `t`: it sends the list around first, and with adaptive execution looks at it then.
+/// What came out of an exchange was worked out at the same time.
+fn ends_early(t: Table, list: Table, m: Memory) -> bool {
+    if !m.exchange.together || m.exchange.own || t.bytes.staged || fits_to_send(likely_size(list.bytes, list)) != .Some(true) { return false }
+    for c in t.cols { for w in c.wrong { if w.firm || w.cut { return false } } }
+    true
+}
+
+/// Whether a condition on these columns goes below all windows with these keys.
+priv fn goes_below(held: Vec<Vec<u64>>, on: Vec<u64>) -> bool { for keys in held { for i in on { if !keys.contains(i) { return false } } }; true }
+
+/// Whether somebody reads a column with this name of what a join gives.
+priv fn is_read_later(r: Reads, name: str) -> bool { if r.later is .Some(names) { return names.contains(EACH) || names.contains(name.lower()) }; r.has(name) }
+
+/// Fails with the error of a row that no other row meets, if Spark works that row out all the same. `kind`: the join after what is asked later.
+/// `later`: the part of that which a side is asked alone. `read`: what somebody reads of what comes out. Both sides have met already what each can be asked alone.
+fn unmet_rows_fail(a: Table, b: Table, kind: Joining, check: Option<Expr>, later: Vec<Expr>, read: Reads, weights: (Weight, Weight), mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    let (split, all) = (a.columns.len(), a.columns.len() + b.columns.len())
+    let parts: Vec<Expr> = []
+    if check is .Some(e) { parts_in(e, mut parts) }
+    let used = asked_of_pairs(parts, kind, split, all)
+    let first = worked_out_first(kind, meets_by_key(parts, split, all), likely_size(weights.0, a), likely_size(weights.1, b))
+    let equal = equal_columns(parts, split)
+    for e in later { parts.push(e.clone()) }
+    for right in [false, true] {
+        let (t, from) = if right { (b.clone(), split) } else { (a.clone(), 0u64) }
+        let read_here: Vec<u64> = []
+        for i in 0..t.cols.len() { if used.contains(from + i) || !(right && (kind is .Semi || kind is .Anti)) && is_read_later(read, t.columns[i].name) { read_here.push(i) } }
+        let (left, held) = failing_in(t, read_here)
+        if left.len() == 0 { continue }
+        // Behind a window every row was worked out already.
+        if held.len() == 0 && waits_for_pairs(first, right) { continue }
+        // A row that no key can meet goes before anything else of it is worked out.
+        if equal.len() > 0 && goes_unmet(kind, right) {
+            left = with_a_key(t, left, held, equal, if right { split } else { 0 }, right)
+            if left.len() == 0 { continue }
+            let .Some(said) = said_of_pairs(a, b, parts) else { fail unsupported(UNMET) }
+            left = not_sent_away(t, left, held, said_across(said, equal, all), from, all, mut m)
+            if left.len() == 0 { continue }
+        }
+        if first is .None && held.len() == 0 { fail unsupported(UNMET) }
+        fail SqlError { class: left[0].1.class.clone(), message: left[0].1.message.clone() }
+    }
+}
+
+/// Rows that came with the question, and none is left: Spark sees that before it runs, and makes nothing that a join of them would need.
+fn is_empty_by_plan(t: Table) -> bool { t.parts is .Local && t.count == 0 }
+
+/// The same of any rows. Spark asks those that came with the question before it sees this of others.
+fn Table.is_gone(t: Table) -> bool { t.count == 0 && (t.parts is .Local || t.bytes.gone) }
+fn is_spared_by(t: Table, other: Table) -> bool { is_empty_by_plan(other) || other.is_gone() && !(t.parts is .Local) }
+
+/// Whether `q` gives no rows by what it says alone. `limit`: as it was asked for.
+fn gives_none(q: Select, limit: Option<u64>, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    if limit == .Some(0) { return true }
+    let parts: Vec<Expr> = []
+    for e in [q.filter.clone(), q.having.clone(), q.qualify.clone()] { if e is .Some(x) { parts_in(x, mut parts) } }
+    for e in parts {
+        let r = Reads {}
+        r.add(e)
+        if is_null_by_plan(e) { return true }
+        if r.all || r.queries || r.vague || r.names.len() > 0 { continue }
+        if is_never(e, mut m) catch { SqlError { .. } => false } { return true }
+    }
+    false
+}
+
+/// Whether it is NULL whatever a row says, as a comparison with NULL is.
+priv fn is_null_by_plan(e: Expr) -> bool {
+    match e {
+        .Literal { value: .Null, .. } | .Known { value: .Null, .. } => true,
+        .Cast { of, .. } => is_null_by_plan(of.view()),
+        .Binary { op: "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%", left, right } => is_null_by_plan(left.view()) || is_null_by_plan(right.view()),
+        _ => false,
+    }
+}
+
+/// What is asked of a side by what was said of the other one before. Spark hands on only what the kind of join lets it.
+priv fn said_from_below(t: Table, from: u64, equal: Vec<(u64, u64)>, all: u64) -> Vec<Expr> {
+    let .Some(said) = t.bytes.holds else { return [] }
+    said_across(still_said(said, from_place(from, t.columns.len())), equal, all)
+}
+
+/// Whether one of these comparisons with a constant keeps no row of `t`. A file tells its smallest and its largest value, so then it is not read at all.
+priv fn is_skipped(t: Table, before: u64, all: u64, said: Vec<Expr>, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    if t.parts is .Local { return false }
+    for e in said {
+        let .Binary { op, left, right } = e else { continue }
+        if !["=", "<", ">", "<=", ">="].to_vec().contains(op.clone()) { continue }
+        if !(left.view() is .At(_) && right.view() is .Literal { .. } || right.view() is .At(_) && left.view() is .Literal { .. }) || !is_of_side(e, before, before + t.columns.len(), all) || !reaches_the_rows(t.bytes.steps, read_from(e, before, t.columns.len())) { continue }
+        let kept = kept_by(e, wide_of(t, before, all - before - t.columns.len()), t.count, mut m) catch { SqlError { .. } => continue }
+        if kept.len() == 0 { return true }
+    }
+    false
+}
+
+/// Of which side nothing is needed when the other one has no rows. Without adaptive execution nothing is left out once the plan runs, and where no side goes to the other each task reads both.
+priv fn left_when_empty(how: Joining, none_a: bool, none_b: bool) -> (bool, bool) { (none_b && (how is .Inner || how is .Right || how is .Semi), none_a && !(how is .Right || how is .Full)) }
+
+/// A side of files is not read where the other one was asked something of the key before that none of its rows can meet.
+priv fn skip_by_key(a: Table, b: Table, how: Joining, pairs: Vec<(u64, u64)>, mut x: std.Result<u64, SqlError>, mut y: std.Result<u64, SqlError>, mut m: Memory) needs { std.tasks.Tasks } {
+    let (split, all) = (a.columns.len(), a.columns.len() + b.columns.len())
+    if x is .Err(_) && (how is .Inner || how is .Right || how is .Semi) { if is_skipped(a, 0, all, said_from_below(b, split, pairs, all), mut m) { x = .Ok(0) } }
+    if y is .Err(_) && !(how is .Right || how is .Full) { if is_skipped(b, split, all, said_from_below(a, 0, pairs, all), mut m) { y = .Ok(0) } }
+}
+
+/// Whether stages of its own have to end before it is seen that it has no rows.
+priv fn Table.waits(t: Table) -> bool { t.bytes.staged && !t.bytes.early }
+
+/// The same of what a join gives: one side that has none for the other is enough, as it is or by the key that it has to have.
+fn is_empty_early(out: Table, a: Table, b: Table, kind: Joining, on: Option<Expr>, sift: Vec<Expr>, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    if !m.exchange.adaptive || !a.bytes.staged && !b.bytes.staged { return false }
+    // What is asked later can send all of its rows away. Then only a side without any rows says so here.
+    if out.count > 0 && (sift.len() == 0 || a.count > 0 && b.count > 0) { return false }
+    let all = a.columns.clone()
+    for c in b.columns { all.push(c.clone()) }
+    let scope = Scope.of(all, m.zone.old, m.zone.asks)
+    let how = asked_of_each(kind, .None, sift, false, scope, a.columns.len(), mut m).0
+    let (from_a, from_b) = (!(how is .Right || how is .Full), how is .Inner || how is .Right || how is .Semi)
+    if out.count > 0 { return from_a && a.count == 0 && !a.waits() || from_b && b.count == 0 && !b.waits() }
+    let said: Vec<Expr> = if on is .Some(e) { [e.clone()] } else { [] }
+    from_a && !a.waits() && leaves_none(a, scope, 0, said, mut m) || from_b && !b.waits() && leaves_none(b, scope, a.columns.len(), said, mut m)
+}
+
+/// Both sides are sent around at the same time, and Spark drops the rest of the plan when the first of them turns out to have no rows. Who is first is open, unless the one without rows had to wait
+/// for a stage of its own: then the error is. It is answered as if the one without rows was, and told. `free`: nothing of this side is needed then. Recorded in tests/empties.json.
+priv fn lost_races(a: Table, b: Table, mut x: std.Result<u64, SqlError>, mut y: std.Result<u64, SqlError>, free: (bool, bool), read: Reads, mut m: Memory) fails { SqlError } {
+    if !m.exchange.adaptive || read.followed { return }
+    let here = free.0 && may_be_told(x) && !b.waits() && !(a.parts is .Local)
+    let there = free.1 && may_be_told(y) && !a.waits() && !(b.parts is .Local)
+    if here || there { m.told_open("a join of which one side has no rows and the other one fails", "which side is worked out first")? }
+    if here { x = .Ok(0) }
+    if there { y = .Ok(0) }
+}
+
+/// Whether an expression with its places can fail for some value. Too often yes is only more work.
+fn may_fail(e: Expr) -> bool {
+    match e {
+        .At(_) | .Name { .. } | .Attr { .. } | .Literal { .. } | .Known { .. } => false,
+        .IsNull { of, .. } => may_fail(of.view()),
+        .Unary { op: "NOT", of } => may_fail(of.view()),
+        .Binary { op: "AND" | "OR" | "=" | "<=>" | "<>" | "!=" | "<" | ">" | "<=" | ">=", left, right } => may_fail(left.view()) || may_fail(right.view()),
+        .In { of, list } => may_fail(of.view()) || list.any(|x| may_fail(x)),
+        .Call { name: "coalesce", args, .. } => args.any(|x| may_fail(x)),
+        _ => true,
+    }
+}
+
+/// How many rows of a side are left by what it is asked alone, or the error of one.
+priv fn left_alone(t: Table, e: Option<Expr>, added: Vec<Expr>, before: u64, after: u64, mut m: Memory) -> std.Result<u64, SqlError> needs { std.tasks.Tasks } {
+    // What is said of this side only through the other one is asked of it all the same.
+    let x: Expr = if e is .Some(own) { own.clone() } else {
+        if !added.any(|a| may_fail(a)) { return .Ok(t.count) }
+        // The other side would have failed first if what can fail stood before what cannot.
+        let all: Option<Expr> = .None
+        for turn in [false, true] { for a in added { if !(a is .IsNull { .. }) && may_fail(a) == turn { all = .Some(both_of(all, a)) } } }
+        let .Some(own) = all else { return .Ok(t.count) }
+        own.clone()
+    }
+    try { .Ok(kept_of_side(t, x, added, before, after, mut m)?.len()) } catch { e => .Err(e) }
+}
+
+/// The columns that are NULL in no row for which `e` is true, as far as Spark says so beforehand.
+fn with_a_value(e: Expr, mut out: Vec<Expr>) {
+    match e {
+        .Binary { op: "AND", left, right } => { with_a_value(left.view(), mut out); with_a_value(right.view(), mut out) },
+        .Binary { op: "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=", left, right } => { passes_null(left.view(), mut out); passes_null(right.view(), mut out) },
+        .In { of, .. } => passes_null(of.view(), mut out),
+        _ => {},
+    }
+}
+
+/// The columns that make `e` NULL when they are.
+priv fn passes_null(e: Expr, mut out: Vec<Expr>) {
+    match e {
+        .Name { .. } | .At(_) | .Attr { .. } => out.push(e.clone()),
+        .Cast { of, .. } | .Unary { of, .. } => passes_null(of.view(), mut out),
+        .Binary { op: "+" | "-" | "*" | "/" | "%", left, right } => { passes_null(left.view(), mut out); passes_null(right.view(), mut out) },
+        _ => {},
+    }
+}
+
+/// What of `asked` a row of `t` has to meet that cannot fail, and the columns of `t` that must have a value, as one condition. `bound`: with places for names.
+fn safely_asked(t: Table, scope: Scope, before: u64, asked: Vec<Expr>, bound: bool) -> Option<Expr> {
+    let parts: Vec<Expr> = []
+    for e in asked { parts_in(e, mut parts) }
+    let all: Option<Expr> = .None
+    for e in parts {
+        let of: Vec<Expr> = []
+        with_a_value(e, mut of)
+        let say: Vec<Expr> = of.map(|x| .IsNull { of: Box.new(x.clone()), negated: true })
+        if may_wait(e) && !has_chance(e) { say.push(e.clone()) }
+        for s in say {
+            let b = bound_only(s, scope) catch { SqlError { .. } => continue }
+            if is_of_side(b, before, before + t.columns.len(), scope.columns.len()) && !may_fail(b) { all = also(all, if bound { b } else { s }) }
+        }
+    }
+    all
+}
+
+/// The rows of `t` that are left by that.
+priv fn rows_left_by(t: Table, scope: Scope, before: u64, asked: Vec<Expr>, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } {
+    if t.count == 0 { return [] }
+    let .Some(e) = safely_asked(t, scope, before, asked, true) else { return in_places(t.count) }
+    kept_by(e, wide_of(t, before, scope.columns.len() - before - t.columns.len()), t.count, mut m) catch { SqlError { .. } => in_places(t.count) }
+}
+
+/// Whether nothing is left of `t`. Spark reads nothing of such a side in files, and nothing of one that waits for it.
+fn leaves_none(t: Table, scope: Scope, before: u64, asked: Vec<Expr>, mut m: Memory) -> bool needs { std.tasks.Tasks } { rows_left_by(t, scope, before, asked, mut m).len() == 0 }
+
+/// What each side of a join is asked before they meet, by WHERE and by a condition that has its places, and whether that one goes below to the left and to the right.
+struct Goes_below { left: Vec<Expr>, right: Vec<Expr>, on_left: bool, on_right: bool, scope: Scope }
+
+priv fn Goes_below.of(a: Table, b: Table, check: Option<Expr>, kind: Joining, sift: Vec<Expr>, mut m: Memory) -> Goes_below needs { std.tasks.Tasks } {
+    let all = a.columns.clone()
+    for c in b.columns { all.push(c.clone()) }
+    let scope = Scope.of(all, m.zone.old, m.zone.asks)
+    let (how, left, right) = asked_of_each(kind, .None, sift, false, scope, a.columns.len(), mut m)
+    let (on_left, on_right) = (how is .Inner || how is .Right || how is .Semi, !(how is .Right || how is .Full))
+    if check is .Some(e) { if on_left { left.push(e.clone()) }; if on_right { right.push(e.clone()) } }
+    Goes_below { left, right, on_left, on_right, scope }
+}
+
+/// Of rows that came with the question Spark drops while it plans those that what is asked of their side alone sends away, and those without a key. Only the others are weighed, and dealt out.
+fn asked_while_planning(a: Table, b: Table, check: Option<Expr>, kind: Joining, sift: Vec<Expr>, mut m: Memory) -> (Table, Table) needs { std.tasks.Tasks } {
+    let (own, far) = (a.parts is .Local && !has_wrong(a), b.parts is .Local && !has_wrong(b))
+    if !own && !far || check is .None && sift.len() == 0 { return (a.clone(), b.clone()) }
+    let w = Goes_below.of(a, b, check, kind, sift, mut m)
+    (if own { a.left_with(rows_left_by(a, w.scope, 0, w.left, mut m), m) } else { a.clone() }, if far { b.left_with(rows_left_by(b, w.scope, a.columns.len(), w.right, mut m), m) } else { b.clone() })
+}
+
+priv fn Table.left_with(t: Table, kept: Vec<u64>, m: Memory) -> Table needs { std.tasks.Tasks } {
+    if kept.len() == t.count { return t.clone() }
+    let out = t.pick(kept, t.stands)
+    out.parts = parts_left(t, kept, m)
+    out.inside = t.inside.left(kept, [])
+    out
+}
+
+/// What the two sides of a join are still read for when what goes below it is gone there: the condition, and the names that come later.
+fn read_after_join(a: Table, b: Table, check: Option<Expr>, kind: Joining, r: Reads, m: Memory) -> (Option<Expr>, Option<Vec<str>>) needs { std.tasks.Tasks } {
+    if check is .None && r.sift.len() == 0 { return (.None, r.read_later()) }
+    let own = m.clone()
+    let w = Goes_below.of(a, b, check, kind, r.sift, mut own)
+    let (split, end) = (a.columns.len(), a.columns.len() + b.columns.len())
+    let parts: Vec<Expr> = []
+    if check is .Some(e) { parts_in(e, mut parts) }
+    let rest: Option<Expr> = .None
+    for e in parts { if !(may_be_early(e) && !has_chance(e) && (w.on_left && is_of_side(e, 0, split, end) || w.on_right && is_of_side(e, split, end, end))) { rest = also(rest, e) } }
+    if r.all || r.queries { return (rest, r.read_later()) }
+    let gone = Reads {}
+    gone.add_alone(w.left, w.scope, 0, split)
+    gone.add_alone(w.right, w.scope, split, end)
+    let names = r.names.clone()
+    for n in gone.names { if names.any(|x| x == n) { let first = true; names.retain { x => if first && x == n { first = false; false } else { true } } } }
+    (rest, .Some(names))
+}
+
+/// The names in the parts of `asked` that read columns from `from` to `to` alone.
+priv fn Reads.add_alone(mut r: Reads, asked: Vec<Expr>, scope: Scope, from: u64, to: u64) {
+    let parts: Vec<Expr> = []
+    for e in asked { parts_in(e, mut parts) }
+    for x in parts { if may_be_early(x) && !has_chance(x) { if try { is_of_side(bound_only(x, scope)?, from, to, scope.columns.len()) } catch { SqlError { .. } => false } { r.add(x) } } }
+}
+
+/// The same, and in a chain of joins it is told where a row of a side fails by one condition alone and was not seen to end the question: the order of all steps of a chain is not known in every form.
+fn sides_fail(a: Table, b: Table, check: Option<Expr>, kind: Joining, on: Option<Expr>, sift: Vec<Expr>, on_first: bool, scope: Scope, read: Reads, mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    sides_asked(a, b, check, kind, on, sift, on_first, scope, read, mut m)?
+    if !m.ties || !(read.quiet is .None_) || read.under is .None && !a.bytes.met.joined && !b.bytes.met.joined && !sift.any(|e| asks_inside(e)) && read.seeks.len() == 0 { return }
+    let all = sift.clone()
+    if on is .Some(e) { all.push(e.clone()) }
+    let (of_a, of_b) = (asked_alone(a, scope, 0, all), asked_alone(b, scope, a.columns.len(), all))
+    if fails_by_one(a, of_a, 0, b.columns.len(), mut m) || fails_by_one(b, of_b, a.columns.len(), 0, mut m) { m.told_open("a chain of joins with a row that fails by a condition", "whether another step sends it away first")? }
+}
+
+/// Whether a row of `t` fails by one of the conditions alone.
+fn fails_by_one(t: Table, said: Option<Expr>, before: u64, after: u64, mut m: Memory) -> bool needs { std.tasks.Tasks } {
+    let .Some(e) = said else { return false }
+    let parts: Vec<Expr> = []
+    conditions_apart(e, mut parts)
+    let wide = wide_of(t, before, after)
+    for p in parts { if may_fail(p) { let _ = kept_one_by_one([p.clone()], wide, t.count, mut m) catch { SqlError { .. } => return true } } }
+    false
+}
+
+/// Spark asks each side what it can alone before any rows meet, so a row without a match can fail there too, also one without a key. A side that only waits for the other is not
+/// asked when that one turns out to be empty, unless its rows came with the question: of these Spark asks while it plans. Where nobody knows which one waits it goes well, as before.
+priv fn sides_asked(a: Table, b: Table, check: Option<Expr>, kind: Joining, on: Option<Expr>, sift: Vec<Expr>, on_first: bool, scope: Scope, read: Reads, mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    if read.quiet is .All || read.quiet is .Past || on is .None && sift.len() == 0 || is_empty_by_plan(a) || is_empty_by_plan(b) { return }
+    let (how, left, right) = asked_of_each(kind, on, sift, on_first, scope, a.columns.len(), mut m)
+    let (of_a, of_b) = (asked_alone(a, scope, 0, left), asked_alone(b, scope, a.columns.len(), right))
+    let risk_a = of_one_side_told(of_a, a, 0, b.columns.len(), mut m)?
+    let risk_b = of_one_side_told(of_b, b, a.columns.len(), 0, mut m)?
+    if !risk_a && !risk_b { return }
+    let parts: Vec<Expr> = []
+    if check is .Some(e) { parts_in(e, mut parts) }
+    let (more_a, more_b) = added_to_sides(a, b, how, parts, (of_a.clone(), of_b.clone()))
+    let (x, y) = (left_alone(a, of_a, more_a, 0, b.columns.len(), mut m), left_alone(b, of_b, more_b, a.columns.len(), 0, mut m))
+    if x is .Ok(_) && y is .Ok(_) { return }
+    let weights = weights_of_join(check, a, b, kind, read, m)
+    let known = worked_out_first(how, meets_by_key(parts, a.columns.len(), scope.columns.len()), likely_size(weights.0, a), likely_size(weights.1, b))
+    let first = known ?? (false, false)
+    let (keys_a, keys_b) = all_said(how, check, left, right, (of_a.clone(), of_b.clone()), equal_columns(parts, a.columns.len()), scope.columns.len())
+    // Which side stays without the other, and which one is empty by all that is said of it.
+    let (none_a, none_b) = (leaves_none(a, scope, 0, keys_a, mut m), leaves_none(b, scope, a.columns.len(), keys_b, mut m))
+    let (free_a, free_b) = if m.exchange.adaptive && known != .Some((false, false)) { left_when_empty(how, none_a, none_b) } else { (false, false) }
+    let (here_a, here_b) = (a.parts is .Local || first.0, b.parts is .Local || first.1)
+    // Without a key it is the smaller one, and that one is there before the other is looked at.
+    if !meets_by_key(parts, a.columns.len(), scope.columns.len()) { lost_races(a, b, mut x, mut y, (free_a && b.bytes.staged, free_b && a.bytes.staged), read, mut m)? }
+    skip_by_key(a, b, how, equal_columns(parts, a.columns.len()), mut x, mut y, mut m)
+    if first.0 && first.1 { lost_races(a, b, mut x, mut y, (free_a, free_b), read, mut m)? }
+    // Of two that fail it is the one that is worked out first. What stands in files and keeps no row is not read at all.
+    if !(a.parts is .Local) && none_a && is_not_read(a, said_to(of_a, more_a), 0, b.columns.len(), mut m) { x = .Ok(0) }
+    if !(b.parts is .Local) && none_b && is_not_read(b, said_to(of_b, more_b), a.columns.len(), 0, mut m) { y = .Ok(0) }
+    if is_hushed(a, b, mut x, mut y, read.quiet, mut m)? { return }
+    first_that_fails(x, y, (here_a, here_b), (free_a, free_b))?
+    let (open_a, open_b) = (!here_a && free_a && is_moved_first(b, !(known is .None)), !here_b && free_b && is_moved_first(a, !(known is .None)))
+    if (open_a && may_be_told(x)) || (open_b && may_be_told(y)) { m.told_open("a join of which one side has no rows and the other one fails", "which side is worked out first")? }
+}
+
+/// A row that fails may be read by nobody: see `Quiet`. Whether there is no more to say of the two sides.
+priv fn is_hushed(a: Table, b: Table, mut x: std.Result<u64, SqlError>, mut y: std.Result<u64, SqlError>, quiet: Quiet, mut m: Memory) -> bool fails { SqlError } {
+    let (l, r) = (is_told_of(x, a), is_told_of(y, b))
+    if !l && !r { return false }
+    if quiet is .Open { m.told_open("a join below a LIMIT that has a row which fails", "whether the LIMIT has enough rows before it")?; return true }
+    if quiet is .Files {
+        m.told_open("a join of which one side has no rows and the other one fails", "which side is worked out first")?
+        x = gone_if(l, x)
+        y = gone_if(r, y)
+    }
+    false
+}
+
+/// A row of `t` fails, and that is no part of the plan.
+priv fn is_told_of(x: std.Result<u64, SqlError>, t: Table) -> bool { may_be_told(x) && !(t.parts is .Local) }
+priv fn gone_if(gone: bool, x: std.Result<u64, SqlError>) -> std.Result<u64, SqlError> { if gone { .Ok(0) } else { x.clone() } }
+
+priv fn said_to(own: Option<Expr>, added: Vec<Expr>) -> Vec<Expr> { let out = added.clone(); if own is .Some(e) { parts_in(e, mut out) }; out }
+
+/// What Spark adds to what each side is asked (`added_by_join`), where the join lets it. `parts`: what ON says. `alone`: what each side is asked anyway.
+fn added_to_sides(a: Table, b: Table, how: Joining, parts: Vec<Expr>, alone: (Option<Expr>, Option<Expr>)) -> (Vec<Expr>, Vec<Expr>) {
+    let (split, all) = (a.columns.len(), a.columns.len() + b.columns.len())
+    let said = parts.clone()
+    if alone.0 is .Some(e) { parts_in(e, mut said) }
+    if alone.1 is .Some(e) { parts_in(e, mut said) }
+    if a.bytes.holds is .Some(x) { said.append_cloned(still_said(x, from_place(0, split))) }
+    if b.bytes.holds is .Some(x) { said.append_cloned(still_said(x, from_place(split, b.columns.len()))) }
+    (if how is .Inner || how is .Right || how is .Semi { added_by_join(said, split, all, false) } else { [] }, if how is .Right || how is .Full { [] } else { added_by_join(said, split, all, true) })
+}
+
+/// All that is said of each side of a join: what is asked of it, the condition if it goes below to it, and what is said of the other side's key.
+priv fn all_said(how: Joining, check: Option<Expr>, left: Vec<Expr>, right: Vec<Expr>, alone: (Option<Expr>, Option<Expr>), pairs: Vec<(u64, u64)>, all: u64) -> (Vec<Expr>, Vec<Expr>) {
+    let (a, b) = (left.clone(), right.clone())
+    if check is .Some(e) {
+        if how is .Inner || how is .Right || how is .Semi { a.push(e.clone()) }
+        if !(how is .Right || how is .Full) { b.push(e.clone()) }
+    }
+    if how is .Inner || how is .Semi {
+        if alone.0 is .Some(e) { b.append_cloned(said_across([e.clone()], pairs, all)) }
+        if alone.1 is .Some(e) { a.append_cloned(said_across([e.clone()], pairs, all)) }
+    }
+    (a, b)
+}
+
+/// Spark has sent the rows around that were grouped or sorted below before it sees that nothing is left of them.
+priv fn is_moved_first(t: Table, known: bool) -> bool { !known || t.parts is .Gathered(_) }
+
+/// What is asked of a side alone, where a constant may stand for its column (`zeros_told`). Says whether it may fail for a row.
+priv fn of_one_side_told(asked: Option<Expr>, t: Table, before: u64, after: u64, mut m: Memory) -> bool needs { std.tasks.Tasks } fails { SqlError } {
+    let .Some(e) = asked else { return false }
+    let risk = may_fail(e)
+    if t.parts is .Local { return risk }
+    let wide = wide_of(t, before, after)
+    if !zeros_count(e, wide, [], t.bytes.zeros) { return risk }
+    let kept = kept_by(e, wide, t.count, mut m) catch { SqlError { .. } => return risk }
+    zeros_told(e, wide, t.count, kept, Weight { zeros: t.bytes.zeros.clone() }, mut m)?
+    risk
+}
+
+priv fn may_be_told(x: std.Result<u64, SqlError>) -> bool { if x is .Err(e) { is_of_a_row(e) } else { false } }
+
+/// `here`: this side is worked out first. `free`: it is not worked out at all when the other one is empty, and that one is.
+priv fn first_that_fails(x: std.Result<u64, SqlError>, y: std.Result<u64, SqlError>, here: (bool, bool), free: (bool, bool)) fails { SqlError } {
+    if here.1 && !here.0 { if y is .Err(e) { fail_of_row(e)? } }
+    if x is .Err(e) { if here.0 || !free.0 { fail_of_row(e)? } }
+    if y is .Err(e) { if here.1 || !free.1 { fail_of_row(e)? } }
+}
+
+fn fail_of_row(e: SqlError) fails { SqlError } { if is_of_a_row(e) { fail SqlError { class: e.class.clone(), message: e.message.clone() } } }
+
+/// Whether a row of this side that meets no other is not in what comes out.
+priv fn goes_unmet(kind: Joining, right: bool) -> bool { match kind { .Inner | .Semi => true, .Left | .Anti => right, .Right => !right, .Full => false } }
+
+/// Whether it is known that this side is not worked out first.
+priv fn waits_for_pairs(first: Option<(bool, bool)>, right: bool) -> bool { if first is .Some(sides) { !(if right { sides.1 } else { sides.0 }) } else { false } }
+
+/// The columns that the pairs are asked for. What one side has been asked alone is not asked again.
+priv fn asked_of_pairs(parts: Vec<Expr>, kind: Joining, split: u64, all: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (own, far) = (kind is .Inner || kind is .Right || kind is .Semi, !(kind is .Right || kind is .Full))
+    for e in parts {
+        let alone = own && is_of_side(e, 0, split, all) || far && is_of_side(e, split, all, all)
+        if !alone || !may_be_early(e) || has_chance(e) { real_columns_in(e, all, mut out) }
+    }
+    out
+}
+
+priv const UNMET: str = "a join that may fail for a row without a match"
+
+/// The rows of one side that fail in one of the columns `read`, and the keys of the windows that held them.
+priv fn failing_in(t: Table, read: Vec<u64>) -> (Vec<(u64, SqlError)>, Vec<Vec<u64>>) {
+    let left: Vec<(u64, SqlError)> = []
+    let held: Vec<Vec<u64>> = []
+    for i in read {
+        if t.cols[i].wrong.len() > 0 { for g in t.bytes.gates { if g.over.contains(i) { held.push(g.keys.clone()) } } }
+        for w in t.cols[i].wrong { let e = SqlError { class: w.class.clone(), message: w.message.clone() }; if w.row != STAYS && !w.firm && is_of_a_row(e) { left.push((w.row + 0, e)) } }
+    }
+    (left, held)
+}
+
+/// Those that have a key at all. `start`: where the columns of this side begin.
+priv fn with_a_key(t: Table, move left: Vec<(u64, SqlError)>, held: Vec<Vec<u64>>, equal: Vec<(u64, u64)>, start: u64, right: bool) -> Vec<(u64, SqlError)> {
+    let out = left
+    for (l, r) in equal {
+        let at = if right { r - start } else { l }
+        let c = t.cols[at]
+        if goes_below(held, [at]) && c.wrong.len() == 0 { out.retain { x => !c.is_hole(x.0) } }
+    }
+    out
+}
+
+/// Those that no condition on their side sends away first. `from`: where the columns of this side begin, of `all`.
+priv fn not_sent_away(t: Table, move left: Vec<(u64, SqlError)>, held: Vec<Vec<u64>>, said: Vec<Expr>, from: u64, all: u64, mut m: Memory) -> Vec<(u64, SqlError)> needs { std.tasks.Tasks } {
+    let out = left
+    for e in said {
+        if out.len() == 0 { break }
+        if !is_of_side(e, from, from + t.columns.len(), all) { continue }
+        let on: Vec<u64> = []
+        real_columns_in(e, all, mut on)
+        for k in 0..on.len() { on[k] -= from }
+        if !goes_below(held, on) { continue }
+        let rows: Vec<u64> = []
+        for x in out { rows.push(x.0 + 0) }
+        let few = t.pick(rows, .Open(.Kept))
+        let kept = kept_by(e, wide_of(few, from, all - from - t.columns.len()), few.count, mut m) catch { SqlError { .. } => in_places(few.count) }
+        let rest: Vec<(u64, SqlError)> = []
+        for k in kept { rest.push((out[k].0 + 0, SqlError { class: out[k].1.class.clone(), message: out[k].1.message.clone() })) }
+        out = rest
+    }
+    out
+}
+
+/// Rows that go behind a window or a LIMIT have been worked out: a shuffle or a sort below it needed every column of theirs that is read.
+/// So the errors of such a row stay with the column. `kept`: the rows that do not go.
+priv fn mark_leaving(mut cols: Vec<Col>, over: Vec<u64>, kept: [u64], free: Vec<u64>) {
+    for i in over {
+        if cols[i].wrong.len() == 0 { continue }
+        let here: Vec<bool> = Vec.filled(cols[i].len(), false)
+        for k in kept { here[k] = true }
+        for k in free { here[k] = true }
+        for w in mut cols[i].wrong { if w.row != STAYS { if !here[w.row] && is_of_a_row(SqlError { class: w.class.clone(), message: "" }) { w.firm = true } } }
+    }
+}
+
+/// All columns, for ORDER BY with LIMIT: Spark makes the rows first and then looks for those to keep.
+/// `never`: rows that it does not even reach.
+fn leave_sorted(mut cols: Vec<Col>, kept: [u64], never: Option<Vec<u64>>) { mark_leaving(mut cols, in_places(cols.len()), kept, never ?? []) }
+
+/// Whether each partition is in this order before anybody sorts it. Then Spark takes the first rows of each and makes no others.
+fn is_sorted_by(w: Weight, terms: Vec<Expr>, sorting: Vec<Order>, made: Vec<Expr>) -> bool {
+    let .Some(k) = w.rises else { return false }
+    if terms.len() != 1 || sorting[0].down { return false }
+    let .At(i) = terms[0] else { return false }
+    if i < made.len() { made[i] == Expr.At(k) } else { i - made.len() == k }
+}
+
+/// The rows that are not among the first `n` of their partition. Nobody knows the partitions: all may be.
+fn beyond_first(sizes: Option<Vec<u64>>, count: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    for size in sizes ?? [count] { for i in n..size { out.push(start + i) }; start += size }
+    out
+}
+
+/// The rows of `cols` that have an error in one of the columns `over`, and are not kept.
+priv fn failing_rows(cols: Vec<Col>, over: Vec<u64>, kept: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in over { for w in cols[i].wrong { if w.row != STAYS && !out.contains(w.row) { out.push(w.row + 0) } } }
+    if out.len() == 0 { return out }
+    let here: Vec<bool> = Vec.filled(cols[over[0]].len(), false)
+    for k in kept { here[k] = true }
+    out.retain { x => !here[x] }
+    out
+}
+
+/// Whether a condition asks no column and is not true.
+priv fn is_never(e: Expr, mut m: Memory) -> bool needs { std.tasks.Tasks } fails { SqlError } {
+    let on: Vec<u64> = []
+    columns_in(e, mut on)
+    on.len() == 0 && may_wait(e) && !(eval(e, [], mut m)? is .Bool(true))
+}
+
+/// Those of `rows` that a condition on `keys` alone sends away before anything else is asked.
+priv fn gone_below(parts: Vec<Expr>, keys: Vec<u64>, cols: Vec<Col>, rows: Vec<u64>, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } {
+    let out: Vec<u64> = []
+    for e in parts {
+        let on: Vec<u64> = []
+        real_columns_in(e, cols.len(), mut on)
+        if on.len() == 0 || !may_wait(e) || has_chance(e) || !on.all(|i| keys.contains(i)) { continue }
+        let some = kept_by(e, picked(cols, rows), rows.len(), mut m) catch { SqlError { .. } => in_places(rows.len()) }
+        for i in 0..rows.len() { if !some.contains(i) { out.push(rows[i] + 0) } }
+    }
+    out
+}
+
+/// Fails with an error that stays and belongs to one of `rows`.
+priv fn Col.fail_firm(c: Col, rows: Vec<u64>) fails { SqlError } {
+    for w in c.wrong { if w.firm && rows.contains(w.row) { fail SqlError { class: w.class.clone(), message: w.message.clone() } } }
+}
+
+/// Before the rows other than `kept` go. `what`: the condition that sends them away. What it asks of the keys of a window alone goes below it.
+/// `read`: what somebody reads afterwards. A window that nobody reads is not made, and then nothing holds the rows.
+fn Table.hold_back(mut t: Table, what: Option<Expr>, kept: [u64], read: Option<Reads>, mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    if t.bytes.gates.len() == 0 { return }
+    let (used, parts): (Vec<u64>, Vec<Expr>) = ([], [])
+    if what is .Some(e) { columns_in(e, mut used); parts_in(e, mut parts) }
+    // A condition that no row can meet leaves nothing to do.
+    for e in parts { if is_never(e, mut m)? { return } }
+    let gates = t.bytes.gates.clone()
+    for g in gates {
+        let counts = g.always || read is .None && g.by.len() > 0
+        for i in g.by { counts = counts || used.contains(i) || (if read is .Some(r) { r.has(t.columns[i].name) } else { false }) }
+        if !counts { continue }
+        let rows = failing_rows(t.cols, g.over, kept)
+        if rows.len() == 0 { continue }
+        mark_leaving(mut t.cols, g.over, kept, gone_below(parts, g.keys, t.cols, rows, mut m))
+        // The condition reads them itself.
+        for i in g.over { if used.contains(i) { t.cols[i].fail_firm(rows)? } }
+    }
+}
+
+/// What a window does to the errors of the rows below it. `first`: where the columns of the windows begin. `over`: the columns that can fail.
+fn gate_of_windows(made: Vec<Expr>, first: u64, width: u64, given: Vec<Col>, out: Vec<Col>, keys: Vec<Vec<Expr>>, asked_last: bool) -> Option<Gate> {
+    let g = Gate { by: [], keys: [], over: [], always: asked_last }
+    for i in 0..made.len() {
+        let on: Vec<u64> = []
+        real_columns_in(made[i], width, mut on)
+        let (windowed, fails) = (false, false)
+        for k in on { if k >= first { windowed = true } else if given[k].wrong.len() > 0 { fails = true } }
+        if windowed { g.by.push(i) }
+        if fails || !windowed && out[i].wrong.len() > 0 { g.over.push(i) }
+        if made[i] is .At(k) { if k < first { let all = true; for p in keys { all = all && p.contains(made[i]) }; if all { g.keys.push(i) } } }
+    }
+    if g.over.len() > 0 { .Some(g) } else { .None }
+}
+
+/// What is left after a LIMIT: no condition goes below it.
+fn Table.limited(mut t: Table) {
+    let over: Vec<u64> = []
+    for i in 0..t.cols.len() { if t.cols[i].wrong.len() > 0 { over.push(i) } }
+    if over.len() > 0 { t.bytes.gates.push(Gate { by: [], keys: [], over, always: true }) }
+}
+
+/// The same for the LIMIT of a query, if it has one.
+fn Table.limited_to(move t: Table, limit: Option<u64>) -> Table {
+    let out = t
+    let .Some(n) = limit else { return out }
+    out.bytes = Weight { staged: out.bytes.staged, low: out.count.to_f64(), high: n.to_f64(), holds: out.bytes.holds.clone(), gates: out.bytes.gates.clone(), zeros: out.bytes.zeros.clone(), steps: out.bytes.steps.clone() }
+    out.bytes.one = n <= 1
+    out.bytes.steps.push(step_over(out.columns.len(), []))
+    out.limited()
+    out
+}
+
+/// The gates of a table whose columns are `made` of the old ones.
+priv fn gates_after(gates: Vec<Gate>, made: Vec<Expr>, width: u64) -> Vec<Gate> {
+    let out: Vec<Gate> = []
+    if gates.len() == 0 { return out }
+    let on = columns_of_each(made, width)
+    for g in gates {
+        let new = Gate { by: [], keys: [], over: [], always: g.always }
+        let (by, keys, over) = (flags_at(g.by, width), flags_at(g.keys, width), flags_at(g.over, width))
+        for i in 0..made.len() {
+            if on[i].any(|k| by[k]) { new.by.push(i) }
+            if on[i].any(|k| over[k]) { new.over.push(i) }
+            if made[i] is .At(k) { if k < width && keys[k] { new.keys.push(i) } }
+        }
+        if new.over.len() > 0 { out.push(new) }
+    }
+    out
+}
+
+/// The gates of both sides of a join, in what it gives.
+fn gates_of_both(a: Table, b: Table) -> Vec<Gate> {
+    let out = a.bytes.gates.clone()
+    let n = a.columns.len()
+    for g in b.bytes.gates {
+        let new = g.clone()
+        for i in 0..new.by.len() { new.by[i] += n }
+        for i in 0..new.keys.len() { new.keys[i] += n }
+        for i in 0..new.over.len() { new.over[i] += n }
+        out.push(new)
+    }
+    out
+}
+
+/// The gates of one side of a join that hold, since somebody reads what the window gives. `from`: the place of its first column in a pair.
+fn Table.close_gates(mut t: Table, from: u64, used: Vec<u64>, read: Reads) {
+    let out: Vec<Gate> = []
+    for g in t.bytes.gates {
+        let counts = g.always
+        for i in g.by { counts = counts || used.contains(from + i) || is_read_later(read, t.columns[i].name) }
+        if counts { let x = g.clone(); x.always = true; out.push(x) }
+    }
+    t.bytes.gates = out
+    let steps: Vec<Strainer> = []
+    for s in t.bytes.steps {
+        let read_here = s.by.any(|i| used.contains(from + i) || is_read_later(read, t.columns[i].name))
+        steps.push(Strainer { of: s.of.clone(), keys: s.keys.clone(), by: if read_here { s.by.clone() } else { [] }, side: s.side, said: s.said, mixed: s.mixed, always: s.always || read_here })
+    }
+    t.bytes.steps = steps
+}
+
+fn gates_of_union(a: Vec<Gate>, b: Vec<Gate>) -> Vec<Gate> { let out = a.clone(); for g in b { out.push(g.clone()) }; out }
+
+/// A condition over groups works out every column that it names before it asks anything, also one that it would pass by: `k >= 0 or c > 0`.
+/// What it asks of other columns alone is asked before that, and its parts one after the other.
+fn groups_asked(what: Expr, cols: Vec<Col>, n: u64, mut m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    let any = false
+    for c in cols { for w in c.wrong { any = any || w.cut && w.row != STAYS } }
+    if !any { return }
+    let (parts, first, last): (Vec<Expr>, Vec<Expr>, Vec<Expr>) = ([], [], [])
+    parts_in(what, mut parts)
+    for e in parts {
+        let (on, fails): (Vec<u64>, bool) = ([], false)
+        columns_in(e, mut on)
+        for i in on { if i < cols.len() { fails = fails || cols[i].wrong.len() > 0 } }
+        if fails { last.push(e.clone()) } else { first.push(e.clone()) }
+    }
+    let rows = in_places(n)
+    for e in first { rows = rows_that_meet(e, cols, rows, mut m)? }
+    for e in last {
+        let on: Vec<u64> = []
+        columns_in(e, mut on)
+        for i in on { if i < cols.len() { for w in cols[i].wrong { let x = SqlError { class: w.class.clone(), message: w.message.clone() }; if w.cut && is_of_a_row(x) && rows.contains(w.row) { fail x } } } }
+        rows = rows_that_meet(e, cols, rows, mut m)?
+    }
+}
+
+priv fn rows_that_meet(e: Expr, cols: Vec<Col>, rows: Vec<u64>, mut m: Memory) -> Vec<u64> needs { std.tasks.Tasks } fails { SqlError } {
+    let out: Vec<u64> = []
+    for k in kept_by(e, picked(cols, rows), rows.len(), mut m)? { out.push(rows[k] + 0) }
+    out
+}
+
+/// The columns that an expression names, each as often as it does.
+priv fn each_named(e: Expr, mut out: Vec<u64>) {
+    match e {
+        .At(i) => out.push(i + 0),
+        .Unary { of, .. } | .IsNull { of, .. } | .Cast { of, .. } => each_named(of.view(), mut out),
+        .Binary { left, right, .. } => { each_named(left.view(), mut out); each_named(right.view(), mut out) },
+        .Call { args, .. } => for a in args { each_named(a, mut out) },
+        .Case { whens, other, .. } => { for w in whens { each_named(w.on, mut out); each_named(w.then, mut out) }; each_named(other.view(), mut out) },
+        .In { of, list } => { each_named(of.view(), mut out); for a in list { each_named(a, mut out) } },
+        _ => (),
+    }
+}
+
+/// Whether one of these columns is wrong in a way for which it matters that an item names it twice (`twice_named`).
+fn may_be_named_twice(cols: Vec<Col>) -> bool { cols.any(|c| c.wrong.any(|w| w.firm && w.row != STAYS)) }
+
+/// Spark puts the items into the aggregation below them, as long as they name none of its columns twice: that would work it out twice.
+/// Otherwise the aggregation makes every column that is named, and fails with any of them.
+fn twice_named(items: Vec<Expr>, cols: Vec<Col>) fails { SqlError } {
+    let named: Vec<u64> = []
+    for e in items { each_named(e, mut named) }
+    let (twice, seen): (bool, Set<u64>) = (false, Set.new())
+    for i in named { if !seen.insert(i + 0) { twice = true } }
+    if twice { for e in items { read_ahead(e, cols, true)? } }
+}

@@ -15,6 +15,6 @@ for name, f in {"a query": kept.collect, "a schema": lambda: s.sql("select 2").s
     try: f(); said = "an answer"
     except RuntimeError as e: said = str(e)
     took = time.time() - began
-    if "ferrorod ended" not in said or took > 5: bad += 1; print("WRONG %s after %.1f s: %s" % (name, took, said))
+    if "ended from outside by signal 9" not in said or took > 5: bad += 1; print("WRONG %s after %.1f s: %s" % (name, took, said))
 print("dead: 4 uses of an engine that is gone, %d wrong" % bad)
 sys.stdout.flush(); os._exit(1 if bad else 0)

@@ -2,8 +2,25 @@
 namespace ferrorod
 
 /// `steps`: the first offset, and then for each change its moment and the offset after it, all in microseconds. Without steps it is UTC.
-/// `old`: the session has spark.sql.ansi.enabled = false. It stands here because it goes wherever a value is cast.
-pub struct Zone { pub name: str = "UTC", pub steps: Vec<i64> = [], pub again: bool = false, pub old: bool = false }
+/// `old`: ANSI is off. `bricks`: the words are those of Databricks. `asks`: the settings that are not as usual. They stand here because they go wherever the zone goes.
+@derive(Eq)
+pub struct Zone { pub name: str = "UTC", pub steps: Vec<i64> = [], pub again: bool = false, pub old: bool = false, pub bricks: bool = false, pub forms: Forms = Forms {}, pub asks: Vec<Ask> = [] }
+
+/// The zones that questions of this session named before, and the names that are none. Every question gets this list as it is: made from rows again for each
+/// step, as what else the session knows, it made a question wait for all the zones that others had asked for.
+@derive(Eq)
+pub struct Zones_met { pub there: Vec<Zone> = [], pub none: Vec<str> = [] }
+
+/// What matters to the text of SQL.
+pub struct Tongue { pub bricks: bool = false, pub asks: Vec<Ask> = [] }
+/// The same session with the clock of UTC.
+fn Zone.still(z: Zone) -> Zone { Zone { old: z.old, bricks: z.bricks, asks: z.asks.clone() } }
+
+fn Zone.tongue(z: Zone) -> Tongue { Tongue { bricks: z.bricks, asks: z.asks.clone() } }
+
+/// How a file or a JSON text writes days and moments, as patterns. Empty: as Spark does without a word about it.
+@derive(Eq)
+pub struct Forms { pub day: str = "", pub moment: str = "", pub local: str = "" }
 
 /// After the last change, a zone with a rule does the same every 400 years, which are whole weeks.
 priv const AGE: i64 = 12622780800000000
@@ -103,10 +120,10 @@ pub fn zone_from(name: str, b: [u8]) -> Option<Zone> {
 }
 
 /// Reads letters or `<...>`, which name a time and mean nothing here.
-priv fn skip_name(s: str, mut at: u64) { if at < s.len() && s.byte(at) == '<' { while at < s.len() && s.byte(at) != '>' { at += 1 }; at += 1 } else { while at < s.len() && is_letter(s.byte(at)) { at += 1 } } }
+fn skip_name(s: str, mut at: u64) { if at < s.len() && s.byte(at) == '<' { while at < s.len() && s.byte(at) != '>' { at += 1 }; at += 1 } else { while at < s.len() && is_letter(s.byte(at)) { at += 1 } } }
 
 /// `7`, `-3:30` or `2:00:00` in seconds.
-priv fn read_clock(s: str, mut at: u64) -> i64 {
+fn read_clock(s: str, mut at: u64) -> i64 {
     let minus = at < s.len() && s.byte(at) == '-'
     if at < s.len() && (s.byte(at) == '-' || s.byte(at) == '+') { at += 1 }
     let total: i64 = 0
@@ -141,7 +158,7 @@ priv fn day_by_rule(rule: str, year: i64) -> Option<i64> {
 }
 
 /// Writes out what `PST8PDT,M3.2.0,M11.1.0` says for 400 years.
-priv fn Zone.repeat(mut z: Zone, rule: str) -> bool {
+fn Zone.repeat(mut z: Zone, rule: str) -> bool {
     let parts = rule.split(",")
     if parts.len() != 3 { return false }
     let at: u64 = 0

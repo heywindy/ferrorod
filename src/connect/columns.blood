@@ -3,10 +3,16 @@ namespace ferrorod
 
 priv fn arrow_failure(e: arrow.Error) -> SqlError { SqlError { class: "INTERNAL_ERROR", message: "Arrow: $e" } }
 
+/// Arrow knows `+09:00`, and not `GMT+09:00`.
+priv fn arrow_zone(name: str) -> str {
+    for start in ["UTC", "GMT", "UT"] { if name.starts_with(start) { if fixed_zone(name) is .Some(z) { if z.steps.len() == 1 { return name[start.len()..name.len()].clone() } } } }
+    name.clone()
+}
+
 priv fn arrow_type(t: Type, zone: str) -> arrow.DataType {
     match t {
         .Null => .Null, .Bool => .Boolean, .Tiny => .Int8, .Small => .Int16, .Binary => .Binary, .Variant => .Struct { fields: [arrow.Field.new("value", .Binary, false), names_of_variant()] }, .Local => .Timestamp { unit: .Microsecond, timezone: .None }, .Int => .Int32, .Long => .Int64, .Double => .Float64, .Float => .Float32, .Text => .Utf8, .Date => .Date32,
-        .Moment => .Timestamp { unit: .Microsecond, timezone: .Some(zone.clone()) },
+        .Moment => .Timestamp { unit: .Microsecond, timezone: .Some(arrow_zone(zone)) },
         .Span { .. } | .Calendar => .Duration { unit: .Microsecond },
         .Decimal { precision, scale } => .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() },
         .List { of, nulls } => .List { item: Box.new(arrow.Field.new("element", arrow_type(of.view(), zone), nulls || of.view() is .Null)) },
@@ -247,8 +253,15 @@ priv fn type_of_arrow(t: arrow.DataType) -> Type fails { SqlError } {
     }
 }
 
-pub fn from_arrow(data: [u8]) -> Table fails { SqlError } {
-    let own = data.to_vec()
+pub fn from_arrow(data: [u8]) -> Table fails { SqlError } { read_arrow(data.to_vec())? }
+
+/// Its columns alone. They are said before the rows, and no row is looked at.
+fn columns_of_arrow(data: [u8]) -> Table fails { SqlError } {
+    let (from, to) = schema_in(data)
+    read_arrow((if from == to { data } else { data[0..to] }).to_vec())?
+}
+
+priv fn read_arrow(move own: Vec<u8>) -> Table fails { SqlError } {
     mark_lists(mut own) catch { e => fail arrow_failure(e) }
     let (schema, batches) = arrow.read_stream(own.view_of()) catch { e => fail arrow_failure(e) }
     let columns: Vec<Column> = []
@@ -264,16 +277,27 @@ pub fn from_arrow(data: [u8]) -> Table fails { SqlError } {
         for b in batches { for r in 0..b.num_rows() { values.push(cell(b.column(c), r, columns[c].kind)?) } }
         cols.push(Col.of(values))
     }
-    Table { columns, cols, count }
+    Table { columns, cols, stands: .Sure, count }
 }
 
 priv fn cell(a: arrow.Array, i: u64, kind: Type) -> Value fails { SqlError } {
     if a.is_null(i) { return .Null }
     match a {
         .Boolean(b) => .Bool(b.value(i)),
-        .Primitive(p) => match kind { .Tiny => .Whole(p.i8_at(i).to_i64()), .Small => .Whole(p.i16_at(i).to_i64()), .Local => .Moment(p.i64_at(i)), .Span { from, to } => .Span { n: p.i64_at(i), from, to }, .Int => .Whole(p.i32_at(i).to_i64()), .Long => .Whole(p.i64_at(i)), .Double => .Double(p.f64_at(i)), .Float => .Double(p.f32_at(i).to_f64()), .Date => .Date(p.i32_at(i).to_i64()), .Moment => .Moment(p.i64_at(i)),
+        .Primitive(p) => match kind {
+            .Tiny => .Whole(p.i8_at(i).to_i64()),
+            .Small => .Whole(p.i16_at(i).to_i64()),
+            .Local => .Moment(p.i64_at(i)),
+            .Span { from, to } => .Span { n: p.i64_at(i), from, to },
+            .Int => .Whole(p.i32_at(i).to_i64()),
+            .Long => .Whole(p.i64_at(i)),
+            .Double => .Double(p.f64_at(i)),
+            .Float => .Double(p.f32_at(i).to_f64()),
+            .Date => .Date(p.i32_at(i).to_i64()),
+            .Moment => .Moment(p.i64_at(i)),
             .Decimal { scale, .. } => { let (low, high) = p.decimal128_at(i); decimal_of(wide_units(high, low), scale) },
-            _ => .Null },
+            _ => .Null,
+        },
         .List(l) => {
             let shape = if kind is .Map { .. } { pairs_of(kind) } else { kind.clone() }
             let .List { of, .. } = shape else { return .Null }

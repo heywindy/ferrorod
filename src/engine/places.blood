@@ -1,0 +1,173 @@
+/// The places of a query where an order shows that has no rule: their names, which of them are passed over, and the other order that FERROROD_SHUFFLE takes there.
+///
+/// A place gets its mark where it is made, and the same spot asks here whether it is a known one. So whoever passes over a place goes on, and the next place is found.
+/// FERROROD_SHUFFLE changes an order nowhere but where the report would put a mark: what differs under two seeds was told (spec/Open.lean, `witness_has_mark`).
+namespace ferrorod
+
+/// `view`: the view that is worked out. `passed`: the names of places that count as sure; one that begins with `~` only where the rows agree. `tied`: the rows that
+/// agree are told too. `seed`: of FERROROD_SHUFFLE.
+pub struct Watch { view: str = "", passed: Vec<str> = [], tied: bool = false, seed: Option<i64> = .None }
+
+/// What a place says of itself. `tie`: its rows have equal keys and agree in all that is read. `groups`: how many groups of such rows, and `most`: the largest; 0 where nobody counted. `bits`: nothing but the last digits of a DOUBLE differs.
+pub struct Told_place { name: str, tie: bool, groups: u64, most: u64, view: str, bits: bool = false }
+
+/// Of a view, a text with its values, and the rule: 12 digits that are the same in every run (FNV-1a). Who wrote a name down has looked at all three.
+fn Watch.name(l: Watch, what: str, stands: Stands) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    let rule = if stands is .Open(r) { r.said() } else { "" }
+    for b in std.bytes.of_str("${l.view}\0$what\0$rule").view_of() { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    hex64(h)[4..].clone()
+}
+
+fn Watch.passes(l: Watch, name: str, tie: bool) -> bool { l.passed.contains(name) || tie && l.passed.contains("~$name") }
+
+/// The refusal with the place in it. One that is by a rule stays as it is.
+fn Watch.placed(l: Watch, e: SqlError, name: str, tie: bool, groups: u64, most: u64) -> SqlError {
+    let at = e.message.find(NO_RULE) catch { std.NotFound => return e.clone() }
+    let to = at + NO_RULE.len()
+    let count = if groups == 0 { "" } else { " $groups/$most" }
+    SqlError { class: e.class.clone(), message: "${e.message[0..to]}[${if tie { "~" } else { "" }}$name$count${if l.view == "" { "" } else { " ${l.view}" }}] ${e.message[to..]}" }
+}
+
+fn Watch.placed_if(l: Watch, e: SqlError, name: Option<str>, tie: bool, groups: u64, most: u64) -> SqlError { if name is .Some(n) { l.placed(e, n, tie, groups, most) } else { e.clone() } }
+
+/// A text without the names that the engine has for its own columns: a column of a Python function is the call of it (`told_python`).
+fn plain_names(text: str) -> str {
+    if !text.contains("\0") { return text.clone() }
+    let all = text.split(PYTHON)
+    let out = all[0].replace("\0", "")
+    for i in 1..all.len() {
+        let parts = all[i].split("\0")
+        if parts.len() < 4 { out = "${out}python${all[i].replace("\0", "")}"; continue }
+        out = "$out${parts[1]}${std.text.join(parts[3..].to_vec(), "")}"
+    }
+    out
+}
+
+/// The same place, of which only the last digits are open.
+fn as_bits(e: SqlError) -> SqlError { SqlError { class: e.class.clone(), message: e.message.replace("$NO_RULE[", "$NO_RULE[=") } }
+
+/// How many of these groups count, and the largest of them.
+fn counted_groups(sizes: Vec<u64>, which: Vec<bool>, want: bool) -> (u64, u64) {
+    let (n, most) = (0u64, 0u64)
+    for k in 0..sizes.len() { if which[k] == want && sizes[k] > 1 { n += 1; if sizes[k] > most { most = sizes[k] + 0 } } }
+    (n, most)
+}
+
+/// The message without the place, and the place.
+fn spot_in(message: str) -> (str, Option<Told_place>) {
+    let at = message.find("$NO_RULE[") catch { std.NotFound => return (message.clone(), .None) }
+    let from = at + NO_RULE.len() + 1
+    let end = from + (message[from..].find("] ") catch { std.NotFound => return (message.clone(), .None) })
+    let own = message[from..end].clone()
+    let (tie, bits) = (own.starts_with("~"), own.starts_with("="))
+    if tie || bits { own = own[1..].clone() }
+    let name = own[0..12].clone()
+    let (rest, groups, most) = (own[12..].clone(), 0u64, 0u64)
+    let parts = rest.split(" ")
+    if parts.len() > 1 { let n = parts[1].split("/"); if n.len() == 2 { let count: u64 = std.num.parse_u64(n[0]) ?? 0; if count > 0 { groups = std.num.parse_u64(n[0]) ?? 0; most = std.num.parse_u64(n[1]) ?? 0; rest = rest[parts[1].len() + 1..].clone() } } }
+    ("${message[0..from - 1]}${message[end + 2..]}", .Some(Told_place { name, tie, groups, most, view: rest.trim(), bits }))
+}
+
+/// Why `t` cannot be read from its first row on, where nothing says which that is. `what`: who reads it.
+fn Watch.refuses(l: Watch, t: Table, what: str) -> Option<SqlError> {
+    if !t.stands.is_open() || t.count < 2 { return .None }
+    let name = l.name("$what ${names_told(t.columns)}", t.stands)
+    if t.stands.has_no_rule() && (!(l.seed is .None) || l.passes(name, false)) { return .None }
+    .Some(l.placed(unsupported("$what${t.stands.noted()}"), name, false, 0, 0))
+}
+
+/// The same as a failure, where somebody reads only some of the rows.
+fn Watch.must_stand(l: Watch, t: Table, what: str, some: bool) fails { SqlError } { if some { if l.refuses(t, what) is .Some(e) { fail e } } }
+
+/// An answer that hangs on what nobody knows, where it is no order. It is told to who asks for the report, and given to everybody else.
+fn Memory.told_open(m: Memory, what: str, rule: str) fails { SqlError } {
+    if !m.ties { return }
+    let name = m.look.name("$what\0$rule", .Sure)
+    if !m.look.passes(name, false) { fail m.look.placed(unsupported("$what, $NO_RULE$rule"), name, false, 0, 0) }
+}
+
+fn names_told(columns: Vec<Column>) -> str { let out: Vec<str> = []; for c in columns { out.push(c.name.clone()) }; std.text.join(out, ", ") }
+
+/// For rows over a window of which nobody knows whether Spark leaves it out: without it they stand otherwise, and what was made of their order is something else.
+fn Memory.tell_unseen(m: Memory, mut t: Table) {
+    let stands = m.unknown(.Unseen)
+    t.stands = t.stands.and(stands)
+    if !m.ties || t.count == 0 { return }
+    let what = "rows over a window ${names_told(t.columns)}"
+    let name = m.look.name(what, stands)
+    if m.look.passes(name, false) { return }
+    let e = m.look.placed(unsupported("$what${stands.noted()}"), name, false, 1, t.count)
+    for c in mut t.cols { if !(c.cells is .Unread(_)) { for i in 0..t.count { c.wrong.push(Wrong { row: i, class: e.class.clone(), message: e.message.clone() }) } } }
+}
+
+/// What a LIMIT leaves of these columns, before its rows are taken: any of them may be the first.
+fn Watch.left_by_limit(l: Watch, columns: Vec<Column>, cols: Vec<Col>, count: u64, stands: Stands) -> Vec<Col> {
+    if !stands.has_no_rule() { return left_open(cols, count, unsupported(stands.cut())) }
+    let name = l.name("LIMIT ${names_told(columns)}", stands)
+    if l.passes(name, false) { return cols.clone() }
+    let out = left_open(cols, count, l.placed(unsupported(stands.cut()), name, false, 1, count))
+    if !l.tied || count < 2 || l.passes(name, true) || !cols.any(|c| !(c.cells is .Unread(_))) || out.any(|c| c.wrong.len() > 0) { return out }
+    let e = l.placed(unsupported(stands.cut()), name, true, 1, count)
+    for c in mut out { for i in 0..count { c.wrong.push(Wrong { row: i, class: e.class.clone(), message: e.message.clone() }) } }
+    out
+}
+
+/// Another order of `n` rows, the same for the same seed (splitmix64). `None`: nobody shuffles.
+fn Watch.other_order(l: Watch, n: u64) -> Option<Vec<u64>> {
+    let .Some(seed) = l.seed else { return .None }
+    // A seed below zero is another one than the same number above it.
+    let from = stirred(if seed < 0 { stirred(seed.unsigned_abs()) } else { seed.to_u64() })
+    let all: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for i in 0..n { all.push((stirred(from ^ i), i)) }
+    all.sort_by(|a, b| if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.1 == b.1 { .Equal } else { .Greater })
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for (_, i) in all { out.push(i + 0) }
+    .Some(out)
+}
+
+priv fn stirred(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9e3779b97f4a7c15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+/// Whether this says of a value that it depends on an order that is open.
+fn is_open_order(message: str) -> bool { message.contains(NO_RULE) || message.contains(NOBODY_KNOWS) || message.ends_with(OPEN_ORDER) || message.contains("their order is open") || message.contains("in an order that depends on how it shares out") }
+
+/// The rows as somebody else may get them, where their order is open.
+fn Watch.shuffle(l: Watch, mut t: Table) needs { std.tasks.Tasks } {
+    if !t.stands.is_open() { return }
+    if l.other_order(t.count) is .Some(p) { t = t.pick(p, t.stands) }
+}
+
+test "a place has one name and is read back" {
+    let l = Watch { view: "my view" }
+    let name = l.name("first(v)", .Sure)
+    assert name.len() == 12 && name != Watch {}.name("first(v)", .Sure) && name != l.name("first(v)", .Open(.Files("")))
+    let e = l.placed(unsupported("first(v), ${NO_RULE}this"), name, true, 3, 5)
+    let (text, at) = spot_in(e.message)
+    assert text == unsupported("first(v), ${NO_RULE}this").message
+    let .Some(p) = at else { assert false; return }
+    assert p.name == name && p.tie && p.groups == 3 && p.most == 5 && p.view == "my view"
+    assert l.placed(unsupported("by a rule"), name, false, 0, 0).message == unsupported("by a rule").message
+    let .Some(q) = spot_in(l.placed(e, name, false, 0, 0).message).1 else { assert false; return }
+    assert !q.tie && !q.bits && q.groups == 0
+    let .Some(b) = spot_in(as_bits(l.placed(e, name, false, 2, 4)).message).1 else { assert false; return }
+    assert b.bits && b.name == name && b.groups == 2
+}
+
+test "a column of a Python function is its call" {
+    assert plain_names("first(${PYTHON}2\0plus(v, ?)\0abc\0 + ${PYTHON}3\0f(w)\0abd\0)") == "first(plus(v, ?) + f(w))"
+    assert plain_names("first(${PYTHON}2)") == "first(python2)" && plain_names("sum\0(v)") == "sum(v)"
+}
+
+test "an order of a seed has every row once" {
+    let .Some(p) = Watch { seed: .Some(-7) }.other_order(100) else { assert false; return }
+    let .Some(q) = Watch { seed: .Some(8) }.other_order(100) else { assert false; return }
+    assert p != q
+    p.sort_by(|a, b| if a < b { .Less } else if a == b { .Equal } else { .Greater })
+    assert p == in_places(100)
+    assert Watch {}.other_order(3) is .None
+}

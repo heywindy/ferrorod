@@ -1,0 +1,334 @@
+/// UNION: rows of several tables behind each other.
+namespace ferrorod
+
+/// The parts of a UNION while they are gathered. Each keeps its own columns until all are there, so that every cell is copied once and
+/// not once for each part that follows. `kinds`: the types of the columns after each part.
+struct Pile { head: Table, parts: Vec<Vec<Col>>, counts: Vec<u64>, own: Vec<Vec<Type>>, kinds: Vec<Vec<Type>> }
+
+priv fn kinds_of(columns: Vec<Column>) -> Vec<Type> { let out: Vec<Type> = []; for c in columns { out.push(c.kind.clone()) }; out }
+
+/// The table without its cells.
+priv fn head_of(mut t: Table) -> Table { Table { columns: t.columns.clone(), cols: [], count: t.count, stands: t.stands.clone(), parts: t.parts.clone(), bytes: t.bytes.clone(), inside: Inside { windows: t.inside.windows.clone(), keyed: t.inside.keyed.clone() } } }
+
+fn Pile.new(move t: Table) -> Pile {
+    let first = t
+    let head = head_of(mut first)
+    let kinds = kinds_of(head.columns)
+    let count = head.count
+    Pile { head, parts: [std.mem.replace(mut first.cols, [])], counts: [count], own: [kinds.clone()], kinds: [kinds] }
+}
+
+fn Pile.add(mut p: Pile, move t: Table, all: bool, m: Memory) needs { std.tasks.Tasks } fails { SqlError } {
+    let next = t
+    let head = head_of(mut next)
+    p.head = both_heads(p.head, head, all, m)?
+    p.counts.push(next.count)
+    p.own.push(kinds_of(next.columns))
+    p.kinds.push(kinds_of(p.head.columns))
+    p.parts.push(std.mem.replace(mut next.cols, []))
+}
+
+/// The same with other names for its columns.
+fn Pile.under(move p: Pile, columns: Vec<Column>) -> Pile { let own = p; own.head.columns = columns.clone(); own }
+
+/// What is known of the whole, while its cells are not there.
+fn Pile.bare(p: Pile) -> Table {
+    let t = Table { columns: p.head.columns.clone(), cols: [], count: p.head.count, stands: p.head.stands.clone(), parts: p.head.parts.clone(), bytes: p.head.bytes.clone(), inside: p.head.inside.clone() }
+    for _ in t.columns { t.cols.push(Col { cells: .Unread(t.count), holes: [] }) }
+    t
+}
+
+/// One column of all parts, until they are one.
+priv struct Strand { parts: Vec<Col>, own: Vec<Type>, kinds: Vec<Type>, done: std.Result<Col, SqlError> }
+
+/// The rows of all parts behind each other.
+fn Pile.table(move p: Pile, m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let pile = p
+    let out = std.mem.replace(mut pile.head, Table.of([], [], .Sure))
+    if pile.parts.len() == 1 { out.cols = pile.parts.pop() ?? []; return out }
+    let strands: Vec<Strand> = []
+    // As many columns are there twice as are put together at once.
+    let size: u64 = 0
+    for part in pile.parts { for c in part { size += c.held() } }
+    let (wide, most) = (out.columns.len(), std.tasks.Tasks.width())
+    m.need("UNION", if wide > most { size / wide * most } else { size })?
+    for i in 0..out.columns.len() {
+        let s = Strand { parts: [], own: [], kinds: [], done: .Ok(Col { cells: .Unread(0), holes: [] }) }
+        for k in 0..pile.parts.len() {
+            s.parts.push(std.mem.replace(mut pile.parts[k][i], Col { cells: .Unread(0), holes: [] }))
+            s.own.push(pile.own[k][i].clone())
+            s.kinds.push(pile.kinds[k][i].clone())
+        }
+        strands.push(s)
+    }
+    let zone = m.zone.clone()
+    // A part of a column is let go as soon as that column is whole.
+    if out.count >= beyond(MANY) { std.tasks.par_for_chunks_mut(mut strands, 1, |_, mut some| { for s in mut some { s.tie(zone) } }) } else { for s in mut strands { s.tie(zone) } }
+    for s in move strands { match move s.done { .Ok(c) => out.cols.push(c), .Err(e) => fail e } }
+    out
+}
+
+priv fn Strand.tie(mut s: Strand, zone: Zone) needs { std.tasks.Tasks } {
+    s.done = try { .Ok(tied_as(std.mem.replace(mut s.parts, []), s.own, s.kinds, zone)?) } catch { e => .Err(e) }
+}
+
+/// The parts of a column behind each other. Part `k` takes every type that the column had from there on, as in Spark, where each UNION has its own casts.
+fn tied_as(move parts: Vec<Col>, own: Vec<Type>, kinds: Vec<Type>, zone: Zone) -> Col needs { std.tasks.Tasks } fails { SqlError } {
+    let n: u64 = 0
+    let unread = false
+    for c in parts { n += c.len(); if c.cells is .Unread(k) { if k > 0 { unread = true } } }
+    if unread { return Col { cells: .Unread(n), holes: [] } }
+    let list: Vec<Col> = Vec.with_capacity(parts.len())
+    let wrong: Vec<Wrong> = []
+    let k: u64 = 0
+    let before: u64 = 0
+    for part in move parts {
+        let c = part
+        let from = own[k].clone()
+        for to in kinds[k..kinds.len()] {
+            if c.wrong.len() > 0 && from == own[k] || !(same_shape(from, to) || (from.is_whole() && to.is_whole())) {
+                let values: Vec<Value> = Vec.with_capacity(c.len())
+                let bad: Vec<Wrong> = []
+                poured(c, from, to, zone, mut values, mut bad)?
+                c = Col.of(values)
+                c.wrong = bad
+            }
+            from = to.clone()
+        }
+        for w in c.wrong { wrong.push(w.at(if w.row == STAYS { STAYS } else { before + w.row })) }
+        before += c.len()
+        k += 1
+        list.push(c)
+    }
+    let out = joined(list)
+    out.wrong = in_turn(wrong)
+    out
+}
+
+/// The same for tables of which one is in files: the places of both, one behind the other. `None`: it has to be done in memory.
+fn stacked_apart(a: Table, b: Table, m: Memory) -> Option<Table> needs { std.tasks.Tasks, Python } fails { SqlError } {
+    if !a.is_at_rest() && !b.is_at_rest() { return .None }
+    let (one, two) = (copy_of(a), copy_of(b))
+    let out = both_heads(head_of(mut one), head_of(mut two), true, m)?
+    let far: Option<Far> = try {
+        let first = a.as_kinds(out.columns, m)?
+        .Some(first.behind(b.as_kinds(out.columns, m)?))
+    } catch { e => if e.class == ALL_AT_ONCE { .None } else { fail e } }
+    if far is .None { return .None }
+    out.cols = still_apart(out.count, out.columns.len())
+    out.far = far
+    .Some(out)
+}
+
+/// The places of a table whose columns get the types of `to`. A table in memory goes into files first.
+priv fn Table.as_kinds(t: Table, to: Vec<Column>, m: Memory) -> Far needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let mine: Table = if t.is_at_rest() { copy_of(t) } else { t.in_new_files()? }
+    let other: Vec<u64> = []
+    for i in 0..to.len() { let from = t.columns[i].kind.clone(); if !(same_shape(from, to[i].kind) || (from.is_whole() && to[i].kind.is_whole())) { other.push(i) } }
+    let .Some(far) = mine.far else { fail no_way_apart() }
+    if other.len() == 0 { return far.clone() }
+    far.with_changed(other, m, t.columns, to)?
+}
+
+/// All rows of `a` and then those of `b`, with the names of `a`.
+fn stacked(move a: Table, move b: Table, all: bool, m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    let p = Pile.new(a)
+    p.add(b, all, m)?
+    if all { return p.table(m)? }
+    each_once(p.table(m)?, m)?
+}
+
+/// What UNION without ALL leaves.
+fn each_once(t: Table, m: Memory) -> Table needs { std.tasks.Tasks } fails { SqlError } {
+    for c in t.cols { c.sound()? }
+    let g = groups_of(t.cols, t.count)
+    let once = t.pick(g.first, .Open(.Kept))
+    let hard: Vec<bool> = Vec.filled(t.columns.len(), false)
+    let out = once.plain()
+    out.inside = Inside { keyed: .By([Vec.filled(t.columns.len(), true)]) }
+    out.parts = .Gathered(Gathered { hard, windows: false, below: below_groups(t, g.of, m) })
+    out
+}
+
+/// The columns of two parts as one.
+priv fn both_columns(a: Vec<Column>, b: Vec<Column>, old: bool) -> Vec<Column> fails { SqlError } {
+    let columns: Vec<Column> = []
+    for i in 0..a.len() {
+        let kind = wider(a[i].kind, b[i].kind, true, old) catch { e => fail if e.class == "DATATYPE_MISMATCH.DATA_DIFF_TYPES" { not_alike("UNION", i, a[i].kind, b[i].kind) } else { e } }
+        columns.push(Column { of: a[i].of.clone(), id: a[i].id, name: a[i].name.clone(), kind: kind.clone(), nullable: (!old && text_read(a[i].kind, b[i].kind)) || time_lost(a[i].kind, b[i].kind) || a[i].nullable || b[i].nullable, notes: if a[i].kind == kind { a[i].notes.clone() } else { "" } })
+    }
+    columns
+}
+
+priv fn is_brought(p: Parts) -> bool { match p { .Gathered(g) => !g.windows && !g.sorted, _ => true } }
+
+/// Where the rows of a part are. One task that read all of a window goes on to give what a condition over the window left, and nobody else can deal that out here.
+priv fn ways_in_pile(t: Table, m: Memory) -> Option<Vec<Vec<u64>>> {
+    if t.count <= m.followed() { if t.parts is .Gathered(g) { if g.tasks is .One && g.windows && !g.sorted && !g.hard.contains(false) { return .Some([Vec.filled(t.count, 0)]) } } }
+    ways_of(t, m)
+}
+
+/// The partitions of the one, and then those of the other.
+priv fn one_after_other(a: Table, b: Table, m: Memory) -> Parts fails { SqlError } {
+    let .Some(x) = ways_in_pile(a, m) else { return .Unknown }
+    let .Some(y) = ways_in_pile(b, m) else { return .Unknown }
+    if x.len() * y.len() > 4 { return .Unknown }
+    let ways: Vec<Vec<u64>> = []
+    for p in x { for q in y {
+        let own = p.clone()
+        let far: u64 = 0
+        for h in p { if h + 1 > far { far = h + 1 } }
+        for h in q { own.push(far + h) }
+        ways.push(own)
+    } }
+    .Homes { ways, dealt: false }
+}
+
+/// How the rows of both stand. Those of several files stay where they are, if all rows are kept.
+priv fn both_stand(a: Stands, b: Stands, all: bool) -> Stands {
+    if all && (a is .Open(.Files(_)) || b is .Open(.Files(_))) { return if a is .Open(.Files(_)) { a.clone() } else { b.clone() } }
+    a.past_files(.Kept).and(b.past_files(.Kept))
+}
+
+/// What is known about the rows of both before anybody looks at them.
+priv fn both_heads(a: Table, b: Table, all: bool, m: Memory) -> Table fails { SqlError } {
+    if a.columns.len() != b.columns.len() { fail not_as_wide("UNION", a.columns.len(), b.columns.len()) }
+    let columns = both_columns(a.columns, b.columns, m.zone.old)?
+    if !all { no_maps(columns)? }
+    let t = Table { columns, cols: [], count: a.count + b.count, stands: both_stand(a.stands, b.stands, all), inside: a.inside.beside(b.inside, a.count == b.count) }
+    let known = a.bytes.high > 0.0 && b.bytes.high > 0.0
+    let outer = a.bytes.outer.clone()
+    for i in b.bytes.outer { if !outer.contains(i) { outer.push(i + 0) } }
+    t.bytes = Weight { outer, gone: a.is_gone() && b.is_gone(), zeros: a.bytes.zeros.and(b.bytes.zeros), staged: a.bytes.staged || b.bytes.staged, low: if known { a.bytes.low + b.bytes.low } else { 0.0 }, high: if known { a.bytes.high + b.bytes.high } else { 0.0 }, holds: held_by_either(a.bytes, b.bytes), gates: gates_of_union(a.bytes.gates, b.bytes.gates), steps: steps_of_union(a, b) }
+    if scanned(a, m)? is .Some(x) { if scanned(b, m)? is .Some(y) { let p = x.clone(); for n in y { p.push(n + 0) }; t.parts = .Known(p) } }
+    if t.parts is .Unknown || a.parts is .Gathered(_) || b.parts is .Gathered(_) {
+        let both = one_after_other(a, b, m)?
+        // Of large tables only the sizes are known, and these are sure where no window or ORDER BY can go.
+        if !(both is .Unknown && is_brought(a.parts) && is_brought(b.parts)) { t.parts = both }
+    }
+    t
+}
+
+/// Adds the values of a column as those of another type. What goes wrong with one of them shows when somebody reads it.
+priv fn poured(c: Col, from: Type, to: Type, zone: Zone, mut out: Vec<Value>, mut wrong: Vec<Wrong>) fails { SqlError } {
+    let before = out.len()
+    let same = same_shape(from, to) || (from.is_whole() && to.is_whole())
+    let k: u64 = 0
+    for i in 0..c.len() {
+        if k < c.wrong.len() && c.wrong[k].row == i {
+            wrong.push(c.wrong[k].at(before + i))
+            out.push(if same && c.wrong[k].is_order() { c.at(i) } else { .Null })
+            k += 1
+            continue
+        }
+        let v = c.at(i)
+        if same { out.push(v); continue }
+        let made: Value = try { if has_variant(to) { recast(v, from, to, zone)? } else { cast_from(v, from, to, zone)? } } catch { e => {
+            if e.class == "UNSUPPORTED_FEATURE" || e.class.starts_with("\0") { fail e }
+            wrong.push(Wrong { row: before + i, class: e.class.clone(), message: e.message.clone() })
+            .Null
+        } }
+        out.push(made)
+    }
+    for w in c.wrong { if w.row == STAYS { wrong.push(w.at(STAYS)) } }
+}
+
+/// The names that a query gives its columns, as far as it says them itself. `None` with a `*`, which only the source can tell.
+priv fn names_given(q: Select) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for i in q.items { out.push(match i.name { .Some(n) => n.clone(), .None => if i.what is .Name { name, .. } { name.clone() } else { "" } }); if i.what is .Star(_) || i.more.len() > 0 { return .None } }
+    .Some(out)
+}
+
+/// What is read of the columns of `q`, when `asked` is read of the columns at the same places of `first`. `None`: all, or nobody knows.
+priv fn asked_at_places(asked: Option<Reads>, first: Vec<Column>, q: Select) -> Option<Reads> {
+    let .Some(r) = asked else { return .None }
+    let .Some(names) = names_given(q) else { return .Some(r.unsifted()) }
+    if names.len() != first.len() { return .None }
+    let own = Reads { turns: r.turns }
+    let (read, later): (Vec<bool>, Vec<str>) = (columns_read(first, r) ?? Vec.filled(first.len(), true), [])
+    for i in 0..names.len() { if r.has(first[i].name) { if names[i] == "" { return .None }; put_name(mut own.names, names[i]); if read[i] { put_name(mut later, names[i]) } } }
+    if r.later is .Some(_) { own.later = .Some(later) }
+    .Some(own)
+}
+
+/// Whether a table came with the columns that `asked_at_places` meant.
+priv fn is_as_asked(t: Table, first: Vec<Column>, q: Select) -> bool {
+    if !(names_given(q) is .None) || t.columns.len() != first.len() { return true }
+    for i in 0..first.len() { if !same_name(t.columns[i].name, first[i].name) { return false } }
+    true
+}
+
+/// How many parts of a UNION are worked out at once, when one of them takes `size` bytes. While it is worked out a part needs several times
+/// what stays of it.
+priv fn side_by_side_at_most(size: u64, left: u64) -> u64 needs { std.tasks.Tasks } {
+    let most = std.tasks.Tasks.width()
+    let room = (if left / 2 < PARTS_ROOM { left / 2 } else { PARTS_ROOM }) / (size * 4 + 1)
+    if room >= most { most } else if room < 1 { 1 } else { room }
+}
+
+/// The room for parts that are being worked out.
+priv const PARTS_ROOM: u64 = 2147483648
+
+/// UNION, EXCEPT and INTERSECT of the query with those in `more`. `asked`: as for `run`.
+fn gathered(q: Select, views: Vec<View>, asked: Option<Reads>) -> Table needs { std.tasks.Tasks, Python } fails { SqlError } {
+    let m = Memory.of(views)
+    let plain = true
+    for u in q.more { plain = plain && u.how is .Add && u.all }
+    // Any other set operation compares whole rows.
+    let asks: Option<Reads> = if plain && asked is .Some(r) { if r.queries || r.all && r.later is .None { .None } else { .Some(r.unsifted()) } } else { .None }
+    let first = run_one(q, views, [], .None, true, if asks is .Some(r) { .Some(r.again()) } else { .None })?
+    let columns = first.columns.clone()
+    let size = first.held()
+    let pile = Pile.new(first)
+    // Functions of the user share one process, and are asked in the order of the text.
+    let own_functions = false
+    for v in views { own_functions = own_functions || v.home == FUNCTION }
+    let at: u64 = 0
+    while at < q.more.len() {
+        let many: u64 = if own_functions || is_dry(views) { 1 } else { side_by_side_at_most(size, m.left()) }
+        let to = if at + many > q.more.len() { q.more.len() } else { at + many }
+        let done: Vec<std.Result<Table, SqlError>> = if to - at == 1 { [one_part(q.more[at].of, columns, asks, views)] } else { std.tasks.par_map_dynamic(q.more[at..to], 1, |u| one_part(u.of, columns, asks, views)) }
+        // The first part that fails is the one that would have failed without the others.
+        for one in move done {
+            let other = match move one { .Ok(t) => t, .Err(e) => fail e }
+            m.need("UNION", 0)?
+            let u = q.more[at]
+            at += 1
+            if other.held() > size { size = other.held() }
+            if u.how is .Add {
+                pile.add(other, u.all, m)?
+                if !u.all { pile = Pile.new(each_once(std.mem.replace(mut pile, Pile.new(Table.of([], [], .Sure))).table(m)?, m)?) }
+            } else { pile = Pile.new(sifted(std.mem.replace(mut pile, Pile.new(Table.of([], [], .Sure))).table(m)?, other, u.how is .Without, u.all, m.zone)?) }
+        }
+    }
+    pile.table(m)?
+}
+
+priv fn one_part(q: Select, first: Vec<Column>, asks: Option<Reads>, views: Vec<View>) -> std.Result<Table, SqlError> needs { std.tasks.Tasks, Python } {
+    try {
+        let t = run_one(q, views, [], .None, true, asked_at_places(asks, first, q))?
+        .Ok(if is_as_asked(t, first, q) { t } else { run_one(q, views, [], .None, true, if asks is .Some(r) { .Some(r.before_these(first.map(|c| c.name.clone()), t.columns)) } else { .None })? })
+    } catch { e => .Err(e) }
+}
+
+/// The bytes that the cells take.
+fn Col.held(c: Col) -> u64 {
+    let own: u64 = match c.cells {
+        .Whole { of, .. } => of.len() * 8,
+        .Double(v) => v.len() * 8,
+        .Flag(v) => v.len(),
+        .Text { bytes, ends } | .Blob { bytes, ends } | .Form { bytes, ends } => bytes.len() + ends.len() * 8,
+        // A value has a head, and most have something behind it.
+        .Any(v) => v.len() * 64,
+        .Lists { ends, items } => ends.len() * 8 + items.view().held(),
+        .Records { fields, .. } => { let sum: u64 = 0; for f in fields { sum += f.held() }; sum },
+        .Same { of, each } => of.len() * 4 + each.view().held(),
+        .Short { of, .. } => of.len() * 4,
+        .Brief { bytes, ends } => bytes.len() + ends.len() * 4,
+        .Unread(_) => 0,
+    }
+    own + c.holes.len()
+}
+
+fn Table.held(t: Table) -> u64 { let sum: u64 = 0; for c in t.cols { sum += c.held() }; sum }

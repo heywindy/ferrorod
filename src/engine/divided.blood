@@ -1,0 +1,78 @@
+/// By which columns the rows of a table stand divided over the tasks. Who groups them by these columns and maybe more, or joins them by the same ones, sends nothing.
+/// The laws are in spec/Divided.lean.
+namespace ferrorod
+
+/// `keys`: any of these lists divides them. An inner join divides by the key of either side. `back`: the rows are read by where they were sent from, as nobody has asked for the
+/// division yet. Who does gets them by where they were to go. `sent`: a join brought them here whose sides were both sent. Another join above it never sends them again.
+@derive(Eq)
+pub struct Divided { pub keys: Vec<Vec<u64>> = [], pub back: bool = false, pub sent: bool = false }
+
+/// The same where the columns are `made` of the old ones. A list that lost a column says nothing any more.
+fn Divided.shown(d: Divided, made: Vec<Expr>) -> Divided {
+    let out = Divided { back: d.back, sent: d.sent }
+    for own in d.keys { if places_among(own, made) is .Some(now) { out.keys.push(now.clone()) } }
+    out
+}
+
+/// Where these columns are among what is `made`. `None`: one of them is not.
+priv fn places_among(own: Vec<u64>, made: Vec<Expr>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for k in own { out.push(made.find_index(|e| e == Expr.At(k)) ?? (return .None)) }
+    if out.len() > 0 { .Some(out) } else { .None }
+}
+
+/// Which of the keys `made` divide the rows already (`coarser_is_enough`).
+fn Table.divided_for(t: Table, made: Vec<Expr>) -> Option<Vec<u64>> {
+    for own in t.bytes.divided.keys { if places_among(own, made) is .Some(now) { return .Some(now.clone()) } }
+    .None
+}
+
+/// Whether the rows are divided by the keys of this side of a join, and by no fewer: two sides meet only where both are divided alike.
+fn Table.is_divided_by(t: Table, sides: Vec<Matched>, left: bool) -> bool {
+    let .Some(keys) = keys_at(sides, left) else { return false }
+    t.bytes.divided.keys.any(|own| own.len() == keys.len() && own.all(|k| keys.contains(k)))
+}
+
+/// Who groups: what divided the rows before still does, and else the keys do.
+fn Divided.grouped(d: Divided, made: Vec<Expr>, one: bool = true) -> Divided {
+    if !one { return Divided {} }
+    let out = d.shown(made)
+    out.back = false
+    out.sent = false
+    if out.keys.len() > 0 { return out }
+    let own: Vec<u64> = []
+    for i in 0..made.len() { if makes_a_key(made, i) { own.push(i) } }
+    if own.len() > 0 { Divided { keys: [own] } } else { Divided {} }
+}
+
+/// What divides the rows behind a step that is no GROUP BY. A window or a sort sends them on its own.
+fn Divided.past(d: Divided, goes: bool, distinct: bool, made: Vec<Expr>, now: Divided) -> Divided { if goes { Divided {} } else if distinct { d.grouped(made) } else { now.clone() } }
+
+/// The places of the keys in the table of one side. `None`: one is no column.
+priv fn keys_at(sides: Vec<Matched>, left: bool) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for s in sides { if s.nulls || s.kind is .None { return .None }; let at = s.at ?? (return .None); out.push(if left { at.0 } else { at.1 }) }
+    if out.len() > 0 { .Some(out) } else { .None }
+}
+
+/// What divides the rows of a join. `of_left`: the left side stays, and the other one came to it. `sent`: both sides were sent by the key.
+fn divided_by_join(a: Table, b: Table, kind: Joining, sides: Vec<Matched>, of_left: bool, sent: bool, back: bool) -> Divided {
+    let old = if of_left { a.bytes.divided.clone() } else { b.bytes.divided.clone() }
+    let out = Divided { back: if sent { back } else { old.back }, sent: sent || old.sent }
+    if kind is .Full { return out }
+    let (split, both) = (a.columns.len(), kind is .Inner)
+    let first = if of_left { 0 } else { split }
+    if !sent { for own in old.keys { out.keys.push(moved_by(own, first)) } }
+    let (Option.Some(l), Option.Some(r)) = (keys_at(sides, true), keys_at(sides, false)) else { return out }
+    if sent {
+        if both || of_left { out.keys.push(l.clone()) }
+        if both || !of_left { out.keys.push(moved_by(r, split)) }
+        return out
+    }
+    // Equal keys go to the same place, so the key of the one that came says it as well.
+    let (came, met): (Vec<u64>, bool) = if of_left { (moved_by(r, split), a.is_divided_by(sides, true)) } else { (l.clone(), b.is_divided_by(sides, false)) }
+    if both && met && old.keys.any(|own| own.len() == l.len()) && !out.keys.contains(came) { out.keys.push(came) }
+    out
+}
+
+priv fn moved_by(own: Vec<u64>, by: u64) -> Vec<u64> { let out: Vec<u64> = []; for k in own { out.push(k + by) }; out }
