@@ -57,7 +57,7 @@ for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     ended("signal %d for ferrorod alone" % s, COUNT, s, (0, str(int(s))))
 ended("an interrupt for ferrorod alone", "try: READY; time.sleep(15)\nexcept KeyboardInterrupt: print('told'); sys.exit(5)", signal.SIGINT, (5, "told"))
 ended("ferrorod killed", "time.sleep(15)", signal.SIGKILL, (-9, ""))
-ended("ferrorod killed, and a program that takes its time", "import signal\nsignal.signal(15, lambda *_: (time.sleep(0.3), print('end', flush=True), os._exit(0)))\nREADY\ntime.sleep(15)", signal.SIGKILL, (-9, "end"))
+ended("ferrorod killed, and a program that takes its time", "import signal\nsignal.signal(15, lambda *_: (time.sleep(0.3), os.write(1, b'end'), os._exit(0)))\nREADY\ntime.sleep(15)", signal.SIGKILL, (-9, "end"))
 # A suite closes its session when it is interrupted, as the server is still there.
 SESSION = """from pyspark.sql import SparkSession
 s = SparkSession.builder.master('local[1]').getOrCreate(); s.sql('SELECT 1').collect()

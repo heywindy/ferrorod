@@ -185,6 +185,17 @@ def large_functions(s, by_steps):
     said(holds(s).get("bodies", 0) == own, f"bodies that nobody can call: {holds(s)}")
 
 
+def open_files():
+    """What the engine has open, where Linux says it: what this process started and is called `beside`."""
+    out = []
+    for p in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        try:
+            if not p.isdigit() or b"\0beside\0" not in open(f"/proc/{p}/cmdline", "rb").read() or f"PPid:\t{os.getpid()}\n" not in open(f"/proc/{p}/status").read(): continue
+            for f in os.listdir(f"/proc/{p}/fd"): out.append(f"{f} {os.readlink(f'/proc/{p}/fd/{f}')}")
+        except OSError: pass
+    return sorted(out)
+
+
 def given_back(s):
     """Many runs of functions, also of some that fail, and files that are written and read: afterwards the processes have as many threads, open files and helpers as before."""
     def twelve(i, bad):
@@ -200,10 +211,13 @@ def given_back(s):
     a, b = some(12), some(60)
     # The engine has a thread for each core when it needs them, and no more. Each has a queue from the first time that it waits for the network.
     cores = int(os.environ.get("FERROROD_CORES") or os.cpu_count())
-    # Where a queue is made, Linux opens a file with it that wakes it.
-    more = max(b["queues"] - a["queues"], 0)
-    said(b["files"] <= a["files"] + more, f"files of the engine after many runs: {a} and now {b}")
-    a.pop("files"); b.pop("files")
+    # A file may be opened once, at a time that nobody knows. One that each run leaves open shows again after as many runs.
+    first, then = a.pop("files"), b.pop("files")
+    if then > first:
+        before, last = open_files(), some(60)["files"]
+        new = sorted(set(open_files()) - set(before))
+        print(f"files of the engine: {first}, {then} and {last}; it has {before}")
+        said(last <= then, f"files of the engine after many runs: {first}, {then} and {last}, new are {new}")
     said(b.pop("threads") <= max(a.pop("threads"), FIRST_THREADS + cores), f"threads of the engine after many runs: {a} and now {b}")
     said(b.pop("queues") <= max(a.pop("queues"), FIRST_THREADS + cores), f"queues of the engine after many runs: {a} and now {b}")
     said(a == b, f"what the processes have after many runs: {a} and now {b}")
